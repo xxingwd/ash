@@ -1276,7 +1276,7 @@ mod tests {
             assert_eq!(preview.body, expected);
 
             let timeline = store
-                .timeline_page(session, turn.id, ItemPosition::Latest, vec![])
+                .timeline_page(session, session, turn.id, ItemPosition::Latest, vec![])
                 .await
                 .unwrap();
             if has_output {
@@ -1923,7 +1923,7 @@ mod tests {
         assert!(has_output(&c, s, tool_turn, None).unwrap());
     }
     #[test]
-    fn item_pages_merge_live_and_confirmed_identities_before_applying_limit() {
+    fn group_pages_merge_live_and_confirmed_identities_before_applying_limit() {
         let c = fixture();
         let session = SessionId::new();
         let turn = TurnId::new();
@@ -1953,7 +1953,8 @@ mod tests {
             })
             .collect::<Vec<_>>();
         let read = |position| {
-            let page = select_items(&c, session, turn, position, None, &temporary, None).unwrap();
+            let page =
+                select_items(&c, session, turn, position, None, &temporary, Some((0, 52))).unwrap();
             let items = materialize_items(page.items, |cursor| {
                 Some(ItemOverview {
                     id: cursor.item_id,

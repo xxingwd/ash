@@ -1,6 +1,6 @@
 import { chromium } from 'playwright';
 import assert from 'node:assert/strict';
-import { waitForApp, rpcCall, clickNewSession, selectField } from './test-helpers.js';
+import { waitForApp, rpcCall, clickNewSession, selectField, waitForRecoveryValue } from './test-helpers.js';
 const base = process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:8092';
 const browser = await chromium.launch({
   executablePath: process.env.ASH_WEB_BROWSER_PATH,
@@ -31,33 +31,42 @@ try {
   await waitForApp(page);
   await clickNewSession(page);
   await page.locator('#message-input').fill('durable browser draft');
+  const projectId = new URL(page.url()).pathname.split('/').at(-1);
+  await waitForRecoveryValue(
+    page,
+    `ash.input.${projectId}/`,
+    (draft) => draft?.text === 'durable browser draft',
+  );
   await page.reload();
   await waitForApp(page);
   assert.equal(await page.locator('#message-input').inputValue(), 'durable browser draft');
   await page.locator('#message-input').press('Enter');
-  await page.getByText('Fixture reply: durable browser draft', { exact: true }).waitFor();
-  const id = await page.locator('.session-row.selected').getAttribute('data-session');
+  await page.getByText('Fixture reply: durable browser draft 😀', { exact: true }).waitFor();
+  const id = await page.locator('.session-row.selected').first().getAttribute('data-session');
   assert.ok(id);
   const sibling = await context.newPage();
   await sibling.goto(base);
   await waitForApp(sibling);
   await sibling.locator('#message-input').fill('same body');
   await sibling.locator('#message-input').press('Enter');
-  await page.getByText('Fixture reply: same body', { exact: true }).waitFor();
+  await page.getByText('Fixture reply: same body 😀', { exact: true }).waitFor();
+  await page.reload();
+  await waitForApp(page);
   await page.locator('#message-input').fill('same body');
   await page.locator('#message-input').press('Enter');
   await until(
     () =>
       [...document.querySelectorAll('.conversation-step[data-step="text"] .markdown p')].filter(
-        (n) => n.textContent === 'Fixture reply: same body',
+        (n) => n.textContent === 'Fixture reply: same body 😀',
       ).length === 2,
   );
   await sibling.waitForFunction(
     () =>
       [...document.querySelectorAll('.conversation-step[data-step="text"] .markdown p')].filter(
-        (n) => n.textContent === 'Fixture reply: same body',
+        (n) => n.textContent === 'Fixture reply: same body 😀',
       ).length === 2,
   );
+  await until(() => document.querySelector('#composer')?.dataset.phase === 'idle');
   await page.locator('#message-input').fill('hold');
   await page.locator('#message-input').press('Enter');
   await until(() => document.querySelector('#send')?.dataset.action === 'stop');
@@ -93,7 +102,7 @@ try {
     'Stopping remains available while typing and preserves the draft',
   );
   await page.setViewportSize({ width: 1440, height: 960 });
-  await page.getByText('Fixture reply: survive stop', { exact: true }).waitFor();
+  await page.getByText('Fixture reply: survive stop 😀', { exact: true }).waitFor();
   await page.locator('#message-input').fill('hold');
   await page.locator('#message-input').press('Enter');
   await until(() => document.querySelector('#send')?.dataset.action === 'stop');
@@ -106,8 +115,13 @@ try {
   const stoppedSnapshot = await rpcCall(base, 'session/read', { session_id: id });
   const stopped = stoppedSnapshot.sessions.find((s) => s.id === id);
   assert.equal(stopped.queued, 1);
-  assert.equal(stopped.active_message_id, null);
+  assert.equal(stopped.active_turn_id, null);
   assert.equal(stopped.dispatch_enabled, false);
+  await waitForRecoveryValue(
+    page,
+    `ash.input.${projectId}/${id}`,
+    (draft) => draft?.text === 'keep this draft',
+  );
   await page.reload();
   await waitForApp(page);
   assert.equal(
@@ -124,7 +138,7 @@ try {
   await until(
     () =>
       [...document.querySelectorAll('.assistant-message .markdown p')].filter(
-        (n) => n.textContent === 'Fixture reply: survive stop',
+        (n) => n.textContent === 'Fixture reply: survive stop 😀',
       ).length === 2,
   );
   await until(() => document.querySelector('#composer')?.dataset.phase === 'idle');
@@ -133,25 +147,25 @@ try {
   await clickUserAction('撤回输入');
   await page.waitForFunction(() => document.querySelector('#message-input')?.value === 'survive stop');
   assert.equal(
-    await page.locator('.session-row.selected').getAttribute('data-session'),
+    await page.locator('.session-row.selected').first().getAttribute('data-session'),
     id,
     'Editing remains in the same session',
   );
   const fork = await rpcCall(base, 'session/read', { session_id: id });
   const branch = fork.sessions.find((s) => s.id === id).selected_branch_id;
   assert.notEqual(branch, originalBranch);
-  assert.equal(fork.messages.length, original.messages.length - 2);
+  assert.equal(fork.items.length, original.items.length - 2);
   await sibling.locator('button[aria-label="会话分支"]').waitFor();
   assert.equal(
     await sibling.locator('#conversation .conversation-entry').count(),
-    fork.messages.filter((m) => m.queue?.kind !== 'queued' && !m.source).length,
+    fork.turns.filter((turn) => turn.state.kind !== 'pending').length,
     'The peer receives the new path snapshot',
   );
   await page.locator('#message-input').press('Enter');
   await until(
     () =>
       [...document.querySelectorAll('.assistant-message .markdown p')].filter(
-        (n) => n.textContent === 'Fixture reply: survive stop',
+        (n) => n.textContent === 'Fixture reply: survive stop 😀',
       ).length === 2,
   );
   await until(() => document.querySelector('#composer')?.dataset.phase === 'idle');
@@ -159,13 +173,13 @@ try {
   const duplicate = crypto.randomUUID();
   await rpcCall(base, 'session/copy', { source_session_id: id, session_id: duplicate });
   const copy = await rpcCall(base, 'session/read', { session_id: duplicate });
-  assert.equal(copy.messages.length, newPath.messages.length);
-  assert.ok(copy.messages.every((m) => !newPath.messages.some((o) => o.id === m.id)));
+  assert.equal(copy.items.length, newPath.items.length);
+  assert.ok(copy.items.every((item) => !newPath.items.some((originalItem) => originalItem.id === item.id)));
   await selectField(page, '会话分支', originalBranch);
-  await page.locator(`#message-${original.messages.at(-1).id}`).waitFor();
+  await page.locator(`[data-item="${original.items.at(-1).id}"]`).waitFor();
   assert.deepEqual(
-    (await rpcCall(base, 'session/read', { session_id: id })).messages,
-    original.messages,
+    (await rpcCall(base, 'session/read', { session_id: id })).items,
+    original.items,
     'The entire source path remains unchanged',
   );
   await sibling.close();

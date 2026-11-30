@@ -47,6 +47,13 @@ export function viewReady(view: SessionView | null): boolean {
   return view.sessionId === null || subscriptions.isReady({ kind: 'session', session_id: view.sessionId });
 }
 
+/** Stop operates on an exact Turn, independently of send and transcript readiness. */
+export function cancellableTurn(view: SessionView, session: Session | null | undefined) {
+  return rpc.connected && !view.disposed && !session?.stopping && view.inflight.action?.kind !== 'cancel'
+    ? (session?.active_turn_id ?? null)
+    : null;
+}
+
 export function targetReady(target: PaneTarget): boolean {
   return viewReady(viewOf(target));
 }

@@ -539,7 +539,7 @@ fn live_directory_and_groups_match_exact_across_confirmation_cutoffs_and_holes()
 
 #[test]
 fn part_overview_and_stored_classification_agree_on_public_facts() {
-    use ash_core::{Item, Part, PartBody, SummaryProgress};
+    use ash_core::{Item, ItemSummary, Part, PartBody};
 
     let (c, s, t) = fixture();
     let stored = StoredTurn::new(&c, s, t, None);
@@ -562,30 +562,32 @@ fn part_overview_and_stored_classification_agree_on_public_facts() {
         ),
         (
             assistant(" \u{85}\u{a0}\u{3000}"),
-            Some(PartBody::Text {
+            Some(Part::assistant_message(MessageContent::Text {
                 text: " \u{85}\u{a0}\u{3000}".into(),
-            }),
+            })),
             None,
         ),
         (
             assistant("\u{200b}"),
-            Some(PartBody::Text {
+            Some(Part::assistant_message(MessageContent::Text {
                 text: "\u{200b}".into(),
-            }),
+            })),
             Some(true),
         ),
         (
             assistant("\0x"),
-            Some(PartBody::Text { text: "\0x".into() }),
+            Some(Part::assistant_message(MessageContent::Text {
+                text: "\0x".into(),
+            })),
             Some(true),
         ),
         (
             image(),
-            Some(PartBody::Image {
+            Some(Part::assistant_message(MessageContent::Image {
                 data: Default::default(),
                 media_type: "image/png".into(),
                 alt: None,
-            }),
+            })),
             Some(false),
         ),
         (
@@ -608,7 +610,7 @@ fn part_overview_and_stored_classification_agree_on_public_facts() {
                 text: "\u{2000}".into(),
                 elapsed_seconds: 0,
             },
-            Some(PartBody::Reasoning {
+            Some(ItemBody::Reasoning {
                 text: "\u{2000}".into(),
                 elapsed_seconds: 0,
             }),
@@ -616,7 +618,7 @@ fn part_overview_and_stored_classification_agree_on_public_facts() {
         ),
         (
             reasoning(),
-            Some(PartBody::Reasoning {
+            Some(ItemBody::Reasoning {
                 text: "reasoning".into(),
                 elapsed_seconds: 0,
             }),
@@ -624,7 +626,7 @@ fn part_overview_and_stored_classification_agree_on_public_facts() {
         ),
         (
             ItemBody::ContinuationReset,
-            Some(PartBody::ContinuationReset),
+            Some(ItemBody::ContinuationReset),
             None,
         ),
         (
@@ -633,8 +635,8 @@ fn part_overview_and_stored_classification_agree_on_public_facts() {
                     started_at: "now".into(),
                 },
             },
-            Some(PartBody::Summary {
-                progress: SummaryProgress::Running {
+            Some(ItemBody::Summary {
+                progress: ItemSummary::Running {
                     started_at: "now".into(),
                 },
             }),
@@ -647,8 +649,8 @@ fn part_overview_and_stored_classification_agree_on_public_facts() {
                     error: "failure".into(),
                 },
             },
-            Some(PartBody::Summary {
-                progress: SummaryProgress::Failed {
+            Some(ItemBody::Summary {
+                progress: ItemSummary::Failed {
                     elapsed_seconds: 1,
                     error: "failure".into(),
                 },
@@ -669,7 +671,7 @@ fn part_overview_and_stored_classification_agree_on_public_facts() {
                 preview: preview.clone(),
                 progress: progress.clone(),
             },
-            Some(PartBody::Tool {
+            Some(ItemBody::Tool {
                 call_id,
                 name: name.into(),
                 preview,
@@ -732,16 +734,16 @@ fn part_overview_and_stored_classification_agree_on_public_facts() {
         if let Some(body) = part {
             let active = matches!(
                 &body,
-                PartBody::Tool {
+                ItemBody::Tool {
                     progress: ToolProgress::Preparing { .. } | ToolProgress::Running { .. },
                     ..
-                } | PartBody::Summary {
-                    progress: SummaryProgress::Running { .. }
+                } | ItemBody::Summary {
+                    progress: ItemSummary::Running { .. }
                 }
             );
             let part = Part {
                 id: ash_core::PartId::from(uuid::Uuid::from(cursor.item_id)),
-                body,
+                body: PartBody::Output(body),
                 provider: None,
             };
             assert_eq!(

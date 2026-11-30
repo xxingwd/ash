@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { mkdir } from 'node:fs/promises';
 import { chromium } from 'playwright';
-import { mockConversation, setTheme, waitForApp } from './test-helpers.js';
+import { mockTextConversation, setTheme, waitForApp } from './test-helpers.js';
 
 const base = process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:5194';
 const browser = await chromium.launch({
@@ -22,7 +22,7 @@ const png = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aN1cAAAAASUVORK5CYII=',
   'base64',
 );
-const output = page.locator('#message-output-entry .assistant-message');
+const output = page.locator('[data-turn="render-session-turn"] .assistant-message');
 const tasks = output.locator('.markdown .task-check');
 const attachments = page.locator('#composer .composer-attachments');
 const hideTerminal = page.getByRole('button', { name: '隐藏终端面板', exact: true });
@@ -91,13 +91,18 @@ async function checkIcons() {
 }
 
 try {
-  await mockConversation(page, markdown);
+  const { sockets } = await mockTextConversation(page, markdown);
   await page.routeWebSocket('**/api/workspace/terminal?*', (socket) => {
     terminalConnections++;
     socket.onClose(() => terminalClosures++);
+    let ready = false;
     socket.onMessage((raw) => {
-      if (typeof raw === 'string' && JSON.parse(raw).type === 'resize')
-        socket.send(Buffer.from('Icon regression terminal fixture\r\n'));
+      if (typeof raw !== 'string' || JSON.parse(raw).type !== 'resize') return;
+      if (!ready) {
+        ready = true;
+        socket.send(JSON.stringify({ type: 'ready' }));
+      }
+      socket.send(Buffer.from('Icon regression terminal fixture\r\n'));
     });
   });
   await page.goto(base);
@@ -155,6 +160,7 @@ try {
   );
   await output.hover();
   await output.getByRole('button', { name: '复制', exact: true }).click();
+  await page.waitForFunction(() => window.copiedMessage !== undefined);
   assert.equal(await page.evaluate(() => window.copiedMessage), markdown);
   assert.equal(await page.evaluate(() => window.copiedMessage.includes('✓')), false);
 
@@ -174,10 +180,12 @@ try {
   }
   await hideTerminal.click();
   await page.locator('.terminal-dock').waitFor({ state: 'hidden' });
-  assert.equal(terminalClosures, 0, 'Hiding the dock does not close its terminal');
+  assert.equal(terminalClosures, 1, 'Hiding the dock releases the terminal attachment');
   await page.keyboard.press('Control+Backquote');
-  await hideTerminal.waitFor();
-  assert.equal(terminalConnections, 1, 'Restoring the dock retains its mocked terminal connection');
+  await page.locator('.terminal-pane[data-status="connected"]').waitFor();
+  assert.equal(terminalConnections, 2, 'Restoring the dock reattaches to its terminal');
+  assert.equal(sockets.calls.filter(({ method }) => method === 'terminal/create').length, 1);
+  assert.equal(sockets.calls.filter(({ method }) => method === 'terminal/stop').length, 0);
   await hideTerminal.click();
   for (const [name] of files) {
     await attachments.getByRole('button', { name: `移除 ${name}`, exact: true }).click();

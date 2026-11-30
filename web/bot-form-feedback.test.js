@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { mkdir } from 'node:fs/promises';
 import { chromium } from 'playwright';
-import { botRestView, makeSession, mockRpc, waitForApp } from './test-helpers.js';
+import { botRestView, makeTurnSession, mockTurnRpc, turnSnapshot, waitForApp } from './test-helpers.js';
 
 // Every HTTP request is intercepted. Saves exercise real handlers but can never reach a backend.
 const base = process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:5301';
@@ -9,7 +9,7 @@ const browser = await chromium.launch({
   executablePath: process.env.ASH_WEB_BROWSER_PATH,
   args: ['--no-sandbox'],
 });
-const session = makeSession('feedback-bot', 'render-project', {
+const session = makeTurnSession('feedback-bot', 'render-project', {
   title: 'Feedback Bot',
   bot_enabled: true,
   workspace_id: 'render-project',
@@ -152,10 +152,8 @@ try {
       page.on('pageerror', (error) => errors.push(error.message));
       const writes = [];
       let subscription = 0;
-      await mockRpc(page, (call) => {
+      await mockTurnRpc(page, (call) => {
         switch (call.method) {
-          case 'initialize':
-            return { protocol_version: 16, instance_id: 'bot-feedback-fixture' };
           case 'model/list':
             return { current: session.model, choices: [] };
           case 'terminal/list':
@@ -166,20 +164,7 @@ try {
             const scope = call.params.scope;
             return {
               subscription_id: String(++subscription),
-              snapshot: {
-                scope,
-                projects: [],
-                sessions: scope.kind === 'projects' ? [] : [session],
-                turns: [],
-                items: [],
-                history: null,
-                queue_range_id: null,
-                queue_next: null,
-                branches:
-                  scope.kind === 'session'
-                    ? [{ id: `${session.id}-branch`, session_id: session.id, fork: null, head: null }]
-                    : [],
-              },
+              snapshot: turnSnapshot(scope, [bot.workspace], [session]),
             };
           }
           default:

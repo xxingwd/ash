@@ -66,6 +66,60 @@ const range = (id: string) => ({
   after: null,
 });
 describe('shared observation ownership', () => {
+  it('keeps a failed restored session retryable without interrupting other scopes', async () => {
+    const client = new Client();
+    client.connected = true;
+    const owner = new Subscriptions(client as unknown as RpcClient);
+    const first = owner.retain(snapshot.scope);
+    const otherScope = { kind: 'session', session_id: 'other' } as const;
+    const other = owner.retain(otherScope);
+    await Promise.all([first.ready, other.ready]);
+    owner.reset();
+
+    const unavailable = new Error('Session unavailable');
+    const subscribe = client.subscribe.bind(client);
+    client.subscribe = (scope, ...callbacks) =>
+      scope === snapshot.scope ? Promise.reject(unavailable) : subscribe(scope, ...callbacks);
+    await owner.restore('sessions');
+    expect(owner.sessionFailure('agent')).toBe(unavailable);
+    expect(owner.isReady(snapshot.scope)).toBe(false);
+    expect(owner.isReady(otherScope)).toBe(true);
+    expect(client.disconnects).toBe(0);
+
+    client.subscribe = subscribe;
+    owner.retrySession('agent');
+    owner.retrySession('agent');
+    await first.ready;
+    expect(owner.sessionFailure('agent')).toBeUndefined();
+    expect(owner.isReady(snapshot.scope)).toBe(true);
+    expect(client.calls).toHaveLength(4);
+    first.release();
+    other.release();
+  });
+
+  it('does not publish the failure of a released observation to its replacement', async () => {
+    const client = new Client();
+    client.connected = true;
+    const owner = new Subscriptions(client as unknown as RpcClient);
+    let fail!: (error: Error) => void;
+    const failed = new Promise<string>((_, reject) => {
+      fail = reject;
+    });
+    const subscribe = client.subscribe.bind(client);
+    client.subscribe = () => failed;
+    const old = owner.retain(snapshot.scope);
+    const rejected = expect(old.ready).rejects.toThrow('Late failure');
+    old.release();
+    client.subscribe = subscribe;
+    const current = owner.retain(snapshot.scope);
+    await current.ready;
+    fail(new Error('Late failure'));
+    await rejected;
+    expect(owner.sessionFailure('agent')).toBeUndefined();
+    expect(owner.isReady(snapshot.scope)).toBe(true);
+    current.release();
+  });
+
   it('waits for range releases before allocating another page in the same observation', async () => {
     const client = new Client();
     client.connected = true;

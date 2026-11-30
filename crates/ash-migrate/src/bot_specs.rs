@@ -75,7 +75,7 @@ struct GenericProfile {
 // The official 24→25 script installed this generic built-in and copied the
 // original resource selections to the flat spec. Neither today's built-in nor
 // the current, mutable session config can reconstruct the original request.
-const SCHEMA25_PROFILES: &str =
+pub(crate) const SCHEMA25_PROFILES: &str =
     include_str!("../../../scripts/fixtures/bot-profiles-schema25.json");
 
 pub(crate) fn normalize(tx: &Transaction<'_>) -> Result<(), UpgradeError> {

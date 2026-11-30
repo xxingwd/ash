@@ -4,10 +4,11 @@ import { chromium } from 'playwright';
 import {
   clickNewSession,
   failRecoveryWrites,
-  makeSession,
-  mockRpc,
+  makeTurnSession,
+  mockTurnRpc,
   readRecoveryValue,
   readRecoveryRecord,
+  turnSnapshot,
   waitForApp,
   waitForRecoveryValue,
 } from './test-helpers.js';
@@ -30,36 +31,11 @@ const conflicts = '其他页面已更新此恢复记录；当前内容仍保留�
 
 async function fixture(context, onWrite = async () => {}) {
   const page = await context.newPage();
-  const sessions = [makeSession('data-session', project.id)];
-  const snapshot = (scope) => {
-    const visible = sessions.filter((session) =>
-      scope.kind === 'session' ? session.id === scope.session_id : session.project_id === scope.project_id,
-    );
-    return {
-      scope,
-      projects: scope.kind === 'projects' ? [project, otherProject] : [],
-      sessions: visible,
-      branches:
-        scope.kind === 'session'
-          ? visible.map((session) => ({
-              id: session.selected_branch_id,
-              session_id: session.id,
-              fork: null,
-              head: null,
-            }))
-          : [],
-      turns: [],
-      items: [],
-      history: null,
-      queue_range_id: null,
-      queue_next: null,
-    };
-  };
+  const sessions = [makeTurnSession('data-session', project.id)];
+  const snapshot = (scope) => turnSnapshot(scope, [project, otherProject], sessions);
   let serial = 0;
-  const sockets = await mockRpc(page, async (call) => {
+  const sockets = await mockTurnRpc(page, async (call) => {
     switch (call.method) {
-      case 'initialize':
-        return { protocol_version: 16, instance_id: 'data-browser-fixture' };
       case 'model/list':
         return {
           current: 'fixture/coding',
@@ -79,12 +55,9 @@ async function fixture(context, onWrite = async () => {}) {
       case 'session/setModel':
         await onWrite(call, page);
         return null;
-      case 'session/create':
+      case 'session/start':
         await onWrite(call, page);
-        sessions.push(
-          makeSession(call.params.session_id, call.params.project_id, { model: call.params.model }),
-        );
-        return null;
+        throw Object.assign(new Error('DATA outcome unknown'), { kind: 'OutcomeUnknown' });
       case 'session/send':
         await onWrite(call, page);
         throw Object.assign(new Error('DATA outcome unknown'), { kind: 'OutcomeUnknown' });
@@ -156,18 +129,66 @@ async function scenario(name, run) {
 }
 
 try {
+  for (const { kind, value, error } of [
+    {
+      kind: 'input',
+      value: { text: 'External draft', attachments: [], model: 'fixture/coding', engine_id: 'external' },
+    },
+    {
+      kind: 'create',
+      value: { project_id: project.id, session_id: 'external-session', engine_id: 'external' },
+    },
+    {
+      kind: 'create',
+      value: { project_id: project.id, session_id: 'old-session', model: 'fixture/coding' },
+      error: '旧版会话创建记录无法自动恢复；原记录与草稿已保留，请手动核对后再操作。',
+    },
+  ]) {
+    await scenario(`rejects stale ACP ${kind} without creating or sending`, async (context) => {
+      const { page, calls } = await fixture(context);
+      await page.goto(base);
+      const key = kind === 'input' ? inputKey : `ash.create.${project.id}`;
+      const record = { revision: 'external-revision', value };
+      await page.evaluate(
+        async ({ key, record }) => {
+          const open = indexedDB.open('ash-recovery', 1);
+          open.onupgradeneeded = () => open.result.createObjectStore('recovery');
+          const db = await new Promise((resolve, reject) => {
+            open.onsuccess = () => resolve(open.result);
+            open.onerror = () => reject(open.error);
+          });
+          await new Promise((resolve, reject) => {
+            const tx = db.transaction('recovery', 'readwrite');
+            tx.objectStore('recovery').put(record, key);
+            tx.oncomplete = resolve;
+            tx.onerror = () => reject(tx.error);
+          });
+          db.close();
+        },
+        { key, record },
+      );
+      await page.goto(`${base}/projects/${project.id}`);
+      await page.getByText(error ?? '本地恢复数据损坏，已保留原数据；请勿重复提交操作。').waitFor();
+      assert.deepEqual(await readRecoveryRecord(page, key), record);
+      if (error) {
+        await page.goto(`${base}/sessions/data-session`);
+        await page.locator('#message-input').waitFor();
+        assert.deepEqual(await readRecoveryRecord(page, key), record);
+      }
+      assert.equal(
+        calls.filter((call) => ['session/create', 'session/start', 'session/send'].includes(call.method))
+          .length,
+        0,
+      );
+    });
+  }
+
   await scenario('durable creation and submission identities before RPC', async (context) => {
     const writes = [];
     const { page } = await fixture(context, async (call, current) => {
       writes.push(call);
-      if (call.method === 'session/create') {
-        assert.deepEqual(await readRecoveryValue(current, `ash.create.${project.id}`), call.params);
-      } else {
-        const identity = await readRecoveryValue(current, `ash.uncertain.${writes[0].params.session_id}`);
-        assert.equal(identity.id, call.params.input_item_id);
-        assert.equal(identity.branch, call.params.branch_id);
-        assert.deepEqual(identity.input, call.params.input);
-      }
+      assert.equal(call.method, 'session/start');
+      assert.deepEqual(await readRecoveryValue(current, `ash.create.${project.id}`), call.params);
     });
     await page.goto(`${base}/projects/${project.id}`);
     await waitForApp(page);
@@ -177,15 +198,22 @@ try {
     await page.getByText('DATA outcome unknown', { exact: true }).waitFor();
     assert.deepEqual(
       writes.map((call) => call.method),
-      ['session/create', 'session/send'],
+      ['session/start'],
     );
-    const id = writes[0].params.session_id;
-    const identity = await readRecoveryValue(page, `ash.uncertain.${id}`);
+    const identity = await readRecoveryValue(page, `ash.create.${project.id}`);
+    assert.equal(identity.session_id, writes[0].params.session_id);
     await page.reload();
     await waitForApp(page);
     assert.equal(await page.locator('#message-input').inputValue(), 'Persist identities before network');
-    assert.deepEqual(await readRecoveryValue(page, `ash.uncertain.${id}`), identity);
-    assert.equal(writes.length, 2, 'Reload without server acknowledgement cannot invent another request');
+    assert.deepEqual(await readRecoveryValue(page, `ash.create.${project.id}`), identity);
+    assert.equal(writes.length, 1, 'Reload without server acknowledgement cannot invent another request');
+    await page.locator('#send').click();
+    await page.waitForFunction(async () => {
+      const { sessionViews } = await import('/src/session-view.ts');
+      return [...sessionViews.values()].every((view) => view.inflight.send === null);
+    });
+    assert.equal(writes.length, 2, 'Retry is explicit');
+    assert.deepEqual(writes[1].params, writes[0].params, 'Retry preserves the complete first-send identity');
   });
 
   await scenario(
@@ -220,7 +248,7 @@ try {
       await page.locator('#message-input').fill('Create using the recovered local model');
       await page.locator('#send').click();
       await page.getByText('DATA outcome unknown', { exact: true }).waitFor();
-      assert.equal(writes.find((call) => call.method === 'session/create').params.model, 'fixture/other');
+      assert.equal(writes.find((call) => call.method === 'session/start').params.model, 'fixture/other');
       assert.equal(calls.filter((call) => call.method === 'model/setDefault').length, 0);
     },
   );
@@ -255,7 +283,8 @@ try {
       await page.locator('#send').click();
       await page.getByText(/本地恢复存储不可用/).waitFor();
       assert.equal(
-        calls.filter((call) => ['session/create', 'session/send'].includes(call.method)).length,
+        calls.filter((call) => ['session/create', 'session/start', 'session/send'].includes(call.method))
+          .length,
         0,
       );
       assert.equal(await readRecoveryValue(page, key), null);

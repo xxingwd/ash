@@ -1,6 +1,8 @@
 //! Current Turn/Item row codecs.
 use crate::storage::{db, decode, encode, id, integer, natural, query, Result};
-use ash_core::{Content, Item, ItemBody, ItemId, MessageContent, ToolProgress, Turn, TurnBranch};
+use ash_core::{
+    Content, Item, ItemBody, ItemId, MessageContent, ToolProgress, Turn, TurnBranch, TurnId,
+};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::{collections::HashMap, sync::Arc};
 
@@ -110,7 +112,7 @@ fn item_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Item> {
 }
 
 pub(super) fn read_item(c: &Connection, id: ItemId) -> Result<Item> {
-    let mut item = c
+    let item = c
         .query_row(
             "SELECT * FROM items WHERE id=?1",
             [id.to_string()],
@@ -119,10 +121,27 @@ pub(super) fn read_item(c: &Connection, id: ItemId) -> Result<Item> {
         .optional()
         .map_err(db)?
         .ok_or(ash_core::AppError::NotFound)?;
+    load_item_images(c, item)
+}
+
+pub(super) fn read_initial_item(c: &Connection, turn: TurnId) -> Result<Item> {
+    let item = c
+        .query_row(
+            "SELECT * FROM items WHERE turn_id=?1 AND position=0",
+            [turn.to_string()],
+            item_row,
+        )
+        .optional()
+        .map_err(db)?
+        .ok_or(ash_core::AppError::Conflict)?;
+    load_item_images(c, item)
+}
+
+fn load_item_images(c: &Connection, mut item: Item) -> Result<Item> {
     let mut bytes: HashMap<u64, Arc<[u8]>> = query(
         c,
         "SELECT content_index,data FROM item_images WHERE item_id=?1",
-        [id.to_string()],
+        [item.id.to_string()],
         |row| {
             Ok((
                 natural(row, "content_index")?,

@@ -13,16 +13,16 @@ import {
 import { Collapsible } from '@kobalte/core/collapsible';
 import { Button } from '@kobalte/core/button';
 import type { ItemOverview, MessageContentView } from '../protocol';
-import { facts } from '../store';
+import { agents, facts } from '../store';
 import { createItemDetail } from '../item-detail';
 import { usePane } from '../session-context';
 import { revealExpansion } from '../reading';
 import { formatDuration } from '../format';
 import { Markdown } from './markdown';
 import { ToolDetail } from './tool-call';
-import { InputPart, UserMessageBody } from './input-detail';
+import { agentSourceSessionId, CollaborationMessage, InputPart, UserMessageBody } from './input-detail';
 import { DetailContent } from './detail-content';
-import { Spinner } from './icon';
+import { Icon, Spinner } from './icon';
 import styles from './step.module.css';
 
 export function Step(props: { kind: string; children: JSX.Element; actions?: JSX.Element; user?: boolean }) {
@@ -84,9 +84,18 @@ export function ItemStep(props: {
     });
   });
   const visible = () => near() || protectedItem();
-  const user = () => {
+  const childSender = createMemo(() => {
     const value = body();
-    return value.kind === 'message' && value.source.kind !== 'assistant';
+    // Position zero opens the Turn; later inputs were delivered into an existing Turn.
+    if (item().position === 0 || value.kind !== 'message') return null;
+    const sender = agentSourceSessionId(value.source);
+    if (!sender) return null;
+    agents.version();
+    return facts.sessions.get(sender)?.parent_id === props.sessionId ? sender : null;
+  });
+  const inputBubble = () => {
+    const value = body();
+    return value.kind === 'message' && value.source.kind !== 'assistant' && !childSender();
   };
   const kind = () => {
     const value = body();
@@ -100,11 +109,11 @@ export function ItemStep(props: {
     }
   };
   return (
-    <Step kind={kind()} user={user()} actions={props.actions}>
+    <Step kind={kind()} user={inputBubble()} actions={props.actions}>
       <div data-item={item().id} id={pane.itemDomId(item().id)} ref={host}>
         <Switch>
           <Match when={body().kind === 'message'}>
-            <MessageItem {...props} visible={visible()} />
+            <MessageItem {...props} visible={visible()} childSender={childSender()} />
           </Match>
           <Match when={body().kind === 'tool'}>
             <ToolDetail
@@ -143,6 +152,8 @@ function MessageItem(props: {
   item: ItemOverview;
   running: boolean;
   visible: boolean;
+  childSender: string | null;
+  expanded: Set<string>;
   process?: boolean;
   directory?: string;
 }) {
@@ -150,17 +161,18 @@ function MessageItem(props: {
     const body = props.item.body;
     return body.kind === 'message' ? body : undefined;
   };
+  const [open, setOpen] = createSignal(props.expanded.has(props.item.id));
   const detail = createItemDetail({
     observed: props.observed,
     sessionId: props.sessionId,
     itemId: props.item.id,
-    needed: () => props.visible && !!preview()?.has_detail,
+    needed: () => props.visible && !!preview()?.has_detail && (!props.childSender || open()),
   });
   const body = createMemo(() => {
     const full = detail.body();
     return full?.kind === 'message' ? full : preview();
   });
-  return (
+  const ordinary = () => (
     <Show when={body()}>
       {(message) => (
         <>
@@ -197,6 +209,36 @@ function MessageItem(props: {
       )}
     </Show>
   );
+  return (
+    <Show when={props.childSender} fallback={ordinary()}>
+      {(id) => (
+        <CollaborationMessage
+          sender={id()}
+          preview={preview()!.content}
+          hasDetail={preview()!.has_detail}
+          open={open()}
+          setOpen={(value) => {
+            setOpen(value);
+            if (value) props.expanded.add(props.item.id);
+            else props.expanded.delete(props.item.id);
+          }}
+        >
+          <UserMessageBody
+            sessionId={props.sessionId}
+            itemId={props.item.id}
+            source={null}
+            mode={null}
+            content={body()?.content ?? []}
+            variant="process"
+          />
+          <Show when={detail.loading()}>
+            <Spinner />
+          </Show>
+          <ReadError text={detail.error()} retry={detail.retry} />
+        </CollaborationMessage>
+      )}
+    </Show>
+  );
 }
 function MessageContent(props: {
   content: MessageContentView;
@@ -215,6 +257,10 @@ function MessageContent(props: {
     </Show>
   );
 }
+// ItemOverview summary text is bounded to 512 Unicode scalars by the read model.
+// A full-length blank preview may still have nonblank detail beyond that boundary.
+const summaryPreviewLimit = 512;
+
 function ProcessItem(props: {
   observed: string;
   sessionId: string;
@@ -228,49 +274,106 @@ function ProcessItem(props: {
   const [open, setOpen] = createSignal(
     props.expanded.has(props.item.id) || (initial.kind === 'reasoning' && !initial.finished),
   );
+  const summary = () => {
+    const body = props.item.body;
+    return body.kind === 'summary' ? body : undefined;
+  };
+  const summaryStatus = () => {
+    switch (summary()?.phase) {
+      case 'preparing':
+      case 'running':
+        return '正在压缩上下文…';
+      case 'cancelled':
+        return '上下文压缩已取消';
+    }
+  };
   const detail = createItemDetail({
     observed: props.observed,
     sessionId: props.sessionId,
     itemId: props.item.id,
-    needed: () => props.visible && open(),
+    needed: () => props.visible && open() && !summaryStatus(),
   });
+  const emptySummary = () => {
+    const body = summary();
+    if (!body || body.text.trim()) return false;
+    const full = detail.body();
+    if (full?.kind === 'summary' && full.progress.kind === 'finished') return !full.progress.text.trim();
+    return Array.from(body.text).length < summaryPreviewLimit;
+  };
   let root!: HTMLDivElement;
   const label = () => {
     const body = props.item.body;
     if (body.kind === 'reasoning')
       return `Thinking${body.elapsed_seconds ? ` · ${formatDuration(body.elapsed_seconds * 1000)}` : ''}`;
-    if (body.kind === 'summary') return '摘要';
+    if (body.kind === 'summary') return body.phase === 'failed' ? '上下文压缩失败' : '上下文摘要';
     return '上下文更新';
   };
   const text = () => {
     const body = props.item.body;
     const full = detail.body();
     if (body.kind === 'reasoning') return full?.kind === 'reasoning' ? full.text : body.text;
-    if (body.kind === 'summary')
-      return full?.kind === 'summary' && full.progress.kind === 'finished' ? full.progress.text : body.text;
+    if (body.kind === 'summary') {
+      if (full?.kind === 'summary') {
+        if (full.progress.kind === 'finished') return full.progress.text;
+        if (full.progress.kind === 'failed') return full.progress.error;
+      }
+      return body.text;
+    }
     if (body.kind === 'context') return body.text;
     return '';
   };
   return (
-    <Collapsible
-      ref={root}
-      open={open()}
-      onOpenChange={(value) => {
-        setOpen(value);
-        if (value) {
-          props.expanded.add(props.item.id);
-          revealExpansion(root);
-        } else props.expanded.delete(props.item.id);
-      }}
+    <Show
+      when={!summaryStatus()}
+      fallback={
+        <span
+          class={styles.processLabel}
+          classList={{ 'text-shimmer': summary()?.phase !== 'cancelled' }}
+          role="status"
+        >
+          {summaryStatus()}
+        </span>
+      }
     >
-      <Collapsible.Trigger class={`disclosure-trigger ${styles.disclosure}`}>{label()}</Collapsible.Trigger>
-      <DetailContent bodyClass="disclosure-content">
-        <Show when={detail.loading() && !text()}>
-          <Spinner />
-        </Show>
-        <ReadError text={detail.error()} retry={detail.retry} />
-        <Markdown text={text()} streaming={props.running} directory={props.directory} variant="detail" />
-      </DetailContent>
-    </Collapsible>
+      <Collapsible
+        ref={root}
+        disabled={emptySummary()}
+        open={open()}
+        onOpenChange={(value) => {
+          setOpen(value);
+          if (value) {
+            props.expanded.add(props.item.id);
+            revealExpansion(root);
+          } else props.expanded.delete(props.item.id);
+        }}
+      >
+        <Collapsible.Trigger
+          class={`disclosure-trigger ${styles.processLabel} ${styles.disclosure}`}
+          classList={{ [styles.summary]: !!summary() }}
+        >
+          {label()}
+          <Show when={summary()}>
+            <Icon name="chevron" class={styles.chevron} />
+          </Show>
+        </Collapsible.Trigger>
+        <DetailContent bodyClass="disclosure-content">
+          <Show when={detail.loading() && !text()}>
+            <Spinner />
+          </Show>
+          <ReadError text={detail.error()} retry={detail.retry} />
+          <Show
+            when={summary()?.phase !== 'failed'}
+            fallback={<div class={styles.summaryError}>{text()}</div>}
+          >
+            <Markdown
+              text={text()}
+              streaming={props.running && !summary()}
+              directory={props.directory}
+              variant="detail"
+            />
+          </Show>
+        </DetailContent>
+      </Collapsible>
+    </Show>
   );
 }

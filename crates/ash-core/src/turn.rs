@@ -169,6 +169,10 @@ pub enum MessageSource {
     Goal {
         revision: u64,
     },
+    ScheduledTask {
+        schedule_id: uuid::Uuid,
+        scheduled_at: i64,
+    },
     Channel {
         channel_id: String,
         sender: String,

@@ -81,7 +81,7 @@ function PanelBody(props: {
         <Panel
           directory={spec.directory}
           path={spec.path}
-          line={spec.line}
+          line={props.panel.spec.kind === 'explorer' ? props.panel.spec.line : undefined}
           state={(props.panel.browser ??= createBrowserState())}
           active={props.active}
         />

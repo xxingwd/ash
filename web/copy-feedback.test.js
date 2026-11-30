@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright';
 import { createServer } from 'vite-plus';
-import { mockConversation, textPart, waitForApp } from './test-helpers.js';
+import { conversationTurn, messageItem, mockTurnConversation, waitForApp } from './test-helpers.js';
 
 const server = await createServer({
   root: fileURLToPath(new URL('.', import.meta.url)),
@@ -14,7 +14,7 @@ const copiedToast = '已复制到剪贴板';
 const failureToast = '无法访问剪贴板，请手动选中复制。';
 
 async function verifyVisualFeedback(page, button, reduced) {
-  const paragraph = page.locator('#message-output-entry .markdown p');
+  const paragraph = page.locator('[data-turn="reply"] .markdown p');
   const check = button.locator('svg.lucide-check');
   await button.focus();
   const original = await button.elementHandle();
@@ -79,7 +79,7 @@ async function verifyVisualFeedback(page, button, reduced) {
   assert.ok(await original.evaluate((node) => node === document.activeElement));
 }
 
-async function verifyFeedbackLifetime(page, button, fixture) {
+async function verifyFeedbackLifetime(page, button) {
   const check = button.locator('svg.lucide-check');
   const copy = button.locator('svg.lucide-copy');
   await page.evaluate(() => {
@@ -126,10 +126,20 @@ async function verifyFeedbackLifetime(page, button, fixture) {
   const original = await button.elementHandle();
   await press();
   await page.clock.resume();
-  fixture.emit({ ...fixture.message, parts: [textPart('output-text', '')] });
+  const navigate = async (href) => {
+    await page.evaluate((href) => {
+      const link = document.createElement('a');
+      link.href = href;
+      document.body.append(link);
+      link.click();
+      link.remove();
+    }, href);
+    await page.waitForURL((url) => url.pathname === href);
+  };
+  await navigate('/projects/render-project');
   await button.waitFor({ state: 'detached' });
   assert.ok(await original.evaluate((node) => !node.isConnected));
-  fixture.emit(fixture.message);
+  await navigate('/sessions/render-session');
   await copy.waitFor();
   const focused = await page.evaluateHandle(() => document.activeElement);
   await settle(5);
@@ -157,14 +167,20 @@ try {
     const errors = [];
     page.on('pageerror', (error) => errors.push(error.message));
     try {
-      const fixture = await mockConversation(page, replyText);
+      const item = messageItem('reply', 'reply-text', 0, replyText);
+      const { has_detail: _preview, ...body } = item.body;
+      await mockTurnConversation(page, {
+        turns: [conversationTurn('reply')],
+        items: [item],
+        details: [{ ...item, body }],
+      });
       await page.goto(server.resolvedUrls.local[0]);
       await waitForApp(page);
       const button = page
-        .locator('#message-output-entry .message-actions')
+        .locator('[data-turn="reply"] .message-actions')
         .getByRole('button', { name: '复制', exact: true });
       await verifyVisualFeedback(page, button, reduced);
-      if (!reduced) await verifyFeedbackLifetime(page, button, fixture);
+      if (!reduced) await verifyFeedbackLifetime(page, button);
       assert.deepEqual(errors, []);
     } finally {
       await page.close();

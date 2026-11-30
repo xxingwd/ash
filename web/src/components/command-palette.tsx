@@ -6,6 +6,7 @@ import { createEffect, createMemo, createSignal, For, on, onCleanup, onMount, Sh
 import {
   restoreOverlayFocus,
   commandPaletteOpen,
+  takeCommandOrigin,
   setCommandPaletteOpen,
   openSettings,
   openProjectDialog,
@@ -177,8 +178,7 @@ export function CommandPalette() {
   const optionId = (id: string) => `command-option-${encodeURIComponent(id)}`;
   createEffect(() => {
     if (commandPaletteOpen()) {
-      const active = document.activeElement;
-      returnFocus = active instanceof HTMLElement && active !== document.body ? active : null;
+      returnFocus = takeCommandOrigin();
       executing = null;
       setQuery('');
     }

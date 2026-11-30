@@ -101,7 +101,7 @@ fn manual_runner(model: &ManualModel, description_bytes: usize) -> (Runner<'_>, 
     let (mut runner, receiver) = confirmation_runner(model, agent, context.clone());
     runner.state.compaction = Some(Arc::new(CompactionPlan {
         covered: ash_core::TurnCursor::EndOfTurn {
-            turn_id: uuid::Uuid::from(MessageId::new()).into(),
+            turn_id: TurnId::new(),
         },
         execution: false,
         prefix: context,
@@ -138,9 +138,9 @@ async fn manual_compaction_includes_extension_schemas_in_candidate_admission() {
         assert!(matches!(
             parts.as_slice(),
             [Part {
-                body: PartBody::Summary {
-                    progress: SummaryProgress::Failed { .. }
-                },
+                body: PartBody::Output(ash_core::ItemBody::Summary {
+                    progress: ash_core::ItemSummary::Failed { .. }
+                }),
                 ..
             }]
         ));
@@ -179,12 +179,12 @@ async fn manual_compaction_refreshes_dynamic_sections_but_keeps_fixed_definition
         };
         let [Part {
             body:
-                PartBody::Summary {
-                    progress: SummaryProgress::Finished { .. },
-                },
+                PartBody::Output(ash_core::ItemBody::Summary {
+                    progress: ash_core::ItemSummary::Finished { .. },
+                }),
             ..
         }, Part {
-            body: PartBody::ContextBaseline { values, system },
+            body: PartBody::Output(ash_core::ItemBody::ContextBaseline { values, system }),
             ..
         }] = commit.parts.as_slice()
         else {
@@ -239,9 +239,9 @@ async fn rejected_manual_compaction_does_not_install_prepared_tools_or_context()
             if let TestEvent::Commit(commit) = receiver.recv().await.unwrap() {
                 assert!(matches!(
                     commit.parts[0].body,
-                    PartBody::Summary {
-                        progress: SummaryProgress::Finished { .. }
-                    }
+                    PartBody::Output(ash_core::ItemBody::Summary {
+                        progress: ash_core::ItemSummary::Finished { .. }
+                    })
                 ));
                 commit
                     .reply
@@ -344,9 +344,9 @@ async fn failed_post_summary_observation_keeps_the_confirmed_context_tools_and_p
     assert!(matches!(
         parts.as_slice(),
         [Part {
-            body: PartBody::Summary {
-                progress: SummaryProgress::Failed { .. }
-            },
+            body: PartBody::Output(ash_core::ItemBody::Summary {
+                progress: ash_core::ItemSummary::Failed { .. }
+            }),
             ..
         }]
     ));

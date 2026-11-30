@@ -20,7 +20,14 @@ const page = await context.newPage();
 const errors = [];
 let createdTerminal;
 let disconnect;
-await page.routeWebSocket('**/api/workspace/terminal?*', (socket) => {
+let offline = false;
+let retryAttempts = 0;
+await page.routeWebSocket('**/api/workspace/terminal?*', async (socket) => {
+  if (offline) {
+    retryAttempts++;
+    await socket.close({ code: 1011, reason: 'Fixture network outage' });
+    return;
+  }
   const server = socket.connectToServer();
   disconnect = async () => {
     await server.close();
@@ -87,8 +94,11 @@ try {
   await page.waitForURL(`**/projects/${project}`);
   await connected();
   await shell('printf \'\\nPROJECT_%s\\n\' "$ASH_TERMINAL_PROBE"', 'PROJECT_kept');
+  offline = true;
   await disconnect();
   await page.waitForFunction(() => document.querySelector('.terminal-pane')?.dataset.status === 'error');
+  assert.ok(retryAttempts > 0, 'A sustained outage exercises automatic reconnect first');
+  offline = false;
   await page.getByRole('button', { name: '重新连接', exact: true }).click();
   await connected();
   await shell('printf \'\\nRECONNECTED_%s\\n\' "$ASH_TERMINAL_PROBE"', 'RECONNECTED_kept');

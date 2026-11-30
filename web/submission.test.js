@@ -1,32 +1,25 @@
 import assert from 'node:assert/strict';
 import { chromium } from 'playwright';
 import {
-  makeSession,
-  makeMessage,
-  makeBranch,
-  textPart,
-  mockRpc,
+  makeTurnSession,
+  mockTurnRpc,
+  turnSnapshot,
   waitForApp,
   readRecoveryValue,
+  seedRecoveryAt,
   waitForRecoveryValue,
 } from './test-helpers.js';
+import { notify } from './test-fixtures/rpc.js';
 
 const browser = await chromium.launch({
   executablePath: process.env.ASH_WEB_BROWSER_PATH,
   args: ['--no-sandbox'],
 });
+const base = process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:5176';
 const project = { id: 'p', directory: '/fixture', name: 'Fixture', archived: false };
-const session = makeSession('s', project.id);
 const text = '需要确认的原始正文';
 const input = { content: [{ kind: 'text', text }] };
-const pending = {
-  id: 'same-id',
-  session: session.id,
-  branch: `${session.id}-branch`,
-  text,
-  input,
-  mode: 'followup',
-};
+let serial = 0;
 const frame = (page) =>
   page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
 const gate = () => {
@@ -38,58 +31,83 @@ const gate = () => {
 async function scenario({
   name,
   restored = true,
-  effectiveMode = 'followup',
   storedMode = 'followup',
-  branch = pending.branch,
+  branch: requestedBranch,
   outcome = 'success',
   slow = false,
   firstUnknown = false,
-  legacy = false,
 }) {
-  const page = await browser.newPage();
+  const context = await browser.newContext();
+  const page = await context.newPage();
+  const session = makeTurnSession(`submission-session-${++serial}`, project.id);
+  const pending = {
+    id: `submission-item-${serial}`,
+    session: session.id,
+    branch: session.selected_branch_id,
+    text,
+    input,
+    mode: 'followup',
+  };
+  const branch = requestedBranch ?? pending.branch;
   page.setDefaultTimeout(10000);
   const delayed = gate();
   let started;
   const sending = new Promise((resolve) => (started = resolve));
   let calls = 0;
   const requests = [];
-  let message = makeMessage(pending.id, session.id, [textPart('input-text', text)], {
-    role: 'user',
-    branch_id: branch,
-    mode: effectiveMode,
-    execution: null,
-  });
+  let itemId = pending.id;
+  const snapshot = (scope, includeItem) => {
+    const value = turnSnapshot(
+      scope,
+      [project],
+      [session],
+      includeItem && scope.kind === 'session' ? text : undefined,
+    );
+    if (value.items.length) {
+      value.items[0].id = itemId;
+      value.items[0].body.source = { kind: 'user' };
+      value.items[0].body.submission = {
+        original_branch_id: branch,
+        original_mode: storedMode,
+        queue_order: '1',
+        created_at: session.created_at,
+      };
+    }
+    return value;
+  };
+  const publishBaseline = (sockets) => {
+    const scope = { kind: 'session', session_id: session.id };
+    for (const socket of sockets)
+      for (let i = 0; i < 3; i++)
+        notify(socket, 'snapshot', {
+          subscription_id: JSON.stringify(scope),
+          snapshot: snapshot(scope, true),
+        });
+  };
   await page.addInitScript(
-    ({ project, session, pending, restored }) => {
-      localStorage.setItem('ash.last-session', JSON.stringify({ project: project.id, id: session.id }));
-      if (restored) localStorage.setItem(`ash.uncertain.${session.id}`, JSON.stringify(pending));
+    ({ session }) => {
+      localStorage.setItem('ash.last-session', JSON.stringify({ id: session.id }));
     },
-    { project, session, pending: legacy ? { ...pending, mode: undefined } : pending, restored },
+    { session },
   );
-  const sockets = await mockRpc(page, async (call) => {
+  const sockets = await mockTurnRpc(page, async (call) => {
     switch (call.method) {
-      case 'initialize':
-        return { protocol_version: 16, instance_id: `submission-${name}` };
       case 'model/list':
         return { current: '', choices: [] };
+      case 'terminal/list':
+        return [];
       case 'subscription/unsubscribe':
         return null;
       case 'subscription/subscribe': {
         const scope = call.params.scope;
         return {
           subscription_id: JSON.stringify(scope),
-          snapshot: {
-            scope,
-            projects: scope.kind === 'projects' ? [project] : [],
-            sessions: scope.kind === 'projects' ? [] : [session],
-            messages: scope.kind === 'session' && restored ? [message] : [],
-            branches: scope.kind === 'session' ? [makeBranch(session.id, restored ? message.id : null)] : [],
-          },
+          snapshot: snapshot(scope, restored),
         };
       }
       case 'session/send': {
         calls++;
-        if (!restored && calls === 1) message = { ...message, id: call.params.message_id };
+        if (!restored && calls === 1) itemId = call.params.input_item_id;
         requests.push(call.params);
         started();
         if (slow) await delayed.promise;
@@ -104,18 +122,20 @@ async function scenario({
     }
   });
   try {
-    await page.goto(process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:5176');
+    if (restored) await seedRecoveryAt(page, base, [[`ash.uncertain.${session.id}`, pending]]);
+    await page.goto(base);
     await waitForApp(page);
+    if (restored) publishBaseline(sockets);
     if (!restored) {
       await page.locator('#message-input').fill(text);
       await page.locator('#message-input').press('Enter');
     }
-    await sending;
+    await Promise.race([
+      sending,
+      new Promise((_, reject) => setTimeout(() => reject(new Error(`${name}: send timeout`)), 12000).unref()),
+    ]);
     if (slow) {
-      const subscription = JSON.stringify({ kind: 'session', session_id: session.id });
-      for (const socket of sockets) {
-        for (let i = 0; i < 3; i++) sockets.emitMessage(socket, message, subscription);
-      }
+      publishBaseline(sockets);
       await frame(page);
       assert.equal(calls, 1, `${name}: repeated baselines while sending do not cause a second send`);
       assert.equal(await page.locator('#message-input').inputValue(), text);
@@ -123,18 +143,12 @@ async function scenario({
     }
     if (outcome === 'unknown') {
       await page.getByText('fixture outcome unknown', { exact: false }).waitFor();
-      const subscription = JSON.stringify({ kind: 'session', session_id: session.id });
-      for (const socket of sockets)
-        for (let i = 0; i < 3; i++) sockets.emitMessage(socket, message, subscription);
+      publishBaseline(sockets);
       await frame(page);
       assert.equal(calls, 1, `${name}: unknown verification is not retried on later updates`);
       assert.ok(await readRecoveryValue(page, `ash.uncertain.${session.id}`));
       assert.equal(await page.locator('#message-input').inputValue(), text);
-    } else if (
-      outcome === 'conflict' ||
-      pending.branch !== branch ||
-      (legacy ? 'steer' : pending.mode) !== storedMode
-    ) {
+    } else if (outcome === 'conflict' || pending.branch !== branch || pending.mode !== storedMode) {
       await page.getByText('fixture identity conflict', { exact: false }).waitFor();
       assert.equal(await readRecoveryValue(page, `ash.uncertain.${session.id}`), null);
       assert.equal(
@@ -150,27 +164,20 @@ async function scenario({
     for (const request of requests)
       assert.deepEqual(request, {
         branch_id: pending.branch,
-        message_id: restored ? pending.id : message.id,
+        input_item_id: itemId,
         input,
-        mode: legacy ? 'steer' : 'followup',
+        mode: pending.mode,
       });
     console.log(`PASS ${name}`);
   } finally {
     delayed.release();
-    await page.close();
+    await context.close();
   }
 }
 
 try {
   await scenario({ name: 'same ID and body, different branch', branch: 'other-branch' });
   await scenario({ name: 'same ID and body, different original mode', storedMode: 'steer' });
-  await scenario({ name: 'promoted followup confirms its original mode', effectiveMode: 'steer' });
-  await scenario({
-    name: 'legacy missing mode retries as steer',
-    legacy: true,
-    storedMode: 'steer',
-    effectiveMode: 'steer',
-  });
   await scenario({ name: 'slow confirmation and repeated updates', slow: true });
   await scenario({ name: 'unknown confirmation does not loop', outcome: 'unknown' });
   await scenario({ name: 'normal send with baseline in flight', restored: false, slow: true });

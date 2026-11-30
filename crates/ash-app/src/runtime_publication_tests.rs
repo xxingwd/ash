@@ -41,23 +41,20 @@ fn updates(receiver: &mut mpsc::Receiver<Observed>) -> Vec<Change> {
 fn item_id(part: &Part) -> ash_core::ItemId {
     ash_core::ItemId::from(uuid::Uuid::from(part.id))
 }
-fn turn_id(message: MessageId) -> ash_core::TurnId {
-    ash_core::TurnId::from(uuid::Uuid::from(message))
-}
-async fn change(runtime: &mut Runtime, message: MessageId, changes: Vec<PartChange>, usage: Usage) {
+async fn change(runtime: &mut Runtime, turn_id: TurnId, changes: Vec<PartChange>, usage: Usage) {
     runtime
         .engine_event(EngineEvent::Change {
-            message_id: message,
+            turn_id,
             changes,
             usage,
         })
         .await
         .unwrap();
 }
-async fn confirm(runtime: &mut Runtime, message: MessageId, parts: Vec<Part>) {
+async fn confirm(runtime: &mut Runtime, turn_id: TurnId, parts: Vec<Part>) {
     runtime
         .engine_event(EngineEvent::Stage {
-            message_id: message,
+            turn_id,
             parts: parts.clone().into(),
         })
         .await
@@ -65,7 +62,7 @@ async fn confirm(runtime: &mut Runtime, message: MessageId, parts: Vec<Part>) {
     let (reply, result) = oneshot::channel();
     runtime
         .commit(CommitRequest {
-            message_id: message,
+            turn_id,
             part_ids: parts.iter().map(|part| part.id).collect(),
             usage: Usage::default(),
             reply,
@@ -85,12 +82,12 @@ async fn reconnect_flushes_old_tail_before_snapshot_and_confirmation_never_repea
     let (_dir, mut runtime, context, _) = inbox_fixture().await;
     let mut old = observe(&mut runtime, 1, context.session_id).await;
     let confirmed = Part::text("confirmed prefix");
-    confirm(&mut runtime, context.message_id, vec![confirmed.clone()]).await;
+    confirm(&mut runtime, context.turn_id, vec![confirmed.clone()]).await;
     updates(&mut old);
     let temporary = Part::text("temporary");
     change(
         &mut runtime,
-        context.message_id,
+        context.turn_id,
         vec![PartChange::Put(Box::new(temporary.clone()))],
         Usage::default(),
     )
@@ -123,31 +120,36 @@ async fn reconnect_flushes_old_tail_before_snapshot_and_confirmation_never_repea
             2,
             1,
             "confirmed-prefix".into(),
-            crate::ReadRequest::Items {
+            crate::ReadRequest::Timeline {
                 session_id: context.session_id,
-                turn_id: turn_id(context.message_id),
+                turn_id: context.turn_id,
                 position: crate::ItemPosition::Latest,
             },
         )
         .await
         .unwrap();
     let Some(Observed::Page {
-        page: crate::ReadPage::Items { page },
+        page: crate::ReadPage::Timeline { page },
         ..
     }) = fresh.try_recv().ok()
     else {
         panic!("expected item baseline");
     };
-    assert!(page.items.iter().any(|item| item.id == item_id(&confirmed)
-        && item.durability == crate::ItemDurability::Confirmed));
+    assert!(page.rows.iter().any(
+        |row| matches!(row, crate::TimelineRow::Item { item } if item.id == item_id(&confirmed)
+        && item.durability == crate::ItemDurability::Confirmed)
+    ));
     assert!(runtime.next_message_update.is_none());
     let mut temporary = temporary;
-    if let PartBody::Text { text } = &mut temporary.body {
+    if let Some(ash_core::ItemBody::Message { content, .. }) = temporary.body.output_mut() {
+        let [ash_core::MessageContent::Text { text }] = content.as_mut_slice() else {
+            panic!("expected text")
+        };
         text.push_str(" appended");
     }
     change(
         &mut runtime,
-        context.message_id,
+        context.turn_id,
         vec![PartChange::Append {
             part_id: temporary.id,
             text: " appended".into(),
@@ -155,7 +157,7 @@ async fn reconnect_flushes_old_tail_before_snapshot_and_confirmation_never_repea
         Usage::default(),
     )
     .await;
-    confirm(&mut runtime, context.message_id, vec![temporary.clone()]).await;
+    confirm(&mut runtime, context.turn_id, vec![temporary.clone()]).await;
     for receiver in [&mut old, &mut fresh] {
         let published = updates(receiver);
         let relevant: Vec<_> = published
@@ -192,7 +194,7 @@ async fn completion_flushes_then_revokes_temporary_tail_without_timer_resurrecti
     let part = Part::text("unconfirmed tail");
     change(
         &mut runtime,
-        context.message_id,
+        context.turn_id,
         vec![PartChange::Put(Box::new(part.clone()))],
         Usage::default(),
     )
@@ -202,8 +204,8 @@ async fn completion_flushes_then_revokes_temporary_tail_without_timer_resurrecti
         .completed(Ok((
             task_id,
             engine::ExecutionOutcome {
-                message_id: context.message_id,
-                result: MessageResult::Cancelled,
+                turn_id: context.turn_id,
+                result: TurnResult::Cancelled,
                 usage: Usage::default(),
             },
         )))
@@ -222,7 +224,7 @@ async fn completion_flushes_then_revokes_temporary_tail_without_timer_resurrecti
     assert!(runtime.next_message_update.is_none());
     assert!(!runtime
         .store
-        .items(turn_id(context.message_id))
+        .items(context.turn_id)
         .await
         .unwrap()
         .iter()
@@ -233,15 +235,11 @@ async fn completion_flushes_then_revokes_temporary_tail_without_timer_resurrecti
 #[tokio::test]
 async fn old_execution_events_do_not_change_current_publication_in_the_same_session() {
     let (_dir, mut runtime, mut context, _) = inbox_fixture().await;
-    let stale = context.message_id;
+    let stale = context.turn_id;
     let mut active = runtime.active.remove(&context.session_id).unwrap();
     runtime
         .store
-        .finish_execution(
-            turn_id(stale),
-            ash_core::TurnResult::Cancelled,
-            Usage::default(),
-        )
+        .finish_execution(stale, ash_core::TurnResult::Cancelled, Usage::default())
         .await
         .unwrap();
     runtime
@@ -262,7 +260,7 @@ async fn old_execution_events_do_not_change_current_publication_in_the_same_sess
         .await
         .unwrap()
         .unwrap();
-    context.message_id = MessageId::from(uuid::Uuid::from(turn.id));
+    context.turn_id = turn.id;
     active.turn = turn;
     active.confirmed = vec![first.as_ref().clone()];
     active.temporary_parts = Default::default();
@@ -273,7 +271,7 @@ async fn old_execution_events_do_not_change_current_publication_in_the_same_sess
     let current = Part::text("current execution");
     change(
         &mut runtime,
-        context.message_id,
+        context.turn_id,
         vec![PartChange::Put(Box::new(current.clone()))],
         Usage::default(),
     )
@@ -292,7 +290,7 @@ async fn old_execution_events_do_not_change_current_publication_in_the_same_sess
     .await;
     runtime
         .engine_event(EngineEvent::Tool {
-            message_id: stale,
+            turn_id: TurnId::from(uuid::Uuid::from(stale)),
             part: Box::new(Part::text("obsolete tool")),
         })
         .await
@@ -300,7 +298,7 @@ async fn old_execution_events_do_not_change_current_publication_in_the_same_sess
     assert!(matches!(
         runtime
             .engine_event(EngineEvent::Stage {
-                message_id: stale,
+                turn_id: TurnId::from(uuid::Uuid::from(stale)),
                 parts: vec![Part::text("obsolete stage")].into()
             })
             .await,
@@ -322,7 +320,7 @@ async fn usage_only_changes_publish_metadata_without_parts_and_do_not_postpone_t
     let mut receiver = observe(&mut runtime, 1, context.session_id).await;
     change(
         &mut runtime,
-        context.message_id,
+        context.turn_id,
         vec![],
         Usage {
             input_tokens: 1,
@@ -337,7 +335,7 @@ async fn usage_only_changes_publish_metadata_without_parts_and_do_not_postpone_t
     tokio::time::advance(Duration::from_millis(25)).await;
     change(
         &mut runtime,
-        context.message_id,
+        context.turn_id,
         vec![],
         Usage {
             input_tokens: 2,
@@ -369,14 +367,14 @@ async fn usage_only_changes_publish_metadata_without_parts_and_do_not_postpone_t
 async fn timeline_lease_streams_direct_items_but_not_folded_tokens() {
     let (_dir, mut runtime, context, _) = inbox_fixture().await;
     let mut receiver = observe(&mut runtime, 1, context.session_id).await;
-    let reasoning = Part::new(PartBody::Reasoning {
+    let reasoning = Part::new(ash_core::ItemBody::Reasoning {
         text: "thinking".into(),
         elapsed_seconds: 0,
     });
     let answer = Part::text("answer");
     change(
         &mut runtime,
-        context.message_id,
+        context.turn_id,
         vec![
             PartChange::Put(Box::new(reasoning.clone())),
             PartChange::Put(Box::new(answer.clone())),
@@ -393,7 +391,7 @@ async fn timeline_lease_streams_direct_items_but_not_folded_tokens() {
             "timeline".into(),
             crate::ReadRequest::Timeline {
                 session_id: context.session_id,
-                turn_id: turn_id(context.message_id),
+                turn_id: context.turn_id,
                 position: crate::ItemPosition::Latest,
             },
         )
@@ -426,7 +424,7 @@ async fn timeline_lease_streams_direct_items_but_not_folded_tokens() {
             "group".into(),
             crate::ReadRequest::GroupItems {
                 session_id: context.session_id,
-                turn_id: turn_id(context.message_id),
+                turn_id: context.turn_id,
                 group: crate::ItemGroup {
                     start: group_start,
                     end: group_end,
@@ -468,7 +466,7 @@ async fn timeline_lease_streams_direct_items_but_not_folded_tokens() {
         .any(|row| matches!(row,crate::TimelineRow::Item {item} if item.id==item_id(&answer))));
     change(
         &mut runtime,
-        context.message_id,
+        context.turn_id,
         vec![
             PartChange::Append {
                 part_id: reasoning.id,
@@ -503,7 +501,7 @@ async fn timeline_lease_streams_direct_items_but_not_folded_tokens() {
     assert!(direct);
     change(
         &mut runtime,
-        context.message_id,
+        context.turn_id,
         vec![PartChange::FinishReasoning {
             part_id: reasoning.id,
             elapsed_seconds: 1,
@@ -521,17 +519,18 @@ async fn timeline_lease_streams_direct_items_but_not_folded_tokens() {
     }
     assert!(changed, "phase transition must invalidate timeline");
     let mut finished_reasoning = reasoning;
-    finished_reasoning.body = PartBody::Reasoning {
+    finished_reasoning.body = PartBody::Output(ash_core::ItemBody::Reasoning {
         text: "thinking more".into(),
         elapsed_seconds: 1,
-    };
+    });
     let mut finished_answer = answer;
-    finished_answer.body = PartBody::Text {
-        text: "answer more".into(),
-    };
+    finished_answer.body =
+        PartBody::Output(Part::assistant_message(ash_core::MessageContent::Text {
+            text: "answer more".into(),
+        }));
     confirm(
         &mut runtime,
-        context.message_id,
+        context.turn_id,
         vec![finished_reasoning, finished_answer],
     )
     .await;
@@ -549,13 +548,13 @@ async fn history_overlay_exposes_only_the_actual_final_public_text() {
     let (_dir, mut runtime, context, _) = inbox_fixture().await;
     let mut receiver = observe(&mut runtime, 1, context.session_id).await;
     let answer = Part::text("middle answer");
-    let reasoning = Part::new(PartBody::Reasoning {
+    let reasoning = Part::new(ash_core::ItemBody::Reasoning {
         text: "later step".into(),
         elapsed_seconds: 0,
     });
     change(
         &mut runtime,
-        context.message_id,
+        context.turn_id,
         vec![
             PartChange::Put(Box::new(answer.clone())),
             PartChange::Put(Box::new(reasoning)),
@@ -597,7 +596,7 @@ async fn history_overlay_exposes_only_the_actual_final_public_text() {
     let blank = Part::text("   ");
     change(
         &mut runtime,
-        context.message_id,
+        context.turn_id,
         vec![PartChange::Put(Box::new(blank.clone()))],
         Usage::default(),
     )
@@ -628,14 +627,14 @@ async fn history_overlay_exposes_only_the_actual_final_public_text() {
     let page = found.expect("history page");
     assert!(page.items.iter().any(|item| item.id == item_id(&blank)));
     assert!(!page.items.iter().any(|item| item.id == item_id(&answer)));
-    let image = Part::new(PartBody::Image {
+    let image = Part::new(Part::assistant_message(ash_core::MessageContent::Image {
         media_type: "image/png".into(),
         data: vec![1, 2, 3].into(),
         alt: None,
-    });
+    }));
     change(
         &mut runtime,
-        context.message_id,
+        context.turn_id,
         vec![PartChange::Put(Box::new(image.clone()))],
         Usage::default(),
     )
@@ -676,7 +675,7 @@ async fn output_presence_tracks_stream_visibility_and_revocation_without_token_u
     let part = Part::text("   ");
     change(
         &mut runtime,
-        context.message_id,
+        context.turn_id,
         vec![PartChange::Put(Box::new(part.clone()))],
         Usage::default(),
     )
@@ -687,7 +686,7 @@ async fn output_presence_tracks_stream_visibility_and_revocation_without_token_u
         .any(|c| matches!(c,Change::TurnUpdate {update} if update.has_output.is_some())));
     change(
         &mut runtime,
-        context.message_id,
+        context.turn_id,
         vec![PartChange::Append {
             part_id: part.id,
             text: "x".into(),
@@ -701,7 +700,7 @@ async fn output_presence_tracks_stream_visibility_and_revocation_without_token_u
         .any(|c| matches!(c,Change::TurnUpdate {update} if update.has_output==Some(true))));
     change(
         &mut runtime,
-        context.message_id,
+        context.turn_id,
         vec![PartChange::Append {
             part_id: part.id,
             text: "y".into(),
@@ -715,7 +714,7 @@ async fn output_presence_tracks_stream_visibility_and_revocation_without_token_u
         .any(|c| matches!(c,Change::TurnUpdate {update} if update.has_output.is_some())));
     change(
         &mut runtime,
-        context.message_id,
+        context.turn_id,
         vec![PartChange::Clear],
         Usage::default(),
     )
@@ -731,10 +730,10 @@ async fn output_presence_tracks_stream_visibility_and_revocation_without_token_u
 async fn turn_stats_follow_confirmed_tools_without_loading_the_directory() {
     let (_dir, mut runtime, context, _) = inbox_fixture().await;
     let mut receiver = observe(&mut runtime, 1, context.session_id).await;
-    let message = context.message_id;
-    let turn = turn_id(message);
+    let message = context.turn_id;
+    let turn = message;
     let edit = |path: &str| {
-        Part::new(PartBody::Tool {
+        Part::new(ash_core::ItemBody::Tool {
             call_id: ash_core::ToolCallId::new(),
             name: "edit".into(),
             preview: Box::new(ash_core::ToolPreview {
@@ -784,8 +783,8 @@ async fn turn_stats_follow_confirmed_tools_without_loading_the_directory() {
         .completed(Ok((
             task_id,
             engine::ExecutionOutcome {
-                message_id: message,
-                result: MessageResult::Cancelled,
+                turn_id: turn,
+                result: TurnResult::Cancelled,
                 usage: Usage::default(),
             },
         )))
@@ -822,7 +821,7 @@ async fn timeline_and_group_project_only_selected_temporary_rows() {
     let mut receiver = observe(&mut runtime, 1, context.session_id).await;
     let mut parts = (0..120)
         .map(|i| {
-            Part::new(PartBody::Reasoning {
+            Part::new(ash_core::ItemBody::Reasoning {
                 text: format!("reason {i}"),
                 elapsed_seconds: 0,
             })
@@ -831,7 +830,7 @@ async fn timeline_and_group_project_only_selected_temporary_rows() {
     parts.extend((0..120).map(|i| Part::text(format!("answer {i}"))));
     change(
         &mut runtime,
-        context.message_id,
+        context.turn_id,
         parts
             .iter()
             .cloned()
@@ -854,7 +853,7 @@ async fn timeline_and_group_project_only_selected_temporary_rows() {
             "latest".into(),
             crate::ReadRequest::Timeline {
                 session_id: context.session_id,
-                turn_id: turn_id(context.message_id),
+                turn_id: context.turn_id,
                 position: crate::ItemPosition::Latest,
             },
         )
@@ -876,7 +875,7 @@ async fn timeline_and_group_project_only_selected_temporary_rows() {
         50
     );
     let cursor = crate::ItemCursor {
-        turn_id: turn_id(context.message_id),
+        turn_id: context.turn_id,
         item_id: item_id(&parts[0]),
         position: 1,
     };
@@ -891,7 +890,7 @@ async fn timeline_and_group_project_only_selected_temporary_rows() {
             "group-row".into(),
             crate::ReadRequest::Timeline {
                 session_id: context.session_id,
-                turn_id: turn_id(context.message_id),
+                turn_id: context.turn_id,
                 position: crate::ItemPosition::Anchor { cursor },
             },
         )
@@ -923,7 +922,7 @@ async fn timeline_and_group_project_only_selected_temporary_rows() {
             "members".into(),
             crate::ReadRequest::GroupItems {
                 session_id: context.session_id,
-                turn_id: turn_id(context.message_id),
+                turn_id: context.turn_id,
                 group: crate::ItemGroup { start, end },
                 position: crate::ItemPosition::Latest,
             },
@@ -946,100 +945,5 @@ async fn timeline_and_group_project_only_selected_temporary_rows() {
         50
     );
     assert!(page.items.iter().all(|item| matches!(&item.body, crate::ItemPreview::Reasoning { text, .. } if text.starts_with("reason "))));
-    close(runtime).await;
-}
-
-#[tokio::test]
-async fn flat_items_project_only_selected_previews_and_keep_following_the_live_tail() {
-    let (_dir, mut runtime, context, _) = inbox_fixture().await;
-    let mut receiver = observe(&mut runtime, 1, context.session_id).await;
-    let long = "🙂".repeat(crate::MESSAGE_TEXT_BYTES / '🙂'.len_utf8());
-    let blank = Part::new(PartBody::Reasoning {
-        text: " \u{3000}".into(),
-        elapsed_seconds: 0,
-    });
-    let parts = (0..64)
-        .map(|_| Part::text(long.clone()))
-        .chain([blank.clone()])
-        .map(|part| PartChange::Put(Box::new(part)))
-        .collect();
-    change(&mut runtime, context.message_id, parts, Usage::default()).await;
-    runtime.flush_messages();
-    while receiver.try_recv().is_ok() {}
-    runtime.active[&context.session_id]
-        .temporary_parts
-        .projection_count
-        .store(0, std::sync::atomic::Ordering::Relaxed);
-    let turn_id = turn_id(context.message_id);
-    runtime
-        .read(
-            1,
-            1,
-            "flat".into(),
-            crate::ReadRequest::Items {
-                session_id: context.session_id,
-                turn_id,
-                position: crate::ItemPosition::Latest,
-            },
-        )
-        .await
-        .unwrap();
-    let Some(Observed::Page {
-        page: crate::ReadPage::Items { page },
-        ..
-    }) = receiver.recv().await
-    else {
-        panic!("missing flat page")
-    };
-    assert_eq!(page.items.len(), crate::ITEM_LIMIT);
-    assert_eq!(
-        runtime.active[&context.session_id]
-            .temporary_parts
-            .projection_count
-            .load(std::sync::atomic::Ordering::Relaxed),
-        crate::ITEM_LIMIT
-    );
-    assert_eq!(page.items.last().unwrap().id, item_id(&blank));
-    assert!(page.range.before.is_some());
-    assert!(page.range.after.is_none());
-    let mut total = 0;
-    for item in &page.items[..page.items.len() - 1] {
-        let crate::ItemPreview::Message {
-            content,
-            has_detail: true,
-            ..
-        } = &item.body
-        else {
-            panic!("expected truncated message preview")
-        };
-        let [crate::MessageContentView::Text {
-            text,
-            truncated: true,
-        }] = content.as_slice()
-        else {
-            panic!("expected truncated text")
-        };
-        assert!(long.starts_with(text));
-        total += text.len();
-    }
-    assert!(total <= crate::PAGE_BYTES);
-
-    // The flat tail lease must deliver an appended non-message Item; a history
-    // lease cannot deliver this, and a group lease cannot extend past its end.
-    let appended = Part::new(PartBody::Reasoning {
-        text: "appended".into(),
-        elapsed_seconds: 0,
-    });
-    change(
-        &mut runtime,
-        context.message_id,
-        vec![PartChange::Put(Box::new(appended.clone()))],
-        Usage::default(),
-    )
-    .await;
-    runtime.flush_messages();
-    assert!(updates(&mut receiver).iter().any(|change| {
-        matches!(change, Change::ItemUpdate { update } if update.item.id == item_id(&appended))
-    }));
     close(runtime).await;
 }

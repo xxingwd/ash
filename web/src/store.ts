@@ -20,13 +20,8 @@ type Surface =
   | { kind: 'board'; preview: BoardPreview }
   | { kind: 'bots'; rootId?: string };
 
-/** Sidebar archive, delete, and copy. Not a flag on whichever session happens to be open. */
-type NavigationBusy =
-  | null
-  | { kind: 'copy'; sourceId: string; ticket: object }
-  | { kind: 'archive'; sessionId: string; ticket: object }
-  | { kind: 'archive-batch'; ticket: object }
-  | { kind: 'delete'; sessionId: string; ticket: object };
+// Sidebar mutations lock their affected sessions, not whichever pane is selected.
+export const sessionMutations = new Set<string>();
 
 function channel() {
   const [version, set] = createSignal(0);
@@ -72,7 +67,6 @@ export const ui = {
   /** Formally opened session. Independent of board preview. */
   opened: null as SessionView | null,
   surface: { kind: 'session' } as Surface,
-  busy: null as NavigationBusy,
   models: null as Models | null,
 };
 
@@ -131,13 +125,18 @@ export function paneShows(paneId: PaneId, view: SessionView) {
   return ui.opened === view;
 }
 
-/**
- * Navigation ops block the formal session and menus. Another session's pane is unaffected.
- * A session mutation blocks only that session view, which both panes share.
- */
-export function interactionLocked(view: SessionView | null = ui.opened) {
-  if (ui.busy && (view == null || view === ui.opened)) return true;
-  return !!(view?.inflight.action || view?.inflight.send || view?.inflight.model);
+/** Both panes share a view; unrelated rows and panes remain interactive. */
+export function interactionLocked(view: SessionView | null = ui.opened): boolean {
+  const target = view?.target();
+  const id = target?.kind === 'creating' ? target.request.session_id : view?.sessionId;
+  return (
+    !!(id && sessionMutations.has(id)) ||
+    !!(view?.inflight.action || view?.inflight.send || view?.inflight.model)
+  );
+}
+
+export function sessionInteractionLocked(id: string): boolean {
+  return sessionMutations.has(id) || interactionLocked(findSessionView(id) ?? null);
 }
 
 export const unread = new Set<string>();
@@ -162,12 +161,18 @@ export function markSessionRead(id: string) {
   if (sessionVisible(id) && unread.delete(id)) projects.publish();
 }
 
-export function visibleSessionIds(ids: readonly string[], limit: number, selected: string | null) {
+export function visibleSessionIds(
+  ids: readonly string[],
+  limit: number,
+  selected: string | null,
+  scope?: HTMLElement,
+) {
   const rows = ids.slice(0, limit);
+  const active = typeof document === 'undefined' ? null : document.activeElement;
   const focused =
-    typeof document === 'undefined'
-      ? undefined
-      : document.activeElement?.closest<HTMLElement>('[data-session]')?.dataset.session;
+    !scope || (active && scope.contains(active))
+      ? active?.closest<HTMLElement>('[data-session]')?.dataset.session
+      : undefined;
   for (const id of [selected, focused]) if (id && ids.includes(id) && !rows.includes(id)) rows.push(id);
   return rows;
 }

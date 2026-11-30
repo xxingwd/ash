@@ -57,7 +57,7 @@ pub(crate) enum UpgradeError {
     Database(#[from] rusqlite::Error),
 }
 
-type Objects = BTreeMap<String, (String, String)>;
+pub(super) type Objects = BTreeMap<String, (String, String)>;
 
 /// Upgrade a private candidate in a single transaction. Running and sending
 /// facts are retained for normal runtime recovery after migration.
@@ -157,6 +157,10 @@ pub(crate) fn verify_current(candidate: &Connection) -> Result<(), UpgradeError>
         return Err(UpgradeError::Schema);
     }
     verify_layout(candidate)?;
+    verify_facts(candidate)
+}
+
+pub(super) fn verify_facts(candidate: &Connection) -> Result<(), UpgradeError> {
     if has_channel_allowlists(candidate)? || candidate.query_row(
         "SELECT EXISTS(SELECT 1 FROM channels WHERE json_type(config,'$.transport.app_secret_env') IS NOT NULL
                      OR json_type(config,'$.transport.bot_token_env') IS NOT NULL)
@@ -175,14 +179,18 @@ pub(super) fn verify_layout(candidate: &Connection) -> Result<(), UpgradeError> 
     if version != TARGET_VERSION {
         return Err(UpgradeError::Version(version));
     }
+    verify_catalog(&objects(candidate)?)
+}
+
+pub(super) fn verify_catalog(source: &Objects) -> Result<(), UpgradeError> {
     let (target, without_order, with_altered_order) = reference_catalogs()?;
     validate_catalog(
-        &objects(candidate)?,
+        source,
         &target,
         &without_order,
         &with_altered_order,
         false,
-        version,
+        TARGET_VERSION,
     )
 }
 
@@ -269,7 +277,7 @@ fn validate_catalog(
     Ok(())
 }
 
-fn objects(conn: &Connection) -> rusqlite::Result<Objects> {
+pub(super) fn objects(conn: &Connection) -> rusqlite::Result<Objects> {
     let mut statement = conn.prepare(
         "SELECT name,type,sql FROM main.sqlite_schema WHERE sql IS NOT NULL AND name NOT GLOB 'sqlite_*'",
     )?;

@@ -1,7 +1,7 @@
 //! Regression contracts against the canonical target tables, never legacy Message/Part wrappers.
 use super::*;
 use crate::operations::{HostAction, HostOperation, OperationReceipt};
-use crate::storage::{bots, goals, requests, transactions as tx};
+use crate::storage::{goals, requests, transactions as tx};
 use crate::{AgentProfile, AgentTask, CreateAgent, GoalAction, OperationId, Project, Session};
 use ash_core::{
     BranchId, InputMode, InvocationRef, Item, ItemBody, ItemId, ItemRef, MessageContent,
@@ -395,101 +395,6 @@ fn goal_slice_preserves_the_exact_parent_prefix_after_switching_selection() {
         }),
     )
     .unwrap();
-}
-
-#[test]
-fn bot_request_requires_exact_channel_origin_and_explicit_initial_acceptance() {
-    let (mut c, owner) = database();
-    c.execute(
-        "INSERT INTO bots(session_id,enabled,creation_spec) VALUES(?1,1,'{}')",
-        [owner.id.to_string()],
-    )
-    .unwrap();
-    let channel = crate::ChannelConfiguration {
-        id: "local".into(),
-        name: "local".into(),
-        bot_id: owner.id,
-        transport: crate::ChannelTransport::Local,
-        conversation: "chat".into(),
-        enabled: true,
-    };
-    bots::save_channel(&mut c, channel, None).unwrap();
-    let incoming = crate::ChannelInput {
-        external_id: "original".into(),
-        conversation: "chat".into(),
-        sender: "trusted".into(),
-        reply_context: None,
-        input: "do task".into(),
-    };
-    let (input, fresh) = bots::receive(&mut c, "local", incoming.clone()).unwrap();
-    assert!(fresh);
-    assert!(bots::validate_request_in(&c, owner.id, input.id).is_err());
-    tx::admit(
-        &mut c,
-        owner.selected_branch_id,
-        tx::Admission::Queued,
-        "started",
-    )
-    .unwrap();
-    tx::confirm(
-        &mut c,
-        input.turn_id,
-        &tx::Confirmation {
-            expected_next_position: 1,
-            items: vec![],
-            consume: vec![],
-            accept_initial: false,
-            usage: Usage::default(),
-        },
-    )
-    .unwrap();
-    assert!(bots::validate_request_in(&c, owner.id, input.id).is_err());
-    tx::confirm(
-        &mut c,
-        input.turn_id,
-        &tx::Confirmation {
-            expected_next_position: 1,
-            items: vec![],
-            consume: vec![],
-            accept_initial: true,
-            usage: Usage::default(),
-        },
-    )
-    .unwrap();
-    bots::validate_request_in(&c, owner.id, input.id).unwrap();
-    assert_eq!(
-        bots::task_sources_in(&c, input.turn_id).unwrap(),
-        vec![input.id]
-    );
-    let (replayed, fresh) = bots::receive(&mut c, "local", incoming).unwrap();
-    assert!(!fresh);
-    assert_eq!(replayed.id, input.id);
-    let delivery = bots::enqueue_reply(
-        &mut c,
-        owner.id,
-        "reply-1".into(),
-        input.id,
-        "response".into(),
-    )
-    .unwrap();
-    assert_eq!(delivery.state, crate::DeliveryState::Pending);
-    let (sending, _) = bots::claim_delivery(&mut c).unwrap().unwrap();
-    assert_eq!(sending.attempts, 1);
-    bots::recover(&mut c, "restart").unwrap();
-    let unknown = bots::deliveries(&c, Some(owner.id))
-        .unwrap()
-        .into_iter()
-        .find(|value| value.id == delivery.id)
-        .unwrap();
-    assert_eq!(unknown.state, crate::DeliveryState::Unknown);
-    assert!(bots::claim_delivery(&mut c).unwrap().is_none());
-    assert!(bots::retry_delivery(&mut c, delivery.id.clone()).is_err());
-    assert_eq!(
-        bots::retry_unknown_delivery(&mut c, delivery.id)
-            .unwrap()
-            .state,
-        crate::DeliveryState::Pending
-    );
 }
 
 #[test]

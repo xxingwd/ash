@@ -1,7 +1,7 @@
 use super::open;
 use crate::{
-    AgentTask, App, BotConfiguration, ChannelConfiguration, ChannelDelivery, ChannelInput,
-    ChannelTransport, CreateBot, DeliveryOutcome, DeliveryState, ItemPreview, OperationId,
+    AgentTask, App, BotConfiguration, ChannelDelivery, ChannelInput, ChannelTransport, CreateBot,
+    DeliveryOutcome, DeliveryState, ItemPreview, OperationId,
 };
 use ash_agent::Profile;
 use ash_core::{
@@ -264,19 +264,6 @@ async fn create_bot(app: &App, project_id: ash_core::ProjectId, name: &str) -> S
     bot
 }
 
-async fn bind_local_channel(app: &App, bot: SessionId, id: &str, conversation: &str) {
-    app.save_channel(ChannelConfiguration {
-        id: id.into(),
-        name: id.to_uppercase(),
-        bot_id: bot,
-        transport: ChannelTransport::Local,
-        conversation: conversation.into(),
-        enabled: true,
-    })
-    .await
-    .unwrap();
-}
-
 fn channel_input(conversation: &str, external_id: &str, sender: &str, text: &str) -> ChannelInput {
     ChannelInput {
         external_id: external_id.into(),
@@ -285,6 +272,37 @@ fn channel_input(conversation: &str, external_id: &str, sender: &str, text: &str
         reply_context: Some(format!("context:{external_id}")),
         input: Input::user(text),
     }
+}
+
+async fn qq_account(app: &App, owner: SessionId) -> (crate::BotAutoAccount, Option<String>) {
+    let account = crate::BotAutoAccount {
+        bot_id: owner,
+        transport: ChannelTransport::Qq {
+            app_id: "bot-test".into(),
+        },
+    };
+    let account_id = account.transport.account_id().unwrap();
+    app.save_bot_auto_account(account.clone(), Some("fixture-secret".into()))
+        .await
+        .unwrap();
+    let version = app
+        .channel_credential_versions()
+        .await
+        .unwrap()
+        .remove(&account_id);
+    (account, version)
+}
+
+async fn receive_qq(
+    app: &App,
+    account: &crate::BotAutoAccount,
+    version: &Option<String>,
+    input: ChannelInput,
+) -> crate::ChannelReceipt {
+    app.receive_from_account(account.clone(), version.clone(), input, "Trusted".into())
+        .await
+        .unwrap()
+        .unwrap()
 }
 
 async fn wait_for_spawns(model: &Scripted, count: usize) {
@@ -502,8 +520,19 @@ async fn branch_paused_bot_ignores_ingress_and_configuration_until_explicitly_en
     let model = Arc::new(Scripted::new());
     let app = open(dir.path(), model.clone()).await;
     let project = app.create_project(dir.path().into(), None).await.unwrap();
-    let bot = create_bot(&app, project.id, "Receiver").await;
-    bind_local_channel(&app, bot, "local", "conversation").await;
+    let owner = create_bot(&app, project.id, "Receiver").await;
+    let (account, version) = qq_account(&app, owner).await;
+    let seed = receive_qq(
+        &app,
+        &account,
+        &version,
+        channel_input("c2c:trusted", "seed", "trusted", "initial request"),
+    )
+    .await;
+    let bot = app.item(seed.input_item_id).await.unwrap().session_id;
+    wait_for_delivery(&app, bot, seed.input_item_id).await;
+    app.drain(bot).await.unwrap();
+    let calls = model.bot_calls.load(Ordering::SeqCst);
     let initial = app.session(bot).await.unwrap();
     let original_branch = initial.session.selected_branch_id;
     app.fork(bot, BranchId::new(), None, initial.session.revision)
@@ -519,18 +548,13 @@ async fn branch_paused_bot_ignores_ingress_and_configuration_until_explicitly_en
     assert!(!paused.stopping);
     assert!(paused.active_turn_id.is_none());
 
-    let request = app
-        .receive_channel(
-            "local".into(),
-            channel_input(
-                "conversation",
-                "branch-paused",
-                "trusted",
-                "wait for resume",
-            ),
-        )
-        .await
-        .unwrap();
+    let request = receive_qq(
+        &app,
+        &account,
+        &version,
+        channel_input("c2c:trusted", "branch-paused", "trusted", "wait for resume"),
+    )
+    .await;
     assert!(request.fresh);
     app.drain(bot).await.unwrap();
     let queued = app.session(bot).await.unwrap();
@@ -538,11 +562,11 @@ async fn branch_paused_bot_ignores_ingress_and_configuration_until_explicitly_en
     assert!(!queued.dispatch_enabled);
     assert_eq!(queued.queued, 1);
     assert!(is_pending(&app, request.input_item_id).await);
-    assert_eq!(model.bot_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(model.bot_calls.load(Ordering::SeqCst), calls);
 
     let updated = app
         .update_bot(
-            bot,
+            owner,
             BotConfiguration {
                 name: "Renamed while paused".into(),
                 profile: crate::BotProfile::builtin().unwrap(),
@@ -550,29 +574,26 @@ async fn branch_paused_bot_ignores_ingress_and_configuration_until_explicitly_en
                 model: Some("p/m".into()),
                 enabled: true,
             },
-            queued.session.revision,
+            app.session(owner).await.unwrap().session.revision,
         )
         .await
         .unwrap();
     assert!(updated.configuration.enabled);
-    assert_eq!(
-        updated.session.session.revision,
-        queued.session.revision + 1
-    );
+
     app.drain(bot).await.unwrap();
     let still_paused = app.session(bot).await.unwrap();
     assert_eq!(still_paused.bot_enabled, Some(true));
     assert!(!still_paused.dispatch_enabled);
     assert_eq!(still_paused.queued, 1);
-    assert_eq!(model.bot_calls.load(Ordering::SeqCst), 0);
-    assert!(app.deliveries(Some(bot)).await.unwrap().is_empty());
+    assert_eq!(model.bot_calls.load(Ordering::SeqCst), calls);
+    assert_eq!(app.deliveries(Some(bot)).await.unwrap().len(), 1);
 
-    app.set_bot_enabled(bot, true).await.unwrap();
+    app.set_bot_enabled(owner, true).await.unwrap();
     let delivery = wait_for_delivery(&app, bot, request.input_item_id).await;
     assert_eq!(delivery.text, format!("reply:{}", request.input_item_id));
     app.drain(bot).await.unwrap();
     assert_eq!(app.session(bot).await.unwrap().queued, 0);
-    assert_eq!(model.spawns.lock().unwrap().len(), 1);
+    assert_eq!(model.spawns.lock().unwrap().len(), 2);
     app.shutdown().await.unwrap();
 }
 
@@ -583,16 +604,18 @@ async fn enabling_a_bot_through_configuration_resumes_queued_channel_input() {
     let model = Arc::new(Scripted::new());
     let app = open(dir.path(), model.clone()).await;
     let project = app.create_project(dir.path().into(), None).await.unwrap();
-    let bot = create_bot(&app, project.id, "Receiver").await;
-    bind_local_channel(&app, bot, "local", "conversation").await;
-    app.set_bot_enabled(bot, false).await.unwrap();
-    let request = app
-        .receive_channel(
-            "local".into(),
-            channel_input("conversation", "disabled", "trusted", "wait for enable"),
-        )
-        .await
-        .unwrap();
+    let owner = create_bot(&app, project.id, "Receiver").await;
+    app.set_bot_enabled(owner, false).await.unwrap();
+    let (account, version) = qq_account(&app, owner).await;
+    let request = receive_qq(
+        &app,
+        &account,
+        &version,
+        channel_input("c2c:trusted", "disabled", "trusted", "wait for enable"),
+    )
+    .await;
+    let bot = app.item(request.input_item_id).await.unwrap().session_id;
+    let owner_revision = app.session(owner).await.unwrap().session.revision;
     assert!(request.fresh);
     app.drain(bot).await.unwrap();
     let disabled = app.session(bot).await.unwrap();
@@ -603,7 +626,7 @@ async fn enabling_a_bot_through_configuration_resumes_queued_channel_input() {
 
     let enabled = app
         .update_bot(
-            bot,
+            owner,
             BotConfiguration {
                 name: "Receiver".into(),
                 profile: crate::BotProfile::builtin().unwrap(),
@@ -611,16 +634,13 @@ async fn enabling_a_bot_through_configuration_resumes_queued_channel_input() {
                 model: Some("p/m".into()),
                 enabled: true,
             },
-            disabled.session.revision,
+            owner_revision,
         )
         .await
         .unwrap();
     assert!(enabled.configuration.enabled);
     assert_eq!(enabled.session.bot_enabled, Some(true));
-    assert_eq!(
-        enabled.session.session.revision,
-        disabled.session.revision + 1
-    );
+    assert_eq!(enabled.session.session.revision, owner_revision + 1);
     let delivery = wait_for_delivery(&app, bot, request.input_item_id).await;
     assert_eq!(delivery.text, format!("reply:{}", request.input_item_id));
     app.drain(bot).await.unwrap();
@@ -644,9 +664,11 @@ async fn bot_configuration_always_uses_the_builtin_profile() {
         },
     };
     let view = app.create_bot(request.clone()).await.unwrap();
-    assert_eq!(
-        serde_json::to_value(view.session.session.config.profile.unwrap()).unwrap()["strict_tools"],
-        true
+    assert!(
+        serde_json::to_value(view.session.session.config.profile.unwrap())
+            .unwrap()
+            .get("strict_tools")
+            .is_none()
     );
     let mut old_payload = serde_json::to_value(&request.config).unwrap();
     old_payload["profile"] = serde_json::to_value(Profile::builtin("bot").unwrap()).unwrap();
@@ -669,40 +691,38 @@ async fn bot_delegates_concurrent_requests_and_answers_out_of_order_reports() {
     let model = Arc::new(Scripted::holding_children());
     let app = open(dir.path(), model.clone()).await;
     let project = app.create_project(dir.path().into(), None).await.unwrap();
-    let bot = create_bot(&app, project.id, "Receiver").await;
-    bind_local_channel(&app, bot, "local", "conversation").await;
-    let channel = app.channel("local".into()).await.unwrap();
-    assert_eq!(channel.bot_id, bot);
-    assert_eq!(channel.transport, ChannelTransport::Local);
+    let owner = create_bot(&app, project.id, "Receiver").await;
+    let (account, version) = qq_account(&app, owner).await;
 
-    let first = app
-        .receive_channel(
-            "local".into(),
-            channel_input("conversation", "a-1", "trusted", "first request"),
-        )
-        .await
-        .unwrap();
-    let second = app
-        .receive_channel(
-            "local".into(),
-            channel_input("conversation", "b-1", "trusted", "second request"),
-        )
-        .await
-        .unwrap();
+    let first = receive_qq(
+        &app,
+        &account,
+        &version,
+        channel_input("c2c:trusted", "a-1", "trusted", "first request"),
+    )
+    .await;
+    let second = receive_qq(
+        &app,
+        &account,
+        &version,
+        channel_input("c2c:trusted", "b-1", "trusted", "second request"),
+    )
+    .await;
+    let bot = app.item(first.input_item_id).await.unwrap().session_id;
     assert!(first.fresh);
     assert!(second.fresh);
     let first_message = app.item(first.input_item_id).await.unwrap();
     assert!(matches!(
         &first_message.body,
         ItemBody::Message { source: MessageSource::Channel { channel_id, sender }, .. }
-            if channel_id == "local" && sender == "trusted"
+            if channel_id == &app.bot(owner).await.unwrap().threads[0].channel_id && sender == "trusted"
     ));
     assert_eq!(message_text(&first_message), "first request");
     let second_message = app.item(second.input_item_id).await.unwrap();
     assert!(matches!(
         &second_message.body,
         ItemBody::Message { source: MessageSource::Channel { channel_id, sender }, .. }
-            if channel_id == "local" && sender == "trusted"
+            if channel_id == &app.bot(owner).await.unwrap().threads[0].channel_id && sender == "trusted"
     ));
     assert_eq!(message_text(&second_message), "second request");
 
@@ -785,7 +805,7 @@ async fn bot_delegates_concurrent_requests_and_answers_out_of_order_reports() {
     for request_id in [first.input_item_id, second.input_item_id] {
         assert!(bot_inputs.iter().any(|text| {
             text.contains(&format!("<request request_id=\"{request_id}\">"))
-                && text.contains("<channel_message channel=\"local\" sender=\"trusted\">")
+                && text.contains("sender=\"trusted\">")
         }));
     }
     assert!(app
@@ -809,15 +829,16 @@ async fn deleting_a_bot_cancels_its_active_tree_and_preserves_other_sessions() {
         .await
         .unwrap();
     let untouched = app.session(ordinary).await.unwrap();
-    let bot = create_bot(&app, project.id, "Receiver").await;
-    bind_local_channel(&app, bot, "local", "conversation").await;
-    let request = app
-        .receive_channel(
-            "local".into(),
-            channel_input("conversation", "delete-1", "trusted", "start child"),
-        )
-        .await
-        .unwrap();
+    let owner = create_bot(&app, project.id, "Receiver").await;
+    let (account, version) = qq_account(&app, owner).await;
+    let request = receive_qq(
+        &app,
+        &account,
+        &version,
+        channel_input("c2c:trusted", "delete-1", "trusted", "start child"),
+    )
+    .await;
+    let bot = app.item(request.input_item_id).await.unwrap().session_id;
     tokio::time::timeout(WAIT, model.final_started.notified())
         .await
         .unwrap();
@@ -848,11 +869,13 @@ async fn deleting_a_bot_cancels_its_active_tree_and_preserves_other_sessions() {
     );
     let root = app.session(bot).await.unwrap();
     assert!(root.active_turn_id.is_some());
-    tokio::time::timeout(WAIT, app.delete_bot(bot, root.session.revision))
+    tokio::time::timeout(WAIT, app.delete_session(bot, root.session.revision))
         .await
         .unwrap()
         .unwrap();
-    for id in [bot, child.session.id] {
+    let owner_revision = app.session(owner).await.unwrap().session.revision;
+    app.delete_bot(owner, owner_revision).await.unwrap();
+    for id in [owner, bot, child.session.id] {
         assert!(matches!(
             app.session(id).await,
             Err(AshError::App(AppError::NotFound))
@@ -877,15 +900,16 @@ async fn delivery_retries_do_not_create_duplicate_bot_work() {
     let model = Arc::new(Scripted::new());
     let app = open(dir.path(), model.clone()).await;
     let project = app.create_project(dir.path().into(), None).await.unwrap();
-    let bot = create_bot(&app, project.id, "Receiver").await;
-    bind_local_channel(&app, bot, "local", "conversation").await;
-    let request = app
-        .receive_channel(
-            "local".into(),
-            channel_input("conversation", "message-1", "trusted", "retry me"),
-        )
-        .await
-        .unwrap();
+    let owner = create_bot(&app, project.id, "Receiver").await;
+    let (account, version) = qq_account(&app, owner).await;
+    let request = receive_qq(
+        &app,
+        &account,
+        &version,
+        channel_input("c2c:trusted", "message-1", "trusted", "retry me"),
+    )
+    .await;
+    let bot = app.item(request.input_item_id).await.unwrap().session_id;
     let pending = wait_for_delivery(&app, bot, request.input_item_id).await;
     wait_for_idle(&app, bot).await;
     let bot_calls = model.bot_calls.load(Ordering::SeqCst);
@@ -894,7 +918,7 @@ async fn delivery_retries_do_not_create_duplicate_bot_work() {
 
     let (claimed, channel) = app.claim_delivery().await.unwrap().unwrap();
     assert_eq!(claimed.id, pending.id);
-    assert_eq!(channel.transport, ChannelTransport::Local);
+    assert_eq!(channel.transport, account.transport);
     let failed = app
         .finish_delivery(
             claimed.id.clone(),
@@ -950,13 +974,11 @@ async fn duplicate_ingress_is_idempotent_and_changed_replays_conflict() {
     let model = Arc::new(Scripted::new());
     let app = open(dir.path(), model.clone()).await;
     let project = app.create_project(dir.path().into(), None).await.unwrap();
-    let bot = create_bot(&app, project.id, "Receiver").await;
-    bind_local_channel(&app, bot, "local", "conversation").await;
-    let original = channel_input("conversation", "same-event", "trusted", "original");
-    let first = app
-        .receive_channel("local".into(), original.clone())
-        .await
-        .unwrap();
+    let owner = create_bot(&app, project.id, "Receiver").await;
+    let (account, version) = qq_account(&app, owner).await;
+    let original = channel_input("c2c:trusted", "same-event", "trusted", "original");
+    let first = receive_qq(&app, &account, &version, original.clone()).await;
+    let bot = app.item(first.input_item_id).await.unwrap().session_id;
     assert!(first.fresh);
     wait_for_delivery(&app, bot, first.input_item_id).await;
     wait_for_idle(&app, bot).await;
@@ -965,10 +987,7 @@ async fn duplicate_ingress_is_idempotent_and_changed_replays_conflict() {
     let spawns = model.spawns.lock().unwrap().len();
     let children = app.sessions(None, Some(bot)).await.unwrap().len();
 
-    let duplicate = app
-        .receive_channel("local".into(), original.clone())
-        .await
-        .unwrap();
+    let duplicate = receive_qq(&app, &account, &version, original.clone()).await;
     assert!(!duplicate.fresh);
     assert_eq!(duplicate.input_item_id, first.input_item_id);
     app.drain(bot).await.unwrap();
@@ -981,15 +1000,17 @@ async fn duplicate_ingress_is_idempotent_and_changed_replays_conflict() {
     let mut changed = original.clone();
     changed.input = Input::user("changed payload");
     assert!(matches!(
-        app.receive_channel("local".into(), changed).await,
+        app.receive_from_account(account.clone(), version.clone(), changed, "Trusted".into())
+            .await,
         Err(AshError::App(AppError::Conflict))
     ));
     let mut changed = original.clone();
     changed.sender = "other".into();
-    assert!(matches!(
-        app.receive_channel("local".into(), changed).await,
-        Err(AshError::App(AppError::Conflict))
-    ));
+    assert!(app
+        .receive_from_account(account.clone(), version.clone(), changed, "Trusted".into())
+        .await
+        .unwrap()
+        .is_none());
     assert_eq!(model.bot_calls.load(Ordering::SeqCst), bot_calls);
     assert_eq!(app.deliveries(Some(bot)).await.unwrap().len(), 1);
     app.shutdown().await.unwrap();
@@ -998,26 +1019,27 @@ async fn duplicate_ingress_is_idempotent_and_changed_replays_conflict() {
 async fn stopped_bot_with_queued_report(
     dir: &Path,
     model: Arc<Scripted>,
-) -> (App, SessionId, ItemId) {
+) -> (App, SessionId, SessionId, ItemId) {
     let app = open(dir, model.clone()).await;
     let project = app.create_project(dir.into(), None).await.unwrap();
-    let bot = create_bot(&app, project.id, "Receiver").await;
-    bind_local_channel(&app, bot, "local", "conversation").await;
-    let request = app
-        .receive_channel(
-            "local".into(),
-            channel_input("conversation", "stop-event", "trusted", "finish after stop"),
-        )
-        .await
-        .unwrap();
+    let owner = create_bot(&app, project.id, "Receiver").await;
+    let (account, version) = qq_account(&app, owner).await;
+    let request = receive_qq(
+        &app,
+        &account,
+        &version,
+        channel_input("c2c:trusted", "stop-event", "trusted", "finish after stop"),
+    )
+    .await;
+    let bot = app.item(request.input_item_id).await.unwrap().session_id;
     tokio::time::timeout(WAIT, model.final_started.notified())
         .await
         .unwrap();
     wait_for_queued(&app, bot, 1).await;
-    app.stop(bot).await.unwrap();
+    app.stop(owner).await.unwrap();
     model.final_release.notify_one();
     wait_for_idle(&app, bot).await;
-    (app, bot, request.input_item_id)
+    (app, owner, bot, request.input_item_id)
 }
 
 #[tokio::test]
@@ -1025,19 +1047,26 @@ async fn stop_between_child_completion_and_report_does_not_resume_the_bot() {
     let _serial = serial().await;
     let dir = tempfile::tempdir().unwrap();
     let model = Arc::new(Scripted::holding_final());
-    let (app, bot, _request) = stopped_bot_with_queued_report(dir.path(), model.clone()).await;
-    let queued_channel = app
-        .receive_channel(
-            "local".into(),
-            channel_input(
-                "conversation",
-                "paused-event",
-                "trusted",
-                "queued while paused",
-            ),
-        )
+    let (app, _owner, bot, _request) =
+        stopped_bot_with_queued_report(dir.path(), model.clone()).await;
+    let account = app.bot_auto_accounts().await.unwrap().pop().unwrap();
+    let version = app
+        .channel_credential_versions()
         .await
-        .unwrap();
+        .unwrap()
+        .remove(&account.transport.account_id().unwrap());
+    let queued_channel = receive_qq(
+        &app,
+        &account,
+        &version,
+        channel_input(
+            "c2c:trusted",
+            "paused-event",
+            "trusted",
+            "queued while paused",
+        ),
+    )
+    .await;
     assert!(queued_channel.fresh);
     let bots = app.bots().await.unwrap();
     assert_eq!(bots.len(), 1);
@@ -1091,20 +1120,21 @@ async fn failed_bot_runs_a_late_child_report_without_retrying_failed_input() {
     let model = Arc::new(Scripted::failing_after_spawn());
     let app = open(dir.path(), model.clone()).await;
     let project = app.create_project(dir.path().into(), None).await.unwrap();
-    let bot = create_bot(&app, project.id, "Receiver").await;
-    bind_local_channel(&app, bot, "local", "conversation").await;
-    let request = app
-        .receive_channel(
-            "local".into(),
-            channel_input(
-                "conversation",
-                "failed-coordinator",
-                "trusted",
-                "delegate then fail",
-            ),
-        )
-        .await
-        .unwrap();
+    let owner = create_bot(&app, project.id, "Receiver").await;
+    let (account, version) = qq_account(&app, owner).await;
+    let request = receive_qq(
+        &app,
+        &account,
+        &version,
+        channel_input(
+            "c2c:trusted",
+            "failed-coordinator",
+            "trusted",
+            "delegate then fail",
+        ),
+    )
+    .await;
+    let bot = app.item(request.input_item_id).await.unwrap().session_id;
     wait_for_spawns(&model, 1).await;
     wait_for_idle(&app, bot).await;
     let failed = app.session(bot).await.unwrap();
@@ -1184,20 +1214,21 @@ async fn child_progress_inject_does_not_wake_an_idle_bot_but_terminal_followup_d
     let model = Arc::new(Scripted::new());
     let app = open(dir.path(), model.clone()).await;
     let project = app.create_project(dir.path().into(), None).await.unwrap();
-    let bot = create_bot(&app, project.id, "Receiver").await;
-    bind_local_channel(&app, bot, "local", "conversation").await;
-    let request = app
-        .receive_channel(
-            "local".into(),
-            channel_input(
-                "conversation",
-                "progress-request",
-                "trusted",
-                "delegate work",
-            ),
-        )
-        .await
-        .unwrap();
+    let owner = create_bot(&app, project.id, "Receiver").await;
+    let (account, version) = qq_account(&app, owner).await;
+    let request = receive_qq(
+        &app,
+        &account,
+        &version,
+        channel_input(
+            "c2c:trusted",
+            "progress-request",
+            "trusted",
+            "delegate work",
+        ),
+    )
+    .await;
+    let bot = app.item(request.input_item_id).await.unwrap().session_id;
     tokio::time::timeout(WAIT, app.drain(bot))
         .await
         .unwrap()
@@ -1300,20 +1331,21 @@ async fn bot_child_report_uses_the_selected_parent_branch_and_original_request_r
     let model = Arc::new(Scripted::holding_children());
     let app = open(dir.path(), model.clone()).await;
     let project = app.create_project(dir.path().into(), None).await.unwrap();
-    let bot = create_bot(&app, project.id, "Receiver").await;
-    bind_local_channel(&app, bot, "local", "conversation").await;
-    let request = app
-        .receive_channel(
-            "local".into(),
-            channel_input(
-                "conversation",
-                "switched-branch",
-                "trusted",
-                "delegate before switching",
-            ),
-        )
-        .await
-        .unwrap();
+    let owner = create_bot(&app, project.id, "Receiver").await;
+    let (account, version) = qq_account(&app, owner).await;
+    let request = receive_qq(
+        &app,
+        &account,
+        &version,
+        channel_input(
+            "c2c:trusted",
+            "switched-branch",
+            "trusted",
+            "delegate before switching",
+        ),
+    )
+    .await;
+    let bot = app.item(request.input_item_id).await.unwrap().session_id;
     wait_for_spawns(&model, 1).await;
     wait_for_idle(&app, bot).await;
     let original = app.session(bot).await.unwrap();
@@ -1378,7 +1410,7 @@ async fn bot_child_report_uses_the_selected_parent_branch_and_original_request_r
     assert!(is_pending(&app, report_id).await);
     assert_eq!(model.bot_calls.load(Ordering::SeqCst), 2);
     assert!(!app.session(bot).await.unwrap().dispatch_enabled);
-    app.set_bot_enabled(bot, true).await.unwrap();
+    app.set_bot_enabled(owner, true).await.unwrap();
     let delivery = wait_for_delivery(&app, bot, request.input_item_id).await;
     tokio::time::timeout(WAIT, app.drain(bot))
         .await
@@ -1402,7 +1434,8 @@ async fn restart_keeps_a_persisted_queued_report_disabled_until_enabled() {
     let _serial = serial().await;
     let dir = tempfile::tempdir().unwrap();
     let model = Arc::new(Scripted::holding_final());
-    let (app, bot, request) = stopped_bot_with_queued_report(dir.path(), model.clone()).await;
+    let (app, owner, bot, request) =
+        stopped_bot_with_queued_report(dir.path(), model.clone()).await;
     assert!(app.session(bot).await.unwrap().queued >= 1);
     app.shutdown().await.unwrap();
 
@@ -1418,7 +1451,7 @@ async fn restart_keeps_a_persisted_queued_report_disabled_until_enabled() {
     assert_eq!(model.bot_calls.load(Ordering::SeqCst), calls);
     assert!(restarted.deliveries(Some(bot)).await.unwrap().is_empty());
 
-    restarted.set_bot_enabled(bot, true).await.unwrap();
+    restarted.set_bot_enabled(owner, true).await.unwrap();
     let delivery = wait_for_delivery(&restarted, bot, request).await;
     assert_eq!(delivery.text, format!("reply:{request}"));
     assert!(model.bot_calls.load(Ordering::SeqCst) > calls);
@@ -1430,18 +1463,19 @@ async fn restart_starts_already_queued_work_for_an_enabled_bot() {
     let _serial = serial().await;
     let dir = tempfile::tempdir().unwrap();
     let model = Arc::new(Scripted::holding_final());
-    let (app, bot, request) = stopped_bot_with_queued_report(dir.path(), model.clone()).await;
+    let (app, owner, bot, request) =
+        stopped_bot_with_queued_report(dir.path(), model.clone()).await;
     assert!(app.session(bot).await.unwrap().queued > 0);
     app.shutdown().await.unwrap();
     // Seed the persisted enabled + pending snapshot without dispatching it in
     // the previous host. Reopening the Runtime is the trigger under test.
     let store = crate::storage::Store::open(dir.path()).await.unwrap();
-    store.set_bot_enabled(bot, true).await.unwrap();
+    store.set_bot_enabled(owner, true).await.unwrap();
     store.close().await.unwrap();
     let restarted = open(dir.path(), model).await;
     let delivery = wait_for_delivery(&restarted, bot, request).await;
     assert_eq!(delivery.text, format!("reply:{request}"));
-    assert!(restarted.bot(bot).await.unwrap().configuration.enabled);
+    assert!(restarted.bot(owner).await.unwrap().configuration.enabled);
     restarted.shutdown().await.unwrap();
 }
 
@@ -1570,7 +1604,13 @@ async fn verified_account_auto_creates_once_and_queues_the_first_message() {
             .as_deref(),
         Some("同名用户")
     );
-    let binding = app.channel(thread.channel_id.clone()).await.unwrap();
+    let binding = app
+        .channels()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|channel| channel.id == thread.channel_id)
+        .unwrap();
     assert_eq!(binding.conversation, input.conversation);
     input.external_id = "follow-up".into();
     assert!(

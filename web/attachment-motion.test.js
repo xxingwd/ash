@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright';
 import { createServer } from 'vite-plus';
-import { mockConversation, waitForApp } from './test-helpers.js';
+import { mockTextConversation, seedRecoveryAt, waitForApp } from './test-helpers.js';
 
 const server = await createServer({
   root: fileURLToPath(new URL('.', import.meta.url)),
@@ -22,10 +22,12 @@ const names = [
 async function clickMovingRemove(page, row) {
   const remove = row.getByRole('button', { name: `移除 ${names[1]}`, exact: true });
   await row.evaluate((node) => {
-    const animation = node.getAnimations()[0];
-    // Keep the 180ms keyframes, but give the input driver time to reach the in-flight button.
-    animation.playbackRate = 0.05;
-    animation.currentTime = 30;
+    // All FLIP effects share one update: advance them together so the test does
+    // not create overlaps by slowing only the target while its siblings move on.
+    for (const animation of node.parentElement.getAnimations({ subtree: true })) {
+      animation.playbackRate = 0.05;
+      animation.currentTime = 30;
+    }
   });
   const { x, y, width, height } = await remove.boundingBox();
   const point = { x: x + width / 2, y: y + height / 2 };
@@ -71,16 +73,16 @@ try {
         const errors = [];
         page.on('pageerror', (error) => errors.push(error.message));
         try {
-          await mockConversation(page, 'A retained response for selection.');
-          await page.addInitScript((restored) => {
-            localStorage.setItem(
+          await mockTextConversation(page, 'A retained response for selection.');
+          await seedRecoveryAt(page, server.resolvedUrls.local[0], [
+            [
               'ash.input.render-project/render-session',
-              JSON.stringify({
+              {
                 text: 'Existing draft',
-                attachments: [{ kind: 'file', name: restored, text: 'Restored' }],
-              }),
-            );
-          }, names[0]);
+                attachments: [{ kind: 'file', name: names[0], text: 'Restored' }],
+              },
+            ],
+          ]);
           await page.goto(server.resolvedUrls.local[0]);
           await waitForApp(page);
           await page.evaluate(() => document.documentElement.style.setProperty('--motion-normal', '2s'));
@@ -214,9 +216,11 @@ try {
           await picker.setInputFiles(file('last.txt'));
           await list.getByText('last.txt', { exact: true }).waitFor();
           await page.evaluate(async () => {
-            const { ui } = await import('/src/store.ts');
+            const { ui, projectRegistry } = await import('/src/store.ts');
             const { actions } = await import('/src/actions.ts');
-            actions.openProject(ui.opened.projectId);
+            const project = projectRegistry.get(ui.opened.projectId);
+            if (!project) throw new Error('The fixture project must be loaded');
+            actions.openProject(project);
           });
           await list.waitFor({ state: 'detached' });
           assert.ok(

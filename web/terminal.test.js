@@ -1,7 +1,7 @@
 import { chromium } from 'playwright';
 import assert from 'node:assert/strict';
 import { mkdir } from 'node:fs/promises';
-import { mockConversation, waitForApp, setTheme } from './test-helpers.js';
+import { mockTextConversation, waitForApp, setTheme } from './test-helpers.js';
 
 const base = process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:8092';
 const browser = await chromium.launch({
@@ -26,7 +26,7 @@ async function openTerminal({ deviceScaleFactor = 1, webgl = true } = {}) {
         return type === 'webgl2' ? null : getContext.call(this, type, ...args);
       };
     });
-  await mockConversation(page, 'Terminal rendering fixture');
+  await mockTextConversation(page, 'Terminal rendering fixture');
   const connections = [];
   await page.routeWebSocket('**/api/workspace/terminal?*', (socket) => {
     const closed = Promise.withResolvers();

@@ -1,15 +1,14 @@
 import assert from 'node:assert/strict';
 import { chromium } from 'playwright';
 import {
-  makeBranch,
-  makeMessage,
-  makeSession,
-  mockRpc,
-  mockConversation,
-  textPart,
-  toolPreview,
+  conversationTurn,
+  makeTurnSession,
+  mockTurnConversation,
+  mockTurnRpc,
+  toolItem,
+  turnSnapshot,
   waitForApp,
-  expandProcesses,
+  zeroUsage,
 } from './test-helpers.js';
 
 const base = process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:8092';
@@ -19,62 +18,84 @@ const frames = (page) =>
 async function historyErrors(browser) {
   const page = await browser.newPage({ viewport: { width: 1440, height: 960 } });
   const project = { id: 'read-project', directory: '/fixture/read', name: 'Read', archived: false };
-  const sessions = ['a', 'b', 'c'].map((id) => makeSession(id, project.id, { title: `Session ${id}` }));
+  const sessions = ['a', 'b', 'c'].map((id) => makeTurnSession(id, project.id, { title: `Session ${id}` }));
+  const cursor = (turn_id) => ({ kind: 'end_of_turn', turn_id });
   const history = Object.fromEntries(
     sessions.map((session) => [
       session.id,
-      Array.from({ length: 30 }, (_, i) =>
-        makeMessage(`${session.id}-${i}`, session.id, [textPart(`${session.id}-p${i}`, `short ${i}`)], {
-          parent_id: i ? `${session.id}-${i - 1}` : null,
-        }),
-      ),
+      Array.from({ length: 30 }, (_, i) => ({
+        id: `${session.id}-${i}`,
+        session_id: session.id,
+        branch_id: session.selected_branch_id,
+        created_at: session.created_at,
+        state: {
+          kind: 'finished',
+          execution: 'conversation',
+          parent: i ? cursor(`${session.id}-${i - 1}`) : null,
+          started_at: session.created_at,
+          finished_at: session.created_at,
+          result: { kind: 'stopped', reason: 'end_turn' },
+          usage: zeroUsage,
+          consumed_through: null,
+        },
+        has_output: true,
+        stats: { tool_calls: 0, edited_files: 0, coverage: 'complete' },
+      })),
     ]),
   );
   const calls = [];
   let serial = 0,
     rangeSerial = 0,
     rejectB;
-  function range(id, messages) {
-    const start = history[id].indexOf(messages[0]);
+  const bRequested = Promise.withResolvers();
+  function historyPage(id, turns) {
+    const start = history[id].indexOf(turns[0]);
     return {
-      range_id: `r${++rangeSerial}`,
-      branch_id: `${id}-branch`,
-      path_head: `${id}-29`,
-      start_depth: start,
-      message_ids: messages.map((m) => m.id),
-      before: start ? messages[0].id : null,
-      after: null,
+      range: {
+        range_id: `r${++rangeSerial}`,
+        branch_id: `${id}-branch`,
+        visible_cursor: cursor(`${id}-29`),
+        visible_ends: turns.map((turn) => cursor(turn.id)),
+        messages_complete: true,
+        turn_ids: turns.map((turn) => turn.id),
+        before: start ? turns[0].id : null,
+        after: null,
+      },
+      turns,
+      items: turns.map((turn) => ({
+        id: `${turn.id}-item`,
+        turn_id: turn.id,
+        position: 0,
+        durability: 'confirmed',
+        body: {
+          kind: 'message',
+          source: { kind: 'assistant' },
+          content: [{ kind: 'text', text: `short ${turn.id}`, truncated: false }],
+          submission: null,
+          reply_to: null,
+          has_detail: false,
+        },
+      })),
     };
   }
-  await page.addInitScript(
-    (project) => localStorage.setItem('ash.last-session', JSON.stringify({ project: project.id, id: 'a' })),
-    project,
-  );
-  await mockRpc(page, async (call, socket) => {
+  await page.addInitScript(() => localStorage.setItem('ash.last-session', JSON.stringify({ id: 'a' })));
+  await mockTurnRpc(page, async (call, socket) => {
     calls.push(call);
     switch (call.method) {
-      case 'initialize':
-        return { protocol_version: 16, instance_id: 'read-errors' };
       case 'model/list':
         return { current: '', choices: [] };
       case 'subscription/unsubscribe':
       case 'subscription/releaseRange':
         return null;
       case 'subscription/subscribe': {
-        const scope = call.params.scope,
-          id = scope.session_id;
-        const messages = scope.kind === 'session' ? history[id].slice(-5) : [];
-        return {
-          subscription_id: String(++serial),
-          snapshot: {
-            scope,
-            projects: scope.kind === 'projects' ? [project] : [],
-            sessions: scope.kind === 'projects' ? [] : sessions,
-            branches: scope.kind === 'session' ? [makeBranch(id, `${id}-29`)] : [],
-            messages,
-            history: scope.kind === 'session' ? range(id, messages) : null,
-          },
-        };
+        const scope = call.params.scope;
+        const snapshot = turnSnapshot(scope, [project], sessions);
+        if (scope.kind === 'session') {
+          const page = historyPage(scope.session_id, history[scope.session_id].slice(-5));
+          Object.assign(snapshot, { turns: page.turns, items: page.items, history: page.range });
+          snapshot.branches[0].head = { kind: 'fixed', cursor: cursor(`${scope.session_id}-29`) };
+        }
+        return { subscription_id: String(++serial), snapshot };
       }
       case 'session/history': {
         const id = call.params.branch_id[0];
@@ -82,9 +103,10 @@ async function historyErrors(browser) {
         if (id === 'b')
           await new Promise((_, reject) => {
             rejectB = reject;
+            bRequested.resolve();
           });
-        const end = history[id].findIndex((message) => message.id === call.params.position.message_id);
-        const messages = history[id].slice(Math.max(0, end - call.params.limit), end);
+        const end = history[id].findIndex((turn) => turn.id === call.params.position.turn_id);
+        const page = historyPage(id, history[id].slice(Math.max(0, end - call.params.limit), end));
         socket.send(
           JSON.stringify({
             jsonrpc: '2.0',
@@ -92,14 +114,7 @@ async function historyErrors(browser) {
             params: {
               subscription_id: call.params.subscription_id,
               request_id: call.params.request_id,
-              page: {
-                kind: 'history',
-                range: range(id, messages),
-                messages: messages.map((message) => ({
-                  ...message,
-                  parts: message.parts.map((part) => ({ ...part, durability: 'confirmed' })),
-                })),
-              },
+              page: { kind: 'history', page },
             },
           }),
         );
@@ -111,22 +126,26 @@ async function historyErrors(browser) {
   });
   await page.goto(base);
   await waitForApp(page);
-  await page.getByText('Session A read failed', { exact: true }).waitFor();
+  await page.getByRole('alert').filter({ hasText: 'Session A read failed' }).waitFor();
   await page.locator('.session-row[data-session="b"]').first().click();
   await page.waitForFunction(
     () =>
       document.querySelector('#conversation')?.dataset.session === 'b' &&
-      document.querySelector('.history-load-button')?.getAttribute('aria-busy') === 'true',
+      document.querySelector('#conversation [role=status]')?.textContent.includes('正在加载'),
   );
+  await Promise.race([
+    bRequested.promise,
+    new Promise((_, reject) => setTimeout(() => reject(new Error('Session B history did not start')), 10000)),
+  ]);
   assert.ok(rejectB, 'B fills its viewport despite A having failed');
-  assert.equal(await page.getByText('Session A read failed', { exact: true }).count(), 0);
+  assert.equal(await page.getByRole('alert').filter({ hasText: 'Session A read failed' }).count(), 0);
   await page.locator('.session-row[data-session="c"]').first().click();
-  await page.locator('#message-c-29').waitFor();
+  await page.locator('[data-turn="c-29"]').waitFor();
   rejectB(new Error('Late session B failure'));
   await page.waitForFunction(
     () =>
       Number(document.querySelector('.conversation-list')?.dataset.messageCount) > 5 &&
-      document.querySelector('.history-load-button')?.getAttribute('aria-busy') === 'false',
+      !document.querySelector('#conversation [role=status]')?.textContent.includes('正在加载'),
   );
   await frames(page);
   assert.equal(await page.getByText('Late session B failure', { exact: true }).count(), 0);
@@ -134,83 +153,58 @@ async function historyErrors(browser) {
   await page.close();
 }
 
+async function openProcess(page) {
+  await page.getByRole('button', { name: '展开执行过程' }).click();
+  await page.getByRole('button', { name: '展开过程分组' }).first().click();
+}
+
 async function latestEdit(browser) {
   const page = await browser.newPage({ viewport: { width: 1440, height: 960 } });
-  const project = { id: 'race-project', directory: '/fixture/read', name: 'Read', archived: false };
-  const session = makeSession('race-session', project.id);
-  const message = makeMessage(
-    'race-message',
-    session.id,
-    ['a', 'b'].map((id) => ({
-      id,
-      durability: 'confirmed',
-      body: {
-        kind: 'tool',
-        call_id: id,
-        name: 'edit',
-        progress: {
-          kind: 'finished',
-          preview: toolPreview(`${id}.txt`, { kind: 'edit', path: `${id}.txt` }),
-          result: { success: true },
-        },
-      },
-    })),
+  const turn = conversationTurn('race-turn', { sessionId: 'race-session' });
+  const tools = ['a', 'b'].map((id, position) =>
+    toolItem(turn.id, id, position, {
+      name: 'edit',
+      resource: { kind: 'edit', path: `${id}.txt` },
+      input: { path: `${id}.txt`, edits: [{ oldText: 'old', newText: 'new' }] },
+      result: { Ok: { text: 'done', attachments: [] } },
+    }),
   );
-  let releaseA,
-    serial = 0;
-  await page.addInitScript(
-    ({ project, session }) =>
-      localStorage.setItem('ash.last-session', JSON.stringify({ project: project.id, id: session.id })),
-    { project, session },
-  );
+  let releaseA;
   await page.route('**/api/workspace/edit-diff', (route) =>
     route.fulfill({
       json: { path: route.request().postDataJSON().path, diff: '--- a\n+++ b\n@@ -1 +1 @@\n-old\n+new\n' },
     }),
   );
-  await mockRpc(page, async (call) => {
-    switch (call.method) {
-      case 'initialize':
-        return { protocol_version: 16, instance_id: 'read-race' };
-      case 'model/list':
-        return { current: '', choices: [] };
-      case 'subscription/unsubscribe':
-        return null;
-      case 'subscription/subscribe': {
-        const scope = call.params.scope;
-        return {
-          subscription_id: String(++serial),
-          snapshot: {
-            scope,
-            projects: scope.kind === 'projects' ? [project] : [],
-            sessions: scope.kind === 'projects' ? [] : [session],
-            branches: scope.kind === 'session' ? [makeBranch(session.id, message.id)] : [],
-            messages: scope.kind === 'session' ? [message] : [],
+  await mockTurnConversation(page, {
+    id: 'race-session',
+    turns: [turn],
+    items: tools.map((tool) => tool.item),
+    details: tools.map((tool) => tool.detail),
+    handle: async (call, socket) => {
+      if (call.method !== 'session/itemDetail' || call.params.item_id !== 'a') return undefined;
+      await new Promise((resolve) => {
+        releaseA = resolve;
+      });
+      socket.send(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          method: 'page',
+          params: {
+            subscription_id: call.params.subscription_id,
+            request_id: call.params.request_id,
+            page: { kind: 'item_detail', range_id: 'a-detail', detail: tools[0].detail },
           },
-        };
-      }
-      case 'session/toolInput': {
-        if (call.params.part_id === 'a')
-          await new Promise((resolve) => {
-            releaseA = resolve;
-          });
-        return {
-          kind: 'available',
-          part_id: call.params.part_id,
-          durability: 'confirmed',
-          content: { path: `${call.params.part_id}.txt`, edits: [{ oldText: 'old', newText: 'new' }] },
-        };
-      }
-      default:
-        throw new Error(`Unexpected ${call.method}`);
-    }
+        }),
+      );
+      return null;
+    },
   });
   await page.goto(base);
   await waitForApp(page);
-  await expandProcesses(page);
-  await page.locator('[data-part="a"] .tool-file').click();
+  await openProcess(page);
+  await page.locator('[data-item="a"] .tool-file').click();
   assert.ok(releaseA);
-  await page.locator('[data-part="b"] .tool-file').click();
+  await page.locator('[data-item="b"] .tool-file').click();
   await page.locator('.diff-pane:visible .resource-title[title="b.txt"]').waitFor();
   releaseA();
   await frames(page);
@@ -224,24 +218,17 @@ async function latestEdit(browser) {
 
 async function wheelAndGrammar(browser) {
   const page = await browser.newPage({ viewport: { width: 1440, height: 960 } });
-  await mockConversation(page, 'Scroll', {
-    tools: [
-      {
-        id: 'scroll-tool',
-        name: 'bash',
-        preview: toolPreview('echo x'),
-        input: { command: 'echo x' },
-        result: {
-          kind: 'ok',
-          text: Array.from({ length: 200 }, (_, i) => `line ${i}`).join('\n'),
-          attachments: [],
-        },
-      },
-    ],
+  const turn = conversationTurn('wheel-turn');
+  const tool = toolItem(turn.id, 'scroll-tool', 0, {
+    name: 'bash',
+    description: 'echo x',
+    input: { command: 'echo x' },
+    result: { Ok: { text: Array.from({ length: 200 }, (_, i) => `line ${i}`).join('\n'), attachments: [] } },
   });
+  await mockTurnConversation(page, { turns: [turn], items: [tool.item], details: [tool.detail] });
   await page.goto(base);
   await waitForApp(page);
-  await expandProcesses(page);
+  await openProcess(page);
   await page.locator('button.tool-name').click();
   await page.locator('.tool-output pre').waitFor({ state: 'attached' });
   const viewport = page.locator('.process-window');

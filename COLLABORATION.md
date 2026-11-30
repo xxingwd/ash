@@ -178,7 +178,7 @@ Edit 已消费输入以 ThroughItem 精确保留之前的确认前缀并返回�
 
 ## 启动迁移边界
 
-默认在线模型是 schema 35／RPC 16，使用同一个 Runtime、Store 和 Scheduler；不保留并行的旧
+默认在线模型是 schema 43／RPC 19，使用同一个 Runtime、Store 和 Scheduler；不保留并行的旧
 Message／Part 队列或双写。schema 27 的冻结 Message／Part／delivery 解码位于 `ash-migrate` 的私有迁移模块，
 只在启动恢复前或停机命令中转换。转换保留输入 Item 身份、历史原始参数、创建 ledger 和已接受收据；无证据的旧
 来源或冲突拒绝，不能用当前名称、Profile、模型或启停状态猜测。工具与输入旧 UUID 碰撞时使用

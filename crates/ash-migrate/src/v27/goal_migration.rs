@@ -168,10 +168,11 @@ pub(crate) fn convert(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::legacy::MessageResult;
     use crate::legacy::{Branch, MessageExecution, MessageState, PartRef};
+    use crate::legacy::{Part, PartBody};
     use ash_core::{
-        BranchId, Input, ItemId, ItemRef, MessageResult, Part, PartBody, PartId, ProjectId,
-        QueueOrder, TurnCursor, TurnId, Usage,
+        BranchId, Input, ItemId, ItemRef, PartId, ProjectId, QueueOrder, TurnCursor, TurnId, Usage,
     };
 
     fn session(parent: Option<&Session>) -> Session {

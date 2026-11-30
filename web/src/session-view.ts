@@ -10,10 +10,11 @@ import {
   type BranchAction,
   type BranchRequest,
   type Submission,
-  type CreateRequest,
+  type StartRequest,
   type DraftInput,
   type RecoveryRecord,
   type RecoveryValues,
+  RecoveryError,
 } from './recovery';
 
 import { composerFromInput, messageInput, type ComposerAttachment } from './composer-input';
@@ -24,7 +25,7 @@ type SessionActionKind = BranchAction | 'cancel' | 'compact';
 type OperationKind = 'create' | 'uncertain' | 'copy' | 'branch';
 type ViewRecovery = {
   input: RecoveryRecord<'input'>;
-  create: RecoveryRecord<'create'>;
+  create: RecoveryRecord<'create'> | null;
   uncertain: RecoveryRecord<'uncertain'> | null;
   copy: RecoveryRecord<'copy'> | null;
   branch: RecoveryRecord<'branch'> | null;
@@ -39,12 +40,12 @@ type InFlight = {
 
 type SessionTarget =
   | { kind: 'project' }
-  | { kind: 'creating'; request: CreateRequest }
+  | { kind: 'creating'; request: StartRequest }
   | { kind: 'session'; id: string };
 
 export type SessionView = ReturnType<typeof createSessionView>;
 function createSessionView(project: Project, sessionId: string | null, recovery: ViewRecovery) {
-  const request = recovery.create.value;
+  const request = recovery.create?.value;
   const [target, setTarget] = createSignal<SessionTarget>(
     sessionId !== null
       ? { kind: 'session', id: sessionId }
@@ -78,9 +79,15 @@ function createSessionView(project: Project, sessionId: string | null, recovery:
     composer,
     setComposer,
     draftModel: sessionId === null ? (saved?.model ?? null) : null,
-    uncertain,
-    pendingCopy: recovery.copy?.value ?? null,
-    pendingBranch: recovery.branch?.value ?? null,
+    get uncertain() {
+      return recovery.uncertain?.value ?? null;
+    },
+    get pendingCopy() {
+      return recovery.copy?.value ?? null;
+    },
+    get pendingBranch() {
+      return recovery.branch?.value ?? null;
+    },
     recovery,
     saving: Promise.resolve(),
     disposed: false,
@@ -98,14 +105,10 @@ const preparingSessions = new Map<string, Promise<SessionView>>();
 const deletedSessions = new Set<string>();
 const forgettingSessions = new Map<string, Promise<void>>();
 
-export async function pendingCreation(projectId: string): Promise<CreateRequest | null> {
-  return (await readRecovery('create', projectId)).value;
-}
-
 async function loadView(project: Project, sessionId: string | null) {
   const [input, create, uncertain, copy, branch] = await Promise.all([
     readRecovery('input', `${project.id}/${sessionId ?? ''}`),
-    readRecovery('create', project.id),
+    sessionId === null ? readRecovery('create', project.id) : null,
     sessionId ? readRecovery('uncertain', sessionId) : null,
     sessionId ? readRecovery('copy', sessionId) : null,
     sessionId ? readRecovery('branch', sessionId) : null,
@@ -133,23 +136,32 @@ export async function visitProject(project: Project): Promise<SessionView> {
   const existing = projectViews.get(project.id);
   if (existing) return existing;
   return prepareOnce(preparingProjects, project.id, async () => {
-    const view = await loadView(project, null);
-    const current = view.target();
-    if (current.kind === 'creating' && deletedSessions.has(current.request.session_id))
-      throw new Error('会话已删除，不能恢复原创建操作。');
+    let view = await loadView(project, null);
+    // A project draft can outlive a creation observed by a slow IndexedDB read.
+    for (let current = view.target(); current.kind === 'creating'; current = view.target()) {
+      if (!deletedSessions.has(current.request.session_id)) break;
+      const cleanup = forgettingSessions.get(current.request.session_id);
+      if (cleanup) await cleanup;
+      const refreshed = await loadView(project, null);
+      const target = refreshed.target();
+      if (target.kind === 'creating' && target.request.session_id === current.request.session_id)
+        throw new Error('会话已删除，不能恢复原创建操作。');
+      view = refreshed;
+    }
     projectViews.set(project.id, view);
     return view;
   });
 }
 
+function findCreatingView(id: string) {
+  return [...projectViews.values()].find((view) => {
+    const target = view.target();
+    return target.kind === 'creating' && target.request.session_id === id;
+  });
+}
+
 export function findSessionView(id: string) {
-  return (
-    sessionViews.get(id) ??
-    [...projectViews.values()].find((view) => {
-      const target = view.target();
-      return target.kind === 'creating' && target.request.session_id === id;
-    })
-  );
+  return sessionViews.get(id) ?? findCreatingView(id);
 }
 
 export async function visitSession(id: string, project: Project): Promise<SessionView> {
@@ -157,10 +169,7 @@ export async function visitSession(id: string, project: Project): Promise<Sessio
   const existing = sessionViews.get(id);
   if (existing) return existing;
   return prepareOnce(preparingSessions, id, async () => {
-    let view = findSessionView(id);
-    if (!view && (await pendingCreation(project.id))?.session_id === id) view = await visitProject(project);
-    if (view) await completeSession(view, id);
-    else view = await loadView(project, id);
+    const view = await loadView(project, id);
     if (deletedSessions.has(id) || view.disposed) throw new Error('会话已删除。');
     sessionViews.set(id, view);
     return view;
@@ -208,6 +217,28 @@ export async function saveOperation<K extends OperationKind>(
   return operationRecord(view, kind).value as RecoveryValues[K];
 }
 
+export async function saveStart(view: SessionView, request: StartRequest) {
+  await serializeView(view, async () => {
+    if (view.disposed) throw new Error('会话已删除，不能提交操作。');
+    await commitRecovery([
+      recoveryChange(view.recovery.input, inputSnapshot(view)),
+      recoveryChange(operationRecord(view, 'create'), request),
+    ]);
+  });
+  if (view.disposed) throw new Error('会话已删除，不能提交操作。');
+}
+
+export async function saveSubmission(view: SessionView, submission: Submission) {
+  await serializeView(view, async () => {
+    if (view.disposed) throw new Error('会话已删除，不能提交操作。');
+    await commitRecovery([
+      recoveryChange(view.recovery.input, inputSnapshot(view)),
+      recoveryChange(operationRecord(view, 'uncertain'), submission),
+    ]);
+  });
+  if (view.disposed) throw new Error('会话已删除，不能提交操作。');
+}
+
 export function clearOperation<K extends OperationKind>(
   view: SessionView,
   kind: K,
@@ -235,13 +266,13 @@ function sameDraft(a: DraftInput | null, b: DraftInput | null) {
   );
 }
 
-function matchesSubmission(draft: DraftInput | null, pending: Submission) {
-  if (!draft || draft.text !== pending.text) return false;
+function matchesInput(draft: DraftInput | null, input: Input) {
+  if (!draft) return false;
   const current = messageInput(draft.text, draft.attachments);
   return (
-    current.content.length === pending.input.content.length &&
+    current.content.length === input.content.length &&
     current.content.every((part, index) => {
-      const saved = pending.input.content[index];
+      const saved = input.content[index];
       return part.kind === 'text'
         ? saved.kind === 'text' && part.text === saved.text
         : saved.kind === 'image' && part.media_type === saved.media_type && part.data === saved.data;
@@ -254,13 +285,12 @@ export function finishSubmission(view: SessionView, pending: Submission) {
   return serializeView(view, async () => {
     if (view.disposed || view.uncertain !== pending) return;
     const input = inputSnapshot(view);
-    const unchanged = matchesSubmission(input, pending);
+    const unchanged = input?.text === pending.text && matchesInput(input, pending.input);
     await commitRecovery([
       recoveryChange(operationRecord(view, 'uncertain'), null),
       recoveryChange(view.recovery.input, unchanged ? null : input),
     ]);
-    if (view.disposed || view.uncertain !== pending) return;
-    view.uncertain = null;
+    if (view.disposed) return;
     if (unchanged && sameDraft(inputSnapshot(view), input))
       view.setComposer({ message: '', attachments: [] });
   });
@@ -288,8 +318,7 @@ export function finishBranch(view: SessionView, pending: BranchRequest, input: I
       recoveryChange(operationRecord(view, 'branch'), null),
       ...(restored ? [recoveryChange(view.recovery.input, restored)] : []),
     ]);
-    if (view.disposed || view.pendingBranch !== pending) return;
-    view.pendingBranch = null;
+    if (view.disposed) return;
     if (input && restored) {
       const latest = inputSnapshot(view);
       const draft = sameDraft(latest, original) ? restored : mergeDraft(latest, input);
@@ -298,7 +327,37 @@ export function finishBranch(view: SessionView, pending: BranchRequest, input: I
   });
 }
 
-export function completeSession(view: SessionView, id: string) {
+export async function finishStart(view: SessionView, request: StartRequest) {
+  const id = request.session_id;
+  await preparingSessions.get(id);
+  return prepareOnce(preparingSessions, id, async () => {
+    const existing = sessionViews.get(id);
+    if (existing) {
+      // This conversation may already own a different draft (e.g. opened after a lost ACK).
+      await serializeView(view, async () => {
+        if (view.disposed || deletedSessions.has(id)) throw new Error('会话已删除。');
+        const input = inputSnapshot(view);
+        const sent = matchesInput(input, request.input);
+        await commitRecovery([
+          recoveryChange(view.recovery.input, sent ? null : input),
+          recoveryChange(operationRecord(view, 'create'), null),
+        ]);
+        if (deletedSessions.has(id)) {
+          if (sent) await writeRecovery(view.recovery.input, inputSnapshot(view));
+          throw new Error('会话已删除。');
+        }
+        if (view.disposed) throw new Error('会话已删除。');
+        if (sent && sameDraft(inputSnapshot(view), input)) view.setComposer({ message: '', attachments: [] });
+        view.setTarget({ kind: 'project' });
+      });
+      return existing;
+    }
+    await completeSession(view, id, request);
+    return view;
+  });
+}
+
+export function completeSession(view: SessionView, id: string, start: StartRequest) {
   return serializeView(view, async () => {
     if (view.sessionId === id) return;
     if (view.disposed || deletedSessions.has(id)) throw new Error('会话已删除。');
@@ -309,22 +368,28 @@ export function completeSession(view: SessionView, id: string) {
       readRecovery('branch', id),
     ]);
     const input = inputSnapshot(view);
+    const sent = matchesInput(input, start.input);
+    const remaining = input ? { text: input.text, attachments: input.attachments } : null;
     // Never replace a draft already owned by another tab while attaching this creation.
     if (destination.value) throw new Error('目标会话已有恢复草稿，请刷新状态后核对。');
     await commitRecovery([
-      recoveryChange(destination, input),
+      recoveryChange(destination, sent ? null : remaining),
       recoveryChange(view.recovery.input, null),
-      recoveryChange(view.recovery.create, null),
+      recoveryChange(operationRecord(view, 'create'), null),
     ]);
-    if (view.disposed || deletedSessions.has(id)) throw new Error('会话已删除。');
+    // Deletion may arrive during the transfer transaction. Keep the project draft
+    // before the queued deletion discards the destination's records.
+    if (deletedSessions.has(id)) {
+      await writeRecovery(view.recovery.input, inputSnapshot(view));
+      throw new Error('会话已删除。');
+    }
+    if (view.disposed) throw new Error('会话已删除。');
     batch(() => {
+      if (sent && sameDraft(inputSnapshot(view), input)) view.setComposer({ message: '', attachments: [] });
       view.recovery.input = destination;
       view.recovery.uncertain = uncertain;
       view.recovery.copy = copy;
       view.recovery.branch = branch;
-      view.uncertain = uncertain.value;
-      view.pendingCopy = copy.value;
-      view.pendingBranch = branch.value;
       view.setTarget({ kind: 'session', id });
       sessionViews.set(id, view);
       projectViews.delete(view.projectId);
@@ -337,37 +402,42 @@ export function forgetSessionInput(id: string, projectId?: string) {
   const pending = forgettingSessions.get(id);
   if (pending) return pending;
   deletedSessions.add(id);
-  const view = findSessionView(id);
-  if (view) {
-    view.disposed = true;
-    if (view.sessionId === null) projectViews.delete(view.projectId);
-  }
+  const view = sessionViews.get(id);
+  const creating = findCreatingView(id);
+  const project = view?.projectId ?? creating?.projectId ?? projectId;
+  if (view) view.disposed = true;
   sessionViews.delete(id);
-  const cleanup = (async () => {
+  const remove = async () => {
     if (view) await view.saving;
-    const project = view?.projectId ?? projectId;
-    const records = await Promise.all([
+    const [uncertain, copy, branch, input, creation] = await Promise.all([
       readRecovery('uncertain', id),
       readRecovery('copy', id),
       readRecovery('branch', id),
-      ...(project ? [readRecovery('input', `${project}/${id}`), readRecovery('create', project)] : []),
+      project ? readRecovery('input', `${project}/${id}`) : undefined,
+      project
+        ? readRecovery('create', project).catch((error: unknown) => {
+            if (error instanceof RecoveryError && (error.kind === 'corrupt' || error.kind === 'unsupported'))
+              return undefined;
+            throw error;
+          })
+        : undefined,
     ]);
-    const creation = records.find((record) => record.key.startsWith('ash.create.')) as
-      | RecoveryRecord<'create'>
-      | undefined;
-    const removingCreation = creation?.value?.session_id === id;
-    const changes = records
-      .filter((record) => !record.key.startsWith('ash.create.') || removingCreation)
-      .map((record) => recoveryChange(record, null));
-    if (view?.sessionId === null) changes.push(recoveryChange(view.recovery.input, null));
-    else if (removingCreation && project) {
-      // A persisted creation can be deleted without ever being opened in this tab.
-      const draft = await readRecovery('input', `${project}/`);
-      changes.push(recoveryChange(draft, null));
-    }
-    await commitRecovery(changes);
-  })();
+    await commitRecovery([
+      recoveryChange(uncertain, null),
+      recoveryChange(copy, null),
+      recoveryChange(branch, null),
+      ...(input ? [recoveryChange(input, null)] : []),
+      ...(creation?.value?.session_id === id ? [recoveryChange(creation, null)] : []),
+    ]);
+    if (creating && creation?.value === null) creating.recovery.create = creation;
+  };
+  const cleanup = creating ? serializeView(creating, remove) : remove();
   forgettingSessions.set(id, cleanup);
+  if (creating) {
+    // The project still owns its draft and can start again without waiting for the old RPC.
+    creating.inflight.send = null;
+    creating.setTarget({ kind: 'project' });
+  }
   const finished = () => {
     if (forgettingSessions.get(id) === cleanup) forgettingSessions.delete(id);
   };

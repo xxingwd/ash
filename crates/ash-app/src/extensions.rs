@@ -236,7 +236,7 @@ mod tests {
     ) -> PrepareContext<'a> {
         PrepareContext {
             session_id: ash_core::SessionId::new(),
-            message_id: ash_core::MessageId::new(),
+            turn_id: ash_core::TurnId::new(),
             working_directory: directory,
             cancellation,
             boundary,
@@ -301,7 +301,7 @@ mod tests {
         extension
             .prepare(&PrepareContext {
                 session_id: ash_core::SessionId::new(),
-                message_id: ash_core::MessageId::new(),
+                turn_id: ash_core::TurnId::new(),
                 working_directory: directory,
                 cancellation: &ash_core::CancellationToken::new(),
                 boundary: PrepareBoundary::Start,

@@ -2,13 +2,13 @@ import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright';
 import { createServer } from 'vite-plus';
-import { makeSession } from './test-helpers.js';
+import { makeTurnSession } from './test-helpers.js';
 
 const project = { id: 'tree-project', directory: '/fixture/tree', name: 'Tree', archived: false };
 const sessions = [
-  makeSession('root', project.id, { name: 'Root' }),
-  makeSession('child', project.id, { parent_id: 'root', root_id: 'root', name: 'Child' }),
-  makeSession('leaf', project.id, { parent_id: 'child', root_id: 'root', name: 'Leaf' }),
+  makeTurnSession('root', project.id, { name: 'Root' }),
+  makeTurnSession('child', project.id, { parent_id: 'root', root_id: 'root', name: 'Child' }),
+  makeTurnSession('leaf', project.id, { parent_id: 'child', root_id: 'root', name: 'Leaf' }),
 ];
 const entry = fileURLToPath(new URL('./agent-tree-motion-fixture.tsx', import.meta.url));
 const server = await createServer({
@@ -27,7 +27,6 @@ import { AgentPanel } from '/src/components/agent-panel.tsx';
 import { facts, projectRegistry, agents, projects } from '/src/store';
 import { openDrawer, closeDrawer } from '/src/overlays';
 import '/src/theme';
-import '/src/motion.css';
 import '/src/styles.css';
 import '/src/workspace.css';
 projectRegistry.set(${JSON.stringify(project.id)}, ${JSON.stringify(project)});

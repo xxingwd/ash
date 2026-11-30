@@ -4,7 +4,8 @@ import type { ComposerAttachment } from './composer-input';
 import type { Input, InputMode, TurnCursor } from './protocol';
 
 export type DraftInput = { text: string; attachments: ComposerAttachment[]; model?: string };
-export type CreateRequest = { session_id: string; project_id: string; model: string };
+type CreateIdentity = { session_id: string; project_id: string; model: string };
+export type StartRequest = CreateIdentity & { input_item_id: string; input: Input };
 type CopyRequest = { source_session_id: string; session_id: string };
 type BranchParams = { branch_id: string; session_id: string; expected_revision: string };
 export type BranchRequest = { target: string } & (
@@ -25,7 +26,7 @@ export type Submission = {
 export type RecoveryValues = {
   input: DraftInput;
   uncertain: Submission;
-  create: CreateRequest;
+  create: StartRequest;
   copy: CopyRequest;
   branch: BranchRequest;
 };
@@ -38,12 +39,13 @@ export type RecoveryRecord<K extends RecoveryKind> = {
 type RecoveryChange<K extends RecoveryKind = RecoveryKind> = {
   [P in K]: { record: RecoveryRecord<P>; value: RecoveryValues[P] | null };
 }[K];
-type RecoveryErrorKind = 'quota' | 'unavailable' | 'corrupt' | 'conflict' | 'upgrade';
+type RecoveryErrorKind = 'quota' | 'unavailable' | 'corrupt' | 'conflict' | 'upgrade' | 'unsupported';
 
 const messages: Record<RecoveryErrorKind, string> = {
   quota: '本地存储空间不足，请释放空间后重试；当前内容仍保留在内存中。',
   unavailable: '本地恢复存储不可用，操作未完成；请保留当前页面并检查浏览器存储权限。',
   corrupt: '本地恢复数据损坏，已保留原数据；请勿重复提交操作。',
+  unsupported: '旧版会话创建记录无法自动恢复；原记录与草稿已保留，请手动核对后再操作。',
   conflict: '其他页面已更新此恢复记录；当前内容仍保留在内存中，请先复制未保存内容，再刷新核对。',
   upgrade: '本地恢复存储连接已阻塞、升级或中断；请关闭其他旧页面后刷新。',
 };
@@ -189,8 +191,12 @@ function branchRequest(value: Record<string, unknown>, sessionId: string): value
   }
 }
 
+function knownKeys(value: Record<string, unknown>, keys: string[]): boolean {
+  return Object.keys(value).every((key) => keys.includes(key));
+}
+
 /** Validation is at the persistence boundary, not a fallback to an empty draft. */
-function normalize<K extends RecoveryKind>(
+function validateValue<K extends RecoveryKind>(
   kind: K,
   target: string,
   value: unknown,
@@ -202,6 +208,7 @@ function normalize<K extends RecoveryKind>(
     case 'input':
       valid =
         typeof value.text === 'string' &&
+        knownKeys(value, ['text', 'attachments', 'model']) &&
         (value.model === undefined || typeof value.model === 'string') &&
         Array.isArray(value.attachments) &&
         value.attachments.every(attachment);
@@ -211,11 +218,21 @@ function normalize<K extends RecoveryKind>(
         strings(value, ['id', 'session', 'branch', 'text']) &&
         value.session === target &&
         input(value.input) &&
-        (value.mode === undefined || ['followup', 'steer', 'inject'].includes(value.mode as string));
-      if (valid && value.mode === undefined) value = { ...value, mode: 'steer' };
+        (value.mode === 'followup' || value.mode === 'steer' || value.mode === 'inject');
       break;
     case 'create':
-      valid = strings(value, ['session_id', 'project_id', 'model']) && value.project_id === target;
+      if (
+        knownKeys(value, ['session_id', 'project_id', 'model']) &&
+        strings(value, ['session_id', 'project_id', 'model']) &&
+        value.project_id === target
+      )
+        throw new RecoveryError('unsupported');
+      valid =
+        knownKeys(value, ['session_id', 'project_id', 'model', 'input_item_id', 'input']) &&
+        strings(value, ['session_id', 'project_id', 'model']) &&
+        value.project_id === target &&
+        typeof value.input_item_id === 'string' &&
+        input(value.input);
       break;
     case 'copy':
       valid = strings(value, ['source_session_id', 'session_id']) && value.source_session_id === target;
@@ -238,7 +255,7 @@ function stored<K extends RecoveryKind>(kind: K, target: string, value: unknown)
   if (value === undefined) return { key, revision: null, value: null };
   if (!object(value) || typeof value.revision !== 'string' || !value.revision)
     throw new RecoveryError('corrupt');
-  return { key, revision: value.revision, value: normalize(kind, target, value.value) };
+  return { key, revision: value.revision, value: validateValue(kind, target, value.value) };
 }
 
 export async function readRecovery<K extends RecoveryKind>(
@@ -247,44 +264,10 @@ export async function readRecovery<K extends RecoveryKind>(
 ): Promise<RecoveryRecord<K>> {
   try {
     const db = await database();
-    const key = `ash.${kind}.${target}`;
-    const source = localStorage.getItem(key);
-    const tx = db.transaction('recovery', 'readwrite');
-    try {
-      let result = stored(kind, target, await tx.store.get(key));
-      let legacy: RecoveryValues[K] | null = null;
-      let damagedSource: RecoveryError | null = null;
-      if (source !== null) {
-        try {
-          legacy = normalize(kind, target, JSON.parse(source));
-        } catch (error) {
-          const corruption =
-            error instanceof RecoveryError ? error : new RecoveryError('corrupt', { cause: error });
-          if (result.revision === null) throw corruption;
-          // A stale legacy source cannot hide an authoritative current record or tombstone.
-          damagedSource = corruption;
-        }
-      }
-      if (result.revision === null && source !== null) {
-        result = { key, revision: newId(), value: legacy };
-        await tx.store.put({ revision: result.revision!, value: result.value }, key);
-      }
-      await tx.done;
-      if (damagedSource) recoveryEvents.onError(damagedSource);
-      else if (source !== null && localStorage.getItem(key) === source) localStorage.removeItem(key);
-      return result;
-    } catch (error) {
-      // Observe transaction completion even when get/put throws synchronously (e.g. DataCloneError).
-      try {
-        tx.abort();
-      } catch {
-        // The transaction may already have committed or aborted.
-      }
-      await tx.done.catch(() => {});
-      throw error;
-    }
+    const tx = db.transaction('recovery');
+    const [value] = await Promise.all([tx.store.get(`ash.${kind}.${target}`), tx.done]);
+    return stored(kind, target, value);
   } catch (error) {
-    if (error instanceof SyntaxError) throw new RecoveryError('corrupt', { cause: error });
     throw storageError(error);
   }
 }
@@ -315,7 +298,7 @@ export async function commitRecovery(changes: RecoveryChange[]): Promise<void> {
         record,
         kind,
         target,
-        value: normalize(kind, target, structuredClone(value)),
+        value: validateValue(kind, target, structuredClone(value)),
         revision: newId(),
       };
     });

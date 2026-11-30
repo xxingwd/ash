@@ -2,7 +2,6 @@ mod bots;
 mod branch_order;
 mod creation_source;
 mod debug_reads;
-pub(crate) mod foundation;
 mod goals;
 #[cfg(test)]
 mod images;
@@ -14,6 +13,7 @@ mod operations;
 mod read_api;
 pub(crate) use read_api::{check_detail_size, SessionFacts};
 mod requests;
+mod schedules;
 pub mod transactions;
 #[path = "turn_storage.rs"]
 pub(crate) mod turns;
@@ -324,6 +324,39 @@ impl Store {
         self.call(move |c| select_sessions(c, project, root, Ok))
             .await
     }
+    pub async fn replay_session_start(
+        &self,
+        session: SessionId,
+        project: ProjectId,
+        model: String,
+        item: ash_core::ItemId,
+        input: Input,
+    ) -> Result<Option<BranchId>> {
+        self.call(move |c| start_receipt(c, session, project, &model, item, &input))
+            .await
+    }
+
+    pub async fn start_session(
+        &self,
+        value: Session,
+        item: ash_core::ItemId,
+        input: Input,
+    ) -> Result<(BranchId, bool)> {
+        self.call(move |c| {
+            let tx = c.transaction().map_err(db)?;
+            let model = value.config.model.as_str();
+            if let Some(branch) = start_receipt(&tx, value.id, value.project_id, model, item, &input)? {
+                return Ok((branch, false));
+            }
+            let input_hash = start_input_hash(&input)?;
+            create_session_in(&tx, &value, None)?;
+            submit_in(&tx, value.selected_branch_id, item, input, ash_core::MessageSource::User, None, ash_core::InputMode::Followup)?;
+            tx.execute("INSERT INTO session_starts(session_id,project_id,model,branch_id,input_item_id,input_hash) VALUES(?1,?2,?3,?4,?5,?6)", params![value.id.to_string(), value.project_id.to_string(), model, value.selected_branch_id.to_string(), item.to_string(), input_hash]).map_err(db)?;
+            tx.commit().map_err(db)?;
+            Ok((value.selected_branch_id, true))
+        }).await
+    }
+
     pub async fn create_session(&self, value: Session) -> Result<()> {
         self.create_session_with_workspace(value, None).await
     }
@@ -606,6 +639,15 @@ const QUEUED_COUNT_SQL: &str = "SELECT count(*) FROM turns
       AND branch_id=(SELECT selected_branch_id FROM sessions WHERE id=?1)
       AND state_kind='pending'";
 
+fn item_exists(c: &Connection, id: ash_core::ItemId) -> Result<bool> {
+    c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM items WHERE id=?1)",
+        [id.to_string()],
+        |r| r.get(0),
+    )
+    .map_err(db)
+}
+
 impl Store {
     pub async fn item(&self, id: ash_core::ItemId) -> Result<Arc<ash_core::Item>> {
         self.call(move |c| transactions::get_item(c, id).map(Arc::new))
@@ -618,14 +660,22 @@ impl Store {
     pub async fn items(&self, id: ash_core::TurnId) -> Result<Vec<ash_core::Item>> {
         self.call(move |c| transactions::items(c, id)).await
     }
+    #[cfg(test)]
     pub async fn item_exists(&self, id: ash_core::ItemId) -> Result<bool> {
+        self.call(move |c| item_exists(c, id)).await
+    }
+    pub(crate) async fn user_input_target(
+        &self,
+        branch: BranchId,
+        item: ash_core::ItemId,
+    ) -> Result<(Session, bool)> {
         self.call(move |c| {
-            c.query_row(
-                "SELECT EXISTS(SELECT 1 FROM items WHERE id=?1)",
-                [id.to_string()],
-                |r| r.get(0),
-            )
-            .map_err(db)
+            let branch = transactions::get_branch(c, branch)?;
+            let session = get_session(c, branch.session_id)?;
+            if bots::bot_thread_owner(c, session.root_id)?.is_some() {
+                return Err(AppError::Forbidden.into());
+            }
+            Ok((session, item_exists(c, item)?))
         })
         .await
     }
@@ -657,12 +707,7 @@ impl Store {
                      AND {}) ORDER BY s.id",
                 bots::CHANNEL_INPUT_HAS_LIVE_ROUTE
             );
-            query(
-                c,
-                &sql,
-                rusqlite::named_params! {":fixture": cfg!(test)},
-                |r| id(r, "id"),
-            )
+            query(c, &sql, [], |r| id(r, "id"))
         })
         .await
     }
@@ -677,7 +722,7 @@ impl Store {
             );
             c.query_row(
                 &sql,
-                rusqlite::named_params! {":branch": id.to_string(), ":fixture": cfg!(test)},
+                rusqlite::named_params! {":branch": id.to_string()},
                 |r| r.get(0),
             )
             .map_err(db)
@@ -957,6 +1002,64 @@ pub(super) fn submit_in(
     Ok((item, !existing))
 }
 
+fn start_input_hash(input: &Input) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    struct HashWriter(Sha256);
+    impl std::io::Write for HashWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.update(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut writer = HashWriter(Sha256::new());
+    serde_json::to_writer(&mut writer, input).map_err(db)?;
+    Ok(format!("{:x}", writer.0.finalize()))
+}
+
+fn start_receipt(
+    c: &Connection,
+    session: SessionId,
+    project: ProjectId,
+    model: &str,
+    item: ash_core::ItemId,
+    input: &Input,
+) -> Result<Option<BranchId>> {
+    let deleted: bool = c
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM session_start_tombstones WHERE session_id=?1)",
+            [session.to_string()],
+            |row| row.get(0),
+        )
+        .map_err(db)?;
+    if deleted {
+        return Err(AppError::NotFound.into());
+    }
+    let receipt: Option<(String, String, BranchId, String, String)> = c.query_row(
+        "SELECT project_id,model,branch_id,input_item_id,input_hash FROM session_starts WHERE session_id=?1",
+        [session.to_string()], |row| Ok((row.get(0)?, row.get(1)?, id(row, "branch_id")?, row.get(3)?, row.get(4)?)),
+    ).optional().map_err(db)?;
+    match receipt {
+        Some((saved_project, saved_model, branch, saved_item, hash)) => {
+            if saved_project != project.to_string()
+                || saved_model != model
+                || saved_item != item.to_string()
+                || hash != start_input_hash(input)?
+            {
+                return Err(AppError::Conflict.into());
+            }
+            Ok(Some(branch))
+        }
+        None => match get_session(c, session) {
+            Ok(_) => Err(AppError::Conflict.into()),
+            Err(AshError::App(AppError::NotFound)) => Ok(None),
+            Err(error) => Err(error),
+        },
+    }
+}
+
 fn create_session_in(
     tx: &rusqlite::Transaction<'_>,
     value: &Session,
@@ -1018,7 +1121,7 @@ mod schema_tests {
     }
 
     #[tokio::test]
-    async fn new_databases_use_schema_thirty_five_and_reopen() {
+    async fn new_databases_use_current_schema_and_reopen() {
         let directory = tempfile::tempdir().unwrap();
         let store = Store::open(directory.path()).await.unwrap();
         store.close().await.unwrap();
@@ -1026,7 +1129,7 @@ mod schema_tests {
         let version: i64 = database
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 35);
+        assert_eq!(version, ash_migrate::CURRENT_SCHEMA_VERSION);
         let bot_tables: i64 = database
             .query_row(
                 "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN ('bots','channel_credentials')",
@@ -1046,7 +1149,7 @@ mod schema_tests {
 
     #[tokio::test]
     async fn malformed_migration_sources_are_rejected_without_rewriting_the_database() {
-        for version in 27..=34 {
+        for version in 27..ash_migrate::CURRENT_SCHEMA_VERSION {
             let directory = tempfile::tempdir().unwrap();
             let path = directory.path().join("ash.sqlite3");
             let database = Connection::open(&path).unwrap();
@@ -1083,7 +1186,10 @@ mod schema_tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("ash.sqlite3");
         let database = Connection::open(&path).unwrap();
-        database.execute_batch("PRAGMA user_version=36;").unwrap();
+        let version = ash_migrate::CURRENT_SCHEMA_VERSION + 1;
+        database
+            .pragma_update(None, "user_version", version)
+            .unwrap();
         drop(database);
         let before = std::fs::read(&path).unwrap();
 
@@ -1093,7 +1199,9 @@ mod schema_tests {
             .unwrap()
             .to_string();
         assert!(
-            error.contains("unsupported database schema 36; see MIGRATING.md"),
+            error.contains(&format!(
+                "unsupported database schema {version}; see MIGRATING.md"
+            )),
             "{error}"
         );
         assert!(!error.contains("ash-migrate"), "{error}");
@@ -1343,5 +1451,122 @@ mod schema_tests {
             .query_row("SELECT payload FROM original", [], |row| row.get(0))
             .unwrap();
         assert_eq!(payload, r#"{"kind":"context_baseline","values":[]}"#);
+    }
+}
+
+#[cfg(test)]
+mod session_start_tests {
+    use super::*;
+    use ash_core::{ItemId, TurnState};
+
+    #[tokio::test]
+    async fn start_receipt_replays_original_branch_without_resurrecting_withdrawn_input() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path()).await.unwrap();
+        let root = crate::tests::store_root(&store, directory.path()).await;
+        let mut proposed = store.session(root).await.unwrap();
+        proposed.id = SessionId::new();
+        proposed.root_id = proposed.id;
+        proposed.selected_branch_id = BranchId::new();
+        let id = proposed.id;
+        let branch = proposed.selected_branch_id;
+        let project = proposed.project_id;
+        let model = proposed.config.model.as_str().to_owned();
+        let item = ItemId::new();
+        let input: Input = "hello".into();
+        assert_eq!(
+            store
+                .start_session(proposed.clone(), item, input.clone())
+                .await
+                .unwrap(),
+            (branch, true)
+        );
+        let mut changed = store.session(id).await.unwrap();
+        changed.config.model = ash_core::ModelId::new("other/model");
+        let revision = changed.revision;
+        store.update_session(changed, revision).await.unwrap();
+        assert_eq!(
+            store
+                .replay_session_start(id, project, model.clone(), item, input.clone())
+                .await
+                .unwrap(),
+            Some(branch)
+        );
+        assert!(matches!(
+            store
+                .replay_session_start(id, project, "other/model".into(), item, input.clone())
+                .await,
+            Err(AshError::App(AppError::Conflict))
+        ));
+        store.withdraw(id, item).await.unwrap();
+        assert_eq!(
+            store
+                .start_session(proposed.clone(), item, input.clone())
+                .await
+                .unwrap(),
+            (branch, false)
+        );
+        let stored = store.item(item).await.unwrap();
+        assert!(matches!(
+            store.turn(stored.turn_id).await.unwrap().state,
+            TurnState::Withdrawn { .. }
+        ));
+        assert!(matches!(
+            store
+                .start_session(proposed.clone(), item, "different".into())
+                .await,
+            Err(AshError::App(AppError::Conflict))
+        ));
+        assert!(matches!(
+            store
+                .replay_session_start(id, project, model, ItemId::new(), input)
+                .await,
+            Err(AshError::App(AppError::Conflict))
+        ));
+        store.delete_session(id).await.unwrap();
+        let count = store
+            .call(move |c| {
+                c.query_row(
+                    "SELECT count(*) FROM session_starts WHERE session_id=?1",
+                    [id.to_string()],
+                    |r| r.get::<_, i64>(0),
+                )
+                .map_err(db)
+            })
+            .await
+            .unwrap();
+        assert_eq!(count, 0);
+        assert!(matches!(
+            store.start_session(proposed, item, "hello".into()).await,
+            Err(AshError::App(AppError::NotFound))
+        ));
+        store.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_submission_rolls_back_new_session_and_existing_session_conflicts() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path()).await.unwrap();
+        let root = crate::tests::store_root(&store, directory.path()).await;
+        let mut proposed = store.session(root).await.unwrap();
+        assert!(matches!(
+            store
+                .start_session(proposed.clone(), ItemId::new(), "hello".into())
+                .await,
+            Err(AshError::App(AppError::Conflict))
+        ));
+        proposed.id = SessionId::new();
+        proposed.root_id = proposed.id;
+        proposed.selected_branch_id = BranchId::new();
+        let id = proposed.id;
+        assert!(store
+            .start_session(proposed, ItemId::new(), "".into())
+            .await
+            .is_err());
+        assert!(matches!(
+            store.session(id).await,
+            Err(AshError::App(AppError::NotFound))
+        ));
+        store.close().await.unwrap();
     }
 }

@@ -45,8 +45,6 @@ async function fixture(viewport = { width: 1440, height: 960 }) {
   await mockTurnRpc(page, async (call, socket) => {
     calls.push(call);
     switch (call.method) {
-      case 'initialize':
-        return { protocol_version: 16, instance_id: 'board-navigation-fixture' };
       case 'model/list':
         return {
           current: 'fixture/coding',
@@ -72,15 +70,16 @@ async function fixture(viewport = { width: 1440, height: 960 }) {
       case 'subscription/unsubscribe':
         subscriptions.delete(call.params.subscription_id);
         return null;
-      case 'session/create':
+      case 'session/start':
         create.started.resolve(call.params);
         await create.release.promise;
         publish(makeTurnSession(call.params.session_id, project.id));
-        return null;
-      case 'session/send':
-        // Keep the submitted text available for a durable-draft reload assertion.
         sendStarted.resolve(call.params);
-        throw Object.assign(new Error('Fixture send rejected'), { kind: 'Conflict' });
+        return {
+          session_id: call.params.session_id,
+          branch_id: `${call.params.session_id}-branch`,
+          input_item_id: call.params.input_item_id,
+        };
       case 'session/copy':
         copy.started.resolve(call.params);
         await copy.release.promise;
@@ -139,8 +138,7 @@ const scenarios = [
       await input.press('Enter');
       const request = await create.started.promise;
       create.release.resolve();
-      await page.getByText('Fixture send rejected', { exact: true }).waitFor();
-      await waitForSend(page, request.session_id);
+      await page.waitForURL(`**/board/sessions/${request.session_id}`);
       assert.equal(new URL(page.url()).pathname, `/board/sessions/${request.session_id}`);
       assert.ok(await input.isVisible(), 'First-send promotion keeps the narrow preview input visible');
       assert.ok(
@@ -167,8 +165,10 @@ const scenarios = [
       await page.waitForURL(`**/projects/${project.id}`);
       assert.equal(await page.locator('#message-input').inputValue(), text);
       const primary = await page.locator('#message-input').elementHandle();
+      await page.locator('#message-input').fill(`${text} (edited)`);
       create.release.resolve();
       await sendStarted.promise;
+      await page.waitForURL(`**/sessions/${request.session_id}`);
       await waitForSend(page, request.session_id);
       assert.equal(
         new URL(page.url()).pathname,
@@ -179,7 +179,7 @@ const scenarios = [
         await primary.evaluate((node) => node.isConnected),
         'Promotion retains the primary input node',
       );
-      assert.equal(await page.locator('#message-input').inputValue(), text);
+      assert.equal(await page.locator('#message-input').inputValue(), `${text} (edited)`);
       await page.evaluate(() => window.dispatchEvent(new Event('pagehide')));
       await page.reload({ waitUntil: 'commit' });
 
@@ -187,13 +187,13 @@ const scenarios = [
       await page.locator('#message-input').waitFor();
       assert.equal(
         await page.locator('#message-input').inputValue(),
-        text,
+        `${text} (edited)`,
         'Reload restores the promoted session draft, not an empty project draft',
       );
-      assert.equal(calls.filter((call) => call.method === 'session/create').length, 1);
+      assert.equal(calls.filter((call) => call.method === 'session/start').length, 1);
       assert.equal(
         calls.filter((call) => call.method === 'session/send').length,
-        1,
+        0,
         'Reload does not resend',
       );
     },
@@ -218,8 +218,10 @@ const scenarios = [
       const input = page.locator('#message-input-preview');
       assert.equal(await input.inputValue(), text);
       const preview = await input.elementHandle();
+      await input.fill(`${text} (edited)`);
       create.release.resolve();
       await sendStarted.promise;
+      await page.waitForURL(`**/board/sessions/${request.session_id}`);
       await waitForSend(page, request.session_id);
       assert.equal(
         new URL(page.url()).pathname,
@@ -230,13 +232,13 @@ const scenarios = [
         await preview.evaluate((node) => node.isConnected),
         'Promotion retains the preview input node',
       );
-      assert.equal(await input.inputValue(), text);
+      assert.equal(await input.inputValue(), `${text} (edited)`);
       assert.equal(
         await page.locator('.conversation-pane[data-pane="preview"]').getAttribute('data-session'),
         request.session_id,
       );
-      assert.equal(calls.filter((call) => call.method === 'session/create').length, 1);
-      assert.equal(calls.filter((call) => call.method === 'session/send').length, 1);
+      assert.equal(calls.filter((call) => call.method === 'session/start').length, 1);
+      assert.equal(calls.filter((call) => call.method === 'session/send').length, 0);
     },
   ],
   [

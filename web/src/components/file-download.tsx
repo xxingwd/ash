@@ -35,11 +35,13 @@ export function FileDownload(props: {
 export function FileDownloadMenu(props: { children: JSX.Element; download: () => void; class?: string }) {
   let trigger!: HTMLDivElement;
   const focus = { restore: true };
+  const focusTarget = () => trigger.querySelector<HTMLElement>('[role="treeitem"]');
   return (
     <ContextMenu modal={false} placement="right-start" flip slide shift={8} gutter={2}>
       <MenuTrigger
         class={props.class}
         focus={focus}
+        focusTarget={focusTarget}
         ref={(element) => {
           trigger = element;
         }}
@@ -52,8 +54,7 @@ export function FileDownloadMenu(props: { children: JSX.Element; download: () =>
           aria-label="文件操作"
           onCloseAutoFocus={(event) => {
             event.preventDefault();
-            if (focus.restore)
-              trigger.querySelector<HTMLElement>('[role="treeitem"]')?.focus({ preventScroll: true });
+            if (focus.restore) focusTarget()?.focus({ preventScroll: true });
           }}
         >
           <ContextMenu.Item

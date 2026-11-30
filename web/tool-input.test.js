@@ -1,236 +1,189 @@
 import { chromium } from 'playwright';
 import assert from 'node:assert/strict';
+import { fileURLToPath } from 'node:url';
+import { createServer } from 'vite-plus';
 import {
-  makeMessage,
-  mockConversation,
+  conversationItem,
+  conversationTurn,
+  messageItem,
+  mockTurnConversation,
   waitForApp,
-  zeroUsage,
-  toolPart,
-  toolPreview,
 } from './test-helpers.js';
 
-const browser = await chromium.launch({
-  executablePath: process.env.ASH_WEB_BROWSER_PATH,
-  args: ['--no-sandbox'],
+const server = await createServer({
+  root: fileURLToPath(new URL('.', import.meta.url)),
+  configFile: fileURLToPath(new URL('./vite.config.ts', import.meta.url)),
+  server: { host: '127.0.0.1', port: 0, open: false },
 });
+let browser;
 try {
+  await server.listen();
+  browser = await chromium.launch({
+    executablePath: process.env.ASH_WEB_BROWSER_PATH,
+    args: ['--no-sandbox'],
+  });
   for (const width of [1440, 375]) {
     for (const colorScheme of ['light', 'dark']) {
       const page = await browser.newPage({ viewport: { width, height: 960 }, colorScheme });
       const errors = [];
       page.on('pageerror', (error) => errors.push(error.message));
-      const fixture = await mockConversation(page, 'Earlier answer');
-      await page.goto(process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:8092');
-      await waitForApp(page);
+      const earlier = conversationTurn('earlier');
+      const turn = conversationTurn('tool-input', {
+        running: true,
+        parent: { kind: 'end_of_turn', turn_id: earlier.id },
+      });
       const input = { command: 'printf preparing', cwd: 'web' };
-      const part = (id) =>
-        toolPart({
+      const ids = ['valid-input', 'invalid-input', 'scalar-input'];
+      const items = ids.map((id, position) =>
+        conversationItem(
+          turn.id,
           id,
+          position,
+          {
+            kind: 'tool',
+            call_id: id,
+            name: 'bash',
+            phase: 'preparing',
+            description: 'printf preparing',
+            resource: null,
+            waiting_for_agent: false,
+          },
+          'temporary',
+        ),
+      );
+      const details = items.map((item) => ({
+        ...item,
+        body: {
+          kind: 'tool',
+          call_id: item.id,
           name: 'bash',
-          phase: 'preparing',
-          input,
-          preview: toolPreview('printf preparing'),
-        });
-      const message = makeMessage(
-        'tool-input',
-        'render-session',
-        [part('valid-input'), part('invalid-input'), part('scalar-input')],
-        {
-          parent_id: 'output-entry',
-          execution: { kind: 'running', started_at: new Date().toISOString(), usage: zeroUsage },
+          input: null,
+          result: null,
         },
-      );
-      fixture.emit(message);
-      const entry = page.locator('#message-tool-input');
-      const card = entry.locator('[data-part="valid-input"] .tool-card');
-      const invalid = entry.locator('[data-part="invalid-input"] .tool-card');
-      const scalar = entry.locator('[data-part="scalar-input"] .tool-card');
-      await card.waitFor();
-      assert.equal(
-        await card.locator('.tool-hint').innerText(),
-        'printf preparing',
-        'First Preparing preview already summarizes complete input',
-      );
-      assert.equal(await invalid.locator('.tool-hint').innerText(), 'printf preparing');
-      await card.locator('.tool-block').click();
-      await invalid.locator('.tool-block').click();
-      await scalar.locator('.tool-block').click();
-      assert.equal(await card.getByRole('status').innerText(), '等待执行…');
-      assert.equal(await entry.locator('.tool-input').count(), 0, 'Preparing arguments are not downloaded');
-      assert.equal(await entry.locator('.tool-output').count(), 0, 'Preparing has no output');
-      assert.equal(
-        fixture.sockets.calls.filter((call) =>
-          ['session/toolInput', 'session/toolResult'].includes(call.method),
-        ).length,
-        0,
-      );
-      await page.evaluate(() =>
-        Object.defineProperty(navigator, 'clipboard', {
-          configurable: true,
-          value: { writeText: async (value) => (window.copiedToolInput = value) },
-        }),
-      );
-
-      const originalCard = await card.elementHandle();
-      const originalControl = await card.locator('.tool-block').elementHandle();
-      await originalControl.evaluate((node) => {
-        // Completion intentionally moves this step into the process with moveBefore.
-        // Allow that state-preserving move, but detect detach/rebuild or lost focus.
-        window.toolControlDisrupted = false;
-        window.toolInputObserver = new MutationObserver((records) => {
-          if (
-            records.some((record) => [...record.removedNodes].some((removed) => removed.contains(node))) &&
-            (!node.isConnected || node !== document.activeElement)
-          )
-            window.toolControlDisrupted = true;
+      }));
+      const fixture = await mockTurnConversation(page, {
+        session: { active_turn_id: turn.id },
+        turns: [earlier, turn],
+        items: [messageItem(earlier.id, 'earlier-text', 0, 'Earlier answer'), ...items],
+        details,
+      });
+      const update = (index, phase, result = null) => {
+        const item = items[index];
+        item.body = { ...item.body, phase, description: index === 0 ? 'printf preparing' : null };
+        details[index].body = { ...details[index].body, input: index === 0 ? input : null, result };
+        fixture.event({
+          kind: 'item_update',
+          update: { session_id: 'render-session', turn_id: turn.id, item },
         });
-        window.toolInputObserver.observe(document.querySelector('#conversation'), {
+        fixture.event({
+          kind: 'item_detail_update',
+          session_id: 'render-session',
+          turn_id: turn.id,
+          item_id: item.id,
+          operation: { kind: 'replace', detail: details[index] },
+        });
+      };
+      await page.goto(server.resolvedUrls.local[0]);
+      await waitForApp(page);
+      const entry = page.locator('[data-turn="tool-input"]');
+      const group = entry.locator('[data-process-group]');
+      if ((await group.getAttribute('aria-expanded')) === 'false') await group.click();
+      const card = entry.locator('[data-item="valid-input"] .tool-card');
+      const invalid = entry.locator('[data-item="invalid-input"] .tool-card');
+      const scalar = entry.locator('[data-item="scalar-input"] .tool-card');
+      await card.waitFor();
+      assert.equal(await card.locator('.tool-summary-text').innerText(), 'printf preparing');
+      assert.equal(await invalid.locator('.tool-summary-text').innerText(), 'printf preparing');
+      for (const target of [card, invalid, scalar]) await target.locator('.tool-name').click();
+      assert.equal(await card.getByRole('status').innerText(), '等待执行…');
+      assert.equal(await entry.locator('.tool-input').count(), 0, 'Preparing has no fabricated arguments');
+      assert.equal(await entry.locator('.tool-output').count(), 0);
+      assert.equal(fixture.sockets.calls.filter((call) => call.method === 'session/itemDetail').length, 3);
+      const originalCard = await card.elementHandle();
+      const control = await card.locator('.tool-name').elementHandle();
+      await control.focus();
+      await control.evaluate((node) => {
+        window.toolDisrupted = false;
+        window.toolObserver = new MutationObserver((records) => {
+          if (records.some((record) => [...record.removedNodes].some((removed) => removed.contains(node))))
+            window.toolDisrupted = true;
+        });
+        window.toolObserver.observe(document.querySelector('#conversation'), {
           childList: true,
           subtree: true,
         });
       });
-      await card.locator('.tool-block').focus();
-      message.parts[0] = toolPart({
-        id: 'valid-input',
-        name: 'bash',
-        input,
-        preview: toolPreview('printf preparing'),
-      });
-      message.parts[2] = toolPart({ id: 'scalar-input', name: 'bash', input: null, preview: toolPreview() });
-      fixture.emit(message);
-      await page.waitForFunction(() =>
-        document.querySelector('[data-part="valid-input"] .tool-input pre')?.textContent.includes('\n'),
-      );
-      assert.equal(await card.locator('.tool-input pre').innerText(), JSON.stringify(input, null, 2));
-      assert.equal(
-        await scalar.locator('.tool-input pre').innerText(),
-        'null',
-        'Running retains non-object input',
-      );
-      assert.equal(await scalar.locator('.tool-hint').count(), 0);
-      assert.equal(await entry.locator('.tool-output').count(), 0, 'Running calls have no fabricated output');
-      assert.equal(await card.locator('.tool-block').getAttribute('aria-expanded'), 'true');
-      assert.ok(
-        await originalControl.evaluate((node) => node.isConnected && node === document.activeElement),
-        'Running retains the focused control',
-      );
-
-      message.parts[0] = toolPart({
-        id: 'valid-input',
-        name: 'bash',
-        input,
-        preview: toolPreview('printf preparing'),
-        result: { kind: 'ok', text: 'Tool finished', attachments: [] },
-      });
-      message.parts[2] = toolPart({
-        id: 'scalar-input',
-        name: 'bash',
-        input: null,
-        preview: toolPreview(),
-        result: { kind: 'error', error: 'Expected an object' },
-      });
-      fixture.emit(message);
+      update(0, 'running');
+      update(2, 'running');
+      const parameters = JSON.stringify(input, null, 2);
+      await card.locator('.tool-input pre').getByText(parameters, { exact: true }).waitFor();
+      assert.equal(await card.locator('.tool-input pre').innerText(), parameters);
+      await scalar.locator('.tool-input pre').waitFor();
+      assert.equal(await scalar.locator('.tool-input pre').innerText(), 'null');
+      assert.equal(await entry.locator('.tool-output').count(), 0);
+      assert.ok(await control.evaluate((node) => node.isConnected && node === document.activeElement));
+      update(0, 'finished', { Ok: { text: 'Tool finished', attachments: [] } });
+      update(2, 'failed', { Err: 'Expected an object' });
       await card.locator('.tool-output').getByText('Tool finished', { exact: true }).waitFor();
       await scalar.getByRole('alert').getByText('Expected an object', { exact: true }).waitFor();
-      assert.equal(
-        await scalar.locator('.tool-input pre').innerText(),
-        'null',
-        'Finished retains non-object input',
-      );
-      assert.ok(
-        await originalCard.evaluate((node) => node.isConnected),
-        'Completion retains the same tool card',
-      );
-      assert.ok(
-        await originalControl.evaluate((node) => node.isConnected && node === document.activeElement),
-        'Completion retains the focused control',
-      );
-      assert.equal(
-        await card.locator('.tool-block').getAttribute('aria-expanded'),
-        'true',
-        'Completion retains expanded details',
-      );
+      assert.equal(await scalar.locator('.tool-input pre').innerText(), 'null');
+      assert.ok(await originalCard.evaluate((node) => node.isConnected));
+      assert.ok(await control.evaluate((node) => node.isConnected && node === document.activeElement));
+      assert.equal(await control.getAttribute('aria-expanded'), 'true');
       assert.equal(
         await page.evaluate(() => {
-          window.toolInputObserver.disconnect();
-          return window.toolControlDisrupted;
+          window.toolObserver.disconnect();
+          return window.toolDisrupted;
         }),
         false,
-        'State transitions never disconnect or defocus the existing control',
       );
-
-      // Completing a call must only append output, not replace the input section
-      // the user is reading or copying.
-      message.parts[1] = toolPart({ id: 'invalid-input', name: 'bash', input: null, preview: toolPreview() });
-      fixture.emit(message);
-      await invalid.locator('.tool-input pre').getByText('null', { exact: true }).waitFor();
-      const inputSection = await invalid.locator('.tool-input').elementHandle();
-      const copyControl = await invalid
-        .getByRole('button', { name: '复制参数', exact: true })
-        .elementHandle();
-      await copyControl.focus();
-      await invalid.locator('.tool-input pre').evaluate((node) => {
+      update(1, 'running');
+      const pre = invalid.locator('.tool-input pre');
+      await pre.getByText('null', { exact: true }).waitFor();
+      const section = await invalid.locator('.tool-input').elementHandle();
+      const copy = invalid.getByRole('button', { name: '复制输入', exact: true });
+      await copy.focus();
+      await pre.evaluate((node) => {
         const range = document.createRange();
         range.selectNodeContents(node);
-        const selection = window.getSelection();
+        const selection = getSelection();
         selection.removeAllRanges();
         selection.addRange(range);
         window.selectedInputNode = selection.anchorNode;
         window.inputWasReplaced = false;
-        window.inputSectionObserver = new MutationObserver((records) => {
-          if (
-            records.some((record) => [...record.removedNodes].some((removed) => removed.contains(node))) &&
-            (!node.isConnected || selection.anchorNode !== window.selectedInputNode)
-          )
+        window.inputObserver = new MutationObserver((records) => {
+          if (records.some((record) => [...record.removedNodes].some((removed) => removed.contains(node))))
             window.inputWasReplaced = true;
         });
-        window.inputSectionObserver.observe(document.querySelector('#conversation'), {
+        window.inputObserver.observe(document.querySelector('#conversation'), {
           childList: true,
           subtree: true,
         });
       });
-      message.parts[1] = toolPart({
-        id: 'invalid-input',
-        name: 'bash',
-        input: null,
-        preview: toolPreview(),
-        result: { kind: 'error', error: 'Invalid JSON' },
-      });
-      fixture.emit(message);
+      update(1, 'failed', { Err: 'Invalid JSON' });
       await invalid.getByRole('alert').getByText('Invalid JSON', { exact: true }).waitFor();
-      assert.ok(
-        await inputSection.evaluate((node) => node.isConnected),
-        'Completion retains the original input section',
-      );
-      assert.ok(
-        await copyControl.evaluate((node) => node.isConnected && node === document.activeElement),
-        'Completion retains the focused input copy button',
-      );
+      assert.ok(await section.evaluate((node) => node.isConnected));
+      assert.ok(await copy.evaluate((node) => node === document.activeElement));
       assert.equal(
         await page.evaluate(() => {
-          window.inputSectionObserver.disconnect();
+          window.inputObserver.disconnect();
           return window.inputWasReplaced;
         }),
         false,
-        'Completion never replaces the input subtree',
       );
       assert.ok(
-        await page.evaluate(() => {
-          const selection = window.getSelection();
-          return selection.anchorNode === window.selectedInputNode && selection.toString() === 'null';
-        }),
-        'Completion retains the input selection node and range',
+        await page.evaluate(
+          () =>
+            getSelection().anchorNode === window.selectedInputNode && getSelection().toString() === 'null',
+        ),
       );
-      assert.equal(
-        await page.evaluate(() => document.documentElement.scrollWidth > innerWidth),
-        false,
-        'Input does not overflow the page',
-      );
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
       assert.deepEqual(errors, []);
       await page.close();
     }
   }
-  console.log('Tool input summaries, raw details, and DOM continuity passed (desktop/mobile, light/dark)');
+  console.log('Tool input summaries, details, and DOM continuity passed (desktop/mobile, light/dark)');
 } finally {
-  await browser.close();
+  await browser?.close();
+  await server.close();
 }

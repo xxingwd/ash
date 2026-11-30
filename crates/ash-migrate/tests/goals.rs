@@ -204,7 +204,7 @@ async fn migrated_schema_twenty_five_preserves_real_history_and_supports_goal_tr
     assert_eq!(
         db.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))
             .unwrap(),
-        35
+        ash_migrate::CURRENT_SCHEMA_VERSION as u32
     );
     assert_eq!(
         db.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))

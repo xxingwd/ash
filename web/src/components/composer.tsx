@@ -12,7 +12,15 @@ import { actions } from '../actions';
 import { createEffect, createMemo, createSignal, For, onCleanup, onMount, Show, useContext } from 'solid-js';
 import { facts, header, interactionLocked, projectName, queue } from '../store';
 import { usePane } from '../session-context';
-import { projectOf, sessionIdOf, sessionOf, targetReady, viewOf, viewReady } from '../pane-target';
+import {
+  cancellableTurn,
+  projectOf,
+  sessionIdOf,
+  sessionOf,
+  targetReady,
+  viewOf,
+  viewReady,
+} from '../pane-target';
 import { readingFor } from '../pane-state';
 import { mutateSession } from '../controller';
 import { Icon, Spinner } from './icon';
@@ -405,7 +413,7 @@ export function Composer() {
     phase: 'idle' as const,
     stop: false,
     label: '发送消息',
-    writable: false,
+    canStop: false,
     working: false,
     disabled: true,
     visible: false,
@@ -419,7 +427,12 @@ export function Composer() {
     if (!local) return hidden;
     const factsView = sessionOf(target);
     const phase = factsView?.stopping ? 'cancelling' : factsView?.active_turn_id ? 'running' : 'idle';
-    const input = hasInput() || !!local.uncertain;
+    const canStop = cancellableTurn(local, factsView) !== null;
+    const first = local.target();
+    const uncertain =
+      !!local.uncertain ||
+      (first.kind === 'creating' && first.request.input_item_id !== undefined && !local.inflight.send);
+    const input = hasInput() || uncertain;
     const cancelling = local.inflight.action?.kind === 'cancel';
     const stopping = phase === 'cancelling' || cancelling;
     const stop = stopping || (phase === 'running' && !input && !local.inflight.send);
@@ -431,7 +444,7 @@ export function Composer() {
       ? '正在停止'
       : local.inflight.send
         ? '正在发送消息'
-        : local.uncertain
+        : uncertain
           ? '确认上次发送'
           : stop
             ? '停止执行'
@@ -442,11 +455,11 @@ export function Composer() {
       phase,
       stop,
       label,
-      writable,
+      canStop,
       working: stopping || !!local.inflight.send,
-      disabled: !writable || stopping || (stop ? cancelling : !input),
+      disabled: stop ? !canStop : !writable || !input,
       visible: true,
-      uncertain: !!local.uncertain,
+      uncertain,
       sending: !!local.inflight.send,
     };
   });
@@ -559,7 +572,7 @@ export function Composer() {
                 class="icon-button composer-stop"
                 aria-label="停止执行"
                 tooltip="停止执行"
-                disabled={!state().writable || state().working}
+                disabled={!state().canStop}
                 onClick={() => {
                   const current = origin();
                   if (current) void actions.sessionAction('cancel', current);

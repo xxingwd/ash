@@ -3,7 +3,6 @@ import { Conversation } from './conversation';
 import { Composer, ConversationHeader } from './composer';
 import { Notice } from './feedback';
 import { subscriptions } from '../subscriptions';
-import { setNotice } from '../overlays';
 import { createPaneBinding, SessionPaneContext, type PaneId, type PaneRefs } from '../session-context';
 import { WorkspaceContext } from '../workspace-context';
 import { projects, header, markSessionRead, type SessionRouteStatus } from '../store';
@@ -56,16 +55,17 @@ export function SessionPane(props: {
     const id = sessionId();
     if (!id) return;
     const observation = subscriptions.retain({ kind: 'session', session_id: id });
-    let disposed = false;
-    void observation.ready.catch((error) => {
-      if (disposed) return;
-      if (error instanceof RpcError && error.kind === 'NotFound') actions.sessionUnavailable(id);
-      else setNotice(String(error));
-    });
-    onCleanup(() => {
-      disposed = true;
-      observation.release();
-    });
+    void observation.ready.catch(() => {}); // The shared observation exposes its current failure.
+    onCleanup(observation.release);
+  });
+  createEffect(() => {
+    const id = sessionId();
+    const error = id && subscriptions.sessionFailure(id);
+    if (id && error instanceof RpcError && error.kind === 'NotFound')
+      // The selection may have handed off the observation just before updating the URL.
+      queueMicrotask(() => {
+        if (sessionId() === id && subscriptions.sessionFailure(id) === error) actions.sessionUnavailable(id);
+      });
   });
   const workspace = () => {
     const target = binding.target();

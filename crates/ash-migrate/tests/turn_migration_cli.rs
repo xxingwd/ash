@@ -77,6 +77,8 @@ async fn binary_rejects_live_hosts_and_requires_explicit_backup() {
     let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
     assert_eq!(report["scope"], "turn_item_conversion_only");
     assert_eq!(report["source_schema"], 27);
+    assert_eq!(report["target_schema"], 43);
+    assert_eq!(report["steps"], serde_json::json!([28, 35, 40, 41, 42, 43]));
     assert_eq!(report["source_messages"], 0);
     assert_eq!(report["target_turns"], 0);
     assert_eq!(report["target_items"], 0);

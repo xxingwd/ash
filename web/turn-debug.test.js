@@ -221,7 +221,7 @@ try {
       'shared turn displays only selected-branch prefix',
     );
   }
-  assert.equal(calls('session/selectBranch').length, 0, 'debug filter does not select product branch');
+  assert.equal(calls('branch/select').length, 0, 'debug filter does not select product branch');
   assert.ok(await conversation.count());
   // Hold the real all-branch page, switch back, then release the original unmodified response.
   delayNext = true;
@@ -263,7 +263,7 @@ try {
   );
   await page.evaluate(() => window.__debugConversation.observer.disconnect());
   assert.equal(await panel.getByRole('button', { name: '调试分支范围' }).innerText(), '当前分支');
-  assert.equal(calls('session/selectBranch').length, 0);
+  assert.equal(calls('branch/select').length, 0);
   assert.equal(calls('session/send').length, 0);
   assert.deepEqual(errors, []);
   await page.screenshot({ path: '/tmp/ash-turn-debug-branch.png' });

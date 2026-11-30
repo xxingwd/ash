@@ -1,8 +1,8 @@
 # Turn／Item 事实模型契约
 
 本文件记录 Turn／Item 的类型、状态、转换规则和历史验收边界，不是第二份任务清单。
-默认 Store／Runtime／读取接口现使用 **schema 35、Session／Branch → Turn → Item**，WebSocket
-协议为 RPC16；模型序列另用 `ModelItem`。旧 Message／Branch／Delivery 等离线事实类型位于
+默认 Store／Runtime／读取接口现使用 **schema 40、Session／Branch → Turn → Item**，WebSocket
+协议为 RPC19；模型序列另用 `ModelItem`。旧 Message／Branch／Delivery 等离线事实类型位于
 `ash-migrate` 的私有历史模块，schema27 由冻结解码器读取，不是在线双 Store 或双写模式。
 
 schema 27→28→35 的启动迁移与手工预检／备份命令见 [迁移指南](../MIGRATING.md#当前schema-35rpc-16)。
@@ -193,7 +193,7 @@ TurnRef，也不能把合法前缀证据静默删掉。InvocationRef 本身不�
 
 映射在离线工具中有来源／目标验证与诊断，不保留第二套在线 Message／Turn 双写或永久
 别名注册表。已有 schema27 的约束、真实正文／图片、模式、消费、已确认内容和必要引用
-必须逐类转换；结构切换的中间版本为 schema 28，最终目标为 schema 35，停机、锁、预览、备份和拒旧规则见迁移指南，
+必须逐类转换；结构切换的中间版本为 schema 28，最终目标为 schema 40，停机、锁、预览、备份和拒旧规则见迁移指南，
 不自动操作用户库。
 
 ## 7. 读取与后续切换门槛
@@ -324,7 +324,7 @@ Creation及未确认Invocation共用同一映射，派生ID已属于其它已知
 
 ## 9. 历史阶段：目标存储事务与同引擎切片
 
-> 下文记录切换前对独立事务和引擎切片的验证。当前默认 App 已使用 schema 35 的
+> 下文记录切换前对独立事务和引擎切片的验证。当前默认 App 已使用 schema 40 的
 > Turn／Item 存储与 Runtime；这段历史记录不是当前只支持候选库的声明。
 
 `ash_app::turns`公开的是对**调用者明确持有的SQLite Connection**的可信同步事务，不开路径、

@@ -1,6 +1,6 @@
 import { createMemo, createEffect, onCleanup } from 'solid-js';
 import { AgentPanel } from './agent-panel';
-import { agents, facts } from '../store';
+import { agents, facts, sessionWatched } from '../store';
 import { subscriptions } from '../subscriptions';
 import { setNotice } from '../overlays';
 
@@ -20,7 +20,8 @@ export function AgentPlugin(props: {
     const observation = subscriptions.retain({ kind: 'session', session_id: id });
     let disposed = false;
     void observation.ready.catch((error) => {
-      if (!disposed) setNotice(String(error));
+      if (!disposed && !sessionWatched(id) && subscriptions.sessionFailure(id) === error)
+        setNotice(String(error));
     });
     onCleanup(() => {
       disposed = true;

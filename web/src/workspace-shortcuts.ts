@@ -27,10 +27,7 @@ export function installWorkspaceShortcuts(hasProject: () => boolean) {
       scope: 'global',
       run: () => {
         if (commandPaletteOpen()) setCommandPaletteOpen(false);
-        else {
-          closeContextMenu(false);
-          openCommandPalette();
-        }
+        else openCommandPalette(closeContextMenu(false));
       },
     }),
     registerShortcut({ command: 'settings', scope: 'global', run: () => openSettings() }),

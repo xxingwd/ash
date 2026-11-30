@@ -343,11 +343,11 @@ pub(crate) fn convert(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::legacy::MessageResult;
     use crate::legacy::{Branch, MessageExecution, MessageState, PartRef};
+    use crate::legacy::{Part, PartBody};
     use crate::operations::AgentProfile;
-    use ash_core::{
-        BranchId, Content, MessageResult, Part, PartBody, ProjectId, QueueOrder, TurnId, Usage,
-    };
+    use ash_core::{BranchId, Content, ProjectId, QueueOrder, TurnId, Usage};
 
     fn session(parent: Option<&Session>, id: SessionId) -> Session {
         Session {

@@ -11,24 +11,30 @@ use std::collections::HashSet;
 /// # Errors
 /// Returns `AppError::Conflict` for incompatible kinds, completed bodies or tool transitions.
 pub fn validate_part_update(previous: &Part, next: &Part, ended: bool) -> Result<(), AppError> {
-    if std::mem::discriminant(&previous.body) != std::mem::discriminant(&next.body)
-        || (ended && previous.body != next.body)
-    {
+    let same_kind = match (previous.body.output(), next.body.output()) {
+        (Some(ash_core::ItemBody::Message { .. }), Some(ash_core::ItemBody::Message { .. })) => {
+            previous.body.text().is_some() == next.body.text().is_some()
+        }
+        (Some(a), Some(b)) => std::mem::discriminant(a) == std::mem::discriminant(b),
+        (None, None) => true,
+        _ => false,
+    };
+    if !same_kind || !next.is_valid() || (ended && previous.body != next.body) {
         return Err(AppError::Conflict);
     }
-    if let PartBody::Tool {
+    if let PartBody::Output(ash_core::ItemBody::Tool {
         call_id,
         name,
         progress,
         ..
-    } = &previous.body
+    }) = &previous.body
     {
-        let PartBody::Tool {
+        let PartBody::Output(ash_core::ItemBody::Tool {
             call_id: next_id,
             name: next_name,
             progress: next_progress,
             ..
-        } = &next.body
+        }) = &next.body
         else {
             return Err(AppError::Conflict);
         };
@@ -69,4 +75,36 @@ pub fn validate_stage_order(current: &[Part], staged: &[Part]) -> Result<(), App
         return Err(AppError::Conflict);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ash_core::{ItemBody, MessageContent};
+
+    #[test]
+    fn a_text_id_cannot_be_replaced_by_image_or_reasoning_before_ending() {
+        let text = Part::text("working");
+        for body in [
+            Part::assistant_message(MessageContent::Image {
+                media_type: "image/png".into(),
+                data: vec![0].into(),
+                alt: None,
+            }),
+            ItemBody::Reasoning {
+                text: "working".into(),
+                elapsed_seconds: 0,
+            },
+        ] {
+            let replacement = Part {
+                id: text.id,
+                body: PartBody::Output(body),
+                provider: None,
+            };
+            assert!(matches!(
+                validate_part_update(&text, &replacement, false),
+                Err(AppError::Conflict)
+            ));
+        }
+    }
 }

@@ -1,4 +1,4 @@
-# 消息摘要与上下文压缩（schema 35／RPC 16）
+# 消息摘要与上下文压缩（schema 40／RPC 19）
 
 更新日期：2026-11-17。本文描述当前 Turn／Item 源码策略；schema 27 的 Message／Part 是迁移来源，
 不是默认 App 的在线存储。本文不代表运行中的服务已经更新，也不代表完成了真实
@@ -178,7 +178,7 @@ ContextBaseline、摘要和 continuation reset 继续使相关 continuation／�
   视觉公式表；不通过只改内存或删除历史来绕过恢复语义。
 - checkpoint 保存在目标 ResponseEnd Item 的 budget 中，不是额外的输入消费或 Provider 回执。
   历史 schema 24／RPC 12 是早期压缩基线，schema 27 的 Message／Part 是迁移来源；当前默认
-  在线模型为 schema 35／RPC 16。新二进制接受无 budget 标记的目标历史，不代表旧二进制可读
+  在线模型为 schema 40／RPC 19。新二进制接受无 budget 标记的目标历史，不代表旧二进制可读
   新模型。降级需匹配旧备份，详见迁移说明。
 
 | 入口 | 职责 |

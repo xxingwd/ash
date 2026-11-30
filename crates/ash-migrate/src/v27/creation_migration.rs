@@ -316,12 +316,13 @@ pub(crate) fn convert(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::legacy::MessageResult;
     use crate::legacy::{Branch, MessageState};
     use crate::{
         operation_migration::{self, SourceAgentReceipt, SourceOperation, SourceReceipt},
         operations::{CreateAgent, HostOperation},
     };
-    use ash_core::{BranchId, Input, MessageResult, ProjectId, QueueOrder, Usage};
+    use ash_core::{BranchId, Input, ProjectId, QueueOrder, Usage};
 
     fn session(parent: Option<&Session>, id: SessionId) -> Session {
         Session {
@@ -527,9 +528,9 @@ mod tests {
     fn confirmed_spawn_tool_and_initial_input_keep_distinct_exact_target_identities() {
         let (sessions, mut messages, record) = tool();
         let part = record.source_part.unwrap();
-        messages[1].parts.push(ash_core::Part {
+        messages[1].parts.push(crate::legacy::Part {
             id: part,
-            body: ash_core::PartBody::Tool {
+            body: crate::legacy::PartBody::Tool {
                 call_id: ash_core::ToolCallId::new(),
                 name: "spawn_agent".into(),
                 preview: Box::default(),

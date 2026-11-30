@@ -32,6 +32,17 @@ mod bot_specs;
 mod database;
 mod migration_files;
 mod to_v35;
+mod to_v36;
+mod to_v37;
+mod to_v38;
+mod to_v39;
+mod to_v40;
+mod to_v41;
+mod to_v42;
+mod to_v43;
+
+#[cfg(test)]
+mod to_v40_tests;
 
 pub use database::{InspectionError, LockedDirectory};
 use migration::Inspection;
@@ -42,21 +53,24 @@ use serde::Serialize;
 use std::path::Path;
 
 /// The only schema accepted by the runtime after startup preparation.
-pub const CURRENT_SCHEMA_VERSION: i64 = to_v35::TARGET_VERSION;
+pub const CURRENT_SCHEMA_VERSION: i64 = to_v43::TARGET_VERSION;
 
 /// Install the current schema in the caller's transaction on an empty database.
 pub fn initialize_schema(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     tx.execute_batch(to_v35::SCHEMA)?;
+    tx.execute_batch(to_v41::SCHEMA)?;
+    tx.execute_batch(to_v42::SCHEMA)?;
+    tx.execute_batch(to_v43::SCHEMA)?;
     tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)
 }
 
 fn verify_startup(connection: &Connection) -> Result<(), InspectionError> {
-    to_v35::verify_layout(connection).map_err(|_| InspectionError::CurrentSchema)
+    to_v43::verify_layout(connection).map_err(|_| InspectionError::CurrentSchema)
 }
 
 fn require_migration_source(version: i64) -> Result<(), InspectionError> {
     match version {
-        27..=34 => Ok(()),
+        27..=to_v42::TARGET_VERSION => Ok(()),
         _ => Err(InspectionError::UnsupportedVersion(version)),
     }
 }
@@ -67,6 +81,7 @@ pub struct Report {
     pub target_schema: i64,
     pub steps: Vec<i64>,
     pub applied: bool,
+    pub removed_acp_sessions: i64,
     #[serde(flatten)]
     conversion: Option<Inspection>,
 }
@@ -105,6 +120,67 @@ fn prepare(
 ) -> Result<Report, InspectionError> {
     let source_schema = database::version(source)?;
     let target_schema = CURRENT_SCHEMA_VERSION;
+    let (steps, conversion) = if source_schema == target_schema {
+        verify_startup(source)?;
+        to_v42::verify_facts(source).map_err(|_| InspectionError::Upgrade)?;
+        database::validate_integrity(source)?;
+        (Vec::new(), None)
+    } else {
+        let (mut steps, conversion) = if source_schema <= to_v35::TARGET_VERSION {
+            prepare_through_v35(source, target, source_schema, apply)?
+        } else {
+            require_migration_source(source_schema)?;
+            copy_for_upgrade(source, target)?;
+            (Vec::new(), None)
+        };
+        if source_schema < to_v40::TARGET_VERSION {
+            to_v40::upgrade(target, source_schema)?;
+            steps.push(to_v40::TARGET_VERSION);
+        }
+        if source_schema < to_v41::TARGET_VERSION {
+            to_v41::upgrade(target)?;
+            steps.push(to_v41::TARGET_VERSION);
+        }
+        if source_schema < to_v42::TARGET_VERSION {
+            to_v42::upgrade(target)?;
+            steps.push(to_v42::TARGET_VERSION);
+        }
+        to_v43::upgrade(target)?;
+        steps.push(target_schema);
+        (steps, conversion)
+    };
+    let removed_acp_sessions = if (36..=39).contains(&source_schema) {
+        source
+            .query_row(
+                "SELECT count(*) FROM sessions WHERE json_extract(config,'$.kind')='acp'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|_| InspectionError::Upgrade)?
+    } else {
+        0
+    };
+    Ok(Report {
+        source_schema,
+        target_schema,
+        applied: apply && !steps.is_empty(),
+        removed_acp_sessions,
+        steps,
+        conversion,
+    })
+}
+
+fn copy_for_upgrade(source: &Connection, target: &mut Connection) -> Result<(), InspectionError> {
+    database::validate_integrity(source)?;
+    database::copy(source, target).map_err(|_| InspectionError::TargetStorage)
+}
+
+fn prepare_through_v35(
+    source: &Connection,
+    target: &mut Connection,
+    source_schema: i64,
+    apply: bool,
+) -> Result<(Vec<i64>, Option<Inspection>), InspectionError> {
     let mut steps = Vec::new();
     let mut conversion = None;
     match source_schema {
@@ -117,25 +193,12 @@ fn prepare(
             conversion = Some(report);
             steps.push(28);
         }
-        28..=34 => {
-            database::validate_integrity(source)?;
-            database::copy(source, target).map_err(|_| InspectionError::TargetStorage)?;
-        }
-        version if version == target_schema => {
-            to_v35::verify_current(source).map_err(|_| InspectionError::Upgrade)?;
-            database::validate_integrity(source)?;
-        }
+        28..=to_v35::TARGET_VERSION => copy_for_upgrade(source, target)?,
         _ => return Err(InspectionError::UnsupportedVersion(source_schema)),
     }
-    if source_schema != target_schema {
+    if source_schema < to_v35::TARGET_VERSION {
         to_v35::upgrade(target).map_err(|_| InspectionError::Upgrade)?;
-        steps.push(target_schema);
+        steps.push(to_v35::TARGET_VERSION);
     }
-    Ok(Report {
-        source_schema,
-        target_schema,
-        applied: apply && !steps.is_empty(),
-        steps,
-        conversion,
-    })
+    Ok((steps, conversion))
 }

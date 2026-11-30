@@ -19,10 +19,13 @@ type HistoryRecovery = {
 
 // At most the normal retained-history budget. Do not join an unproven old prefix
 // to the latest snapshot when the intervening history cannot be read.
-export async function restoreHistory({ facts, subscriptions, active, report, publish }: HistoryRecovery) {
+export async function restoreHistory(
+  { facts, subscriptions, active, report, publish }: HistoryRecovery,
+  sessionIds: Iterable<string> = facts.offlineHistories(),
+) {
   // Capture all identities before the first await; a stopped pass must not adopt
   // a later connection when it moves on to another session.
-  const sessions = Array.from(facts.offlineHistories(), (sessionId) => ({
+  const sessions = Array.from(sessionIds, (sessionId) => ({
     sessionId,
     identity: subscriptions.identity(sessionId),
   }));

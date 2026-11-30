@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { chromium } from 'playwright';
-import { mockConversation, waitForApp } from './test-helpers.js';
+import { mockTextConversation, waitForApp } from './test-helpers.js';
 
 const base = process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:8092';
 const host = 'a-very-long-resource-name-that-needs-an-ellipsis.example.invalid';
@@ -12,7 +12,7 @@ try {
   const page = await browser.newPage({ viewport: { width: 1440, height: 960 } });
   const errors = [];
   page.on('pageerror', (error) => errors.push(error.message));
-  await mockConversation(page, `Website: https://${host}/document`);
+  await mockTextConversation(page, `Website: https://${host}/document`);
   await page.route('**/api/workspace/tree?*', (route) =>
     route.fulfill({ json: { path: '/fixture/render', entries: [], truncated: false } }),
   );
@@ -51,7 +51,7 @@ try {
   await page.keyboard.press('Enter');
   await tab.waitFor({ state: 'detached' });
   assert.equal(
-    await page.getByRole('tab', { name: 'Git', exact: true }).getAttribute('aria-selected'),
+    await page.getByRole('tab', { name: '调试', exact: true }).getAttribute('aria-selected'),
     'true',
   );
   assert.equal(await frame.evaluate((node) => node.isConnected), false);

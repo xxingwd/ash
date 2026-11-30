@@ -1,434 +1,186 @@
-import { chromium } from 'playwright';
 import assert from 'node:assert/strict';
-import {
-  makeMessage,
-  textPart,
-  toolPart,
-  zeroUsage,
-  mockConversation,
-  waitForApp,
-  toolPreview,
-} from './test-helpers.js';
+import { fileURLToPath } from 'node:url';
+import { chromium } from 'playwright';
+import { createServer } from 'vite-plus';
 
-const browser = await chromium.launch({
-  executablePath: process.env.ASH_WEB_BROWSER_PATH,
-  args: ['--no-sandbox'],
-});
-const frames = (page) =>
-  page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-async function checkThinkingCode(width, colorScheme) {
-  const page = await browser.newPage({
-    viewport: { width, height: width < 600 ? 812 : 960 },
-    colorScheme,
-  });
-  try {
-    const errors = [];
-    page.on('pageerror', (error) => errors.push(error.message));
-    const fixture = await mockConversation(page, 'Earlier answer');
-    await page.goto(process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:8092');
-    await waitForApp(page);
-    const line = (index) => `Thinking code line ${index}: ${'wide content '.repeat(24)}`;
-    const thought = {
-      id: 'code-thought',
-      body: {
-        kind: 'reasoning',
-        elapsed_seconds: 0,
-        text: `\`\`\`text\n${Array.from({ length: 60 }, (_, index) => line(index)).join('\n')}`,
-        finished: false,
+// Mount the production Item component with native Item overviews and detail leases.
+// The process, not each Thinking item, owns vertical scrolling in the current UI.
+const entry = fileURLToPath(new URL('./thinking-fixture.tsx', import.meta.url));
+const server = await createServer({
+  root: fileURLToPath(new URL('.', import.meta.url)),
+  configFile: fileURLToPath(new URL('./vite.config.ts', import.meta.url)),
+  plugins: [
+    {
+      name: 'thinking-fixture',
+      resolveId: (id) => (id === 'virtual:thinking-fixture.tsx' ? entry : undefined),
+      load: (id) =>
+        id === entry
+          ? `
+import { render } from 'solid-js/web';
+import { createSignal } from 'solid-js';
+import { Router, Route } from '@solidjs/router';
+import { ItemStep } from '/src/components/step';
+import { SessionPaneContext } from '/src/session-context';
+import { facts, itemContent } from '/src/store';
+import { subscriptions } from '/src/subscriptions';
+import '/src/theme';
+import '/src/styles.css';
+const text = Array.from({length: 60}, (_, i) => 'Thinking line ' + i).join('\\n\\n');
+const [item, setItem] = createSignal({id:'thought',turn_id:'turn',position:0,durability:'temporary',body:{kind:'reasoning',text,elapsed_seconds:2,finished:false}});
+subscriptions.identity = () => 'fixture';
+subscriptions.retainDetail = () => ({load: async () => {}, release: () => {}});
+const pane = {paneId:'primary', domId: id => id, itemDomId: id => id, target: () => ({kind:'empty'}), reading: () => ({}), readOnly: () => false, refs:{}};
+window.updateThought = (value) => setItem(old => ({...old, ...value, body:{...old.body,...value.body}}));
+window.publishThoughtDetail = (text) => {facts.details.set('thought',{...item(),body:{...item().body,text}}); itemContent.publish();};
+function Fixture() { return <SessionPaneContext.Provider value={pane}><main class="conversation" id="conversation"><div class="process-window" id="process" style="height: 280px; overflow: auto"><ItemStep observed="session" sessionId="session" item={item()} running={true} expanded={new Set()} process={true} /></div></main></SessionPaneContext.Provider>; }
+render(() => <Router><Route path="*all" component={Fixture} /></Router>, document.getElementById('root'));
+`
+          : undefined,
+      configureServer(server) {
+        server.middlewares.use('/__thinking', (_req, response) => {
+          response.setHeader('Content-Type', 'text/html');
+          response.end(
+            '<!doctype html><html><body><div id="root"></div><script type="module" src="/@id/virtual:thinking-fixture.tsx"></script></body></html>',
+          );
+        });
       },
-    };
-    const message = makeMessage('thinking-code', 'render-session', [thought], {
-      parent_id: 'output-entry',
-      execution: { kind: 'running', started_at: new Date().toISOString(), usage: zeroUsage },
-    });
-    fixture.emit(message);
-    const scroll = page.locator('#message-thinking-code .thought-scroll');
-    const code = scroll.locator('.code-block');
-    const conversation = page.locator('#conversation');
-    await code.waitFor({ state: 'attached' });
-    await scroll.evaluate((node) => node.scrollIntoView({ block: 'center' }));
-    await frames(page);
-    assert.ok(
-      await scroll.evaluate((node) => {
-        const style = getComputedStyle(node);
-        return (
-          Math.abs(parseFloat(style.maxHeight) - 6 * parseFloat(style.lineHeight)) < 1 &&
-          node.scrollHeight > node.clientHeight &&
-          node.scrollHeight - node.clientHeight - node.scrollTop <= 2
-        );
-      }),
-      'Long fenced Thinking follows inside the six-line thought scrollport',
-    );
-    assert.ok(
-      await code.evaluate((node) => {
-        const style = getComputedStyle(node);
-        return (
-          style.maxHeight === 'none' &&
-          node.scrollHeight - node.clientHeight <= 1 &&
-          node.scrollTop === 0 &&
-          node.scrollWidth > node.clientWidth
-        );
-      }),
-      'Thinking code expands vertically without losing its horizontal scrollport',
-    );
-    const original = await code.elementHandle();
-    const outerTop = await conversation.evaluate((node) => node.scrollTop);
-    const bottom = await scroll.evaluate((node) => node.scrollTop);
-    const point = await scroll.evaluate((node) => {
-      const rect = node.getBoundingClientRect();
-      return { x: rect.left + 30, y: rect.top + rect.height / 2 };
-    });
-    assert.ok(
-      await code.evaluate((node, point) => node.contains(document.elementFromPoint(point.x, point.y)), point),
-      'The native wheel target is the visible fenced code',
-    );
-    await page.mouse.move(point.x, point.y);
-    await page.mouse.wheel(0, -80);
-    await page.waitForFunction(
-      ({ bottom }) =>
-        document.querySelector('#message-thinking-code .thought-scroll').scrollTop < bottom - 20,
-      { bottom },
-    );
-    await frames(page);
-    assert.equal(
-      await code.evaluate((node) => node.scrollTop),
-      0,
-      'Wheel over code scrolls the thought, not code',
-    );
-    assert.equal(await conversation.evaluate((node) => node.scrollTop), outerTop);
-    const pausedTop = await scroll.evaluate((node) => node.scrollTop);
-    await page.mouse.wheel(80, 0);
-    await page.waitForFunction(
-      () => document.querySelector('#message-thinking-code .code-block').scrollLeft > 20,
-    );
-    await frames(page);
-    assert.equal(
-      await scroll.evaluate((node) => node.scrollTop),
-      pausedTop,
-      'Horizontal wheel does not move Thinking vertically',
-    );
-    const anchor = await code.evaluateHandle((node) => {
-      const text = node.querySelector('code').firstChild;
-      const viewport = node.closest('.thought-scroll').getBoundingClientRect();
-      let offset = 0;
-      for (const line of text.textContent.split('\n')) {
-        const range = document.createRange();
-        range.setStart(text, offset);
-        range.setEnd(text, offset + Math.min(25, line.length));
-        const rect = range.getBoundingClientRect();
-        if (rect.top > viewport.top && rect.bottom < viewport.bottom)
-          return { range, node: text, top: rect.top, text: range.toString(), left: node.scrollLeft };
-        offset += line.length + 1;
-      }
-      throw new Error('A complete code line must remain visible while reading');
-    });
-    thought.body.text += `\n${line(60)}\n${line(61)}`;
-    fixture.emit(message);
-    await page.waitForFunction(() =>
-      document
-        .querySelector('#message-thinking-code .code-block')
-        .textContent.includes('Thinking code line 61:'),
-    );
-    await frames(page);
-    assert.equal(
-      await scroll.evaluate((node) => node.scrollTop),
-      pausedTop,
-      'Streaming code preserves paused thought position',
-    );
-    assert.ok(
-      await original.evaluate(
-        (node) => node.isConnected && node === document.querySelector('#message-thinking-code .code-block'),
-      ),
-      'Streaming retains the original code scrollport',
-    );
-    assert.ok(
-      await page.evaluate(
-        ({ range, node, top, text, left }) =>
-          node.isConnected &&
-          range.toString() === text &&
-          Math.abs(range.getBoundingClientRect().top - top) <= 1 &&
-          document.querySelector('#message-thinking-code .code-block').scrollLeft === left,
-        anchor,
-      ),
-      'Streaming retains the visible code reading anchor and horizontal offset',
-    );
-    await anchor.dispose();
-    await original.dispose();
-    assert.deepEqual(errors, []);
-  } finally {
-    await page.close();
-  }
-}
-
+    },
+  ],
+  server: { host: '127.0.0.1', port: 0, open: false },
+});
+let browser;
 try {
-  for (const width of [1440, 375]) {
+  await server.listen();
+  browser = await chromium.launch({
+    executablePath: process.env.ASH_WEB_BROWSER_PATH,
+    args: ['--no-sandbox'],
+  });
+  for (const width of [1440, 375])
     for (const colorScheme of ['light', 'dark']) {
       const page = await browser.newPage({ viewport: { width, height: 960 }, colorScheme });
       const errors = [];
       page.on('pageerror', (error) => errors.push(error.message));
-      page.on('console', (event) => {
-        if (event.type() === 'warning' && /created outside a `createRoot` or `render`/.test(event.text()))
-          errors.push(event.text());
-      });
-      const fixture = await mockConversation(page, 'Earlier answer');
-      await page.goto(process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:8092');
-      await waitForApp(page);
-      const start = new Date('2026-10-26T00:00:00Z');
-      await page.clock.install({ time: start });
-      await page.clock.setFixedTime(start);
-      const thought = {
-        id: 'live-thought',
-        body: {
-          kind: 'reasoning',
-          elapsed_seconds: 0,
-          text: Array.from({ length: 24 }, (_, i) => `Thought line ${i}`).join('\n\n'),
-          finished: false,
-        },
-      };
-      const message = makeMessage('thinking', 'render-session', [thought], {
-        parent_id: 'output-entry',
-        execution: { kind: 'running', started_at: start.toISOString(), usage: zeroUsage },
-      });
-      fixture.emit(message);
-      const entry = page.locator('#message-thinking');
-      const details = entry.locator('.thought-block');
-      const scroll = details.locator('.thought-scroll');
-      await details.waitFor();
-      await frames(page);
-      assert.equal(await details.evaluate((node) => node.hasAttribute('data-expanded')), true);
-      assert.ok(
-        await scroll.evaluate((node) => {
-          const style = getComputedStyle(node);
-          return (
-            Math.abs(parseFloat(style.maxHeight) - 6 * parseFloat(style.lineHeight)) < 1 &&
-            node.scrollHeight > node.clientHeight &&
-            node.scrollHeight - node.clientHeight - node.scrollTop <= 2 &&
-            style.scrollbarWidth === 'none'
-          );
-        }),
-        'Live thinking follows inside six lines, with no layout-width scrollbar',
-      );
-      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
-      const original = await details.elementHandle();
-      const content = await scroll.locator('.markdown p').first().elementHandle();
-      const trigger = details.getByRole('button', { name: /^Thinking/ });
-      assert.equal(await trigger.getAttribute('aria-expanded'), 'true');
-      assert.ok(
-        await trigger.evaluate((node) => {
-          const content = document.getElementById(node.getAttribute('aria-controls'));
-          return (
-            content &&
-            !content.hidden &&
-            content.contains(node.parentElement.querySelector('.thought-scroll'))
-          );
-        }),
-        'Thinking exposes its mounted content through aria-controls',
-      );
-      await page.clock.setFixedTime(new Date(start.getTime() + 2000));
-      await page.clock.runFor(1000);
-      assert.equal(await details.locator('.thought-time').innerText(), '· 2s');
-      await scroll.evaluate((node) => {
-        node.scrollTop = 20;
-        node.dispatchEvent(new Event('scroll'));
-      });
-      thought.body.text += '\n\nPaused line';
-      fixture.emit(message);
-      await details.getByText('Paused line', { exact: true }).waitFor();
-      await frames(page);
-      assert.equal(await scroll.evaluate((node) => node.scrollTop), 20, 'Upward reading pauses following');
-      const beforeCloseHeight = await scroll.evaluate((node) => node.clientHeight);
-      await details.locator('.disclosure-trigger').click();
-      assert.ok(
-        (await scroll.evaluate((node) => node.clientHeight)) <= beforeCloseHeight + 1,
-        'Closing a live thought retains its six-line cap throughout exit presence',
-      );
-      await frames(page);
-      assert.equal(await trigger.getAttribute('aria-expanded'), 'false');
-      await scroll.waitFor({ state: 'detached' });
-      assert.equal(await scroll.isHidden(), true);
-      assert.equal(
-        await content.evaluate((node) => node.isConnected),
-        false,
-        'Collapsing releases thought Markdown',
-      );
-      assert.ok(
-        await trigger.evaluate((node) => node === document.activeElement),
-        'Collapsing retains trigger focus',
-      );
-      const reopened = await page.evaluate(async () => {
-        const block = document.querySelector('#message-thinking .thought-block');
-        const first = {};
-        const frame = new Promise((resolve) =>
-          requestAnimationFrame(() => {
-            const scroller = block.querySelector('.thought-scroll');
-            first.top = scroller.scrollTop;
-            first.range = scroller.scrollHeight - scroller.clientHeight;
-            first.live = block.classList.contains('thought-live');
-            resolve();
+      try {
+        await page.goto(`${server.resolvedUrls.local[0]}__thinking`);
+        const item = page.locator('[data-item="thought"]');
+        const control = item.getByRole('button', { name: 'Thinking · 2s' });
+        await control.waitFor();
+        assert.equal(await control.getAttribute('aria-expanded'), 'true', 'live Thinking starts expanded');
+        await item.getByText('Thinking line 59', { exact: true }).waitFor();
+        const process = page.locator('#process');
+        assert.ok(
+          await process.evaluate((node) => node.scrollHeight > node.clientHeight),
+          'process owns the vertical overflow',
+        );
+        assert.equal(
+          await item.locator('.thought-scroll').count(),
+          0,
+          'Thinking has no nested vertical viewport',
+        );
+        await process.evaluate((node) => {
+          node.scrollTop = 100;
+        });
+        const before = await process.evaluate((node) => node.scrollTop);
+        const paragraph = item.getByText('Thinking line 10', { exact: true });
+        const saved = await paragraph.elementHandle();
+        await page.evaluate(() =>
+          window.updateThought({
+            body: {
+              text: Array.from({ length: 61 }, (_, i) => 'Thinking line ' + i).join('\n\n'),
+              elapsed_seconds: 3,
+            },
           }),
         );
-        block.querySelector('.disclosure-trigger').click();
-        await frame;
-        block.querySelector('.disclosure-trigger').click();
-        return first;
-      });
-      assert.equal(reopened.live, true);
-      assert.ok(
-        reopened.range > 40 && reopened.range - reopened.top <= 2,
-        'Reopening live thinking follows before the first paint',
-      );
-      thought.body.text += '\n\nStill thinking';
-      fixture.emit(message);
-      await frames(page);
-      assert.equal(
-        await details.evaluate((node) => node.hasAttribute('data-expanded')),
-        false,
-        'Manual collapse survives reasoning',
-      );
-      await details.locator('.disclosure-trigger').press('Enter');
-      await frames(page);
-      assert.equal(await details.evaluate((node) => node.hasAttribute('data-expanded')), true);
-      await details.getByText('Still thinking', { exact: true }).waitFor();
-      thought.body.elapsed_seconds = 3;
-      thought.body.finished = true;
-      message.parts = [
-        thought,
-        toolPart({
-          id: 'tool',
-          name: 'bash',
-          preview: toolPreview('pwd'),
-          input: { command: 'pwd' },
-          result: { kind: 'ok', text: 'done', attachments: [] },
-        }),
-      ];
-      fixture.emit(message);
-      await entry.locator('.tool-name').waitFor({ state: 'attached' });
-      await entry.getByRole('button', { name: '收起过程', exact: true }).waitFor();
-      await frames(page);
-      assert.equal(
-        await details.evaluate((node) => node.hasAttribute('data-expanded')),
-        false,
-        'Tool start collapses thinking',
-      );
-      assert.equal(await details.locator('.thought-time').innerText(), '· 3s');
-      await details.locator('.disclosure-trigger').click();
-      await frames(page);
-      await entry.getByRole('button', { name: '收起过程', exact: true }).click();
-      await entry.getByRole('button', { name: '展开过程', exact: true }).click();
-      message.parts.push(textPart('answer', 'Final answer'));
-      message.execution = {
-        ...message.execution,
-        kind: 'finished',
-        finished_at: new Date(start.getTime() + 5000).toISOString(),
-        result: { kind: 'stopped', reason: 'end_turn' },
-      };
-      fixture.emit(message);
-      await entry.getByText('Final answer', { exact: true }).waitFor();
-      await entry.getByRole('button', { name: '展开过程', exact: true }).waitFor();
-      assert.equal(
-        await entry.locator('.process-frame').getAttribute('data-collapsed'),
-        'true',
-        'Finishing the Message folds the prefix in the same timeline',
-      );
-      assert.equal(await entry.locator('[data-process]:visible').count(), 0);
-      assert.equal(
-        await entry.locator('.process-window').getByText('Final answer', { exact: true }).isVisible(),
-        true,
-      );
-      await entry.getByRole('button', { name: '展开过程', exact: true }).click();
-      await frames(page);
-      assert.equal(
-        await details.evaluate((node) => node.hasAttribute('data-expanded')),
-        true,
-        'Post-thought open survives completion',
-      );
-      await page.clock.setFixedTime(new Date(start.getTime() + 10000));
-      await page.clock.runFor(1000);
-      assert.equal(await details.locator('.thought-time').innerText(), '· 3s', 'Completed duration is fixed');
-      assert.equal(
-        await original.evaluate((node) => node.isConnected),
-        false,
-        'Folded process releases its disclosure component',
-      );
-
-      const onlyThought = {
-        id: 'only-thought',
-        body: {
-          kind: 'reasoning',
-          text: 'Reasoning without an answer',
-          elapsed_seconds: 0,
-          finished: false,
-        },
-      };
-      const lastMessage = makeMessage('thinking-only', 'render-session', [onlyThought], {
-        parent_id: message.id,
-        execution: {
-          kind: 'running',
-          started_at: new Date(start.getTime() + 10000).toISOString(),
-          usage: zeroUsage,
-        },
-      });
-      fixture.emit(lastMessage);
-      const lastDetails = page.locator('#message-thinking-only .thought-block');
-      await lastDetails.waitFor();
-      await frames(page);
-      assert.equal(await lastDetails.evaluate((node) => node.hasAttribute('data-expanded')), true);
-      onlyThought.body.elapsed_seconds = 2;
-      onlyThought.body.finished = true;
-      lastMessage.parts.push({
-        id: 'private-thought',
-        body: { kind: 'reasoning', text: '', elapsed_seconds: 0, finished: false },
-      });
-      fixture.emit(lastMessage);
-      await frames(page);
-      assert.equal(
-        await lastDetails.evaluate((node) => node.hasAttribute('data-expanded')),
-        false,
-        'Private continuation ends the preceding visible thought',
-      );
-      lastMessage.parts.push({
-        id: 'final-thought',
-        body: {
-          kind: 'reasoning',
-          text: 'A new visible thought',
-          elapsed_seconds: 0,
-          finished: false,
-        },
-      });
-      fixture.emit(lastMessage);
-      const finalDetails = page.locator('#message-thinking-only .thought-block').last();
-      await finalDetails.waitFor();
-      await frames(page);
-      assert.equal(await finalDetails.evaluate((node) => node.hasAttribute('data-expanded')), true);
-      lastMessage.parts.at(-1).body.elapsed_seconds = 1;
-      lastMessage.parts.at(-1).body.finished = true;
-      lastMessage.execution = {
-        ...lastMessage.execution,
-        kind: 'finished',
-        finished_at: new Date(start.getTime() + 13000).toISOString(),
-        result: { kind: 'cancelled' },
-      };
-      fixture.emit(lastMessage);
-      await frames(page);
-      await page
-        .locator('#message-thinking-only')
-        .getByRole('button', { name: '展开过程', exact: true })
-        .click();
-      await finalDetails.waitFor();
-      assert.equal(
-        await finalDetails.evaluate((node) => node.hasAttribute('data-expanded')),
-        false,
-        'Execution ending without text or tools also collapses thinking',
-      );
-      assert.equal(await finalDetails.locator('.thought-time').textContent(), '· 1s');
-      assert.deepEqual(errors, []);
-      await page.close();
-      await checkThinkingCode(width, colorScheme);
+        await item.getByText('Thinking line 60', { exact: true }).waitFor();
+        assert.ok(
+          await saved.evaluate((node) => node.isConnected),
+          'streaming retains the existing paragraph',
+        );
+        assert.equal(
+          await process.evaluate((node) => node.scrollTop),
+          before,
+          'streaming does not move a paused reader',
+        );
+        const updatedControl = item.getByRole('button', { name: 'Thinking · 3s' });
+        await updatedControl.focus();
+        await updatedControl.press('Enter');
+        assert.equal(await updatedControl.getAttribute('aria-expanded'), 'false');
+        await item.getByText('Thinking line 60', { exact: true }).waitFor({ state: 'detached' });
+        await page.evaluate(() => window.updateThought({ body: { text: 'Still thinking', finished: true } }));
+        assert.equal(
+          await updatedControl.getAttribute('aria-expanded'),
+          'false',
+          'manual collapse survives a reasoning update',
+        );
+        assert.ok(
+          await updatedControl.evaluate((node) => node === document.activeElement),
+          'closing retains keyboard focus',
+        );
+        await updatedControl.press('Space');
+        assert.equal(await updatedControl.getAttribute('aria-expanded'), 'true');
+        await item.getByText('Still thinking', { exact: true }).waitFor();
+        assert.ok(
+          await updatedControl.evaluate((node) => node === document.activeElement),
+          'reopening retains keyboard focus',
+        );
+        // Fenced reasoning uses natural vertical height but retains its horizontal
+        // code scrollport and text identity while streamed content grows.
+        const codeText =
+          '```text\n' +
+          Array.from({ length: 60 }, (_, i) => `Line ${i}: ${'wide code '.repeat(24)}`).join('\n');
+        await page.evaluate((text) => window.updateThought({ body: { text } }), codeText);
+        const code = item.locator('.code-block');
+        await code.waitFor();
+        assert.ok(
+          await code.evaluate((node) => node.scrollWidth > node.clientWidth),
+          'wide code scrolls horizontally',
+        );
+        await code.evaluate((node) => {
+          node.scrollLeft = 60;
+        });
+        const codeNode = await code.elementHandle();
+        await code.evaluate((node) => {
+          const text = node.querySelector('code').firstChild;
+          getSelection().setBaseAndExtent(text, 0, text, 6);
+          window.thoughtSelection = { text, value: getSelection().toString() };
+        });
+        const left = await code.evaluate((node) => node.scrollLeft);
+        await page.evaluate(
+          (text) => window.updateThought({ body: { text: text + '\nLast streamed code line' } }),
+          codeText,
+        );
+        await code.getByText('Last streamed code line', { exact: false }).waitFor();
+        assert.ok(
+          await codeNode.evaluate((node) => node.isConnected),
+          'streaming retains the fenced code node',
+        );
+        assert.ok(
+          await page.evaluate(() => {
+            const selection = getSelection(),
+              saved = window.thoughtSelection;
+            return (
+              saved.text.isConnected &&
+              selection.anchorNode === saved.text &&
+              selection.focusNode === saved.text &&
+              selection.anchorOffset === 0 &&
+              selection.focusOffset === 6 &&
+              selection.toString() === saved.value
+            );
+          }),
+          'streaming preserves the exact code selection',
+        );
+        assert.equal(
+          await code.evaluate((node) => node.scrollLeft),
+          left,
+          'streaming retains horizontal reading offset',
+        );
+        assert.deepEqual(errors, []);
+      } finally {
+        await page.close();
+      }
     }
-  }
-  console.log(
-    'Thinking cap, fenced-code wheel/streaming continuity, following, pause, timer, manual state and completion pass on desktop/mobile, light/dark',
-  );
+  console.log('Native Thinking Item streaming, process scrolling and keyboard disclosure pass');
 } finally {
-  await browser.close();
+  await browser?.close();
+  await server.close();
 }

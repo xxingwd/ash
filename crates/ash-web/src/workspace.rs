@@ -130,8 +130,8 @@ async fn read_bytes(state: &WebState, path: PathBuf) -> Result<Vec<u8>, ApiError
     });
     tokio::select! {
         value = task => value.map_err(ApiError::internal)?,
-        _ = state.shutdown.cancelled() => { cancellation.cancel(); Err(read_error("服务正在关闭")) },
-        _ = tokio::time::sleep(DEADLINE) => { cancellation.cancel(); Err(read_error("读取超时")) },
+        _ = state.shutdown.cancelled() => Err(read_error("服务正在关闭")),
+        _ = tokio::time::sleep(DEADLINE) => Err(read_error("读取超时")),
     }
 }
 /// Only the file endpoint accepts a download flag; tree/Git queries remain strict.

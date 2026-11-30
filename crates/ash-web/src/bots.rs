@@ -1,8 +1,8 @@
 //! Bot and native account management over the trusted local REST boundary.
 use crate::{ApiError, WebState};
 use ash_app::{
-    BotAutoAccount, BotConfiguration, BotProfile, BotView, ChannelConfiguration, ChannelDelivery,
-    ChannelTransport, CreateBot,
+    BotAutoAccount, BotConfiguration, BotProfile, BotSchedule, BotView, ChannelConfiguration,
+    ChannelDelivery, ChannelTransport, CreateBot, ScheduleConfig,
 };
 use ash_core::{ProjectId, SessionId};
 use axum::{
@@ -154,6 +154,77 @@ pub(super) async fn delete_bot(
         .delete_bot(id, query.expected_revision)
         .await
         .map_err(ApiError::from)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Serialize)]
+pub(super) struct BotSchedulesResponse {
+    schedules: Vec<BotSchedule>,
+}
+
+pub(super) async fn bot_schedules(
+    State(state): State<WebState>,
+    Path(id): Path<String>,
+) -> Result<Json<BotSchedulesResponse>, ApiError> {
+    let schedules = state.app.bot_schedules(session_id(&id)?).await?;
+    Ok(Json(BotSchedulesResponse { schedules }))
+}
+
+pub(super) async fn create_bot_schedule(
+    State(state): State<WebState>,
+    Path(id): Path<String>,
+    Json(config): Json<ScheduleConfig>,
+) -> Result<Json<BotSchedule>, ApiError> {
+    state
+        .app
+        .create_bot_schedule(session_id(&id)?, config)
+        .await
+        .map(Json)
+        .map_err(ApiError::from)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct UpdateBotScheduleRequest {
+    config: ScheduleConfig,
+    expected_revision: u64,
+}
+
+pub(super) async fn update_bot_schedule(
+    State(state): State<WebState>,
+    Path((id, schedule_id)): Path<(String, String)>,
+    Json(request): Json<UpdateBotScheduleRequest>,
+) -> Result<Json<BotSchedule>, ApiError> {
+    state
+        .app
+        .update_bot_schedule(
+            session_id(&id)?,
+            schedule_id
+                .parse()
+                .map_err(|_| ApiError::BadRequest("invalid schedule id".into()))?,
+            request.config,
+            request.expected_revision,
+        )
+        .await
+        .map(Json)
+        .map_err(ApiError::from)
+}
+
+pub(super) async fn delete_bot_schedule(
+    State(state): State<WebState>,
+    Path((id, schedule_id)): Path<(String, String)>,
+    Query(query): Query<RevisionQuery>,
+) -> Result<StatusCode, ApiError> {
+    state
+        .app
+        .delete_bot_schedule(
+            session_id(&id)?,
+            schedule_id
+                .parse()
+                .map_err(|_| ApiError::BadRequest("invalid schedule id".into()))?,
+            query.expected_revision,
+        )
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

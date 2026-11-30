@@ -141,7 +141,7 @@ impl Server {
             &mut socket,
             "init",
             "initialize",
-            json!({"protocol_version":16}),
+            json!({"protocol_version":19}),
         )
         .await;
         assert!(response(&mut socket, "init").await.get("result").is_some());
@@ -452,7 +452,7 @@ async fn abrupt_disconnect_releases_pending_batch_and_observer_without_cancellin
     send(
         &mut socket,
         "items",
-        "session/items",
+        "session/debugItems",
         json!({
             "subscription_id": subscription,
             "request_id": "compaction-items",
@@ -473,7 +473,7 @@ async fn abrupt_disconnect_releases_pending_batch_and_observer_without_cancellin
             break value["params"]["page"].clone();
         }
     };
-    assert_eq!(page["kind"], "items");
+    assert_eq!(page["kind"], "debug_items");
     let item = page["page"]["items"]
         .as_array()
         .unwrap()

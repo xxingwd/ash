@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { chromium } from 'playwright';
-import { makeTurnSession, turnSnapshot, textPart, mockTurnRpc } from './test-helpers.js';
+import { makeTurnSession, turnSnapshot, mockTurnRpc } from './test-helpers.js';
+const textStep = (id, text) => ({ id, body: { kind: 'text', text } });
 const browser = await chromium.launch({
   executablePath: process.env.ASH_WEB_BROWSER_PATH,
   args: ['--no-sandbox'],
@@ -13,13 +14,12 @@ const sessions = Array.from({ length: 12 }, (_, n) =>
   makeTurnSession(`s${n}`, project.id, {
     title: `任务 ${n}`,
     updated_at: `2026-10-${String(20 - Math.floor(n / 2)).padStart(2, '0')}T00:00:0${n % 2}.000000000Z`,
-    current_step: textPart(`step${n}`, '短预览'),
+    current_step: textStep(`step${n}`, '短预览'),
   }),
 );
 let serial = 0,
   projectSubscription;
 const sockets = await mockTurnRpc(page, (call) => {
-  if (call.method === 'initialize') return { protocol_version: 16, instance_id: 'fixture-instance' };
   if (call.method === 'model/list') return { current: '', choices: [] };
   if (call.method === 'subscription/unsubscribe') return null;
   if (call.method === 'subscription/subscribe') {

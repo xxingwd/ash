@@ -48,13 +48,18 @@ describe('retained resource owners', () => {
   it('preserves the same file view and reading position when only the requested line changes', () => {
     const details = createDetails();
     details.select(file('a.txt', 1));
-    const view = details.view(details.selected()!);
+    const target = details.selected()!;
+    const view = details.view(target);
     view.ready[1](true);
+    view.reading[1](false);
     view.scroll.top = 80;
     details.select(file('a.txt', 42));
-    expect(details.entries()).toHaveLength(1);
+    expect(details.entries()).toEqual([target]);
+    expect(details.selected()).toBe(target);
     expect(details.view(details.selected()!)).toBe(view);
-    expect(details.view(details.selected()!).scroll.top).toBe(80);
+    expect(view.line[0]()).toBe(42);
+    expect(view.reading[0]()).toBe(false);
+    expect(view.scroll.top).toBe(80);
   });
   it('clears ready and pending owners so every mounted resource can unmount', () => {
     const details = createDetails();

@@ -1,8 +1,8 @@
 use ash_agent::{engine::Limits, memory, Agent};
 use ash_core::{
-    define_tool, AshError, CancellationToken, Input, MessageResult, ModelClient, ModelContext,
-    ModelEvent, ModelRequest, ModelStream, ModelUsage, PartBody, ProtocolError, StopReason,
-    ToolCallId, ToolContext, ToolError, ToolOutput, ToolProgress,
+    define_tool, AshError, CancellationToken, Input, ModelClient, ModelContext, ModelEvent,
+    ModelRequest, ModelStream, ModelUsage, PartBody, ProtocolError, StopReason, ToolCallId,
+    ToolContext, ToolError, ToolOutput, ToolProgress, TurnResult,
 };
 use serde_json::Value;
 use std::sync::{
@@ -78,20 +78,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let result = handle.wait().await?;
     assert_eq!(
         result.outcome.result,
-        MessageResult::Stopped(StopReason::EndTurn)
+        TurnResult::Stopped(StopReason::EndTurn)
     );
     assert!(result.error.is_none());
     assert!(result.parts.iter().any(|part| matches!(
         &part.body,
-        PartBody::Tool {
+        PartBody::Output(ash_core::ItemBody::Tool {
             progress: ToolProgress::Finished { result: Ok(_), .. },
             ..
-        }
+        })
     )));
     assert!(result
         .parts
         .iter()
-        .any(|part| matches!(&part.body, PartBody::Text { text } if text == "Hello from the SDK")));
+        .any(|part| part.body.text() == Some("Hello from the SDK")));
     assert_eq!(result.outcome.usage.input_tokens, 20);
     assert_eq!(result.outcome.usage.output_tokens, 4);
     // Local adapter/capacity counts are not provider delivery or billing evidence.
@@ -121,7 +121,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
     assert_eq!(
         cancelled.wait().await?.outcome.result,
-        MessageResult::Cancelled
+        TurnResult::Cancelled
     );
     Ok(())
 }

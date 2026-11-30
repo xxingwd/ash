@@ -12,13 +12,17 @@ import {
   type RecoveryKind,
 } from './recovery';
 import {
+  clearOperation,
   completeSession,
   finishBranch,
+  finishStart,
   finishSubmission,
   forgetSessionInput,
   messageInput,
   projectViews,
   saveInput,
+  saveStart,
+  saveSubmission,
   saveOperation,
   sessionViews,
   visitProject,
@@ -44,7 +48,6 @@ let peers: IDBPDatabase[];
 
 beforeEach(() => {
   vi.stubGlobal('indexedDB', new IDBFactory());
-  vi.stubGlobal('localStorage', { getItem: () => null, removeItem: vi.fn() });
   peers = [];
 });
 afterEach(async () => {
@@ -97,7 +100,6 @@ async function submission(view: SessionView) {
     input: messageInput(original.text, original.attachments),
     mode: 'inject',
   });
-  view.uncertain = pending;
   return pending;
 }
 async function branch(view: SessionView) {
@@ -112,7 +114,6 @@ async function branch(view: SessionView) {
     },
   };
   const pending = await saveOperation(view, 'branch', request);
-  view.pendingBranch = pending;
   return pending;
 }
 async function sessionBranch(sessionId: string, draft: DraftInput) {
@@ -130,7 +131,6 @@ async function sessionBranch(sessionId: string, draft: DraftInput) {
     },
   };
   const pending = await saveOperation(view, 'branch', request);
-  view.pendingBranch = pending;
   return { view, pending };
 }
 function observePut(onPut: (store: IDBObjectStore, key: IDBValidKey | undefined) => void) {
@@ -154,6 +154,39 @@ function failInputWrite(key: string) {
   });
   return { state, restore: () => spy.mockRestore() };
 }
+
+describe('committed operation projections', () => {
+  it('projects copy, submission and branch records, retaining newer identities on stale clears', async () => {
+    const view = await session();
+    const copy = await saveOperation(view, 'copy', { source_session_id: 's', session_id: 'copy-1' });
+    expect(view.pendingCopy).toBe(copy);
+    const newerCopy = await saveOperation(view, 'copy', { source_session_id: 's', session_id: 'copy-2' });
+    await clearOperation(view, 'copy', copy);
+    expect(view.pendingCopy).toBe(newerCopy);
+    await clearOperation(view, 'copy', newerCopy);
+    expect(view.pendingCopy).toBeNull();
+
+    const pending = await submission(view);
+    expect(view.uncertain).toBe(pending);
+    const request = await branch(view);
+    expect(view.pendingBranch).toBe(request);
+    await clearOperation(view, 'uncertain', pending);
+    await clearOperation(view, 'branch', request);
+    expect(view.uncertain).toBeNull();
+    expect(view.pendingBranch).toBeNull();
+  });
+
+  it('does not publish a copy identity when its transaction fails', async () => {
+    const view = await session();
+    const fault = failInputWrite(view.recovery.copy!.key);
+    await expect(
+      saveOperation(view, 'copy', { source_session_id: 's', session_id: 'copy-1' }),
+    ).rejects.toMatchObject({ kind: 'quota' });
+    fault.restore();
+    expect(view.pendingCopy).toBeNull();
+    expect((await readRecovery('copy', 's')).value).toBeNull();
+  });
+});
 
 describe('submission acknowledgement persistence', () => {
   it('rolls back the identity deletion when input.put fails and keeps the exact retry identity', async () => {
@@ -341,6 +374,12 @@ describe('branch acknowledgement persistence', () => {
   });
 });
 
+function creationRequest(view: SessionView) {
+  const target = view.target();
+  if (target.kind !== 'creating') throw new Error('missing creation');
+  return target.request;
+}
+
 async function creation() {
   const view = await visitProject(project);
   view.setComposer({ message: original.text, attachments: structuredClone(original.attachments) });
@@ -349,6 +388,8 @@ async function creation() {
     session_id: 'destination',
     project_id: project.id,
     model: 'fixture/model',
+    input_item_id: 'first',
+    input: messageInput('Previously sent', []),
   });
   view.setTarget({ kind: 'creating', request });
   return view;
@@ -363,7 +404,9 @@ describe('creation draft transfer', () => {
     peers.push(peer);
     const destination = { revision: 'other-tab', value: restored };
     await peer.put('recovery', destination, 'ash.input.p/destination');
-    await expect(completeSession(view, 'destination')).rejects.toThrow('目标会话已有恢复草稿');
+    await expect(completeSession(view, 'destination', creationRequest(view))).rejects.toThrow(
+      '目标会话已有恢复草稿',
+    );
     expect(await peer.get('recovery', 'ash.input.p/destination')).toEqual(destination);
     expect(await readRecovery('input', 'p/')).toEqual(sourceBefore);
     expect(await readRecovery('create', 'p')).toEqual(createBefore);
@@ -378,7 +421,9 @@ describe('creation draft transfer', () => {
     const sourceBefore = await readRecovery('input', 'p/');
     const createBefore = await readRecovery('create', 'p');
     const fault = failInputWrite(view.recovery.input.key);
-    await expect(completeSession(view, 'destination')).rejects.toMatchObject({ kind: 'quota' });
+    await expect(completeSession(view, 'destination', creationRequest(view))).rejects.toMatchObject({
+      kind: 'quota',
+    });
     expect(fault.state.aborted).toBe(true);
     fault.restore();
     expect((await readRecovery('input', 'p/destination')).revision).toBeNull();
@@ -386,11 +431,194 @@ describe('creation draft transfer', () => {
     expect(await readRecovery('create', 'p')).toEqual(createBefore);
     expect(view.target().kind).toBe('creating');
     expect(composer(view)).toEqual(original);
-    await completeSession(view, 'destination');
+    await completeSession(view, 'destination', creationRequest(view));
     expect(view.sessionId).toBe('destination');
     expect((await readRecovery('input', 'p/destination')).value).toEqual(original);
     expect((await readRecovery('input', 'p/')).value).toBeNull();
     expect((await readRecovery('create', 'p')).value).toBeNull();
+  });
+});
+
+describe('atomic ordinary submission', () => {
+  const pending = {
+    id: 'atomic-input',
+    session: 's',
+    branch: 's-branch',
+    text: original.text,
+    input: messageInput(original.text, original.attachments),
+    mode: 'followup' as const,
+  };
+  it('persists the draft and identity in one transaction', async () => {
+    const view = await visitSession('s', project);
+    view.setComposer({ message: original.text, attachments: structuredClone(original.attachments) });
+    const transactions = new Set<IDBTransaction>();
+    const put = observePut((store) => transactions.add(store.transaction));
+    await saveSubmission(view, pending);
+    expect(transactions.size).toBe(1);
+    expect(put).toHaveBeenCalledTimes(2);
+    put.mockRestore();
+    expect((await readRecovery('input', 'p/s')).value).toEqual(original);
+    expect((await readRecovery('uncertain', 's')).value).toEqual(pending);
+  });
+  it('aborts the draft and identity together when the identity write fails', async () => {
+    const view = await visitSession('s', project);
+    view.setComposer({ message: original.text, attachments: structuredClone(original.attachments) });
+    const fault = failInputWrite('ash.uncertain.s');
+    await expect(saveSubmission(view, pending)).rejects.toMatchObject({ kind: 'quota' });
+    fault.restore();
+    expect(fault.state.aborted).toBe(true);
+    expect((await readRecovery('input', 'p/s')).value).toBeNull();
+    expect((await readRecovery('uncertain', 's')).value).toBeNull();
+    expect(composer(view)).toEqual(original);
+  });
+});
+
+describe('atomic start recovery', () => {
+  const request = {
+    session_id: 'atomic-destination',
+    project_id: project.id,
+    model: 'fixture/model',
+    input_item_id: 'first-input',
+    input: messageInput(original.text, original.attachments),
+  };
+
+  it('rolls back the draft when the start identity cannot commit', async () => {
+    const view = await visitProject(project);
+    view.setComposer({ message: original.text, attachments: structuredClone(original.attachments) });
+    const fault = failInputWrite('ash.create.p');
+    await expect(saveStart(view, request)).rejects.toMatchObject({ kind: 'quota' });
+    fault.restore();
+    expect((await readRecovery('input', 'p/')).value).toBeNull();
+    expect((await readRecovery('create', 'p')).value).toBeNull();
+    expect(composer(view)).toEqual(original);
+  });
+
+  it('preserves edits typed after persisting the first input', async () => {
+    const view = await visitProject(project);
+    view.setComposer({ message: original.text, attachments: structuredClone(original.attachments) });
+    await saveStart(view, request);
+    view.setComposer({ message: restored.text, attachments: structuredClone(restored.attachments) });
+    expect(await finishStart(view, request)).toBe(view);
+    expect((await readRecovery('create', 'p')).value).toBeNull();
+    expect((await readRecovery('input', `p/${request.session_id}`)).value).toEqual(restored);
+  });
+
+  it.each([false, true])(
+    'keeps the project draft after deleting a pending start (opened=%s)',
+    async (opened) => {
+      const id = `late-ack-start-${opened}`;
+      const start = { ...request, session_id: id };
+      const view = await visitProject(project);
+      view.setComposer({ message: original.text, attachments: structuredClone(original.attachments) });
+      await saveStart(view, start);
+      view.setTarget({ kind: 'creating', request: start });
+      if (opened) {
+        const destination = await visitSession(id, project);
+        destination.setComposer('message', 'Discard only the deleted conversation draft');
+        await saveInput(destination);
+      }
+      view.setComposer({ message: restored.text, attachments: structuredClone(restored.attachments) });
+      await saveInput(view);
+
+      await forgetSessionInput(id, project.id);
+      await expect(finishStart(view, start)).rejects.toThrow('会话已删除');
+      expect(await visitProject(project)).toBe(view);
+      expect(view.target()).toEqual({ kind: 'project' });
+      expect(composer(view)).toEqual(restored);
+      expect((await readRecovery('input', 'p/')).value).toEqual(restored);
+      expect((await readRecovery('input', `p/${id}`)).value).toBeNull();
+      expect((await readRecovery('create', 'p')).value).toBeNull();
+      expect(sessionViews.has(id)).toBe(false);
+
+      view.setComposer('message', 'A fresh first message');
+      const next = { ...request, session_id: `next-after-${id}` };
+      await saveStart(view, next);
+      expect((await readRecovery('create', 'p')).value).toEqual(next);
+    },
+  );
+
+  it('keeps the draft if deletion arrives during the first acknowledgement transfer', async () => {
+    const id = 'deleted-during-start-transfer';
+    const start = { ...request, session_id: id };
+    const view = await visitProject(project);
+    view.setComposer({ message: original.text, attachments: structuredClone(original.attachments) });
+    await saveStart(view, start);
+    view.setTarget({ kind: 'creating', request: start });
+    view.setComposer({ message: restored.text, attachments: structuredClone(restored.attachments) });
+    let deletion: Promise<void> | undefined;
+    const put = observePut((_store, key) => {
+      if (key === `ash.input.p/${id}` && !deletion) deletion = forgetSessionInput(id, project.id);
+    });
+    await expect(finishStart(view, start)).rejects.toThrow('会话已删除');
+    expect(deletion).toBeDefined();
+    await deletion;
+    put.mockRestore();
+    expect((await readRecovery('input', 'p/')).value).toEqual(restored);
+    expect((await readRecovery('input', `p/${id}`)).value).toBeNull();
+    expect(sessionViews.has(id)).toBe(false);
+  });
+
+  it('does not treat an existing conversation as acknowledgement of its initial input', async () => {
+    const view = await visitProject(project);
+    view.setComposer('message', original.text);
+    await saveStart(view, request);
+    const opened = await visitSession(request.session_id, project);
+    expect(opened).not.toBe(view);
+    expect((await readRecovery('create', 'p')).value).toEqual(request);
+    opened.setComposer('message', 'Draft in the opened conversation');
+    await saveInput(opened);
+    expect(await finishStart(view, request)).toBe(opened);
+    expect(opened.composer.message).toBe('Draft in the opened conversation');
+    expect((await readRecovery('create', 'p')).value).toBeNull();
+  });
+});
+
+describe('deleted first-send target', () => {
+  it.each([false, true])(
+    'preserves a newer project draft after deletion and a late ACK (opened=%s)',
+    async (opened) => {
+      const view = await visitProject(project);
+      const request = {
+        session_id: `newer-late-ack-start-${opened}`,
+        project_id: 'p',
+        model: 'fixture/model',
+        input_item_id: 'first',
+        input: messageInput(original.text, original.attachments),
+      };
+      view.setComposer({ message: original.text, attachments: structuredClone(original.attachments) });
+      await saveStart(view, request);
+      view.setTarget({ kind: 'creating', request });
+      if (opened) await visitSession(request.session_id, project);
+      view.setComposer({ message: restored.text, attachments: structuredClone(restored.attachments) });
+      await saveInput(view);
+      await forgetSessionInput(request.session_id, 'p');
+      await expect(finishStart(view, request)).rejects.toThrow('会话已删除');
+      expect((await readRecovery('input', 'p/')).value).toEqual(restored);
+      expect(composer(view)).toEqual(restored);
+      expect((await readRecovery('create', 'p')).value).toBeNull();
+    },
+  );
+});
+
+describe('unsupported creation isolation', () => {
+  it('retains a legacy record and project draft while unrelated sessions open and delete', async () => {
+    const peer = await openDB('ash-recovery', 1, {
+      upgrade(db) {
+        db.createObjectStore('recovery');
+      },
+    });
+    peers.push(peer);
+    const legacy = {
+      revision: 'legacy',
+      value: { session_id: 'old', project_id: 'p', model: 'fixture/model' },
+    };
+    await peer.put('recovery', legacy, 'ash.create.p');
+    await peer.put('recovery', { revision: 'draft', value: original }, 'ash.input.p/');
+    expect((await visitSession('unrelated', project)).sessionId).toBe('unrelated');
+    await expect(visitProject(project)).rejects.toMatchObject({ kind: 'unsupported' });
+    await forgetSessionInput('old', 'p');
+    expect(await peer.get('recovery', 'ash.create.p')).toEqual(legacy);
+    expect((await peer.get('recovery', 'ash.input.p/')).value).toEqual(original);
   });
 });
 
@@ -427,6 +655,8 @@ describe('delayed preparation and deletion', () => {
           session_id: id,
           project_id: 'p',
           model: 'fixture/model',
+          input_item_id: 'first',
+          input: messageInput(original.text, original.attachments),
         });
       }
       const delayed = delayNextRead('input', target);
@@ -435,26 +665,34 @@ describe('delayed preparation and deletion', () => {
       expect(projectViews.size).toBe(0);
       expect(sessionViews.size).toBe(0);
       await forgetSessionInput(id, 'p');
-      const rejected = expect(restoring).rejects.toThrow('会话已删除');
       delayed.release();
-      await rejected;
+      if (kind === 'project') {
+        const view = await restoring;
+        expect(view.target()).toEqual({ kind: 'project' });
+        expect(composer(view)).toEqual(original);
+        expect((await readRecovery('create', 'p')).value).toBeNull();
+        expect((await readRecovery('input', target)).value).toEqual(original);
+      } else {
+        await expect(restoring).rejects.toThrow('会话已删除');
+        expect((await readRecovery('input', target)).value).toBeNull();
+      }
       delayed.restore();
-      expect(projectViews.size).toBe(0);
       expect(sessionViews.has(id)).toBe(false);
-      expect((await readRecovery('input', target)).value).toBeNull();
-      if (kind === 'project') expect((await readRecovery('create', 'p')).value).toBeNull();
       await expect(visitSession(id, project)).rejects.toThrow('会话已删除');
     },
   );
 
-  it('shares pending duplicate deletion and atomically clears an unvisited creation with its project input', async () => {
+  it('shares pending duplicate deletion and clears an unvisited creation without touching the project input', async () => {
     const id = 'duplicate-delete';
     await writeRecovery(await readRecovery('input', 'p/'), original);
     await writeRecovery(await readRecovery('create', 'p'), {
       session_id: id,
       project_id: 'p',
       model: 'fixture/model',
+      input_item_id: 'first',
+      input: messageInput(original.text, original.attachments),
     });
+    const draft = await readRecovery('input', 'p/');
     const delayed = delayNextRead('create', 'p');
     const transactions = new Set<IDBTransaction>();
     const put = observePut((store) => transactions.add(store.transaction));
@@ -468,15 +706,11 @@ describe('delayed preparation and deletion', () => {
     await Promise.all([first, second]);
     delayed.restore();
     expect(transactions.size).toBe(1);
-    expect(put).toHaveBeenCalledTimes(6);
+    expect(put).toHaveBeenCalledTimes(5);
     put.mockRestore();
-    for (const [kind, target] of [
-      ['create', 'p'],
-      ['input', 'p/'],
-    ] as const) {
-      const record = await readRecovery(kind, target);
-      expect(record.revision).not.toBeNull();
-      expect(record.value).toBeNull();
-    }
+    expect(await readRecovery('input', 'p/')).toEqual(draft);
+    const creation = await readRecovery('create', 'p');
+    expect(creation.revision).not.toBeNull();
+    expect(creation.value).toBeNull();
   });
 });

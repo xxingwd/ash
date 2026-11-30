@@ -1,8 +1,9 @@
 import { createSignal } from 'solid-js';
 import type { PreviewTarget } from './inspector';
 
-export function createResourceView() {
+export function createResourceView(line?: number) {
   return {
+    line: createSignal(line),
     reading: createSignal(true),
     split: createSignal(false),
     scroll: { top: 0 },
@@ -19,7 +20,7 @@ export function createDetails() {
   const view = (target: PreviewTarget) => {
     let created = views.get(target);
     if (!created) {
-      created = createResourceView();
+      created = createResourceView(target.kind === 'file' ? target.line : undefined);
       // A page has no resource fetch, so it can replace the current detail immediately.
       if (target.kind === 'url') created.ready[1](true);
       views.set(target, created);
@@ -36,10 +37,12 @@ export function createDetails() {
             ? JSON.stringify([value.kind, value.hash])
             : JSON.stringify([value.kind, value.path, 'staged' in value ? value.staged : null]);
     const existing = entries().find((entry) => key(entry) === key(target));
-    const entry =
-      existing?.kind === 'file' && target.kind === 'file' && existing.line !== target.line
-        ? target
-        : (existing ?? target);
+    const entry = existing ?? target;
+    if (existing?.kind === 'file' && target.kind === 'file') {
+      // Keep the resource owner stable while publishing the new line to its mounted viewer.
+      existing.line = target.line;
+      view(existing).line[1](target.line);
+    }
     // Only completed details are worth retaining. Removing an obsolete pending entry
     // unmounts its resource owner, whose cleanup aborts the outstanding request.
     // Repeated selection of the same entry keeps that pending owner untouched.
@@ -47,7 +50,6 @@ export function createDetails() {
       ...entries().filter((item) => item !== existing && views.get(item)?.ready[0]()),
       entry,
     ].slice(-4);
-    if (existing && entry !== existing && views.has(existing)) views.set(entry, views.get(existing)!);
     // A retained viewer keeps its DOM and scroll, but reopening a file starts in reading mode.
     if (selected() !== entry && entry.kind === 'file') views.get(entry)?.reading[1](true);
     for (const target of views.keys()) if (!next.includes(target)) views.delete(target);

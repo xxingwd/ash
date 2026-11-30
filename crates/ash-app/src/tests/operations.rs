@@ -688,28 +688,40 @@ async fn bot_host_tasks_require_an_accepted_original_request_and_preserve_its_ro
     })
     .await
     .unwrap();
-    app.save_channel(crate::ChannelConfiguration {
-        id: "host-local".into(),
-        name: "local".into(),
+    let account = crate::BotAutoAccount {
         bot_id: bot,
-        transport: crate::ChannelTransport::Local,
-        conversation: "chat".into(),
-        enabled: true,
-    })
-    .await
-    .unwrap();
+        transport: crate::ChannelTransport::Qq {
+            app_id: "host-test".into(),
+        },
+    };
+    let account_id = account.transport.account_id().unwrap();
+    app.save_bot_auto_account(account.clone(), Some("fixture-secret".into()))
+        .await
+        .unwrap();
+    let version = app
+        .channel_credential_versions()
+        .await
+        .unwrap()
+        .remove(&account_id);
     let incoming = |id: &str| crate::ChannelInput {
         external_id: id.into(),
-        conversation: "chat".into(),
+        conversation: "c2c:trusted".into(),
         sender: "trusted".into(),
         reply_context: None,
         input: "request".into(),
     };
     let source = app
-        .receive_channel("host-local".into(), incoming("accepted"))
+        .receive_from_account(
+            account.clone(),
+            version.clone(),
+            incoming("accepted"),
+            "Trusted".into(),
+        )
         .await
         .unwrap()
+        .unwrap()
         .input_item_id;
+    let bot = app.item(source).await.unwrap().session_id;
     app.drain(bot).await.unwrap();
     gate.started.notified().await;
     let host = app.collaboration(bot, source).await.unwrap();
@@ -752,9 +764,14 @@ async fn bot_host_tasks_require_an_accepted_original_request_and_preserve_its_ro
         source.to_string()
     );
     gate.hold.store(true, Ordering::SeqCst);
-    app.receive_channel("host-local".into(), incoming("holding"))
-        .await
-        .unwrap();
+    app.receive_from_account(
+        account.clone(),
+        version.clone(),
+        incoming("holding"),
+        "Trusted".into(),
+    )
+    .await
+    .unwrap();
     // Wait for a real active execution before accepting another followup-only channel input.
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         while app.session(bot).await.unwrap().active_turn_id.is_none() {
@@ -764,8 +781,9 @@ async fn bot_host_tasks_require_an_accepted_original_request_and_preserve_its_ro
     .await
     .unwrap();
     let queued = app
-        .receive_channel("host-local".into(), incoming("not-claimed"))
+        .receive_from_account(account, version, incoming("not-claimed"), "Trusted".into())
         .await
+        .unwrap()
         .unwrap()
         .input_item_id;
     let mut invalid = create("unaccepted route");

@@ -21,27 +21,6 @@ pub struct Profile {
     skills: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     mcp_servers: Option<Vec<String>>,
-    // Keep the persisted marker without a runtime policy switch.
-    #[serde(default, with = "strict_tools")]
-    strict_tools: (),
-}
-
-mod strict_tools {
-    use serde::{de::Error, Deserialize, Deserializer, Serializer};
-
-    pub fn serialize<S: Serializer>(_: &(), serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_bool(true)
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<(), D::Error> {
-        if bool::deserialize(deserializer)? {
-            Ok(())
-        } else {
-            Err(D::Error::custom(
-                "non-strict Profile tool selection is no longer supported",
-            ))
-        }
-    }
 }
 
 #[derive(Deserialize)]
@@ -72,7 +51,6 @@ impl Profile {
             tools: metadata.tools.as_deref().map(split_tools),
             skills: metadata.skills,
             mcp_servers: metadata.mcp_servers,
-            strict_tools: (),
         }
         .normalize()
     }
@@ -93,7 +71,6 @@ impl Profile {
             tools: Some(tools),
             skills: Some(skills),
             mcp_servers: Some(mcp_servers),
-            strict_tools: (),
         }
         .validate_configuration()
     }
@@ -352,7 +329,7 @@ mod tests {
     }
 
     #[test]
-    fn snapshots_cannot_request_non_strict_tool_selection() {
+    fn snapshots_reject_retired_strict_tool_marker() {
         let snapshot = serde_json::json!({
             "name": "review",
             "description": "Review",
@@ -361,17 +338,15 @@ mod tests {
             "strict_tools": false
         });
         let error = serde_json::from_value::<Profile>(snapshot).unwrap_err();
-        assert!(error
-            .to_string()
-            .contains("non-strict Profile tool selection"));
+        assert!(error.to_string().contains("unknown field"));
     }
 
     #[test]
-    fn new_profiles_serialize_the_strict_marker() {
+    fn new_profiles_do_not_serialize_the_retired_marker() {
         let profile =
             Profile::parse("test", "---\ndescription: test\ntools: read\n---\nbody").unwrap();
         let encoded = serde_json::to_value(&profile).unwrap();
-        assert_eq!(encoded["strict_tools"], true);
+        assert!(encoded.get("strict_tools").is_none());
         assert_eq!(serde_json::from_value::<Profile>(encoded).unwrap(), profile);
     }
 

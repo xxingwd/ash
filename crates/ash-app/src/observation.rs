@@ -74,7 +74,6 @@ pub(crate) struct Watcher {
 
 pub(crate) enum ReadRange {
     Turns(HashSet<ash_core::TurnId>),
-    Items(crate::ItemRange),
     GroupItems(crate::ItemRange),
     Timeline {
         turn_id: ash_core::TurnId,
@@ -89,30 +88,18 @@ impl ReadRange {
     pub fn contains(&self, id: &ash_core::TurnId) -> bool {
         match self {
             Self::Turns(ids) => ids.contains(id),
-            Self::Items(range) | Self::GroupItems(range) => range.turn_id == *id,
+            Self::GroupItems(range) => range.turn_id == *id,
             Self::Timeline { turn_id, .. } => turn_id == id,
             Self::Detail { turn_id, .. } => turn_id == id,
         }
     }
-    fn covers_overview(
-        &self,
-        item: &crate::ItemOverview,
-        active: bool,
-        assistant_text: bool,
-    ) -> bool {
+    fn covers_overview(&self, item: &crate::ItemOverview, assistant_text: bool) -> bool {
         let covers_position = |range: &crate::ItemRange| {
             range.turn_id == item.turn_id
                 && item.position >= range.start
                 && item.position < range.end
         };
         match self {
-            Self::Items(range) => {
-                covers_position(range)
-                    || (active
-                        && range.after.is_none()
-                        && range.turn_id == item.turn_id
-                        && item.position >= range.start)
-            }
             Self::GroupItems(range) => covers_position(range),
             Self::Detail { turn_id, item_id } => *turn_id == item.turn_id && *item_id == item.id,
             Self::Timeline { turn_id, direct } => {
@@ -292,7 +279,7 @@ impl Watcher {
                             if exact_session && active && !needs_lease { return Some(*id); }
                             self.ranges.get(id).is_some_and(|ranges| ranges.values().any(|range| {
                                 if let Some(item) = item {
-                                    range.covers_overview(item, active, assistant_text)
+                                    range.covers_overview(item, assistant_text)
                                 } else {
                                     match change {
                                         Change::TimelineChanged { .. } => matches!(range, ReadRange::Timeline { turn_id: owner, .. } if *owner == turn_id),
@@ -328,7 +315,7 @@ mod tests {
         };
         watcher.ranges.entry(1).or_default().insert(
             name.into(),
-            ReadRange::Items(crate::ItemRange {
+            ReadRange::GroupItems(crate::ItemRange {
                 range_id: name.into(),
                 session_id,
                 turn_id: turn,
@@ -617,34 +604,13 @@ mod tests {
         assert!(!receives_item(&watcher, turn, item, 0));
     }
     #[test]
-    fn only_active_tail_leases_follow_new_positions_and_release_immediately() {
-        let (mut watcher, _, _) = Watcher::new();
-        let turn = TurnId::new();
-        let item = ItemId::new();
-        process(&mut watcher, turn, "anchor");
-        watcher.active.insert(turn);
-        assert!(!receives_item(&watcher, turn, item, 3));
-        if let ReadRange::Items(range) = watcher
-            .ranges
-            .get_mut(&1)
-            .unwrap()
-            .get_mut("anchor")
-            .unwrap()
-        {
-            range.after = None;
-        }
-        assert!(receives_item(&watcher, turn, item, 3));
-        watcher.ranges.clear();
-        assert!(!receives_item(&watcher, turn, item, 3));
-    }
-    #[test]
     fn group_item_leases_never_follow_a_later_group() {
         let (mut watcher, _, _) = Watcher::new();
         let turn = TurnId::new();
         let item = ItemId::new();
         process(&mut watcher, turn, "group");
         let ranges = watcher.ranges.get_mut(&1).unwrap();
-        let ReadRange::Items(mut range) = ranges.remove("group").unwrap() else {
+        let ReadRange::GroupItems(mut range) = ranges.remove("group").unwrap() else {
             panic!("items range")
         };
         range.after = None;

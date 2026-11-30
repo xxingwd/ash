@@ -30,12 +30,24 @@ pub struct BotConfiguration {
     pub model: Option<String>,
     pub profile: BotProfile,
     pub allowed_projects: Vec<ProjectId>,
-    #[serde(default = "bot_enabled_by_default")]
     pub enabled: bool,
 }
 
-fn bot_enabled_by_default() -> bool {
-    true
+#[cfg(test)]
+#[test]
+fn bot_configuration_requires_explicit_enabled() {
+    let mut value = serde_json::json!({
+        "name": "bot", "model": null,
+        "profile": {"description": "d", "instructions": "i", "tools": [], "skills": [], "mcp_servers": []},
+        "allowed_projects": []
+    });
+    assert!(serde_json::from_value::<BotConfiguration>(value.clone()).is_err());
+    value["enabled"] = serde_json::json!(false);
+    assert!(
+        !serde_json::from_value::<BotConfiguration>(value)
+            .unwrap()
+            .enabled
+    );
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -80,6 +92,14 @@ pub enum ChannelTransport {
     Weixin { bot_id: String },
 }
 
+/// The platform side of a channel with a credential account.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChannelPlatform {
+    Feishu,
+    Qq,
+    Weixin,
+}
+
 impl ChannelTransport {
     pub fn is_private_conversation(&self, conversation: &str, sender: &str) -> bool {
         !sender.is_empty()
@@ -93,10 +113,14 @@ impl ChannelTransport {
 
     /// Stable platform account identity; credential rotation does not reset its cursor.
     pub fn account_id(&self) -> Option<String> {
+        self.platform_account().map(|(_, account)| account)
+    }
+
+    pub fn platform_account(&self) -> Option<(ChannelPlatform, String)> {
         match self {
-            Self::Feishu { app_id } => Some(format!("feishu:{app_id}")),
-            Self::Qq { app_id } => Some(format!("qq:{app_id}")),
-            Self::Weixin { bot_id } => Some(format!("weixin:{bot_id}")),
+            Self::Feishu { app_id } => Some((ChannelPlatform::Feishu, format!("feishu:{app_id}"))),
+            Self::Qq { app_id } => Some((ChannelPlatform::Qq, format!("qq:{app_id}"))),
+            Self::Weixin { bot_id } => Some((ChannelPlatform::Weixin, format!("weixin:{bot_id}"))),
             Self::Local => None,
         }
     }
@@ -309,21 +333,8 @@ pub(crate) enum BotCommand {
         String,
         Reply<Option<ChannelReceipt>>,
     ),
-    #[cfg(test)]
-    Channel(String, Reply<ChannelConfiguration>),
-    #[cfg(test)]
-    SaveChannel(ChannelConfiguration, Option<SecretString>, Reply<()>),
     ChannelCredential(String, Reply<Option<SecretString>>),
     ChannelCredentialVersions(Reply<BTreeMap<String, String>>),
-    #[cfg(test)]
-    DeleteChannel(String, Reply<()>),
-    #[cfg(test)]
-    Receive(
-        String,
-        Option<Box<ChannelConfiguration>>,
-        ChannelInput,
-        Reply<ChannelReceipt>,
-    ),
     Deliveries(Option<SessionId>, Reply<Vec<ChannelDelivery>>),
     DeliveryPage(SessionId, DeliveryQuery, Reply<DeliveryPage>),
     Claim(Reply<Option<(ChannelDelivery, ChannelConfiguration)>>),
@@ -429,43 +440,11 @@ impl BotCommand {
             Self::ReceiveAccount(account, version, input, name, r) => {
                 let _ = r.send(rt.receive_from_account(account, version, input, name).await);
             }
-            #[cfg(test)]
-            Self::Channel(id, r) => {
-                let _ = r.send(rt.store.channel(id).await);
-            }
-            #[cfg(test)]
-            Self::SaveChannel(c, credential, r) => {
-                let _ = r.send(rt.store.save_channel_with_credential(c, credential).await);
-            }
             Self::ChannelCredential(account, r) => {
                 let _ = r.send(rt.store.channel_credential(account).await);
             }
             Self::ChannelCredentialVersions(r) => {
                 let _ = r.send(rt.store.channel_credential_versions().await);
-            }
-            #[cfg(test)]
-            Self::DeleteChannel(id, r) => {
-                let _ = r.send(rt.store.delete_channel(id).await);
-            }
-            #[cfg(test)]
-            Self::Receive(id, expected, input, r) => {
-                let result = async {
-                    // Reconciliation snapshots may predate a delete/recreate of
-                    // the same channel id. Check identity in the serial runtime.
-                    if let Some(expected) = expected {
-                        let current = rt.store.channel(id.clone()).await?;
-                        if current.bot_id != expected.bot_id
-                            || current.transport != expected.transport
-                            || current.conversation != expected.conversation
-                        {
-                            return Err(AppError::Forbidden.into());
-                        }
-                    }
-                    let (message, fresh) = rt.store.receive_channel(id, input).await?;
-                    rt.channel_receipt(&message, fresh).await
-                }
-                .await;
-                let _ = r.send(result);
             }
             Self::Deliveries(id, r) => {
                 let _ = r.send(rt.store.list_deliveries(id).await);
@@ -592,31 +571,6 @@ impl App {
         self.call(false, 0, |r| command(BotCommand::Channels(r)))
             .await
     }
-    #[cfg(test)]
-    pub async fn channel(&self, id: String) -> Result<ChannelConfiguration> {
-        self.call(false, id.len(), |r| command(BotCommand::Channel(id, r)))
-            .await
-    }
-    #[cfg(test)]
-    pub async fn save_channel(&self, c: ChannelConfiguration) -> Result<()> {
-        self.save_channel_with_credential(c, None).await
-    }
-    /// Credentials never appear in the configuration returned to clients.
-    #[cfg(test)]
-    pub async fn save_channel_with_credential(
-        &self,
-        c: ChannelConfiguration,
-        credential: Option<SecretString>,
-    ) -> Result<()> {
-        let bytes = weight(&c)?
-            + credential
-                .as_ref()
-                .map_or(0, |value| value.expose_secret().len());
-        self.call(false, bytes, |r| {
-            command(BotCommand::SaveChannel(c, credential, r))
-        })
-        .await
-    }
     /// Host-only access for native channel authentication and replies.
     pub async fn bot_for_thread(&self, id: SessionId) -> Result<BotView> {
         self.call(false, 0, |r| command(BotCommand::Owner(id, r)))
@@ -691,34 +645,6 @@ impl App {
     pub async fn channel_credential_versions(&self) -> Result<BTreeMap<String, String>> {
         self.call(false, 0, |r| {
             command(BotCommand::ChannelCredentialVersions(r))
-        })
-        .await
-    }
-    #[cfg(test)]
-    pub async fn delete_channel(&self, id: String) -> Result<()> {
-        self.call(false, id.len(), |r| {
-            command(BotCommand::DeleteChannel(id, r))
-        })
-        .await
-    }
-    #[cfg(test)]
-    pub async fn receive_channel(&self, id: String, input: ChannelInput) -> Result<ChannelReceipt> {
-        self.call(false, weight(&input)? + id.len(), |r| {
-            command(BotCommand::Receive(id, None, input, r))
-        })
-        .await
-    }
-    /// Receive from a reconciled native binding without routing to a replacement
-    /// that might have reused its id. Enabled state and allowlist are read live.
-    #[cfg(test)]
-    pub async fn receive_from_binding(
-        &self,
-        binding: ChannelConfiguration,
-        input: ChannelInput,
-    ) -> Result<ChannelReceipt> {
-        let id = binding.id.clone();
-        self.call(false, weight(&input)? + weight(&binding)? + id.len(), |r| {
-            command(BotCommand::Receive(id, Some(Box::new(binding)), input, r))
         })
         .await
     }

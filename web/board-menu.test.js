@@ -19,8 +19,6 @@ let serial = 0,
   projectSubscription;
 const sockets = await mockTurnRpc(page, (call) => {
   switch (call.method) {
-    case 'initialize':
-      return { protocol_version: 16, instance_id: 'fixture-instance' };
     case 'model/list':
       return { current: '', choices: [] };
     case 'subscription/unsubscribe':

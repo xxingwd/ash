@@ -97,14 +97,14 @@ fn event_bytes(event: &EngineEvent) -> Result<usize, AshError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ash_core::MessageId;
+    use ash_core::TurnId;
     use tokio::sync::oneshot;
 
     #[test]
     fn initial_input_acceptance_uses_only_bounded_metadata_budget() {
         let (reply, _receiver) = oneshot::channel();
         let event = EngineEvent::AcceptInput {
-            message_id: MessageId::new(),
+            turn_id: TurnId::new(),
             reply,
         };
         assert_eq!(event_bytes(&event).unwrap(), 256);

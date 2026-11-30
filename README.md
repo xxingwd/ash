@@ -55,7 +55,7 @@ Rust 应用可通过 `ash_agent::memory` 注入模型、工具和初始上下文
 运行 `cargo run -p ash-app --example goals --locked` 可验证临时模型的完整公开调用。普通非Bot根
 还可用 `arm_goal` 显式授权有轮数／无进展／时长上限的进程内续跑，Stop、人工输入和目标编辑
 撤资格，重启／Fork／Copy不自动恢复；`cargo run -p ash-app --example goal_continuation --locked`
-演示两轮后明确等待人工。当前使用 schema 35／RPC 16，跨层累计成本账本和Workflow仍未交付。
+演示两轮后明确等待人工。当前使用 schema 43／RPC 19，跨层累计成本账本和Workflow仍未交付。
 
 ## 文件资源
 

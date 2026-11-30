@@ -1,31 +1,65 @@
 # 数据模型与数据库迁移
 
-## Profile 只使用严格工具选择
+## 当前：schema 43／RPC 19
 
-已移除旧 Profile 的宽松工具选择。快照继续写 `strict_tools: true`；省略标记也使用严格规则，
-显式 `false` 不再接受。本次不批量回填数据，不修改 SQLite schema 或 RPC。自定义 Rust 扩展
-原用 `ToolPolicy::Always` 的声明改用 `ToolPolicy::Selected`，两者在严格 Profile 下行为相同。
+schema 43 新增 `bot_schedules`，保存归属 Bot 主会话的计划配置（JSON，包含 `enabled`）、
+下次触发时间及修订、最近运行结果和运行中时间。时间以 Unix 毫秒存储；删除 Bot 时级联删除
+其计划。迁移只创建空表和索引，不为已有 Bot 创建计划，也不改写已有数据。
 
-## 当前：schema 35／RPC 16
+schema 42 将旧配置一次性规范化：从持久 Profile 移除 `strict_tools` 标记（工具选择始终严格），
+为旧 Bot 创建记录填补缺失的 `enabled: true`，并移除与唯一约束重复的 `items_turn` 索引。
+已有 `enabled` 值不变，显式 `strict_tools: false` 仍拒绝升级。运行时不再读取这些旧表示。
+自定义 Rust 扩展原用 `ToolPolicy::Always` 的声明继续使用 `ToolPolicy::Selected`。
 
-从 RPC 15 升级需同步更新客户端与服务端。RPC 16 不修改 schema 35 或持久数据，不需要为此执行数据库迁移。
+RPC 19 增加 `session/start`，用于原子创建普通会话并将首条消息入队；`session/create` 保留原有空会话语义。新版 Web 需要包含新方法的服务端，随嵌入资源一起更新。
+schema 41 新增首发回执与已删除首发会话的 ID 记录；该步骤不回填或改写既有会话、分支及历史。回执保存原请求身份及输入摘要，不重复保存正文或附件。永久删除会话同时删除回执，只保留用于拒绝迟到重试的会话 ID。
 
-- 退役右侧栏专用的协作历史投影：移除 `session/communications`、快照的 `communications` 字段、同名页和 `communication` 事件。协作输入仍可在接收会话的队列与 Turn／Item 历史中读取，推进规则不变。
-- `subscription/subscribe` 和异步分页读取不可与其它方法混在同一批请求中。混合批次整批拒绝，不执行任何成员；请拆成独立请求或只含观察方法的批次。对应的回执先于快照或分页结果发送。
-- 会话订阅的首份快照在 `projects` 中带回可见的归属项目，不返回其它项目；Bot 专属隐藏项目仍不公开。
+RPC 19 仅支持原生会话（RPC 18 已移除 ACP），并退役 `session/items`，不提供同名兼容入口。
+客户端和服务端必须同步更新。过程读取改用 `session/timeline` 和 `session/groupItems`，已确认的
+平铺历史使用 `session/debugItems`。这两条路径都不提供原平铺尾页跨过程组的实时追加租约。
+RPC 18 → 19 的过程读取切换本身不改变数据库格式。schema 40 恢复与 schema 35 相同的原生表结构和 `AgentConfig` 格式；41 不重写原生配置，42 才进行上述规范化。
 
-完整行为见[协议](PROTOCOL.md)。
+自定义 Rust Engine 宿主使用 `TurnId` 作为执行归属：`Events`、`Committer`、Engine 事件和
+`ExecutionOutcome` 的归属参数／字段改为 `turn_id`，执行终态直接返回 `TurnResult`。
+`ash_core::MessageResult` 已移除；旧终态编码只由 v27 离线迁移读取。
+嵌入 SDK 的 `RunRequest`、扩展的 `PrepareContext` 和工具的 `ToolContext` 均改用
+`turn_id: TurnId`，不再提供 `message_id`；`RunResult.outcome` 同样使用 `turn_id` 和 `TurnResult`。
+在线输出使用 `PartBody::Output(ItemBody)`，`Part::new` 接收 `ItemBody`；通过类型匹配读取
+内容或 `ItemSummary::Finished { covered: TurnCursor, .. }`，不再提供 `Part::content()` 和 `Part::summary()`。输入
+收据仍是执行期标记，`InboxInput.id` 和 `Received.input_ids` 直接使用 `ItemId`。这些是 Rust
+源码和临时 Part 序列化的破坏性变更，不改变 JSON-RPC 或 SQLite 的 Turn／Item 形状。
 
-新库直接初始化为 schema 35。App 启动在取得 `ash.lock` 后读取 SQLite `PRAGMA user_version`，
-用 `ash-migrate` 自动完成支持的升级，验证到达当前版后才做恢复或接收请求。迁移失败、版本未知、
-缺少迁移路径或结构不匹配都会拒绝启动。运行时不解析旧格式。启动和手工命令共用下列路径：
+本版 Web 只读写 IndexedDB 的恢复记录，不再导入或清理旧 localStorage 中的草稿和待确认操作。
+原有 IndexedDB 记录不迁库；提交恢复要求原始 `mode`，缺少该字段的记录保留原样、不自动重试。
+Web 只自动重放带原始输入及 ItemId 的 `session/start` 请求。旧 `ash.create` 空会话未决记录不会自动重试或清除，
+请先关闭同站旧标签页、备份草稿并核对目标会话是否已创建。需要解除项目首发阻塞时，只在浏览器开发者工具中移除
+IndexedDB `ash-recovery` 的 `recovery` 表内对应的 `ash.create.<project_id>` 记录，不要清空数据库或删除 `ash.input.*` 草稿。
+从只用 localStorage 的版本升级前，请在旧页面复制未保存草稿并核对待确认操作，再关闭旧标签页。
+主题、布局等轻量偏好仍使用 localStorage。
+
+从 schema 36–39 升级时，预检报告的 `removed_acp_sessions` 是将从**活动数据库**移除的 ACP
+会话数量。迁移删除这些会话及其数据库内的分支、历史和关联记录，不将它们转换成可运行的原生
+会话；原生会话、历史、配置及其他状态保留，原生配置解除外层封装。ACP 外部服务和文件不被
+迁移器操作。`engines.yaml` 不再读取，但不会自动删除；如此前只配置过外部引擎，需要先配置
+原生模型才能继续使用原生会话。源数据库（包括其中图片 BLOB 和被移除的历史）由现有完整备份保留；请勿清理
+恢复所需的文件。原生历史中指向已删除会话的非外键来源身份保留原样，不代表会话仍存在。
+存在无法安全保留原生数据的交叉依赖、错误的 ACP 绑定、未知配置或损坏外键时拒绝迁移。
+
+启动取得 `ash.lock` 后读取 SQLite `PRAGMA user_version`，验证并自动升级后才进行恢复或
+接收请求。失败、版本未知或结构不匹配均拒绝启动。已是当前版本的库在正常启动时校验表结构，
+不重复执行全库事实和完整性检查；离线预检会做这些检查，升级也会校验转换结果。
+升级前请审阅预检计数和备份策略。
 
 | 源版本 | 路径 |
 | --- | --- |
-| 27（已知 Message／Part schema） | 27 → 28（Turn／Item）→ 35 |
-| 28–34（已知 Turn／Item schema） | 源版本 → 35 |
-| 35 | 校验后报告当前版，不写入、不创建备份 |
-| 27 以下 | 先用下文对应的历史脚本升到 27；未移植的步骤不由此命令执行 |
+| 27（已知 Message／Part schema） | 27 → 28 → 35 → 40 → 41 → 42 → 43 |
+| 28–34（已知 Turn／Item schema） | 源版本 → 35 → 40 → 41 → 42 → 43 |
+| 35–39 | 源版本 → 40 → 41 → 42 → 43 |
+| 40 | 40 → 41 → 42 → 43 |
+| 41 | 41 → 42 → 43 |
+| 42 | 42 → 43 |
+| 43 | 校验后不写入、不创建备份 |
+| 27 以下 | 先用下文对应的历史脚本升到 27 |
 
 自动迁移前请确保没有外部 SQLite 客户端访问数据目录。升级时会在数据目录内保留
 `ash.sqlite3.pre-v<源版本>-<UUID>.backup`，不会覆盖或自动清理已有备份。
@@ -47,10 +81,18 @@ schema 27 转换保留输入模式、队列、引用、图片和已确认历史�
 
 迁移器不承诺抵抗能并发篡改数据目录或访问已打开 SQLite 文件的本地进程。数据库与文件系统并非一个跨崩溃事务；如应用失败，检查备份和目标状态再恢复。
 
+## 历史阶段：schema 35／RPC 16
+
+从 RPC 15 升级需同步更新客户端与服务端。RPC 16 不修改 schema 35 或持久数据，不需要为此执行数据库迁移。
+
+- 退役右侧栏专用的协作历史投影：移除 `session/communications`、快照的 `communications` 字段、同名页和 `communication` 事件。协作输入仍可在接收会话的队列与 Turn／Item 历史中读取，推进规则不变。
+- `subscription/subscribe` 和异步分页读取不可与其它方法混在同一批请求中。混合批次整批拒绝，不执行任何成员；请拆成独立请求或只含观察方法的批次。对应的回执先于快照或分页结果发送。
+- 会话订阅的首份快照在 `projects` 中带回可见的归属项目，不返回其它项目；Bot 专属隐藏项目仍不公开。
+
 ## 历史阶段：Message／Part 与 Goal 续跑，schema27／RPC14
 
 以下保留当时的升级链和阶段记录；“当前”“新库”和“不提供 apply”等时态仅描述当时，
-现行版本与操作以上面的 schema 35／RPC 16 节为准。
+现行版本与操作以上面的 schema 43／RPC 19 节为准。
 
 ### 显式有限 Goal 续跑，schema27／RPC14
 
@@ -355,7 +397,9 @@ RPC 新增 model/defaults／model/setChildDefault，并明确分开全局默认�
 不是可信同源页面；绝对／目录外路径和普通 symlink 仍沿现有语义，不新增文件沙箱。
 旧前端不能通过同一资源继续读取 JSON，请刷新到匹配版本；无旧接口并行降级。
 
-## 浏览器恢复存储：IndexedDB v1（独立于服务端版本）
+## 历史阶段：浏览器恢复存储 IndexedDB v1（独立于服务端版本）
+
+以下为当时的导入行为；当前版本已停止导入，见本文开头。
 
 Web 将 `ash.input.*`、`ash.uncertain.*`、`ash.create.*`、`ash.copy.*`、`ash.branch.*` 五类业务恢复记录
 迁入同源 IndexedDB `ash-recovery` 的 `recovery` 仓库；主题、布局等轻量偏好继续使用 localStorage，

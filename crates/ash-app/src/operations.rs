@@ -10,7 +10,7 @@ use crate::{
 };
 use ash_core::{
     AppError, AshError, CancellationToken, Input, InvocationRef, ItemId, ItemRef, ProjectId,
-    Reference, SessionId, ToolContext, TurnId, TurnRef,
+    Reference, SessionId, ToolContext, TurnRef,
 };
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -334,7 +334,7 @@ impl Invocation {
 pub(crate) fn invocation_ref(context: &ToolContext) -> InvocationRef {
     InvocationRef {
         session_id: context.session_id,
-        turn_id: TurnId::from(uuid::Uuid::from(context.message_id)),
+        turn_id: context.turn_id,
         tool_item_id: ItemId::from(uuid::Uuid::from(context.part_id)),
     }
 }

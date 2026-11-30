@@ -1,6 +1,9 @@
 //! Execution-local engine parts, published as bounded Item facts.
 use ash_agent::{engine::PartChange, parts};
-use ash_core::{AppError, AshError, ItemId, Part, PartBody, PartId, ToolProgress, TurnId};
+use ash_core::{
+    AppError, AshError, ItemBody, ItemId, ItemSummary, MessageContent, Part, PartBody, PartId,
+    ToolProgress, TurnId,
+};
 use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -60,14 +63,14 @@ impl ActiveParts {
         !self.output.is_empty()
     }
     pub fn is_active(&self, part: &Part) -> bool {
-        match &part.body {
-            PartBody::Reasoning { .. } => {
+        match part.body.output() {
+            Some(ItemBody::Reasoning { .. }) => {
                 !self.states.get(&part.id).is_some_and(|state| state.ended)
             }
-            PartBody::Tool { progress, .. } => !matches!(progress, ToolProgress::Finished { .. }),
-            PartBody::Summary { progress } => {
-                matches!(progress, ash_core::SummaryProgress::Running { .. })
+            Some(ItemBody::Tool { progress, .. }) => {
+                !matches!(progress, ToolProgress::Finished { .. })
             }
+            Some(ItemBody::Summary { progress }) => matches!(progress, ItemSummary::Running { .. }),
             _ => false,
         }
     }
@@ -85,38 +88,41 @@ impl ActiveParts {
         self.projection_count
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let bounded = |s: &str| s.chars().take(crate::PREVIEW_CHARS).collect::<String>();
-        let body = match &part.body {
-            PartBody::Text { text } => {
-                let mut end = text.len().min(crate::MESSAGE_TEXT_BYTES);
-                while !text.is_char_boundary(end) {
-                    end -= 1;
+        let body = match part.body.output()? {
+            ItemBody::Message { content, .. } => match content.as_slice() {
+                [MessageContent::Text { text }] => {
+                    let mut end = text.len().min(crate::MESSAGE_TEXT_BYTES);
+                    while !text.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    let truncated = end < text.len();
+                    crate::ItemPreview::Message {
+                        source: crate::MessageSourcePreview::Assistant,
+                        content: vec![crate::MessageContentView::Text {
+                            text: text[..end].to_owned(),
+                            truncated,
+                        }],
+                        submission: None,
+                        reply_to: None,
+                        has_detail: truncated,
+                    }
                 }
-                let truncated = end < text.len();
-                crate::ItemPreview::Message {
+                [MessageContent::Image {
+                    media_type, alt, ..
+                }] => crate::ItemPreview::Message {
                     source: crate::MessageSourcePreview::Assistant,
-                    content: vec![crate::MessageContentView::Text {
-                        text: text[..end].to_owned(),
-                        truncated,
+                    content: vec![crate::MessageContentView::Image {
+                        content_index: 0,
+                        media_type: bounded(media_type),
+                        alt: alt.as_deref().map(bounded),
                     }],
                     submission: None,
                     reply_to: None,
-                    has_detail: truncated,
-                }
-            }
-            PartBody::Image {
-                media_type, alt, ..
-            } => crate::ItemPreview::Message {
-                source: crate::MessageSourcePreview::Assistant,
-                content: vec![crate::MessageContentView::Image {
-                    content_index: 0,
-                    media_type: bounded(media_type),
-                    alt: alt.as_deref().map(bounded),
-                }],
-                submission: None,
-                reply_to: None,
-                has_detail: true,
+                    has_detail: true,
+                },
+                _ => return None,
             },
-            PartBody::Reasoning {
+            ItemBody::Reasoning {
                 text,
                 elapsed_seconds,
             } => crate::ItemPreview::Reasoning {
@@ -124,18 +130,13 @@ impl ActiveParts {
                 elapsed_seconds: *elapsed_seconds,
                 finished: !self.is_active(part),
             },
-            PartBody::Tool {
+            ItemBody::Tool {
                 call_id,
                 name,
                 preview,
                 progress,
             } => {
-                let phase = match progress {
-                    ToolProgress::Preparing { .. } => crate::ItemPhase::Preparing,
-                    ToolProgress::Running { .. } => crate::ItemPhase::Running,
-                    ToolProgress::Finished { result: Ok(_), .. } => crate::ItemPhase::Finished,
-                    ToolProgress::Finished { result: Err(_), .. } => crate::ItemPhase::Failed,
-                };
+                let phase = crate::ItemPhase::tool(progress);
                 crate::ItemPreview::Tool {
                     call_id: call_id.clone(),
                     name: bounded(name),
@@ -150,31 +151,24 @@ impl ActiveParts {
                         && preview.waiting_for_agent,
                 }
             }
-            PartBody::Context { update } => crate::ItemPreview::Context {
+            ItemBody::Context { update } => crate::ItemPreview::Context {
                 text: bounded(&update.text),
             },
-            PartBody::Summary { progress } => {
-                let (phase, text) = match progress {
-                    ash_core::SummaryProgress::Running { .. } => (crate::ItemPhase::Running, ""),
-                    ash_core::SummaryProgress::Finished { text, .. } => {
-                        (crate::ItemPhase::Finished, text.as_str())
-                    }
-                    ash_core::SummaryProgress::Failed { error, .. } => {
-                        (crate::ItemPhase::Failed, error.as_str())
-                    }
-                    ash_core::SummaryProgress::Cancelled { .. } => {
-                        (crate::ItemPhase::Cancelled, "")
-                    }
+            ItemBody::Summary { progress } => {
+                let text = match progress {
+                    ItemSummary::Finished { text, .. } => text.as_str(),
+                    ItemSummary::Failed { error, .. } => error.as_str(),
+                    _ => "",
                 };
+                let phase = crate::ItemPhase::summary(progress);
                 crate::ItemPreview::Summary {
                     phase,
                     text: bounded(text),
                 }
             }
-            PartBody::Received { .. }
-            | PartBody::ContextBaseline { .. }
-            | PartBody::ResponseEnd { .. }
-            | PartBody::ContinuationReset => return None,
+            ItemBody::ContextBaseline { .. }
+            | ItemBody::ResponseEnd { .. }
+            | ItemBody::ContinuationReset => return None,
         };
         Some(crate::ItemOverview {
             id: item_id(part.id),
@@ -197,36 +191,42 @@ impl ActiveParts {
         else {
             return Ok(None);
         };
-        let body = match &part.body {
-            PartBody::Text { text } => crate::ItemDetailBody::Message {
-                source: ash_core::MessageSource::Assistant,
-                content: vec![crate::MessageContentView::Text {
-                    text: text.clone(),
-                    truncated: false,
-                }],
-                submission: None,
-                reply_to: None,
+        let Some(output) = part.body.output() else {
+            return Ok(None);
+        };
+        let body = match output {
+            ItemBody::Message { content, .. } => match content.as_slice() {
+                [MessageContent::Text { text }] => crate::ItemDetailBody::Message {
+                    source: ash_core::MessageSource::Assistant,
+                    content: vec![crate::MessageContentView::Text {
+                        text: text.clone(),
+                        truncated: false,
+                    }],
+                    submission: None,
+                    reply_to: None,
+                },
+                [MessageContent::Image {
+                    media_type, alt, ..
+                }] => crate::ItemDetailBody::Message {
+                    source: ash_core::MessageSource::Assistant,
+                    content: vec![crate::MessageContentView::Image {
+                        content_index: 0,
+                        media_type: media_type.clone(),
+                        alt: alt.clone(),
+                    }],
+                    submission: None,
+                    reply_to: None,
+                },
+                _ => return Ok(None),
             },
-            PartBody::Image {
-                media_type, alt, ..
-            } => crate::ItemDetailBody::Message {
-                source: ash_core::MessageSource::Assistant,
-                content: vec![crate::MessageContentView::Image {
-                    content_index: 0,
-                    media_type: media_type.clone(),
-                    alt: alt.clone(),
-                }],
-                submission: None,
-                reply_to: None,
-            },
-            PartBody::Reasoning {
+            ItemBody::Reasoning {
                 text,
                 elapsed_seconds,
             } => crate::ItemDetailBody::Reasoning {
                 text: text.clone(),
                 elapsed_seconds: *elapsed_seconds,
             },
-            PartBody::Tool {
+            ItemBody::Tool {
                 call_id,
                 name,
                 progress,
@@ -250,32 +250,12 @@ impl ActiveParts {
                     result,
                 }
             }
-            PartBody::Context { update } => crate::ItemDetailBody::Context {
+            ItemBody::Context { update } => crate::ItemDetailBody::Context {
                 update: update.update.clone(),
             },
-            PartBody::Summary { progress } => crate::ItemDetailBody::Summary {
-                progress: match progress {
-                    ash_core::SummaryProgress::Running { started_at } => {
-                        ash_core::ItemSummary::Running {
-                            started_at: started_at.clone(),
-                        }
-                    }
-                    ash_core::SummaryProgress::Failed {
-                        elapsed_seconds,
-                        error,
-                    } => ash_core::ItemSummary::Failed {
-                        elapsed_seconds: *elapsed_seconds,
-                        error: error.clone(),
-                    },
-                    ash_core::SummaryProgress::Cancelled { elapsed_seconds } => {
-                        ash_core::ItemSummary::Cancelled {
-                            elapsed_seconds: *elapsed_seconds,
-                        }
-                    }
-                    ash_core::SummaryProgress::Finished { .. } => return Ok(None),
-                },
+            ItemBody::Summary { progress } => crate::ItemDetailBody::Summary {
+                progress: progress.clone(),
             },
-            // A completed summary's exact covered TurnCursor is resolved by confirmation.
             _ => return Ok(None),
         };
         let detail = crate::ItemDetail {
@@ -341,10 +321,13 @@ impl ActiveParts {
                     .find(|part| part.id == part_id)
                     .ok_or(AppError::Conflict)?;
                 let growth = text.len();
-                let reasoning = matches!(part.body, PartBody::Reasoning { .. });
-                match &mut part.body {
-                    PartBody::Text { text: current }
-                    | PartBody::Reasoning { text: current, .. } => current.push_str(&text),
+                let reasoning = matches!(part.body.output(), Some(ItemBody::Reasoning { .. }));
+                match part.body.output_mut() {
+                    Some(ItemBody::Message { content, .. }) => match content.as_mut_slice() {
+                        [MessageContent::Text { text: current }] => current.push_str(&text),
+                        _ => return Err(AppError::Conflict.into()),
+                    },
+                    Some(ItemBody::Reasoning { text: current, .. }) => current.push_str(&text),
                     _ => return Err(AppError::Conflict.into()),
                 }
                 if !reasoning && !text.trim().is_empty() {
@@ -412,10 +395,10 @@ impl ActiveParts {
                     .iter_mut()
                     .find(|part| part.id == part_id)
                     .ok_or(AppError::Conflict)?;
-                let PartBody::Reasoning {
+                let Some(ItemBody::Reasoning {
                     elapsed_seconds: elapsed,
                     ..
-                } = &mut part.body
+                }) = part.body.output_mut()
                 else {
                     return Err(AppError::Conflict.into());
                 };
@@ -430,6 +413,9 @@ impl ActiveParts {
         }
     }
     fn validate(&self, part: &Part) -> Result<(), AshError> {
+        if !part.is_valid() {
+            return Err(AppError::Conflict.into());
+        }
         if let Some(old) = self.parts.iter().find(|old| old.id == part.id) {
             if matches!(old.body, PartBody::Received { .. }) && old.body != part.body {
                 return Err(AppError::Conflict.into());
@@ -448,9 +434,13 @@ impl ActiveParts {
         let changed = index.is_none_or(|i| self.parts[i].body != part.body);
         let id = part.id;
         let public = public_part(&part);
-        let output = match &part.body {
-            PartBody::Text { text } => !text.trim().is_empty(),
-            PartBody::Image { .. } | PartBody::Tool { .. } => true,
+        let output = match part.body.output() {
+            Some(ItemBody::Message { content, .. }) => match content.as_slice() {
+                [MessageContent::Text { text }] => !text.trim().is_empty(),
+                [MessageContent::Image { .. }] => true,
+                _ => false,
+            },
+            Some(ItemBody::Tool { .. }) => true,
             _ => false,
         };
         if output {
@@ -459,20 +449,22 @@ impl ActiveParts {
             self.output.remove(&id);
         }
         let ended = matches!(
-            part.body,
-            PartBody::Tool {
+            part.body.output(),
+            Some(ItemBody::Tool {
                 progress: ToolProgress::Finished { .. },
                 ..
-            }
+            })
         );
         let size = part.byte_len();
         let state = self.states.entry(id).or_default();
         self.bytes = self.bytes.saturating_sub(state.bytes).saturating_add(size);
         state.bytes = size;
-        state.offset = match &part.body {
-            PartBody::Text { text } | PartBody::Reasoning { text, .. } => {
-                Some(text.encode_utf16().count() as u64)
-            }
+        state.offset = match part.body.output() {
+            Some(ItemBody::Message { content, .. }) => match content.as_slice() {
+                [MessageContent::Text { text }] => Some(text.encode_utf16().count() as u64),
+                _ => None,
+            },
+            Some(ItemBody::Reasoning { text, .. }) => Some(text.encode_utf16().count() as u64),
             _ => None,
         };
         state.ended |= ended;
@@ -513,21 +505,6 @@ impl ActiveParts {
             }
         }
         self.reset();
-    }
-    pub fn item_cursors(&self, turn_id: TurnId) -> Vec<crate::ItemCursor> {
-        let mut position = self.start_position;
-        self.parts
-            .iter()
-            .filter_map(|part| {
-                let current = position;
-                position += item_count(part);
-                public_part(part).then(|| crate::ItemCursor {
-                    turn_id,
-                    item_id: item_id(part.id),
-                    position: current,
-                })
-            })
-            .collect()
     }
     pub fn views_for(&self, turn_id: TurnId, wanted: &HashSet<ItemId>) -> Vec<crate::ItemOverview> {
         let mut position = self.start_position;
@@ -599,6 +576,106 @@ impl ActiveParts {
 mod tests {
     use super::*;
     #[test]
+    fn tool_and_summary_phases_agree_across_live_confirmed_and_step_views() {
+        use crate::{ItemDurability, ItemOverview, ItemPhase, ItemPreview, StepPreviewBody};
+        use ash_core::{Item, ItemBody, ItemSummary, ToolCallId, TurnCursor};
+
+        let tool = |progress| ItemBody::Tool {
+            call_id: ToolCallId::new(),
+            name: "test".into(),
+            preview: Default::default(),
+            progress,
+        };
+        let summary = |progress| ItemBody::Summary { progress };
+        let values = vec![
+            (
+                tool(ToolProgress::Preparing {
+                    input_text: String::new(),
+                }),
+                ItemPhase::Preparing,
+            ),
+            (
+                tool(ToolProgress::Running {
+                    input: serde_json::json!({}),
+                }),
+                ItemPhase::Running,
+            ),
+            (
+                tool(ToolProgress::Finished {
+                    input: serde_json::json!({}),
+                    result: Ok("ok".into()),
+                }),
+                ItemPhase::Finished,
+            ),
+            (
+                tool(ToolProgress::Finished {
+                    input: serde_json::json!({}),
+                    result: Err("failed".into()),
+                }),
+                ItemPhase::Failed,
+            ),
+            (
+                summary(ItemSummary::Running {
+                    started_at: "now".into(),
+                }),
+                ItemPhase::Running,
+            ),
+            (
+                summary(ItemSummary::Finished {
+                    text: "summary".into(),
+                    covered: TurnCursor::EndOfTurn {
+                        turn_id: TurnId::new(),
+                    },
+                    elapsed_seconds: 1,
+                }),
+                ItemPhase::Finished,
+            ),
+            (
+                summary(ItemSummary::Failed {
+                    elapsed_seconds: 1,
+                    error: "failed".into(),
+                }),
+                ItemPhase::Failed,
+            ),
+            (
+                summary(ItemSummary::Cancelled { elapsed_seconds: 1 }),
+                ItemPhase::Cancelled,
+            ),
+        ];
+        for (body, expected) in values {
+            let part = Part::new(body.clone());
+            let turn = TurnId::new();
+            let item = Item {
+                id: item_id(part.id),
+                session_id: ash_core::SessionId::new(),
+                turn_id: turn,
+                position: 0,
+                provider: None,
+                body,
+            };
+            let mut active = ActiveParts::default();
+            active.put(part.clone(), true).unwrap();
+            let live = active.view(&part, turn).unwrap();
+            let mut budget = usize::MAX;
+            let confirmed =
+                ItemOverview::new(&item, ItemDurability::Confirmed, &mut budget).unwrap();
+            for view in [&live, &confirmed] {
+                let phase = match &view.body {
+                    ItemPreview::Tool { phase, .. } | ItemPreview::Summary { phase, .. } => *phase,
+                    _ => panic!("expected tool or summary"),
+                };
+                assert_eq!(phase, expected);
+            }
+            let step = crate::StepPreview::from_part(&part).unwrap();
+            let confirmed_step = crate::StepPreview::from_item(&item).unwrap();
+            assert_eq!(step, confirmed_step);
+            assert!(matches!(
+                step.body,
+                StepPreviewBody::Tool { .. } | StepPreviewBody::Summary { .. }
+            ));
+        }
+    }
+    #[test]
     fn output_fact_tracks_visibility_and_temporary_revocation() {
         let mut active = ActiveParts::default();
         let part = Part::text("   ");
@@ -616,11 +693,11 @@ mod tests {
         assert!(active.has_output());
         active.clear(true);
         assert!(!active.has_output());
-        let image = Part::new(PartBody::Image {
+        let image = Part::new(Part::assistant_message(ash_core::MessageContent::Image {
             media_type: "image/png".into(),
             data: vec![1].into(),
             alt: None,
-        });
+        }));
         active.put(image, true).unwrap();
         assert!(active.has_output());
         active.stage(&[], true).unwrap();
@@ -661,7 +738,7 @@ mod tests {
     #[test]
     fn tool_preview_is_bounded_and_arguments_never_enter_public_changes() {
         let mut active = ActiveParts::default();
-        let part = Part::new(PartBody::Tool {
+        let part = Part::new(ash_core::ItemBody::Tool {
             preview: ash_core::ToolPreview {
                 description: "中".repeat(200),
                 ..Default::default()
@@ -709,7 +786,9 @@ mod tests {
             matches!(&changes[1], ActiveChange::Detail { operation: crate::ItemDetailOperation::TextAppend { utf16_offset: 3, text, .. }, .. } if text == "👋末尾")
         );
         assert!(matches!(&changes[0],ActiveChange::Upsert(item) if item.id==item_id(id)));
-        assert!(matches!(&active.parts[0].body,PartBody::Text {text} if text=="中🙂👋末尾"));
+        assert!(
+            matches!(active.parts[0].body.output(), Some(ItemBody::Message { content, .. }) if matches!(content.as_slice(), [MessageContent::Text { text }] if text == "中🙂👋末尾"))
+        );
     }
     #[test]
     fn replacement_and_append_in_same_batch_do_not_replay_text_twice() {
@@ -735,7 +814,7 @@ mod tests {
     #[test]
     fn ending_reasoning_rejects_appends_and_clear_revokes_identity() {
         let mut active = ActiveParts::default();
-        let part = Part::new(PartBody::Reasoning {
+        let part = Part::new(ash_core::ItemBody::Reasoning {
             text: "thinking".into(),
             elapsed_seconds: 0,
         });
@@ -770,7 +849,7 @@ mod tests {
     #[test]
     fn staged_tool_detail_keeps_public_metadata_but_never_image_bytes_or_provider() {
         let mut active = ActiveParts::default();
-        let part = Part::new(PartBody::Tool {
+        let part = Part::new(ash_core::ItemBody::Tool {
             preview: ash_core::ToolPreview::text("not in detail").into(),
             name: "tool".into(),
             call_id: ash_core::ToolCallId::new(),
@@ -799,13 +878,17 @@ mod tests {
             start_position: 9,
             ..Default::default()
         };
-        let receipt = Part::new(PartBody::Received {
-            input_ids: vec![
-                ash_core::MessageId::new(),
-                ash_core::MessageId::new(),
-                ash_core::MessageId::new(),
-            ],
-        });
+        let receipt = Part {
+            id: ash_core::PartId::new(),
+            body: PartBody::Received {
+                input_ids: vec![
+                    ash_core::ItemId::new(),
+                    ash_core::ItemId::new(),
+                    ash_core::ItemId::new(),
+                ],
+            },
+            provider: None,
+        };
         let text = Part::text("answer");
         active.put(receipt.clone(), true).unwrap();
         assert!(active.take_changes(TurnId::new()).is_empty());

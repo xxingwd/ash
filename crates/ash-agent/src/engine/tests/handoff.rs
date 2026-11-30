@@ -66,30 +66,30 @@ async fn accept_handoff(receiver: &mut TestReceiver) -> Vec<Part> {
     }
 }
 
-fn confirmed_handoff(parts: &[Part], covered: MessageId) -> (&str, &str) {
+fn confirmed_handoff(parts: &[Part], covered: TurnId) -> (&str, &str) {
     assert_eq!(
         parts.len(),
         2,
         "summary and baseline are confirmed together"
     );
-    let PartBody::ContextBaseline { values, system } = &parts[1].body else {
+    let PartBody::Output(ash_core::ItemBody::ContextBaseline { values, system }) = &parts[1].body
+    else {
         panic!("expected the rebuilt baseline alongside the summary");
     };
     assert!(values.is_empty());
     assert!(!system.is_empty());
-    let PartBody::Summary {
+    let PartBody::Output(ash_core::ItemBody::Summary {
         progress:
-            SummaryProgress::Finished {
+            ash_core::ItemSummary::Finished {
                 text,
-                covered_through,
-                covered_part: None,
+                covered: ash_core::TurnCursor::EndOfTurn { turn_id },
                 ..
             },
-    } = &parts[0].body
+    }) = &parts[0].body
     else {
         panic!("expected a validated finished summary");
     };
-    assert_eq!(*covered_through, covered);
+    assert_eq!(uuid::Uuid::from(*turn_id), uuid::Uuid::from(covered));
     (text, system)
 }
 
@@ -116,10 +116,10 @@ async fn consecutive_confirmed_compactions_merge_facts_and_user_constraints_into
         Agent::new(ash_core::ModelId::new("test"), vec![]).with_max_context_tokens(100_000),
         context,
     );
-    let first_covered = MessageId::new();
+    let first_covered = TurnId::new();
     runner.state.compaction = Some(Arc::new(CompactionPlan {
         covered: ash_core::TurnCursor::EndOfTurn {
-            turn_id: uuid::Uuid::from(first_covered).into(),
+            turn_id: first_covered,
         },
         execution: false,
         prefix: first_prefix,
@@ -147,10 +147,10 @@ async fn consecutive_confirmed_compactions_merge_facts_and_user_constraints_into
         Input::user(format!("Verify the result. {RETAINED_FACT}")),
         vec![],
     );
-    let second_covered = MessageId::new();
+    let second_covered = TurnId::new();
     runner.state.compaction = Some(Arc::new(CompactionPlan {
         covered: ash_core::TurnCursor::EndOfTurn {
-            turn_id: uuid::Uuid::from(second_covered).into(),
+            turn_id: second_covered,
         },
         execution: false,
         prefix: second_prefix,
@@ -174,7 +174,7 @@ async fn consecutive_confirmed_compactions_merge_facts_and_user_constraints_into
     assert!(runner.state.compaction.is_none());
 
     let (result, _) = tokio::join!(runner.run_loop(), accept_handoff(&mut receiver));
-    assert_eq!(result.unwrap(), MessageResult::Stopped(StopReason::EndTurn));
+    assert_eq!(result.unwrap(), TurnResult::Stopped(StopReason::EndTurn));
     let started = model.started.lock().unwrap();
     assert_eq!(
         started.len(),

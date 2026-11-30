@@ -104,7 +104,7 @@ App 的 Collaboration 来源自己声明根／子／Bot 角色共享的九个合
 
 公开 `ash-agent/tests/tool_declarations.rs` 验证合法不可用／强行调用、来源缺失或未观察、拼写错误、
 执行器撤销；原 App 的 Bot／普通根／子角色回归保持。词汇机制自身不改持久协议；
-当前数据库为schema27／RPC14（Bot资源始于25，Goal状态始于26，typed续跑输入始于27），
+该机制首版对应 schema 27／RPC 14；现行版本见[迁移指南](../MIGRATING.md)。
 旧 Extension 实现因默认方法保持源码兼容；依赖核心对 `collaboration` 名称特判的自定义宿主须改为
 显式声明，不能继续依靠字符串冒充装配事实。
 

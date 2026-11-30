@@ -2,7 +2,6 @@ import assert from 'node:assert/strict';
 import { chromium } from 'playwright';
 import {
   clickNewSession,
-  readRecoveryRecords,
   readRecoveryValue,
   rpcCall,
   waitForApp,
@@ -48,14 +47,11 @@ try {
       try {
         const packet = JSON.parse(String(raw));
         for (const request of Array.isArray(packet) ? packet : [packet]) {
-          if (request.method === 'session/create') creation = request.params;
-          if (request.method === 'session/send') {
-            assert.ok(creation, 'The real session is created before submitting its first input');
+          if (request.method === 'session/start') {
+            creation = request.params;
             sent = request;
-            identity = await readRecoveryValue(first, `ash.uncertain.${creation.session_id}`);
-            assert.equal(identity.id, request.params.message_id);
-            assert.equal(identity.branch, request.params.branch_id);
-            assert.deepEqual(identity.input, request.params.input);
+            identity = await readRecoveryValue(first, `ash.create.${creation.project_id}`);
+            assert.deepEqual(identity, request.params);
           }
         }
         server.send(raw);
@@ -83,8 +79,10 @@ try {
   await first.locator('.model-trigger').waitFor();
   await first.locator('#message-input').fill(text);
   await first.locator('#send').click();
-  assert.equal(await deadline(acknowledged.promise, 'the real session/send acknowledgement'), null);
-  assert.equal((await readRecoveryValue(first, `ash.uncertain.${creation.session_id}`)).id, identity.id);
+  const result = await deadline(acknowledged.promise, 'the real session/start acknowledgement');
+  assert.equal(result.session_id, creation.session_id);
+  assert.equal(result.input_item_id, creation.input_item_id);
+  assert.deepEqual(await readRecoveryValue(first, `ash.create.${creation.project_id}`), identity);
   await first.close();
 
   const recovered = await context.newPage();
@@ -94,38 +92,28 @@ try {
     route.onMessage((raw) => {
       const packet = JSON.parse(String(raw));
       for (const request of Array.isArray(packet) ? packet : [packet])
-        if (request.method === 'session/send') confirmations.push(request.params);
+        if (request.method === 'session/start') confirmations.push(request.params);
       server.send(raw);
     });
   });
-  await recovered.goto(`${base}/sessions/${creation.session_id}`);
+  await recovered.goto(`${base}/projects/${creation.project_id}`);
   await waitForApp(recovered);
-  const pendingKey = `ash.uncertain.${creation.session_id}`;
-  const draftKey = `ash.input.${creation.project_id}/${creation.session_id}`;
-  await deadline(
-    (async () => {
-      for (;;) {
-        const [pending, draft] = await readRecoveryRecords(recovered, [pendingKey, draftKey]);
-        assert.equal(
-          pending?.value === null,
-          draft?.value === null,
-          'A single readonly transaction never observes the old draft and submission cleared separately',
-        );
-        if (pending?.value === null && draft?.value === null) break;
-        await recovered.evaluate(() => new Promise(requestAnimationFrame));
-      }
-    })(),
-    'atomic recovery acknowledgement',
-  );
+  assert.deepEqual(await readRecoveryValue(recovered, `ash.create.${creation.project_id}`), identity);
+  assert.equal(confirmations.length, 0, 'Recovery never retries the request implicitly');
+  await recovered.locator('#send').click();
+  await recovered.waitForURL(`**/sessions/${creation.session_id}`);
+  await waitForRecoveryValue(recovered, `ash.create.${creation.project_id}`, (value) => value === null);
   assert.equal(await recovered.locator('#message-input').inputValue(), '');
   assert.ok(confirmations.length > 0, 'Recovery verifies the persisted request against the real backend');
   for (const request of confirmations) assert.deepEqual(request, sent.params);
   const snapshot = await rpcCall(base, 'session/read', { session_id: creation.session_id });
-  const users = snapshot.messages.filter((message) => message.role === 'user');
+  const users = snapshot.items.filter(
+    (item) => item.body.kind === 'message' && item.body.source.kind === 'user',
+  );
   assert.equal(users.length, 1, 'Recovery cannot create another user input');
-  assert.equal(users[0].id, identity.id);
+  assert.equal(users[0].id, identity.input_item_id);
   console.log(
-    'PASS DATA real backend: lost acknowledgement recovers the same MessageId and clears recovery atomically',
+    'PASS DATA real backend: lost acknowledgement recovers the same Input ItemId and clears recovery atomically',
   );
 
   const projectUrl = `${base}/projects/${creation.project_id}`;
@@ -138,7 +126,8 @@ try {
     route.onMessage((raw) => {
       const packet = JSON.parse(String(raw));
       for (const request of Array.isArray(packet) ? packet : [packet])
-        if (['session/create', 'session/send'].includes(request.method)) staleWrites.push(request);
+        if (['session/create', 'session/start', 'session/send'].includes(request.method))
+          staleWrites.push(request);
       server.send(raw);
     });
   });

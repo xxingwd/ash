@@ -2,11 +2,11 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { chromium } from 'playwright';
 import {
-  makeSession,
-  mockRpc,
+  makeTurnSession,
+  mockTurnRpc,
   readRecoveryRecord,
   readRecoveryValue,
-  seedRecovery,
+  seedRecoveryAt,
   waitForApp,
 } from './test-helpers.js';
 
@@ -18,7 +18,7 @@ const project = {
   name: 'Branch recovery',
   archived: false,
 };
-const session = makeSession(randomUUID(), project.id, {
+const session = makeTurnSession(randomUUID(), project.id, {
   selected_branch_id: randomUUID(),
   active_turn_id: null,
   revision: '8',
@@ -38,7 +38,7 @@ function snapshot(scope) {
   const reading = scope.kind === 'session';
   return {
     scope,
-    projects: scope.kind === 'projects' ? [project] : [],
+    projects: scope.kind === 'project' ? [] : [project],
     sessions: scope.kind === 'projects' ? [] : [session],
     branches: reading
       ? [{ id: branch, session_id: session.id, fork: null, head: { kind: 'fixed', cursor: end } }]
@@ -137,10 +137,8 @@ async function check(action, target, actionParams) {
   const writes = [];
   let serial = 0;
   try {
-    await mockRpc(page, async ({ method, params }) => {
+    await mockTurnRpc(page, async ({ method, params }) => {
       switch (method) {
-        case 'initialize':
-          return { protocol_version: 16, instance_id: 'branch-recovery-fixture' };
         case 'model/list':
           return { current: session.model, choices: [] };
         case 'subscription/subscribe':
@@ -162,13 +160,10 @@ async function check(action, target, actionParams) {
           throw new Error(`Unexpected branch recovery RPC: ${method}`);
       }
     });
-    const seedUrl = `${base}/branch-recovery-seed`;
-    await page.route(seedUrl, (route) =>
-      route.fulfill({ contentType: 'text/html', body: '<!doctype html>' }),
-    );
-    await page.goto(seedUrl);
-    await seedRecovery(page, key, pending);
-    await seedRecovery(page, draftKey, draft);
+    await seedRecoveryAt(page, base, [
+      [key, pending],
+      [draftKey, draft],
+    ]);
     const confirm = page.getByRole('button', { name: '确认上次分支结果', exact: true });
     const expected = { method: `session/${action}`, params: pending.params };
 

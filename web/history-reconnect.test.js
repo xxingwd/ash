@@ -3,11 +3,11 @@ import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright';
 import { createServer } from 'vite-plus';
-import { makeSession, waitForApp } from './test-helpers.js';
+import { makeTurnSession, waitForApp } from './test-helpers.js';
 
 const failBridge = process.env.ASH_WEB_TEST_PHASE === 'bridge-error';
 const project = { id: 'project', name: 'Test', directory: '/fixture', archived: false };
-const session = makeSession('session', project.id, { active_turn_id: null });
+const session = makeTurnSession('session', project.id, { active_turn_id: null });
 const branch = session.selected_branch_id;
 const end = (turn_id) => ({ kind: 'end_of_turn', turn_id });
 const rows = Array.from({ length: 7 }, (_, i) => ({
@@ -85,7 +85,7 @@ try {
       const { id, method, params } = JSON.parse(String(raw));
       switch (method) {
         case 'initialize':
-          send({ id, result: { protocol_version: 16, instance_id: 'same-runtime' } });
+          send({ id, result: { protocol_version: 19, instance_id: 'same-runtime' } });
           break;
         case 'subscription/subscribe': {
           const scope = params.scope;

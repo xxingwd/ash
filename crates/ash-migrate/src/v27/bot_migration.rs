@@ -409,7 +409,7 @@ mod tests {
     #[test]
     fn claimed_and_consumed_channel_inputs_keep_their_original_ids() {
         use crate::legacy::PartRef;
-        use ash_core::{Part, PartBody};
+        use crate::legacy::{Part, PartBody};
         for consumed in [false, true] {
             let (mut source, session, project, mut input, _) = fixture();
             let mut branch = Branch::root(session.selected_branch_id, session.id);

@@ -27,7 +27,13 @@ const fixtures: RecoveryValues = {
     input: { content: [{ kind: 'text', text: '发送' }] },
     mode: 'followup',
   },
-  create: { project_id: 's', session_id: 'new-session', model: 'provider/model' },
+  create: {
+    project_id: 's',
+    session_id: 'new-session',
+    model: 'provider/model',
+    input_item_id: 'first',
+    input: { content: [] },
+  },
   copy: { source_session_id: 's', session_id: 'copy' },
   branch: {
     action: 'edit',
@@ -56,17 +62,11 @@ const branchRequests: BranchRequest[] = [
   { action: 'select', target: branchBase.branch_id, params: branchBase },
 ];
 const kinds = Object.keys(fixtures) as RecoveryKind[];
-let legacy: Map<string, string>;
 let peers: IDBPDatabase[];
 
 beforeEach(() => {
   vi.stubGlobal('indexedDB', new IDBFactory());
-  legacy = new Map();
   peers = [];
-  vi.stubGlobal('localStorage', {
-    getItem: (key: string) => legacy.get(key) ?? null,
-    removeItem: (key: string) => legacy.delete(key),
-  });
   recoveryEvents.onError = vi.fn();
 });
 afterEach(async () => {
@@ -111,15 +111,13 @@ describe('recovery records', () => {
     expect(record.revision).toMatch(/^[0-9a-f-]{36}$/);
     expect((await readRecovery('input', 'http-origin')).value).toEqual(draft('局域网草稿'));
   });
-  it('shares one lazy connection and does not overwrite a concurrently migrated record', async () => {
+  it('shares one lazy connection for simultaneous reads', async () => {
     const open = vi.spyOn(indexedDB, 'open');
-    legacy.set('ash.input.s', JSON.stringify(draft()));
     expect(open).not.toHaveBeenCalled();
     const [first, second] = await Promise.all([readRecovery('input', 's'), readRecovery('input', 's')]);
     expect(open).toHaveBeenCalledTimes(1);
-    expect(first.revision).not.toBeNull();
+    expect(first).toEqual({ key: 'ash.input.s', revision: null, value: null });
     expect(second).toEqual(first);
-    expect(legacy.has('ash.input.s')).toBe(false);
   });
 
   it.each(kinds)('reads, writes and deletes %s with a persisted revision', async (kind) => {
@@ -138,33 +136,14 @@ describe('recovery records', () => {
     expect(await db.get('recovery', record.key)).toEqual({ revision: record.revision, value: null });
   });
 
-  it.each(kinds)('migrates legacy %s only after its transaction commits', async (kind) => {
-    legacy.set(`ash.${kind}.s`, JSON.stringify(fixtures[kind]));
-    let committed = false;
-    observePut((store) => {
-      store.transaction.addEventListener('complete', () => (committed = true));
-    });
-    const remove = vi.spyOn(localStorage, 'removeItem').mockImplementation((key) => {
-      expect(committed).toBe(true);
-      legacy.delete(key);
-    });
-    const record = await readRecovery(kind, 's');
-    expect(record.value).toEqual(fixtures[kind]);
-    expect(remove).toHaveBeenCalledWith(record.key);
-    expect(await (await peer()).get('recovery', record.key)).toEqual({
-      revision: record.revision,
-      value: record.value,
-    });
-  });
-
-  it.each(branchRequests)('migrates a legacy $action request with its exact parameters', async (request) => {
-    const key = 'ash.branch.s';
-    legacy.set(key, JSON.stringify(request));
-    const recovered = await readRecovery('branch', 's');
-    expect(recovered.value).toEqual(request);
-    expect(await readRecovery('branch', 's')).toEqual(recovered);
-    expect(legacy.has(key)).toBe(false);
-  });
+  it.each(branchRequests)(
+    'restores a persisted $action request with its exact parameters',
+    async (request) => {
+      const record = await readRecovery('branch', 's');
+      await writeRecovery(record, request);
+      expect(await readRecovery('branch', 's')).toEqual({ ...record, value: request });
+    },
+  );
 
   it.each([
     { ...fixtures.branch, target: 'displayed-item' },
@@ -184,108 +163,11 @@ describe('recovery records', () => {
     expect(await db.get('recovery', key)).toEqual(record);
   });
 
-  it('never reads or deletes obsolete ash.draft keys', async () => {
-    legacy.set('ash.draft.s', '{damaged old data');
-    const get = vi.spyOn(localStorage, 'getItem');
-    const remove = vi.spyOn(localStorage, 'removeItem');
-    expect((await readRecovery('input', 's')).value).toBeNull();
-    expect(get.mock.calls.every(([key]) => key === 'ash.input.s')).toBe(true);
-    expect(remove).not.toHaveBeenCalled();
-    expect(legacy.get('ash.draft.s')).toBe('{damaged old data');
-  });
-
-  it.each([false, true])(
-    'does not overwrite an existing record during repeated migration (deleted=%s)',
-    async (deleted) => {
-      const record = await readRecovery('input', 's');
-      await writeRecovery(record, deleted ? null : draft('新版'));
-      legacy.set(record.key, JSON.stringify(draft('旧版')));
-      expect(await readRecovery('input', 's')).toEqual(record);
-      expect(legacy.has(record.key)).toBe(false);
-    },
-  );
-
-  it.each(
-    kinds.flatMap((kind) => [
-      { kind, deleted: false },
-      { kind, deleted: true },
-    ]),
-  )(
-    'keeps current $kind authoritative over corrupt legacy data (deleted=$deleted)',
-    async ({ kind, deleted }) => {
-      const record = await readRecovery(kind, 's');
-      await writeRecovery(record, deleted ? null : fixtures[kind]);
-      const put = vi.spyOn(IDBObjectStore.prototype, 'put');
-      for (const source of ['{broken JSON', JSON.stringify({ damaged: true })]) {
-        legacy.set(record.key, source);
-        expect(await readRecovery(kind, 's')).toEqual(record);
-        expect(legacy.get(record.key)).toBe(source);
-      }
-      expect(recoveryEvents.onError).toHaveBeenCalledTimes(2);
-      expect(recoveryEvents.onError).toHaveBeenCalledWith(expect.objectContaining({ kind: 'corrupt' }));
-      expect(put).not.toHaveBeenCalled();
-    },
-  );
-
-  it('does not replace corrupt current data with an otherwise valid legacy source', async () => {
-    const db = await peer();
-    await db.put('recovery', { revision: 'broken-current', value: {} }, 'ash.input.s');
-    const source = JSON.stringify(draft('valid legacy'));
-    legacy.set('ash.input.s', source);
-    await expect(readRecovery('input', 's')).rejects.toMatchObject({ kind: 'corrupt' });
-    expect(legacy.get('ash.input.s')).toBe(source);
-    expect(await db.get('recovery', 'ash.input.s')).toEqual({ revision: 'broken-current', value: {} });
-  });
-
-  it('keeps a legacy value changed while migration was committing', async () => {
-    const key = 'ash.input.s';
-    const newer = JSON.stringify(draft('其他页面的新内容'));
-    legacy.set(key, JSON.stringify(draft('原始内容')));
-    observePut((store) => {
-      store.transaction.addEventListener('complete', () => legacy.set(key, newer));
-    });
-    expect((await readRecovery('input', 's')).value).toEqual(draft('原始内容'));
-    expect(legacy.get(key)).toBe(newer);
-  });
-
-  it('keeps the committed IDB record and reports failure when removing the legacy source fails', async () => {
-    const key = 'ash.input.s';
-    const source = JSON.stringify(draft());
-    legacy.set(key, source);
-    vi.spyOn(localStorage, 'removeItem').mockImplementation(() => {
-      throw new DOMException('Storage denied', 'SecurityError');
-    });
-    await expect(readRecovery('input', 's')).rejects.toMatchObject({ kind: 'unavailable' });
-    expect(legacy.get(key)).toBe(source);
-    expect((await (await peer()).get('recovery', key)).value).toEqual(draft());
-  });
-
-  it('defaults only a missing mode to steer without changing submission identity or input', async () => {
-    const { mode: _mode, ...old } = fixtures.uncertain;
-    legacy.set('ash.uncertain.s', JSON.stringify(old));
-    const record = await readRecovery('uncertain', 's');
-    expect(record.value).toEqual({ ...old, mode: 'steer' });
-    const db = await peer();
-    expect((await db.get('recovery', record.key)).value).toEqual({ ...old, mode: 'steer' });
-  });
-
   it.each(['followup', 'steer', 'inject'] as const)('preserves explicit submission mode %s', async (mode) => {
-    legacy.set('ash.uncertain.s', JSON.stringify({ ...fixtures.uncertain, mode }));
-    expect((await readRecovery('uncertain', 's')).value).toEqual({ ...fixtures.uncertain, mode });
-  });
-
-  it.each(kinds)('preserves corrupt legacy %s instead of treating it as missing', async (kind) => {
-    const source = JSON.stringify({ id: 'broken', text: '不能丢弃' });
-    legacy.set(`ash.${kind}.s`, source);
-    await expect(readRecovery(kind, 's')).rejects.toMatchObject({ kind: 'corrupt' });
-    expect(legacy.get(`ash.${kind}.s`)).toBe(source);
-    expect(await (await peer()).get('recovery', `ash.${kind}.s`)).toBeUndefined();
-  });
-
-  it.each(['{broken', 'false', '[]'])('preserves malformed legacy JSON %s', async (source) => {
-    legacy.set('ash.input.s', source);
-    await expect(readRecovery('input', 's')).rejects.toMatchObject({ kind: 'corrupt' });
-    expect(legacy.get('ash.input.s')).toBe(source);
+    const record = await readRecovery('uncertain', 's');
+    const value = { ...fixtures.uncertain, mode };
+    await writeRecovery(record, value);
+    expect((await readRecovery('uncertain', 's')).value).toEqual(value);
   });
 
   it.each(kinds)('rejects a corrupt persisted %s value', async (kind) => {
@@ -295,22 +177,88 @@ describe('recovery records', () => {
     expect(await db.get('recovery', `ash.${kind}.s`)).toEqual({ revision: 'revision', value: {} });
   });
 
+  it('rejects ACP-bound drafts and creation requests without deleting them', async () => {
+    const db = await peer();
+    for (const [kind, value] of [
+      ['input', { ...draft(), engine_id: 'external', model: 'provider/model' }],
+      ['create', { ...fixtures.create, engine_id: 'external' }],
+      ['create', { project_id: 's', session_id: 'new-session', engine_id: 'external' }],
+    ] as const) {
+      const key = `ash.${kind}.s`;
+      const record = { revision: 'revision', value };
+      await db.put('recovery', record, key);
+      await expect(readRecovery(kind, 's')).rejects.toMatchObject({ kind: 'corrupt' });
+      expect(await db.get('recovery', key)).toEqual(record);
+    }
+  });
+
+  it('retains an unsupported pre-start creation for manual reconciliation', async () => {
+    const db = await peer();
+    const record = {
+      revision: 'legacy',
+      value: { project_id: 's', session_id: 'old', model: 'provider/model' },
+    };
+    await db.put('recovery', record, 'ash.create.s');
+    await expect(readRecovery('create', 's')).rejects.toMatchObject({ kind: 'unsupported' });
+    expect(await db.get('recovery', 'ash.create.s')).toEqual(record);
+  });
+
+  it.each([
+    ['input', { ...draft(), unexpected: true }],
+    ['create', { ...fixtures.create, unexpected: true }],
+    ['create', { ...fixtures.create, input_item_id: 'item', input: { content: [] }, unexpected: true }],
+  ] as const)('leaves a %s record with unknown keys untouched', async (kind, value) => {
+    const db = await peer();
+    const key = `ash.${kind}.s`;
+    const record = { revision: 'revision', value };
+    await db.put('recovery', record, key);
+    await expect(readRecovery(kind, 's')).rejects.toMatchObject({ kind: 'corrupt' });
+    expect(await db.get('recovery', key)).toEqual(record);
+  });
+
+  it('writes current draft, create and start records with their supported fields', async () => {
+    const input = await readRecovery('input', 's');
+    const create = await readRecovery('create', 's');
+    const value: DraftInput = {
+      text: 'draft',
+      attachments: [{ kind: 'file', name: 'a', text: 'b' }],
+      model: 'provider/model',
+    };
+    await writeRecovery(input, value);
+    expect((await readRecovery('input', 's')).value).toEqual(value);
+    await writeRecovery(create, fixtures.create);
+    expect((await readRecovery('create', 's')).value).toEqual(fixtures.create);
+    const start = {
+      ...fixtures.create,
+      input_item_id: 'item',
+      input: { content: [{ kind: 'text' as const, text: 'hello' }] },
+    };
+    await writeRecovery(create, start);
+    expect((await readRecovery('create', 's')).value).toEqual(start);
+  });
+
   it('rejects malformed persisted envelopes and invalid submission modes', async () => {
     const db = await peer();
     await db.put('recovery', { value: draft() }, 'ash.input.s');
     await expect(readRecovery('input', 's')).rejects.toMatchObject({ kind: 'corrupt' });
-    legacy.set('ash.uncertain.s', JSON.stringify({ ...fixtures.uncertain, mode: null }));
-    await expect(readRecovery('uncertain', 's')).rejects.toMatchObject({ kind: 'corrupt' });
+    for (const mode of [undefined, null]) {
+      const key = 'ash.uncertain.s';
+      const record = { revision: 'revision', value: { ...fixtures.uncertain, mode } };
+      await db.put('recovery', record, key);
+      await expect(readRecovery('uncertain', 's')).rejects.toMatchObject({ kind: 'corrupt' });
+      expect(await db.get('recovery', key)).toEqual(record);
+    }
   });
 
   it('rejects request identities that do not match their storage target', async () => {
+    const db = await peer();
     for (const kind of ['create', 'copy', 'uncertain', 'branch'] as const) {
-      legacy.set(`ash.${kind}.other`, JSON.stringify(fixtures[kind]));
+      await db.put('recovery', { revision: 'revision', value: fixtures[kind] }, `ash.${kind}.other`);
       await expect(readRecovery(kind, 'other')).rejects.toMatchObject({ kind: 'corrupt' });
     }
   });
 
-  it('saves and restores an 8 MiB Base64 snapshot without using localStorage for writes', async () => {
+  it('saves and restores an 8 MiB Base64 snapshot', async () => {
     const value: DraftInput = {
       text: '大图片',
       attachments: [{ kind: 'image', media_type: 'image/png', data: 'YWJj'.repeat((8 * 1024 * 1024) / 4) }],
@@ -321,7 +269,6 @@ describe('recovery records', () => {
     expect(record.value?.text).toBe('大图片');
     await closeRecovery();
     expect((await readRecovery('input', 's')).value).toEqual({ ...value, text: '大图片' });
-    expect(legacy.size).toBe(0);
   });
 });
 
@@ -456,20 +403,6 @@ describe('atomic recovery changes', () => {
     expect((await readRecovery('input', 'second')).value).toBeNull();
   });
 
-  it('retains the migration source on transaction abort and can retry', async () => {
-    const source = JSON.stringify(draft());
-    legacy.set('ash.input.s', source);
-    const put = observePut((store, request) => {
-      request.addEventListener('success', () => store.transaction.abort());
-    });
-    await expect(readRecovery('input', 's')).rejects.toMatchObject({ kind: 'unavailable' });
-    put.mockRestore();
-    expect(legacy.get('ash.input.s')).toBe(source);
-    expect(await (await peer()).get('recovery', 'ash.input.s')).toBeUndefined();
-    expect((await readRecovery('input', 's')).value).toEqual(draft());
-    expect(legacy.has('ash.input.s')).toBe(false);
-  });
-
   it('classifies quota failures and does not publish an unsuccessful write', async () => {
     const record = await readRecovery('input', 's');
     vi.spyOn(IDBObjectStore.prototype, 'put').mockImplementation(() => {
@@ -527,10 +460,13 @@ describe('recovery database lifecycle', () => {
     });
     await readRecovery('input', 's');
     expect(moduleConnection).toBeDefined();
+    const terminated = new Promise<Error>((resolve) => {
+      recoveryEvents.onError = resolve;
+    });
     // fake-indexeddb 6.2.8 incorrectly declares a constructor parameter; runtime expects an instance.
     forceCloseDatabase(moduleConnection as unknown as Parameters<typeof forceCloseDatabase>[0]);
+    await expect(terminated).resolves.toMatchObject({ kind: 'upgrade' });
     await expect(writeRecovery(record, draft())).rejects.toMatchObject({ kind: 'upgrade' });
-    expect(recoveryEvents.onError).toHaveBeenCalledWith(expect.objectContaining({ kind: 'upgrade' }));
     expect(await db.get('recovery', record.key)).toBeUndefined();
   });
 });

@@ -1,6 +1,6 @@
 import { chromium } from 'playwright';
 import assert from 'node:assert/strict';
-import { makeBranch, makeMessage, makeSession, mockRpc, textPart, waitForApp } from './test-helpers.js';
+import { makeTurnSession, mockTurnRpc, turnSnapshot, waitForApp } from './test-helpers.js';
 
 const browser = await chromium.launch({
   executablePath: process.env.ASH_WEB_BROWSER_PATH,
@@ -17,51 +17,63 @@ const project = {
   name: 'Promotion',
   archived: false,
 };
-const source = makeSession('promotion-a', project.id, {
+const source = makeTurnSession('promotion-a', project.id, {
   title: '来源会话',
-  active_message_id: 'promotion-run',
+  active_turn_id: 'promotion-run',
   queued: 1,
   dispatch_enabled: true,
 });
-const other = makeSession('promotion-b', project.id, { title: '其他会话' });
-let pending = makeMessage('promotion-input', source.id, [textPart('promotion-text', '补充当前任务')], {
-  role: 'user',
-  queue_order: '1',
-  queue: { kind: 'queued' },
-  execution: null,
-});
+const other = makeTurnSession('promotion-b', project.id, { title: '其他会话' });
+const pending = {
+  id: 'promotion-input',
+  turn_id: 'promotion-pending',
+  position: 0,
+  durability: 'confirmed',
+  body: {
+    kind: 'message',
+    source: { kind: 'user' },
+    content: [{ kind: 'text', text: '补充当前任务', truncated: false }],
+    submission: {
+      original_branch_id: source.selected_branch_id,
+      original_mode: 'followup',
+      queue_order: '1',
+      created_at: source.created_at,
+    },
+    reply_to: null,
+    has_detail: false,
+  },
+};
+const pendingTurn = {
+  id: pending.turn_id,
+  session_id: source.id,
+  branch_id: source.selected_branch_id,
+  created_at: source.created_at,
+  state: { kind: 'pending', first_item: pending.id },
+  has_output: false,
+};
 const promotions = [];
-let sourceSubscription = null;
 
 await page.addInitScript(
-  ({ project, source }) =>
-    localStorage.setItem('ash.last-session', JSON.stringify({ project: project.id, id: source.id })),
-  { project, source },
+  ({ source }) => localStorage.setItem('ash.last-session', JSON.stringify({ id: source.id })),
+  { source },
 );
 
-await mockRpc(page, async (call, socket) => {
+await mockTurnRpc(page, async (call) => {
   switch (call.method) {
-    case 'initialize':
-      return { protocol_version: 16, instance_id: 'promotion-fixture' };
     case 'model/list':
       return { current: '', choices: [] };
     case 'subscription/unsubscribe':
       return null;
     case 'subscription/subscribe': {
       const scope = call.params.scope;
-      const session = scope.kind === 'session' && scope.session_id === other.id ? other : source;
       const subscription_id = JSON.stringify(scope);
-      if (scope.kind === 'session' && scope.session_id === source.id) sourceSubscription = subscription_id;
-      return {
-        subscription_id,
-        snapshot: {
-          scope,
-          projects: scope.kind === 'projects' ? [project] : [],
-          sessions: scope.kind === 'projects' ? [] : session.id === source.id ? [source, other] : [session],
-          messages: scope.kind === 'session' && session.id === source.id ? [pending] : [],
-          branches: scope.kind === 'session' ? [makeBranch(session.id, null)] : [],
-        },
-      };
+      const snapshot = turnSnapshot(scope, [project], [source, other]);
+      if (scope.kind === 'session' && scope.session_id === source.id) {
+        snapshot.turns.push(pendingTurn);
+        snapshot.items.push(pending);
+        snapshot.queue_range_id = 'promotion-queue';
+      }
+      return { subscription_id, snapshot };
     }
     case 'session/promote': {
       const request = { params: call.params };
@@ -70,20 +82,7 @@ await mockRpc(page, async (call, socket) => {
         request.reject = reject;
       });
       promotions.push(request);
-      const value = await request.settled;
-      if (value) {
-        pending = { ...pending, mode: 'steer' };
-        socket.send(
-          JSON.stringify({
-            jsonrpc: '2.0',
-            method: 'event',
-            params: {
-              subscription_id: sourceSubscription,
-              event: { kind: 'message_baseline', range_id: 'promotion-live', message: pending },
-            },
-          }),
-        );
-      }
+      await request.settled;
       return {};
     }
     default:
@@ -125,8 +124,8 @@ try {
   await nextPromotion(0);
   assert.deepEqual(promotions[0].params, {
     branch_id: `${source.id}-branch`,
-    message_id: pending.id,
-    execution_id: source.active_message_id,
+    input_item_id: pending.id,
+    turn_id: source.active_turn_id,
   });
 
   await page.evaluate(() => {
@@ -175,8 +174,10 @@ try {
   await nextPromotion(2);
   assert.equal(promotions.length, 3, 'A second retry sends exactly one more promotion');
   promotions[2].resolve(true);
-  await entry().locator('.input-tag', { hasText: '补充' }).waitFor();
-  assert.equal(await promote().count(), 0, 'A promoted input cannot be promoted again');
+  await page.waitForFunction(
+    () => !document.querySelector('[data-pending-entry="promotion-input"] .pending-promote')?.disabled,
+  );
+  assert.equal(await entry().count(), 1, 'An accepted promotion remains queued until consumed');
   assert.equal(await page.locator('#message-input').inputValue(), '', 'A keeps its unchanged empty draft');
   assert.deepEqual(errors, []);
   console.log('Promotion notice ownership, same-origin failure, retry and unrelated-view preservation pass');

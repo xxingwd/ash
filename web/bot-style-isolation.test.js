@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdir } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright';
-import { botRestView, makeSession, mockRpc, waitForApp } from './test-helpers.js';
+import { botRestView, makeTurnSession, mockTurnRpc, turnSnapshot, waitForApp } from './test-helpers.js';
 
 // Layout-only fixture: every API request is intercepted, and configuration writes are forbidden.
 const base = process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:5301';
@@ -11,7 +11,7 @@ const browser = await chromium.launch({
   executablePath: process.env.ASH_WEB_BROWSER_PATH,
   args: ['--no-sandbox'],
 });
-const botSession = makeSession('style-bot', 'render-project', {
+const botSession = makeTurnSession('style-bot', 'render-project', {
   title: 'Style fixture Bot',
   bot_enabled: true,
   workspace_id: 'render-project',
@@ -41,7 +41,7 @@ const bot = {
     archived: false,
   },
 };
-const ordinary = makeSession('style-session', bot.workspace.id);
+const ordinary = makeTurnSession('style-session', bot.workspace.id);
 const errors = [];
 const requests = [];
 
@@ -396,39 +396,19 @@ try {
         localStorage.setItem('ash:width:left', '200');
       }, theme);
       let subscription = 0;
-      await mockRpc(page, (call) => {
-        const snapshot = (scope) => ({
-          scope,
-          projects: scope.kind === 'projects' ? [bot.workspace] : [],
-          sessions:
-            scope.kind === 'project'
-              ? [ordinary, botSession]
-              : scope.kind === 'session'
-                ? [scope.session_id === ordinary.id ? ordinary : botSession]
-                : [],
-          turns: [],
-          items: [],
-          history: null,
-          queue_range_id: null,
-          queue_next: null,
-          branches:
-            scope.kind === 'session'
-              ? [{ id: `${scope.session_id}-branch`, session_id: scope.session_id, fork: null, head: null }]
-              : [],
-        });
+      await mockTurnRpc(page, (call) => {
         switch (call.method) {
-          case 'initialize':
-            return { protocol_version: 16, instance_id: 'bot-styles-fixture' };
           case 'model/list':
             return { current: botSession.model, choices: [] };
           case 'terminal/list':
             return [];
-          case 'session/read':
-            return snapshot({ kind: 'session', session_id: call.params.session_id });
           case 'subscription/unsubscribe':
             return null;
           case 'subscription/subscribe':
-            return { subscription_id: String(++subscription), snapshot: snapshot(call.params.scope) };
+            return {
+              subscription_id: String(++subscription),
+              snapshot: turnSnapshot(call.params.scope, [bot.workspace], [ordinary, botSession]),
+            };
           default:
             throw new Error(`Unexpected Bot styles RPC: ${call.method}`);
         }
@@ -469,6 +449,11 @@ try {
 
       const ordinaryRow = page.locator('.session-row.selected').first();
       const ordinaryRowGeometry = await geometry(ordinaryRow);
+      // Reveal the row before opening its menu: sidebar scrolling closes anchored menus.
+      await ordinaryRow.scrollIntoViewIfNeeded();
+      await page.evaluate(
+        () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
+      );
       await ordinaryRow.click({ button: 'right' });
       const renameAction = page.getByRole('menuitem', { name: '重命名', exact: true });
       await renameAction.waitFor({ state: 'visible' });

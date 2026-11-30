@@ -104,6 +104,10 @@ pub enum MessageSource {
     Goal {
         revision: String,
     },
+    ScheduledTask {
+        schedule_id: String,
+        scheduled_at: String,
+    },
     Channel {
         channel_id: String,
         sender: String,
@@ -126,6 +130,13 @@ impl From<&core::MessageSource> for MessageSource {
             core::MessageSource::User => Self::User,
             core::MessageSource::Goal { revision } => Self::Goal {
                 revision: revision.to_string(),
+            },
+            core::MessageSource::ScheduledTask {
+                schedule_id,
+                scheduled_at,
+            } => Self::ScheduledTask {
+                schedule_id: schedule_id.to_string(),
+                scheduled_at: scheduled_at.to_string(),
             },
             core::MessageSource::Channel { channel_id, sender } => Self::Channel {
                 channel_id: channel_id.clone(),
@@ -202,6 +213,10 @@ pub enum MessageSourcePreview {
     Goal {
         revision: String,
     },
+    ScheduledTask {
+        schedule_id: String,
+        scheduled_at: String,
+    },
     Channel {
         channel_id: String,
         sender: String,
@@ -224,6 +239,13 @@ impl From<&ash_app::MessageSourcePreview> for MessageSourcePreview {
             ash_app::MessageSourcePreview::User => Self::User,
             ash_app::MessageSourcePreview::Goal { revision } => Self::Goal {
                 revision: revision.to_string(),
+            },
+            ash_app::MessageSourcePreview::ScheduledTask {
+                schedule_id,
+                scheduled_at,
+            } => Self::ScheduledTask {
+                schedule_id: schedule_id.to_string(),
+                scheduled_at: scheduled_at.to_string(),
             },
             ash_app::MessageSourcePreview::Channel { channel_id, sender } => Self::Channel {
                 channel_id: channel_id.clone(),
@@ -922,6 +944,33 @@ impl From<&ash_app::QueuePage> for QueuePage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scheduled_task_detail_and_preview_preserve_source() {
+        let source = core::MessageSource::ScheduledTask {
+            schedule_id: "00000000-0000-0000-0000-00000000002a".parse().unwrap(),
+            scheduled_at: 1_700_000_000_123,
+        };
+        let expected = serde_json::json!({
+            "kind": "scheduled_task",
+            "schedule_id": "00000000-0000-0000-0000-00000000002a",
+            "scheduled_at": "1700000000123"
+        });
+        assert_eq!(
+            serde_json::to_value(MessageSource::from(&source)).unwrap(),
+            expected
+        );
+        let preview = ash_app::MessageSourcePreview::from(&source);
+        assert_eq!(
+            serde_json::to_value(MessageSourcePreview::from(&preview)).unwrap(),
+            expected
+        );
+        assert_eq!(
+            serde_json::from_value::<core::MessageSource>(serde_json::to_value(&source).unwrap())
+                .unwrap(),
+            source
+        );
+    }
 
     #[test]
     fn bounded_reference_and_result_previews_keep_truncation() {

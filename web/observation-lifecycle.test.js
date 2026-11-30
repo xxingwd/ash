@@ -91,7 +91,7 @@ async function create(project, text) {
   const branch = view(await read(id), id).selected_branch_id;
   await rpcCall(base, 'session/send', {
     branch_id: branch,
-    message_id: crypto.randomUUID(),
+    input_item_id: crypto.randomUUID(),
     mode: 'followup',
     input: { content: [{ kind: 'text', text }] },
   });
@@ -101,7 +101,7 @@ async function send(id, text) {
   const message = crypto.randomUUID();
   await rpcCall(base, 'session/send', {
     branch_id: view(await read(id), id).selected_branch_id,
-    message_id: message,
+    input_item_id: message,
     mode: 'followup',
     input: { content: [{ kind: 'text', text }] },
   });
@@ -120,7 +120,7 @@ async function protect(page, draft) {
   });
   await page.locator('#conversation').evaluate((host) => {
     host.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: -100 }));
-    const paragraph = host.querySelector('.conversation-entry[data-kind="output"] .markdown p');
+    const paragraph = host.querySelector('.conversation-entry .assistant-message .markdown p');
     if (!paragraph) throw new Error('fixture requires confirmed output paragraphs');
     host.scrollTop += paragraph.getBoundingClientRect().top - host.getBoundingClientRect().top + 100;
     host.dispatchEvent(new Event('scroll'));
@@ -131,7 +131,7 @@ async function protect(page, draft) {
   );
   await page.evaluate(() => {
     const host = document.querySelector('#conversation');
-    const node = [...host.querySelectorAll('.conversation-entry[data-kind="output"] .markdown p')].find(
+    const node = [...host.querySelectorAll('.conversation-entry .assistant-message .markdown p')].find(
       (item) => {
         const box = item.getBoundingClientRect(),
           bounds = host.getBoundingClientRect();
@@ -209,7 +209,8 @@ try {
   const first = await page(),
     firstWire = await wire(first);
   await visit(first, a);
-  await first.locator('#composer[data-phase="idle"]').waitFor();
+  // The fixture streams this long reading anchor in four-character chunks at 80ms each.
+  await first.locator('#composer[data-phase="idle"]').waitFor({ timeout: 90_000 });
   firstWire.holdSession = b;
   await first.locator(`.session-row[data-session="${b}"]`).first().click();
   await firstWire.wait(
@@ -303,7 +304,7 @@ try {
   await second.evaluate(
     async ({ id, input }) => {
       const { rpc } = await import('/src/rpc.ts');
-      await rpc.call('session/withdraw', { session_id: id, message_id: input });
+      await rpc.call('session/withdraw', { session_id: id, input_item_id: input });
       await rpc.call('session/stop', { root_id: id });
     },
     { id: a, input: queued },
@@ -311,18 +312,21 @@ try {
   await second.locator(`[data-pending-entry="${queued}"]`).waitFor({ state: 'detached' });
   const stopped = await read(a),
     stoppedView = view(stopped, a);
-  assert.equal(stoppedView.active_message_id, null);
+  assert.equal(stoppedView.active_turn_id, null);
   assert.equal(stoppedView.dispatch_enabled, false);
   assert.equal(stoppedView.queued, 1);
-  assert.ok(stopped.messages.some((message) => message.id === retained));
-  assert.equal(
-    await first.locator(`[data-pending-entry="${queued}"]`).count(),
-    1,
-    'offline A still holds its stale queue projection',
+  const pending = stopped.turns.filter((turn) => turn.state.kind === 'pending');
+  assert.deepEqual(
+    pending.map((turn) => turn.state.first_item),
+    [retained],
   );
+  assert.ok(stopped.items.some((item) => item.id === retained && item.turn_id === pending[0].id));
+  const firstQueue = first.locator('[data-pending-entry]');
+  assert.equal(await firstQueue.count(), 0, 'Offline A releases the unverified queue range');
   firstWire.offline = false;
   await visibility(first, false);
-  await first.locator(`[data-pending-entry="${queued}"]`).waitFor({ state: 'detached' });
+  await first.locator(`[data-pending-entry="${retained}"]`).waitFor();
+  assert.equal(await first.locator(`[data-pending-entry="${queued}"]`).count(), 0);
   await intact(first, 'multiclient paused-reading draft');
   const recovered = firstWire.calls
     .slice(firstAt)
@@ -341,7 +345,6 @@ try {
   );
   assert.deepEqual(await rpcCall(base, 'goal/read', { session_id: a }), goal);
   assert.equal(await rpcCall(base, 'goal/continuation', { session_id: a }), null);
-  await first.locator(`[data-pending-entry="${retained}"]`).waitFor();
   await second.context().close();
   assert.deepEqual(
     facts(await read(a)),

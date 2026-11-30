@@ -433,7 +433,7 @@ mod tests {
     }
     fn io_fixture() -> (Connection, SessionId, BranchId) {
         let c = Connection::open_in_memory().unwrap();
-        c.execute_batch("CREATE TABLE branches(id TEXT PRIMARY KEY,session_id TEXT,head TEXT,fork TEXT,rowid_ordered INTEGER NOT NULL DEFAULT 0); CREATE TABLE turns(id TEXT PRIMARY KEY,session_id TEXT,branch_id TEXT,created_at TEXT,state TEXT,state_kind TEXT GENERATED ALWAYS AS (json_extract(state,'$.kind')) VIRTUAL); CREATE INDEX turns_session ON turns(session_id,id); CREATE INDEX turns_session_order ON turns(session_id); CREATE INDEX turns_branch_state ON turns(session_id,branch_id,state_kind); CREATE TABLE items(id TEXT PRIMARY KEY,session_id TEXT,turn_id TEXT,position INTEGER,body TEXT,provider TEXT,kind TEXT GENERATED ALWAYS AS (json_extract(body,'$.kind')) VIRTUAL); CREATE INDEX items_turn ON items(turn_id,position); CREATE TABLE item_images(item_id TEXT,data BLOB); CREATE TABLE projects(id TEXT,directory TEXT); CREATE TABLE session_workspaces(session_id TEXT,project_id TEXT);").unwrap();
+        c.execute_batch("CREATE TABLE branches(id TEXT PRIMARY KEY,session_id TEXT,head TEXT,fork TEXT,rowid_ordered INTEGER NOT NULL DEFAULT 0); CREATE TABLE turns(id TEXT PRIMARY KEY,session_id TEXT,branch_id TEXT,created_at TEXT,state TEXT,state_kind TEXT GENERATED ALWAYS AS (json_extract(state,'$.kind')) VIRTUAL); CREATE INDEX turns_session ON turns(session_id,id); CREATE INDEX turns_session_order ON turns(session_id); CREATE INDEX turns_branch_state ON turns(session_id,branch_id,state_kind); CREATE TABLE items(id TEXT PRIMARY KEY,session_id TEXT,turn_id TEXT,position INTEGER,body TEXT,provider TEXT,kind TEXT GENERATED ALWAYS AS (json_extract(body,'$.kind')) VIRTUAL, UNIQUE(turn_id,position)); CREATE TABLE item_images(item_id TEXT,data BLOB); CREATE TABLE projects(id TEXT,directory TEXT); CREATE TABLE session_workspaces(session_id TEXT,project_id TEXT);").unwrap();
         let session = SessionId::new();
         let branch = BranchId::new();
         let project = ProjectId::new();
@@ -1023,13 +1023,19 @@ mod tests {
     async fn schema_twenty_eight_upgrades_debug_indexes_without_rewriting_history() {
         use ash_core::{ItemBody, MessageContent, MessageSource};
         let dir = tempfile::tempdir().unwrap();
-        super::super::Store::open(dir.path())
-            .await
-            .unwrap()
-            .close()
-            .await
-            .unwrap();
         let c = Connection::open(dir.path().join("ash.sqlite3")).unwrap();
+        c.execute_batch(concat!(
+            include_str!("../../../ash-migrate/src/v27/storage/base.sql"),
+            include_str!("../../../ash-migrate/src/v27/turn_storage.sql"),
+            "\n",
+            include_str!("../../../ash-migrate/src/v27/turn_branch_storage.sql"),
+            include_str!("../../../ash-migrate/src/v27/storage/workspaces.sql"),
+            include_str!("../../../ash-migrate/src/v27/creation_storage.sql"),
+            include_str!("../../../ash-migrate/src/v27/bot_turn_storage.sql"),
+            include_str!("../../../ash-migrate/src/v27/bot_thread_storage.sql"),
+            "COMMIT;"
+        ))
+        .unwrap();
         let project = ProjectId::new();
         let session = SessionId::new();
         let branch = BranchId::new();
@@ -1063,7 +1069,7 @@ mod tests {
             params![project.to_string(), dir.path().to_str().unwrap()],
         )
         .unwrap();
-        c.execute("INSERT INTO sessions(id,project_id,root_id,selected_branch_id,name,config,created_at,updated_at) VALUES(?1,?2,?1,?3,'session','{}','0','0')",params![session.to_string(),project.to_string(),branch.to_string()]).unwrap();
+        c.execute("INSERT INTO sessions(id,project_id,root_id,selected_branch_id,name,config,created_at,updated_at) VALUES(?1,?2,?1,?3,'session',?4,'0','0')",params![session.to_string(),project.to_string(),branch.to_string(),r#"{"model":"fixture/model","profile":null,"system_prompt":null}"#]).unwrap();
         c.execute(
             "INSERT INTO branches(id,session_id,request,next_queue) VALUES(?1,?2,'{}',1)",
             params![branch.to_string(), session.to_string()],
@@ -1124,7 +1130,7 @@ mod tests {
         let version: i64 = c
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 35);
+        assert_eq!(version, ash_migrate::CURRENT_SCHEMA_VERSION);
         let indexes: i64 = c.query_row("SELECT count(*) FROM sqlite_master WHERE type='index' AND name IN ('turns_session_order','turns_branch_state')",[],|r|r.get(0)).unwrap();
         assert_eq!(indexes, 2);
         let column: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('branches') WHERE name='rowid_ordered')",[],|r|r.get(0)).unwrap();

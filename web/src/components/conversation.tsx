@@ -61,6 +61,10 @@ export function Conversation() {
     const read = historyRead();
     return read?.kind === 'failed' ? read.message : '';
   };
+  const sessionLoadError = createMemo(() => {
+    const id = sessionIdOf(pane.target());
+    return id ? subscriptions.sessionFailure(id) : undefined;
+  });
   const historyTarget = createMemo(() => {
     conversation.version();
     const session = sessionOf(pane.target());
@@ -89,6 +93,10 @@ export function Conversation() {
     );
     const read: HistoryRead = { kind: 'loading', release: list?.hold(anchor) };
     setHistoryRead(read);
+    // Adding the loading row must not move the reader; hold again after it is in flow
+    // so the eventual page merge is anchored to the position actually being read.
+    read.release?.(true);
+    read.release = list?.hold(anchor);
     let failure: string | undefined;
     try {
       await subscriptions.history(session.id, session.selected_branch_id, {
@@ -103,8 +111,8 @@ export function Conversation() {
         requestAnimationFrame(() => {
           if (historyRead() !== read) return;
           const current = historyTarget() === target;
-          read.release?.(current);
           setHistoryRead(current && failure ? { kind: 'failed', message: failure } : undefined);
+          read.release?.(current);
           scheduleHistory();
         });
     }
@@ -238,7 +246,7 @@ export function Conversation() {
                       </Button>
                       <IconButton
                         class="icon-button"
-                        onClick={openCommandPalette}
+                        onClick={() => openCommandPalette()}
                         aria-label="搜索会话与命令"
                         tooltip="搜索会话与命令"
                       >
@@ -265,7 +273,23 @@ export function Conversation() {
           <Show when={loading()}>
             <TranscriptLoading />
           </Show>
-          <Show when={sessionIdOf(pane.target()) && !viewOf(pane.target())?.loaded}>
+          <Show when={sessionLoadError()}>
+            {(failure) => (
+              <div class="read-error" role="alert">
+                会话加载失败：{failure().message}{' '}
+                <Button
+                  class="text-button"
+                  onClick={() => {
+                    const id = sessionIdOf(pane.target());
+                    if (id) subscriptions.retrySession(id);
+                  }}
+                >
+                  重试
+                </Button>
+              </div>
+            )}
+          </Show>
+          <Show when={!sessionLoadError() && sessionIdOf(pane.target()) && !viewOf(pane.target())?.loaded}>
             <p class="resource-empty" role="status">
               <Spinner /> 正在加载会话…
             </p>
@@ -392,6 +416,11 @@ function TurnRow(props: { id: string; latest: boolean }) {
   const canRegenerate = () => {
     const input = initialInput();
     return !pane.readOnly() && props.latest && !!input && isUserInput(input) && !!turn()?.has_output;
+  };
+  const regenerateDisabled = () => {
+    header.version();
+    const view = viewOf(pane.target());
+    return interactionLocked(view) || !!view?.pendingBranch || !targetReady(pane.target());
   };
   const finalItem = createMemo(() => {
     if (running()) return undefined;
@@ -643,9 +672,10 @@ function TurnRow(props: { id: string; latest: boolean }) {
                     variant="action"
                     aria-label="重新生成"
                     tooltip="重新生成"
+                    disabled={regenerateDisabled()}
                     onClick={() => {
                       const view = viewOf(pane.target());
-                      if (view && !interactionLocked(view) && targetReady(pane.target()))
+                      if (view && canRegenerate() && !regenerateDisabled())
                         void actions.branch('regenerate', props.id, { paneId: pane.paneId, view });
                     }}
                   >

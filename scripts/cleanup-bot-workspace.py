@@ -107,8 +107,8 @@ def cleanup(directory, project_id, write=False):
         raise ValueError('project-id must be a canonical UUID')
     with open_database(directory, write) as (database, connection):
         version = connection.execute('PRAGMA user_version').fetchone()[0]
-        if version not in (25, 26, 27, 28, 35):
-            raise ValueError(f'requires schema 25, 26, 27, 28 or 35; found {version}')
+        if version not in (25, 26, 27, 28, 35, 40, 41, 42):
+            raise ValueError(f'requires schema 25, 26, 27, 28, 35, 40, 41 or 42; found {version}')
         path = candidate(connection, database.parent, project_id)
         if path is None:
             print(f'Project {project_id} does not exist; nothing to reclaim.')

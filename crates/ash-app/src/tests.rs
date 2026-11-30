@@ -13,13 +13,14 @@ mod operations;
 mod path_performance;
 mod prompt;
 mod queue_invariants;
+mod schedules;
 mod storage_io;
 mod storage_reads;
 mod turn_model;
 use ash_core::{
     AppError, AshError, BranchId, Input, Item, ItemBody, ItemId, MessageId, ModelClient,
-    ModelEvent, ModelRequest, ModelStream, Part, PartBody, ProjectId, ProtocolError, SessionId,
-    StopReason, ToolProgress, Turn, TurnResult, Usage,
+    ModelEvent, ModelRequest, ModelStream, Part, ProjectId, ProtocolError, SessionId, StopReason,
+    ToolProgress, Turn, TurnResult, Usage,
 };
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
@@ -3391,11 +3392,11 @@ async fn confirm_parts(
             session_id: turn.session_id,
             turn_id: turn.id,
             position: next + offset as u64,
-            body: crate::turn_parts::body(part, |_, _| {
-                unreachable!("fixture must use a target summary cursor")
-            })
-            .unwrap()
-            .expect("receipt markers are not durable items"),
+            body: part
+                .body
+                .output()
+                .expect("receipt markers are not durable items")
+                .clone(),
             provider: part.provider.clone(),
         })
         .collect();
@@ -3431,11 +3432,11 @@ async fn confirm_received_parts(
             session_id: turn.session_id,
             turn_id: turn.id,
             position: next + consume.len() as u64 + offset as u64,
-            body: crate::turn_parts::body(part, |_, _| {
-                unreachable!("fixture must use target summary cursors")
-            })
-            .unwrap()
-            .expect("receipt markers are not durable items"),
+            body: part
+                .body
+                .output()
+                .expect("receipt markers are not durable items")
+                .clone(),
             provider: part.provider.clone(),
         })
         .collect();
@@ -3487,9 +3488,7 @@ async fn stored_response(store: &Store, session: SessionId, text: &str) -> (Item
         ..Default::default()
     };
     let part = Part::text(format!("answer {text}"));
-    let body = crate::turn_parts::body(&part, |_, _| unreachable!("text has no summary cursor"))
-        .unwrap()
-        .unwrap();
+    let body = part.body.output().unwrap().clone();
     store
         .confirm(
             execution.id,
@@ -3839,8 +3838,9 @@ async fn cancellation_replaces_the_temporary_tail_with_confirmed_tool_parts() {
         observer.id(),
         1,
         "confirmed-items".into(),
-        crate::ReadRequest::Items {
+        crate::ReadRequest::DebugItems {
             session_id: id,
+            branch_id: None,
             turn_id,
             position: crate::ItemPosition::Latest,
         },
@@ -3851,7 +3851,7 @@ async fn cancellation_replaces_the_temporary_tail_with_confirmed_tool_parts() {
         loop {
             if let Some(Observed::Page {
                 request_id,
-                page: crate::ReadPage::Items { page },
+                page: crate::ReadPage::DebugItems { page },
                 ..
             }) = observer.recv().await
             {
@@ -3974,7 +3974,7 @@ async fn model_switch_back_keeps_existing_continuations_invalid_without_mutating
         .await
         .unwrap()
         .unwrap();
-    let mut part = Part::new(PartBody::Reasoning {
+    let mut part = Part::new(ash_core::ItemBody::Reasoning {
         text: "thought".into(),
         elapsed_seconds: 0,
     });
@@ -4224,7 +4224,7 @@ async fn long_execution_compaction_replays_receipts_and_preserves_the_uncovered_
         &execution,
         vec![first],
         &[
-            Part::new(PartBody::Context {
+            Part::new(ash_core::ItemBody::Context {
                 update: update.clone(),
             }),
             Part::text("answer before compaction"),
@@ -4264,7 +4264,7 @@ async fn long_execution_compaction_replays_receipts_and_preserves_the_uncovered_
         &execution,
         vec![between],
         &[
-            Part::new(PartBody::Context {
+            Part::new(ash_core::ItemBody::Context {
                 update: update.clone(),
             }),
             Part::text("uncovered before summary"),
@@ -4718,4 +4718,33 @@ async fn reports_arriving_during_a_final_response_wait_while_followups_start_a_n
         );
         app.shutdown().await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn atomic_session_start_schedules_once_and_replays_the_committed_branch() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Fake::new(false);
+    let app = open(dir.path(), fake.clone()).await;
+    let project = app.create_project(dir.path().into(), None).await.unwrap();
+    let session = SessionId::new();
+    let item = ItemId::new();
+    let branch = app
+        .start_session(session, project.id, "p/m".into(), item, "hello".into())
+        .await
+        .unwrap();
+    app.drain(session).await.unwrap();
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
+    let replay = app
+        .start_session(session, project.id, "p/m".into(), item, "hello".into())
+        .await
+        .unwrap();
+    assert_eq!(replay, branch);
+    app.drain(session).await.unwrap();
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
+    assert!(matches!(
+        app.start_session(session, project.id, "p/other".into(), item, "hello".into())
+            .await,
+        Err(AshError::App(AppError::Conflict))
+    ));
+    app.shutdown().await.unwrap();
 }

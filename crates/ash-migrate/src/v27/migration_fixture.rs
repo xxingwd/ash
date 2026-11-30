@@ -151,7 +151,7 @@ impl SourceFixture {
         self.db.execute("INSERT INTO message_parts(id,message_id,position,kind,payload,input_payload,result_payload) VALUES(?1,?2,0,'tool',?3,?4,?5)", params![part.to_string(),execution.to_string(),payload.to_string(),input.to_string(),serde_json::to_string(&crate::tool_result::metadata(&result)).unwrap()]).unwrap();
     }
     pub fn finish(&self, execution: ash_core::MessageId) {
-        let result = ash_core::MessageResult::Stopped(ash_core::StopReason::EndTurn);
+        let result = crate::legacy::MessageResult::Stopped(ash_core::StopReason::EndTurn);
         self.db.execute("UPDATE messages SET execution_kind='finished',finished_at='2026-01-02',result=?2,input_tokens=13,output_tokens=2,generation_ms=3 WHERE id=?1",params![execution.to_string(),serde_json::to_string(&result).unwrap()]).unwrap();
     }
 }

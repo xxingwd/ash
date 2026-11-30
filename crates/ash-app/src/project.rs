@@ -226,7 +226,7 @@ mod tests {
                 .execute(
                     ash_core::ToolContext {
                         session_id: ash_core::SessionId::new(),
-                        message_id: ash_core::MessageId::new(),
+                        turn_id: ash_core::TurnId::new(),
                         part_id: ash_core::PartId::new(),
                         cancellation: ash_core::CancellationToken::new(),
                         deadline: Some(

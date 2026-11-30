@@ -14,9 +14,12 @@ pub(crate) fn check_detail_size(detail: &crate::ItemDetail) -> Result<()> {
     Ok(())
 }
 fn visible(c: &Connection, session: SessionId, turn: TurnId) -> Result<Option<u64>> {
-    let owner = get_session(c, session)?;
+    visible_in(c, &get_session(c, session)?, turn)
+}
+
+fn visible_in(c: &Connection, owner: &Session, turn: TurnId) -> Result<Option<u64>> {
     let turn_record = transactions::get_turn(c, turn)?;
-    if turn_record.session_id != session {
+    if turn_record.session_id != owner.id {
         return Err(AppError::Forbidden.into());
     }
     if matches!(
@@ -27,6 +30,19 @@ fn visible(c: &Connection, session: SessionId, turn: TurnId) -> Result<Option<u6
         return Ok(Some(0));
     }
     turn_reads::visible_limit(c, owner.selected_branch_id, turn)
+}
+
+fn visible_from_root(
+    c: &Connection,
+    root: SessionId,
+    session: SessionId,
+    turn: TurnId,
+) -> Result<Option<u64>> {
+    let owner = get_session(c, session)?;
+    if owner.root_id != root {
+        return Err(AppError::Forbidden.into());
+    }
+    visible_in(c, &owner, turn)
 }
 
 fn require_visible_item(c: &Connection, session: SessionId, item: ItemId) -> Result<()> {
@@ -90,28 +106,16 @@ impl Store {
         })
         .await
     }
-    pub async fn item_page(
-        &self,
-        session: SessionId,
-        turn: TurnId,
-        position: crate::ItemPosition,
-        temporary: Vec<crate::ItemCursor>,
-    ) -> Result<turn_reads::SelectedPage> {
-        self.call(move |c| {
-            let last = visible(c, session, turn)?;
-            turn_reads::select_items(c, session, turn, position, last, &temporary, None)
-        })
-        .await
-    }
     pub async fn timeline_page(
         &self,
+        root: SessionId,
         session: SessionId,
         turn: TurnId,
         position: crate::ItemPosition,
         live_facts: Vec<super::timeline::Fact>,
     ) -> Result<super::timeline::SelectedTimeline> {
         self.call(move |c| {
-            let last = visible(c, session, turn)?;
+            let last = visible_from_root(c, root, session, turn)?;
             let (workspace, root) = super::workspaces::stats_workspace(c, session)?;
             super::timeline::select_page(
                 c,
@@ -127,6 +131,7 @@ impl Store {
     }
     pub async fn group_items_page(
         &self,
+        root: SessionId,
         session: SessionId,
         turn: TurnId,
         group: crate::ItemGroup,
@@ -134,7 +139,7 @@ impl Store {
         live_facts: Vec<super::timeline::Fact>,
     ) -> Result<super::turn_reads::SelectedPage> {
         self.call(move |c| {
-            let last = visible(c, session, turn)?;
+            let last = visible_from_root(c, root, session, turn)?;
             super::timeline::select_group_items(
                 c,
                 session,

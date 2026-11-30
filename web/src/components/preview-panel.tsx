@@ -19,10 +19,10 @@ import { FileDownload } from './file-download';
 function FileContent(props: {
   target: Extract<PreviewTarget, { kind: 'file' }>;
   navigation?: JSX.Element;
-  view?: ResourceView;
+  view: ResourceView;
 }) {
   const [result, { refetch, lastValue }] = createAbortableResource(() => props.target, readFile);
-  const [reading, setReading] = props.view?.reading ?? createSignal(true);
+  const [reading, setReading] = props.view.reading;
   const [imageError, setImageError] = createSignal(false);
   createEffect(
     on(
@@ -33,7 +33,7 @@ function FileContent(props: {
   const text = createMemo(() => lastValue()?.text ?? '');
   createEffect(() => {
     const file = lastValue();
-    if (result.error || (file && !file.image)) props.view?.ready[1](true);
+    if (result.error || (file && !file.image)) props.view.ready[1](true);
   });
   return (
     <>
@@ -90,7 +90,7 @@ function FileContent(props: {
                 >
                   {(image) => (
                     <ScrollArea
-                      position={props.view?.scroll}
+                      position={props.view.scroll}
                       class="image-preview resource-scroll"
                       tabIndex={0}
                       aria-label="图片预览"
@@ -99,10 +99,10 @@ function FileContent(props: {
                         src={String(image())}
                         alt={props.target.path}
                         hidden={imageError()}
-                        onLoad={() => props.view?.ready[1](true)}
+                        onLoad={() => props.view.ready[1](true)}
                         onError={() => {
                           setImageError(true);
-                          props.view?.ready[1](true);
+                          props.view.ready[1](true);
                         }}
                       />
                       <Show when={imageError()}>
@@ -117,10 +117,10 @@ function FileContent(props: {
                 when={reading() && /\.(md|markdown|html?)$/i.test(props.target.path)}
                 fallback={
                   <FileViewer
-                    position={props.view?.scroll}
+                    position={props.view.scroll}
                     text={text()}
                     path={props.target.path}
-                    line={props.target.line}
+                    line={props.view.line[0]()}
                   />
                 }
               >
@@ -128,7 +128,7 @@ function FileContent(props: {
                   when={/\.html?$/i.test(props.target.path)}
                   fallback={
                     <ScrollArea
-                      position={props.view?.scroll}
+                      position={props.view.scroll}
                       class="markdown-preview resource-scroll"
                       tabIndex={0}
                       aria-label="Markdown 预览"
@@ -154,18 +154,27 @@ function FileContent(props: {
   );
 }
 
-export function PreviewPanel(props: {
-  target: Extract<PreviewTarget, { kind: 'file' | 'url' }>;
-  navigation?: JSX.Element;
-  view?: ResourceView;
-}) {
+export function PreviewPanel(
+  props: (
+    | { target: Extract<PreviewTarget, { kind: 'file' }>; view: ResourceView }
+    | { target: Extract<PreviewTarget, { kind: 'url' }>; view?: never }
+  ) & { navigation?: JSX.Element },
+) {
   return (
     <div class="resource-pane">
       <Show
         when={props.target.kind === 'url' ? props.target : undefined}
         fallback={
-          <Show when={props.target.kind === 'file' ? props.target : undefined}>
-            {(target) => <FileContent target={target()} navigation={props.navigation} view={props.view} />}
+          <Show
+            when={
+              props.target.kind === 'file' && props.view
+                ? { target: props.target, view: props.view }
+                : undefined
+            }
+          >
+            {(file) => (
+              <FileContent target={file().target} navigation={props.navigation} view={file().view} />
+            )}
           </Show>
         }
       >

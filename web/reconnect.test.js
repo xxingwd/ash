@@ -1,6 +1,6 @@
 import { chromium } from 'playwright';
 import assert from 'node:assert/strict';
-import { waitForApp, rpcCall, clickNewSession, mockRpc } from './test-helpers.js';
+import { waitForApp, rpcCall, clickNewSession, mockTurnRpc } from './test-helpers.js';
 
 const base = process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:8092';
 const browser = await chromium.launch({
@@ -165,8 +165,7 @@ async function checkRetryScheduling(browser) {
   await page.clock.install();
   let sequence = 0;
   let restored = Promise.withResolvers();
-  const sockets = await mockRpc(page, ({ method, params }) => {
-    if (method === 'initialize') return { protocol_version: 16, instance_id: 'retry-schedule-fixture' };
+  const sockets = await mockTurnRpc(page, ({ method, params }) => {
     if (method === 'subscription/subscribe')
       return {
         subscription_id: String(++sequence),

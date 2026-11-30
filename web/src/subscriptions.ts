@@ -63,6 +63,7 @@ type Observation = {
   users: number;
   id?: string;
   pending?: Promise<void>;
+  failure?: Error;
   projects?: Project[];
 };
 type DetailLease = {
@@ -104,7 +105,21 @@ export class Subscriptions {
     this.status[0]();
     return !!this.desired.get(JSON.stringify(scope))?.id;
   }
-  released: (sessionId: string) => void = () => {};
+  sessionFailure(sessionId: string) {
+    this.status[0]();
+    const key = JSON.stringify({ kind: 'session', session_id: sessionId });
+    return this.desired.get(key)?.failure;
+  }
+  retrySession(sessionId: string) {
+    const key = JSON.stringify({ kind: 'session', session_id: sessionId });
+    const observation = this.desired.get(key);
+    if (!this.client.connected || !observation?.failure) return;
+    observation.failure = undefined;
+    void this.ensure(key, observation).catch(() => {}); // The current observation owns the failure.
+    this.publish();
+  }
+  released: (sessionId: string, cache: boolean) => void = () => {};
+  ready: (sessionId: string) => void = () => {};
   interrupted: (sessionId: string) => void = () => {};
   install: (snapshot: Snapshot) => void = () => {};
   change: (event: Change) => void = () => {};
@@ -146,7 +161,7 @@ export class Subscriptions {
     this.desired.delete(key);
     if (observation.scope.kind === 'session') {
       this.cancelReads(observation.scope.session_id);
-      this.released(observation.scope.session_id);
+      this.released(observation.scope.session_id, true);
     }
     this.publish();
     if (observation.id && this.client.connected) void this.client.unsubscribe(observation.id).catch(() => {});
@@ -175,11 +190,12 @@ export class Subscriptions {
     for (const observation of this.desired.values()) {
       observation.id = undefined;
       observation.pending = undefined;
+      observation.failure = undefined;
       observation.projects = undefined;
       if (observation.scope.kind === 'session') {
         const id = observation.scope.session_id;
         if (reason === 'disconnect') this.interrupted(id);
-        else this.released(id);
+        else this.released(id, false);
       }
     }
     this.publish();
@@ -458,12 +474,13 @@ export class Subscriptions {
       try {
         await this.ensure(key, observation);
       } catch (error) {
-        if (observation.scope.kind !== 'session' || !(error instanceof RpcError) || error.kind !== 'NotFound')
-          throw error;
-        if (generation === this.generation && this.desired.get(key) === observation) {
+        if (generation !== this.generation || this.desired.get(key) !== observation) continue;
+        if (observation.scope.kind !== 'session') throw error;
+        if (error instanceof RpcError && error.kind === 'NotFound') {
           this.retire(key, observation);
           sessionMissing?.(observation.scope.session_id);
         }
+        // A failed session baseline is retryable without restarting the shared connection.
       }
     }
     if (generation === this.generation && group !== 'projects')
@@ -474,6 +491,7 @@ export class Subscriptions {
     if (!this.client.connected || this.desired.get(key) !== observation || observation.id)
       return Promise.resolve();
     if (observation.pending) return observation.pending;
+    if (observation.failure) return Promise.reject(observation.failure);
     const generation = this.generation;
     const valid = () => generation === this.generation && this.desired.get(key) === observation;
     observation.pending = this.client
@@ -497,11 +515,19 @@ export class Subscriptions {
         if (valid()) {
           observation.id = id;
           this.publish();
+          if (observation.scope.kind === 'session') this.ready(observation.scope.session_id);
         } else if (generation === this.generation && this.client.connected)
           void this.client.unsubscribe(id).catch(() => {});
       })
+      .catch((error: unknown) => {
+        if (valid() && this.client.connected && observation.scope.kind === 'session')
+          observation.failure = error instanceof Error ? error : new Error(String(error));
+        throw error;
+      })
       .finally(() => {
-        if (valid()) observation.pending = undefined;
+        if (!valid()) return;
+        observation.pending = undefined;
+        if (observation.failure) this.publish();
       });
     return observation.pending;
   }

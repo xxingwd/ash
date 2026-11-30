@@ -16,11 +16,15 @@ export function WorkspaceHeaderMenu(props: {
   const focus = { restore: true };
   let trigger!: HTMLDivElement;
   const panel = () => props.workspace?.find(target());
+  const focusTarget = () =>
+    trigger.querySelector<HTMLElement>(`[role="tab"][data-tab-value="${CSS.escape(target())}"]`) ??
+    trigger.querySelector<HTMLElement>(`[role="tab"][data-tab-value="${CSS.escape(active())}"]`);
   const Trigger: Component<{ children: JSX.Element }> = (triggerProps) => (
     <MenuTrigger
       class="workspace-panel-heading"
       ref={(element) => (trigger = element)}
       focus={focus}
+      focusTarget={focusTarget}
       onTarget={(element) => {
         const tab = element instanceof Element ? element.closest<HTMLElement>('[data-tab-value]') : null;
         setTarget(tab?.dataset.tabValue ?? active());
@@ -40,11 +44,7 @@ export function WorkspaceHeaderMenu(props: {
           aria-label="工作区标签操作"
           onCloseAutoFocus={(event) => {
             event.preventDefault();
-            if (!focus.restore || modalOpen()) return;
-            const tab =
-              trigger.querySelector<HTMLElement>(`[role="tab"][data-tab-value="${CSS.escape(target())}"]`) ??
-              trigger.querySelector<HTMLElement>(`[role="tab"][data-tab-value="${CSS.escape(active())}"]`);
-            tab?.focus({ preventScroll: true });
+            if (focus.restore && !modalOpen()) focusTarget()?.focus({ preventScroll: true });
           }}
         >
           <ContextMenu.Item

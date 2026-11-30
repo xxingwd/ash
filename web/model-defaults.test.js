@@ -2,10 +2,11 @@ import assert from 'node:assert/strict';
 import { chromium } from 'playwright';
 import {
   clickNewSession,
-  makeSession,
-  mockRpc,
+  makeTurnSession,
+  mockTurnRpc,
   openSettings,
   selectField,
+  turnSnapshot,
   waitForApp,
   waitForRecoveryValue,
 } from './test-helpers.js';
@@ -23,15 +24,15 @@ const errors = [];
 page.on('pageerror', (error) => errors.push(error.message));
 const project = { id: 'model-project', directory: '/fixture/models', name: 'Models', archived: false };
 const profile = { name: 'bot', description: 'Model defaults fixture', instructions: 'Preserve model intent' };
-const existing = makeSession('existing', project.id, { model: 'fixture/original' });
-const child = makeSession('existing-child', project.id, {
+const existing = makeTurnSession('existing', project.id, { model: 'fixture/original' });
+const child = makeTurnSession('existing-child', project.id, {
   model: 'fixture/original-child',
   parent_id: existing.id,
   root_id: existing.id,
 });
 let bot = {
   session: {
-    ...makeSession('following-bot', project.id, {
+    ...makeTurnSession('following-bot', project.id, {
       title: 'Following Bot',
       bot_enabled: true,
       profile: 'bot',
@@ -65,30 +66,10 @@ const snapshot = (scope) => {
     model: bot.session.config.model,
     profile: profile.name,
   };
-  return {
-    scope,
-    projects: scope.kind === 'projects' ? [project] : [],
-    sessions:
-      scope.kind === 'projects'
-        ? []
-        : [existing, child, botSession].filter(
-            (session) => scope.kind === 'project' || session.id === scope.session_id,
-          ),
-    turns: [],
-    items: [],
-    history: null,
-    queue_range_id: null,
-    queue_next: null,
-    branches:
-      scope.kind === 'session'
-        ? [{ id: `${scope.session_id}-branch`, session_id: scope.session_id, fork: null, head: null }]
-        : [],
-  };
+  return turnSnapshot(scope, [project], [existing, child, botSession]);
 };
-const sockets = await mockRpc(page, async (call) => {
+const sockets = await mockTurnRpc(page, async (call) => {
   switch (call.method) {
-    case 'initialize':
-      return { protocol_version: 16, instance_id: 'model-defaults-fixture' };
     case 'model/defaults':
       readsStarted.resolve();
       if (pendingDefaults) await pendingDefaults;
@@ -122,8 +103,6 @@ const sockets = await mockRpc(page, async (call) => {
       const scope = call.params.scope;
       return { subscription_id: String(++serial), snapshot: snapshot(scope) };
     }
-    case 'session/read':
-      return snapshot({ kind: 'session', session_id: call.params.session_id });
     default:
       throw new Error(`Unexpected model fixture RPC: ${call.method}`);
   }

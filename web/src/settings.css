@@ -35,14 +35,17 @@
   flex: 1;
   min-height: 0;
 }
+.settings-layout > .scroll-area {
+  flex: 0 0 144px;
+}
+.settings-nav-scroll {
+  background: var(--surface);
+}
 .settings-nav {
   display: flex;
   flex-direction: column;
   gap: var(--space-1);
-  width: 144px;
-  flex-shrink: 0;
   padding: var(--space-2);
-  background: var(--surface);
 }
 .settings-nav button {
   display: flex;
@@ -630,13 +633,18 @@
   .settings-layout {
     flex-direction: column;
   }
+  .settings-layout > .scroll-area {
+    flex: none;
+  }
   .settings-nav {
     display: flex;
     flex-direction: row;
     gap: 4px;
     width: 100%;
-    overflow-x: auto;
     padding: 8px;
+  }
+  .settings-nav-scroll {
+    overflow-x: auto;
   }
   .settings-nav button {
     justify-content: center;
@@ -698,7 +706,7 @@
   .font-trigger {
     min-width: var(--control-height-touch);
   }
-  .font-search {
+  .settings-dialog .font-search {
     min-height: var(--control-height-touch);
   }
 }

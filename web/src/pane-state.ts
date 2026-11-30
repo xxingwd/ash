@@ -28,6 +28,7 @@ export type PaneReading = {
   disclosures: Partial<Record<DisclosureKey, boolean>>;
   setDisclosure: (key: DisclosureKey, open: boolean) => void;
   processes: Map<string, ProcessReading>;
+  inputs: Map<string, { top: number }>;
 };
 
 const readings = new Map<string, PaneReading>();
@@ -49,6 +50,7 @@ export function readingFor(paneId: PaneId, targetKey: string): PaneReading {
       disclosures,
       setDisclosure,
       processes: new Map(),
+      inputs: new Map(),
     };
     readings.set(id, reading);
   }

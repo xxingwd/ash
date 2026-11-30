@@ -1,7 +1,13 @@
 import 'fake-indexeddb/auto';
 import { openDB, deleteDB } from 'idb';
-import { closeRecovery } from './recovery';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test';
+import {
+  closeRecovery,
+  readRecovery,
+  writeRecovery,
+  type RecoveryKind,
+  type RecoveryValues,
+} from './recovery';
+import { afterEach, describe, expect, it } from 'vite-plus/test';
 import {
   completeSession,
   forgetSessionInput,
@@ -12,27 +18,22 @@ import {
   messageInput,
   composerFromInput,
   saveInput,
+  saveStart,
 } from './session-view';
 
-beforeEach(() => {
-  vi.stubGlobal('localStorage', { getItem: () => null, removeItem: vi.fn() });
-});
 const project = { id: 'p', directory: '/project', name: null, archived: false };
 afterEach(async () => {
   await closeRecovery();
   await deleteDB('ash-recovery');
-  vi.unstubAllGlobals();
   projectViews.clear();
   sessionViews.clear();
 });
+async function seed<K extends RecoveryKind>(kind: K, target: string, value: RecoveryValues[K]) {
+  await writeRecovery(await readRecovery(kind, target), value);
+}
+
 describe('visited session views', () => {
   it('keeps one new-session input per project and persists it without a session id', async () => {
-    const saved = new Map<string, string>();
-    vi.stubGlobal('localStorage', {
-      getItem: (key: string) => saved.get(key) ?? null,
-      setItem: (key: string, value: string) => saved.set(key, value),
-      removeItem: (key: string) => saved.delete(key),
-    });
     const input = await visitProject(project);
     input.setComposer('message', 'Unsent input');
     await saveInput(input);
@@ -41,7 +42,6 @@ describe('visited session views', () => {
     expect(input.workspace.find('info')?.spec).toMatchObject({ sessionId: null });
     expect(await visitProject(project)).toBe(input);
     expect((await visitProject({ ...project, id: 'other-project' })).composer.message).toBe('');
-    expect([...saved.keys()]).toEqual([]);
     const database = await openDB('ash-recovery', 1);
     expect((await database.get('recovery', 'ash.input.p/')).value).toEqual({
       text: 'Unsent input',
@@ -73,20 +73,20 @@ describe('visited session views', () => {
     expect((await visitProject({ ...project, id: 'other-model-project' })).draftModel).toBeNull();
   });
   it('restores persisted input and request recovery on first visit without overwriting cached edits', async () => {
-    const input = { content: [{ kind: 'text', text: 'Unconfirmed input' }] };
-    const pending = { id: 'message', session: 'a', branch: 'a-branch', text: 'Unconfirmed input', input };
+    const pending = {
+      id: 'message',
+      session: 'a',
+      branch: 'a-branch',
+      text: 'Unconfirmed input',
+      input: messageInput('Unconfirmed input', []),
+      mode: 'steer',
+    } as const;
     const copy = { source_session_id: 'a', session_id: 'copy' };
-    const saved = new Map([
-      ['ash.uncertain.a', JSON.stringify(pending)],
-      ['ash.copy.a', JSON.stringify(copy)],
-    ]);
-    vi.stubGlobal('localStorage', {
-      getItem: (key: string) => saved.get(key) ?? null,
-      removeItem: (key: string) => saved.delete(key),
-    });
+    await seed('uncertain', 'a', pending);
+    await seed('copy', 'a', copy);
     const view = await visitSession('a', project);
     expect(view.composer.message).toBe('Unconfirmed input');
-    expect(view.uncertain).toEqual({ ...pending, mode: 'steer' });
+    expect(view.uncertain).toEqual(pending);
     expect(view.pendingCopy).toEqual(copy);
     view.setComposer('message', 'Changed locally');
     expect((await visitSession('a', project)).composer.message).toBe('Changed locally');
@@ -107,58 +107,15 @@ describe('visited session views', () => {
       ],
     });
   });
-  it('restores only current input keys and leaves obsolete drafts untouched', async () => {
-    const storage = new Map([
-      ['ash.input.p/a', JSON.stringify({ text: 'Current', attachments: [] })],
-      ['ash.draft.a', JSON.stringify({ text: 'Obsolete', attachments: [] })],
-      ['ash.draft.b', JSON.stringify({ text: 'Old session', attachments: [] })],
-    ]);
-    vi.stubGlobal('localStorage', {
-      getItem: (key: string) => storage.get(key) ?? null,
-      removeItem: (key: string) => storage.delete(key),
-    });
-    expect((await visitSession('a', project)).composer.message).toBe('Current');
-    expect((await visitSession('b', project)).composer.message).toBe('');
-    expect(storage.has('ash.draft.a')).toBe(true);
-  });
-  it('restores uncertain submissions even without a regular draft', async () => {
-    const uncertain = { id: 'm', session: 'a', branch: 'b', text: 'Retry', input: messageInput('Retry', []) };
-    vi.stubGlobal('localStorage', {
-      getItem: (key: string) => (key === 'ash.uncertain.a' ? JSON.stringify(uncertain) : null),
-      removeItem: vi.fn(),
-    });
-    const view = await visitSession('a', project);
-    expect(view.uncertain).toEqual({ ...uncertain, mode: 'steer' });
-    expect(view.composer.message).toBe('Retry');
-  });
-  it.each(['followup', 'steer', 'inject'])(
-    'preserves the original %s mode when restoring a submission',
-    async (mode) => {
-      const uncertain = {
-        id: 'm',
-        session: 'a',
-        branch: 'b',
-        text: 'Retry',
-        input: messageInput('Retry', []),
-        mode,
-      };
-      vi.stubGlobal('localStorage', {
-        getItem: (key: string) => (key === 'ash.uncertain.a' ? JSON.stringify(uncertain) : null),
-        removeItem: vi.fn(),
-      });
-      expect((await visitSession('a', project)).uncertain).toEqual(uncertain);
-    },
-  );
   it('does not use a pending creation draft for another session', async () => {
-    const storage = new Map<string, string>([
-      ['ash.create.p', JSON.stringify({ session_id: 'creating', project_id: 'p', model: 'fixture/coding' })],
-      ['ash.input.p/', JSON.stringify({ text: 'Creating session', attachments: [] })],
-    ]);
-    vi.stubGlobal('localStorage', {
-      getItem: (key: string) => storage.get(key) ?? null,
-      setItem: (key: string, value: string) => storage.set(key, value),
-      removeItem: (key: string) => storage.delete(key),
+    await seed('create', 'p', {
+      session_id: 'creating',
+      project_id: 'p',
+      model: 'fixture/coding',
+      input_item_id: 'first',
+      input: messageInput('First', []),
     });
+    await seed('input', 'p/', { text: 'Creating session', attachments: [] });
     expect((await visitSession('existing', project)).composer.message).toBe('');
     expect((await visitProject(project)).composer.message).toBe('Creating session');
   });
@@ -174,18 +131,15 @@ describe('visited session views', () => {
     expect((await visitSession('a', project)).composer.message).toBe('Unsent A');
     expect(sessionViews.size).toBe(2);
   });
-  it('clears the saved project draft across duplicate deletion notifications for an unvisited creation', async () => {
-    const storage = new Map([
-      [
-        'ash.create.p',
-        JSON.stringify({ session_id: 'deleted-creation', project_id: 'p', model: 'fixture/coding' }),
-      ],
-      ['ash.input.p/', JSON.stringify({ text: 'Pending creation', attachments: [] })],
-    ]);
-    vi.stubGlobal('localStorage', {
-      getItem: (key: string) => storage.get(key) ?? null,
-      removeItem: (key: string) => storage.delete(key),
+  it('keeps the saved project draft across duplicate deletion notifications for an unvisited creation', async () => {
+    await seed('create', 'p', {
+      session_id: 'deleted-creation',
+      project_id: 'p',
+      model: 'fixture/coding',
+      input_item_id: 'first',
+      input: messageInput('First', []),
     });
+    await seed('input', 'p/', { text: 'Pending creation', attachments: [] });
     await Promise.all([
       forgetSessionInput('deleted-creation', project.id),
       forgetSessionInput('deleted-creation'),
@@ -193,7 +147,9 @@ describe('visited session views', () => {
     const database = await openDB('ash-recovery', 1);
     try {
       expect(await database.get('recovery', 'ash.create.p')).toMatchObject({ value: null });
-      expect(await database.get('recovery', 'ash.input.p/')).toMatchObject({ value: null });
+      expect(await database.get('recovery', 'ash.input.p/')).toMatchObject({
+        value: { text: 'Pending creation', attachments: [] },
+      });
     } finally {
       database.close();
     }
@@ -212,16 +168,18 @@ describe('visited session views', () => {
     expect(sessionViews.size).toBe(1);
   });
   it('moves the project draft to the same view when the host creates the session', async () => {
-    const storage = new Map<string, string>();
-    vi.stubGlobal('localStorage', {
-      getItem: (key: string) => storage.get(key) ?? null,
-      setItem: (key: string, value: string) => storage.set(key, value),
-      removeItem: (key: string) => storage.delete(key),
-    });
     const draft = await visitProject(project);
     const workspace = draft.workspace;
     draft.setComposer({ message: 'Create once', attachments: [] });
-    await completeSession(draft, 'destination');
+    const request = {
+      session_id: 'destination',
+      project_id: project.id,
+      model: 'fixture/coding',
+      input_item_id: 'first',
+      input: messageInput('Previous input', []),
+    };
+    await saveStart(draft, request);
+    await completeSession(draft, 'destination', request);
     expect(await visitSession('destination', project)).toBe(draft);
     expect(draft.sessionId).toBe('destination');
     expect(draft.workspace).toBe(workspace);

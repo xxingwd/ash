@@ -90,7 +90,7 @@ mod tests {
         let output = crate::Instructions::new(global.map(Path::to_path_buf))
             .prepare(&ash_core::PrepareContext {
                 session_id: ash_core::SessionId::new(),
-                message_id: ash_core::MessageId::new(),
+                turn_id: ash_core::TurnId::new(),
                 working_directory: context.working_directory(),
                 cancellation: &cancellation,
                 boundary: ash_core::PrepareBoundary::Start,

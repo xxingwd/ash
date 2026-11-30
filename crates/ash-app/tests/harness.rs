@@ -505,25 +505,24 @@ async fn new_definition_configuration_validates_and_uses_strict_selection_withou
         .unwrap();
     let mut snapshot = definition("inspect", "alpha");
     let mut profile_json = serde_json::to_value(snapshot.profile.as_ref().unwrap()).unwrap();
-    profile_json.as_object_mut().unwrap().remove("strict_tools");
+    assert!(profile_json.get("strict_tools").is_none());
     snapshot.profile = Some(serde_json::from_value(profile_json.clone()).unwrap());
     let session = SessionId::new();
     app.create_session_with_config(session, project.id, snapshot.clone())
         .await
         .unwrap();
-    assert_eq!(
-        serde_json::to_value(
-            app.session(session)
-                .await
-                .unwrap()
-                .session
-                .config
-                .profile
-                .unwrap()
-        )
-        .unwrap()["strict_tools"],
-        true
-    );
+    assert!(serde_json::to_value(
+        app.session(session)
+            .await
+            .unwrap()
+            .session
+            .config
+            .profile
+            .unwrap()
+    )
+    .unwrap()
+    .get("strict_tools")
+    .is_none());
     turn(&app, session, "use strict tools").await;
     assert!(model
         .0

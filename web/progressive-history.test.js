@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { chromium } from 'playwright';
-import { makeBranch, makeMessage, makeSession, mockRpc, textPart, waitForApp } from './test-helpers.js';
+import { makeTurnSession, mockTurnRpc, turnSnapshot, waitForApp, zeroUsage } from './test-helpers.js';
 
 const browser = await chromium.launch({
   executablePath: process.env.ASH_WEB_BROWSER_PATH,
@@ -20,51 +20,78 @@ async function fixture(compact) {
     directory: '/fixture/progressive',
     archived: false,
   };
-  const session = makeSession(`progressive-${compact}`, project.id);
-  const other = makeSession(`other-${compact}`, project.id, { title: '另一个会话' });
-  const otherMessage = makeMessage('other-message', other.id, [textPart('other-part', '另一个会话的正文')]);
-  const history = Array.from({ length: 60 }, (_, i) =>
-    makeMessage(
-      `m-${i}`,
-      session.id,
-      [
-        textPart(
-          `p-${i}`,
-          compact
+  const session = makeTurnSession(`progressive-${compact}`, project.id);
+  const other = makeTurnSession(`other-${compact}`, project.id, { title: '另一个会话' });
+  const cursor = (turn_id) => ({ kind: 'end_of_turn', turn_id });
+  const history = Array.from({ length: 60 }, (_, i) => ({
+    id: `m-${i}`,
+    session_id: session.id,
+    branch_id: session.selected_branch_id,
+    created_at: session.created_at,
+    state: {
+      kind: 'finished',
+      execution: 'conversation',
+      parent: i ? cursor(`m-${i - 1}`) : null,
+      started_at: session.created_at,
+      finished_at: session.created_at,
+      result: { kind: 'stopped', reason: 'end_turn' },
+      usage: zeroUsage,
+      consumed_through: null,
+    },
+    has_output: true,
+    stats: { tool_calls: 0, edited_files: 0, coverage: 'complete' },
+  }));
+  const items = history.map((turn, i) => ({
+    id: `p-${i}`,
+    turn_id: turn.id,
+    position: 0,
+    durability: 'confirmed',
+    body: {
+      kind: 'message',
+      source: { kind: 'assistant' },
+      content: [
+        {
+          kind: 'text',
+          text: compact
             ? `消息 ${i}`
             : Array.from({ length: 6 }, () => `消息 ${i} ${'保持阅读位置。'.repeat(24)}`).join('\n\n'),
-        ),
+          truncated: false,
+        },
       ],
-      { parent_id: i ? `m-${i - 1}` : null },
-    ),
-  );
+      submission: null,
+      reply_to: null,
+      has_detail: false,
+    },
+  }));
   let serial = 0,
     rangeSerial = 0,
     active = 0,
     peak = 0;
   let gated = true;
-  function range(messages) {
-    const start = history.indexOf(messages[0]);
+  function historyPage(turns) {
+    const start = history.indexOf(turns[0]);
     return {
-      range_id: `range-${++rangeSerial}`,
-      branch_id: session.selected_branch_id,
-      path_head: history.at(-1).id,
-      start_depth: start,
-      message_ids: messages.map((message) => message.id),
-      before: start > 0 ? messages[0].id : null,
-      after: null,
+      range: {
+        range_id: `range-${++rangeSerial}`,
+        branch_id: session.selected_branch_id,
+        visible_cursor: cursor(history.at(-1).id),
+        visible_ends: turns.map((turn) => cursor(turn.id)),
+        messages_complete: true,
+        turn_ids: turns.map((turn) => turn.id),
+        before: start > 0 ? turns[0].id : null,
+        after: null,
+      },
+      turns,
+      items: items.slice(start, start + turns.length),
     };
   }
   await page.addInitScript(
-    ({ project, session }) =>
-      localStorage.setItem('ash.last-session', JSON.stringify({ project: project.id, id: session.id })),
-    { project, session },
+    ({ session }) => localStorage.setItem('ash.last-session', JSON.stringify({ id: session.id })),
+    { session },
   );
-  await mockRpc(page, async (call, socket) => {
+  await mockTurnRpc(page, async (call, socket) => {
     calls.push(call);
     switch (call.method) {
-      case 'initialize':
-        return { protocol_version: 16, instance_id: `progressive-${compact}` };
       case 'model/list':
         return { current: '', choices: [] };
       case 'subscription/unsubscribe':
@@ -72,46 +99,24 @@ async function fixture(compact) {
         return null;
       case 'subscription/subscribe': {
         const scope = call.params.scope;
-        const isOther = scope.session_id === other.id;
-        const messages =
-          scope.kind === 'session'
-            ? isOther
-              ? [otherMessage]
-              : history.slice(-call.params.history_limit)
-            : [];
-        return {
-          subscription_id: String(++serial),
-          snapshot: {
-            scope,
-            projects: scope.kind === 'projects' ? [project] : [],
-            sessions: scope.kind === 'projects' ? [] : [session, other],
-            branches:
-              scope.kind === 'session'
-                ? [makeBranch(isOther ? other.id : session.id, messages.at(-1).id)]
-                : [],
-            messages,
-            history:
-              scope.kind !== 'session'
-                ? null
-                : isOther
-                  ? {
-                      range_id: `other-${++rangeSerial}`,
-                      branch_id: other.selected_branch_id,
-                      path_head: otherMessage.id,
-                      start_depth: 0,
-                      message_ids: [otherMessage.id],
-                      before: null,
-                      after: null,
-                    }
-                  : range(messages),
-          },
-        };
+        const snapshot = turnSnapshot(
+          scope,
+          [project],
+          [session, other],
+          scope.session_id === other.id ? '另一个会话的正文' : undefined,
+        );
+        if (scope.session_id === session.id) {
+          const page = historyPage(history.slice(-call.params.history_limit));
+          Object.assign(snapshot, { turns: page.turns, items: page.items, history: page.range });
+          snapshot.branches[0].head = { kind: 'fixed', cursor: cursor(history.at(-1).id) };
+        }
+        return { subscription_id: String(++serial), snapshot };
       }
       case 'session/history': {
         peak = Math.max(peak, ++active);
         if (gated) await new Promise((resolve) => pending.push(resolve));
-        const end = history.findIndex((message) => message.id === call.params.position.message_id);
-        const messages = history.slice(Math.max(0, end - call.params.limit), end);
+        const end = history.findIndex((turn) => turn.id === call.params.position.turn_id);
+        const page = historyPage(history.slice(Math.max(0, end - call.params.limit), end));
         socket.send(
           JSON.stringify({
             jsonrpc: '2.0',
@@ -119,14 +124,7 @@ async function fixture(compact) {
             params: {
               subscription_id: call.params.subscription_id,
               request_id: call.params.request_id,
-              page: {
-                kind: 'history',
-                range: range(messages),
-                messages: messages.map((message) => ({
-                  ...message,
-                  parts: message.parts.map((part) => ({ ...part, durability: 'confirmed' })),
-                })),
-              },
+              page: { kind: 'history', page },
             },
           }),
         );
@@ -158,8 +156,8 @@ async function fixture(compact) {
 }
 try {
   const short = await fixture(true);
-  await short.page.waitForFunction(
-    () => document.querySelector('.history-load-button')?.getAttribute('aria-busy') === 'true',
+  await short.page.waitForFunction(() =>
+    document.querySelector('#conversation [role=status]')?.textContent.includes('正在加载'),
   );
   assert.equal(await short.page.locator('.conversation-list').getAttribute('data-message-count'), '5');
   assert.equal(
@@ -172,7 +170,7 @@ try {
     const host = document.querySelector('#conversation');
     return (
       host.scrollHeight > host.clientHeight &&
-      document.querySelector('.history-load-button')?.getAttribute('aria-busy') === 'false'
+      !document.querySelector('#conversation [role=status]')?.textContent.includes('正在加载')
     );
   });
   await frames(short.page);
@@ -189,7 +187,7 @@ try {
     return (
       Number(document.querySelector('.conversation-list')?.dataset.messageCount) > initial &&
       host.scrollHeight > host.clientHeight &&
-      document.querySelector('.history-load-button')?.getAttribute('aria-busy') === 'false'
+      !document.querySelector('#conversation [role=status]')?.textContent.includes('正在加载')
     );
   }, count);
   assert.ok(
@@ -209,21 +207,21 @@ try {
   await tall.page.locator('#conversation').evaluate((host) => {
     host.scrollTop = 250;
     host.dispatchEvent(new Event('scroll'));
-    const node = [...host.querySelectorAll('.conversation-step')].find(
-      (node) => node.getBoundingClientRect().bottom > host.getBoundingClientRect().top,
-    );
-    window.progressiveAnchor = { node, top: node.getBoundingClientRect().top };
   });
-  await tall.page.waitForFunction(
-    () => document.querySelector('.history-load-button')?.getAttribute('aria-busy') === 'true',
+  await tall.page.waitForFunction(() =>
+    document.querySelector('#conversation [role=status]')?.textContent.includes('正在加载'),
   );
   assert.equal(tall.pending.length, 1);
   // The reader can continue scrolling while the older page is in flight.
   await tall.page.locator('#conversation').hover();
   await tall.page.mouse.wheel(0, -100);
   await tall.page.waitForFunction(() => document.querySelector('#conversation').scrollTop < 250);
-  await tall.page.evaluate(() => {
-    window.progressiveAnchor.top = window.progressiveAnchor.node.getBoundingClientRect().top;
+  await frames(tall.page);
+  await tall.page.locator('#conversation').evaluate((host) => {
+    const node = [...host.querySelectorAll('.markdown p')].find(
+      (node) => node.getBoundingClientRect().bottom > host.getBoundingClientRect().top,
+    );
+    window.progressiveAnchor = { node, top: node.getBoundingClientRect().top };
   });
   assert.ok(
     await tall.page.locator('#conversation').evaluate((host) => host.scrollTop > 0),
@@ -254,12 +252,12 @@ try {
     host.scrollTop = 250;
     host.dispatchEvent(new Event('scroll'));
   });
-  await tall.page.waitForFunction(
-    () => document.querySelector('.history-load-button')?.getAttribute('aria-busy') === 'true',
+  await tall.page.waitForFunction(() =>
+    document.querySelector('#conversation [role=status]')?.textContent.includes('正在加载'),
   );
   assert.equal(tall.pending.length, 1);
   await tall.page.locator(`.session-row[data-session="${tall.other.id}"]`).first().click();
-  await tall.page.locator('#message-other-message').waitFor();
+  await tall.page.locator('[data-turn="other-false-turn"]').waitFor();
   await draft.fill('新会话的草稿');
   tall.release();
   await frames(tall.page);

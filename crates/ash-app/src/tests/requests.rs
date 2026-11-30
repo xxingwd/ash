@@ -121,7 +121,7 @@ async fn completion_reads_only_bounded_text_and_attachments_in_original_order() 
         data: vec![byte; size].into(),
     };
     let tool = |attachments| {
-        Part::new(PartBody::Tool {
+        Part::new(ash_core::ItemBody::Tool {
             preview: Default::default(),
             name: "fixture".into(),
             call_id: ToolCallId::new(),
@@ -135,11 +135,11 @@ async fn completion_reads_only_bounded_text_and_attachments_in_original_order() 
         })
     };
     let text = format!("\0{}end", "界".repeat(64 * 1024));
-    let direct = Part::new(PartBody::Image {
+    let direct = Part::new(Part::assistant_message(ash_core::MessageContent::Image {
         media_type: "image/png".into(),
         data: vec![1; 2].into(),
         alt: None,
-    });
+    }));
     confirm_parts(
         &store,
         &execution,

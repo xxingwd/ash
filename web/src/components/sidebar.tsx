@@ -166,7 +166,7 @@ export function Sidebar() {
         </Link>
       </nav>
       <Button
-        onClick={openCommandPalette}
+        onClick={() => openCommandPalette()}
         id="show-commands"
         class="sidebar-search"
         type="button"
@@ -388,6 +388,7 @@ function BotSessionRow(props: {
 
 function RecentSessions() {
   const range = createSessionLimit();
+  let list: HTMLDivElement | undefined;
   const sessions = createMemo(() => {
     projects.version();
     return recentSessions();
@@ -396,17 +397,31 @@ function RecentSessions() {
     projects.version();
     return projectRegistry.get(facts.sessions.get(id)!.project_id)!;
   };
-  const visible = createMemo(() =>
-    visibleSessionIds(
-      sessions().map(({ id }) => id),
-      range.limit(),
-      null,
-    ),
-  );
+  const visible = createMemo<string[]>((previous) => {
+    const all = sessions();
+    const ids = all.slice(0, range.limit()).map(({ id }) => id);
+    const active = document.activeElement;
+    const id = list?.contains(active)
+      ? active?.closest<HTMLElement>('.session-row')?.dataset.session
+      : undefined;
+    // Retain the focused row's slot through activity updates. Focus alone does
+    // not change list geometry while the user is clicking another row.
+    if (id && !ids.includes(id) && all.some((session) => session.id === id)) {
+      const index = previous.indexOf(id);
+      if (index >= 0) ids.splice(index, 0, id);
+    }
+    return ids;
+  }, []);
   return (
     <Show when={sessions().length}>
       <SessionGroup preference="ash.sidebar.recent.collapsed" title="最近" onCollapse={range.reset}>
-        <div ref={preserveListMoves} class="session-list recent-sessions">
+        <div
+          ref={(element) => {
+            list = element;
+            preserveListMoves(element);
+          }}
+          class="session-list recent-sessions"
+        >
           <For each={visible()}>
             {(id) => <SessionNode id={id} project={project(id)} instance="recent" />}
           </For>
@@ -651,6 +666,7 @@ function ProjectGroup(props: { directory: string; rangeVersion: number; before?:
       sessions().map((s) => s.id),
       range.limit(),
       selected?.root_id ?? null,
+      projectContent,
     );
   });
   const archiveBelow = (id: string, returnFocus: HTMLElement | null) => {

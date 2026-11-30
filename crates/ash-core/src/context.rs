@@ -4,7 +4,7 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{AshError, CancellationToken, Input, MessageId, SessionId, Tool};
+use crate::{AshError, CancellationToken, Input, SessionId, Tool, TurnId};
 
 /// Escape metadata placed inside prompt tags; Markdown instruction bodies stay verbatim.
 pub fn escape_xml(value: &str) -> String {
@@ -490,7 +490,7 @@ pub enum PrepareBoundary {
 
 pub struct PrepareContext<'a> {
     pub session_id: SessionId,
-    pub message_id: MessageId,
+    pub turn_id: TurnId,
     pub working_directory: &'a std::path::Path,
     pub cancellation: &'a CancellationToken,
     pub boundary: PrepareBoundary,

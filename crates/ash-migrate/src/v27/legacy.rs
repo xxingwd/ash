@@ -1,11 +1,141 @@
 //! Frozen schema-27 model for offline decoding and migration only.
-#[cfg(test)]
-use ash_core::Content;
 use ash_core::{
-    AppError, AshError, BranchId, Input, MessageId, MessageResult, Part, PartBody, PartId,
-    QueueOrder, SessionId, Usage,
+    AppError, AshError, BranchId, Content, Input, MessageId, PartId, ProviderData, QueueOrder,
+    SessionId, StopReason, ToolCallId, ToolProgress, Usage,
 };
 use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "detail", rename_all = "snake_case")]
+pub(crate) enum MessageResult {
+    Yielded,
+    Stopped(StopReason),
+    Cancelled,
+    /// Materialized history from editing an earlier input; not a model invocation.
+    Preserved,
+    Interrupted,
+    Truncated,
+    Failed(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Part {
+    pub id: PartId,
+    pub body: PartBody,
+    pub provider: Option<ProviderData>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum PartBody {
+    Received {
+        input_ids: Vec<MessageId>,
+    },
+    ContextBaseline {
+        values: Vec<ash_core::ContextRecord>,
+        system: String,
+    },
+    Context {
+        update: ash_core::ContextRecord,
+    },
+    ResponseEnd {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        budget: Option<ash_core::BudgetCheckpoint>,
+    },
+    ContinuationReset,
+    Text {
+        text: String,
+    },
+    Image {
+        media_type: String,
+        data: std::sync::Arc<[u8]>,
+        alt: Option<String>,
+    },
+    Reasoning {
+        text: String,
+        elapsed_seconds: u64,
+    },
+    Tool {
+        call_id: ToolCallId,
+        name: String,
+        preview: Box<ash_core::ToolPreview>,
+        progress: ToolProgress,
+    },
+    Summary {
+        progress: SummaryProgress,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SummaryProgress {
+    Running {
+        started_at: String,
+    },
+    Finished {
+        text: String,
+        covered_through: MessageId,
+        covered_part: Option<PartId>,
+        elapsed_seconds: u64,
+    },
+    Failed {
+        elapsed_seconds: u64,
+        error: String,
+    },
+    Cancelled {
+        elapsed_seconds: u64,
+    },
+}
+
+impl Part {
+    #[cfg(test)]
+    pub fn new(body: PartBody) -> Self {
+        Self {
+            id: PartId::new(),
+            body,
+            provider: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn text(text: impl Into<String>) -> Self {
+        Self::new(PartBody::Text { text: text.into() })
+    }
+
+    pub fn is_confirmable(&self) -> bool {
+        if let PartBody::Received { input_ids } = &self.body {
+            return !input_ids.is_empty()
+                && input_ids
+                    .iter()
+                    .collect::<std::collections::HashSet<_>>()
+                    .len()
+                    == input_ids.len();
+        }
+        !matches!(
+            self.body,
+            PartBody::Tool {
+                progress: ToolProgress::Preparing { .. } | ToolProgress::Running { .. },
+                ..
+            } | PartBody::Summary {
+                progress: SummaryProgress::Running { .. },
+                ..
+            }
+        )
+    }
+
+    pub fn content(&self) -> Option<Content> {
+        match &self.body {
+            PartBody::Text { text } => Some(Content::Text(text.clone())),
+            PartBody::Image {
+                media_type, data, ..
+            } => Some(Content::Image {
+                media_type: media_type.clone(),
+                data: data.clone(),
+            }),
+            _ => None,
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct MessageRef {
@@ -406,6 +536,16 @@ impl Message {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preserved_result_round_trips_in_the_historical_format() {
+        let encoded = serde_json::to_value(MessageResult::Preserved).unwrap();
+        assert_eq!(encoded, serde_json::json!({"kind": "preserved"}));
+        assert_eq!(
+            serde_json::from_value::<MessageResult>(encoded).unwrap(),
+            MessageResult::Preserved
+        );
+    }
 
     #[test]
     fn goal_origin_round_trips_without_an_agent_reference() {

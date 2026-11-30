@@ -5,8 +5,8 @@ use ash_agent::{
     Agent,
 };
 use ash_core::{
-    AshError, CancellationToken, Input, MessageResult, ModelClient, ModelContext, ModelEvent,
-    ModelId, ModelRequest, ModelStream, PreparedModelRequest, ProtocolError, StopReason, Usage,
+    AshError, CancellationToken, Input, ModelClient, ModelContext, ModelEvent, ModelId,
+    ModelRequest, ModelStream, PreparedModelRequest, ProtocolError, StopReason, TurnResult, Usage,
 };
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
@@ -94,7 +94,7 @@ async fn capacity_timeout_is_visible_in_final_statistics_and_does_not_steal_the_
     assert!(success.error.is_none(), "{:?}", success.error);
     assert_eq!(
         success.outcome.result,
-        MessageResult::Stopped(StopReason::EndTurn)
+        TurnResult::Stopped(StopReason::EndTurn)
     );
     assert_eq!(
         success.stats,

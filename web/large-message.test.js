@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { chromium } from 'playwright';
-import { mockConversation, waitForApp } from './test-helpers.js';
+import { mockTextConversation, waitForApp } from './test-helpers.js';
 
 const browser = await chromium.launch({
   executablePath: process.env.ASH_WEB_BROWSER_PATH,
@@ -11,7 +11,7 @@ try {
   const errors = [];
   page.on('pageerror', (error) => errors.push(error.message));
   const text = '中🙂文🌏'.repeat(250_000);
-  await mockConversation(page, text);
+  await mockTextConversation(page, text);
   const started = performance.now();
   await page.goto(process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:8092');
   await waitForApp(page);

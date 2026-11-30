@@ -23,7 +23,7 @@ for (const key of ['runs', 'updates', 'cpu', 'interval'])
   assert.ok(Number.isInteger(options[key]) && options[key] > 0);
 const require = createRequire(join(root, 'web/package.json'));
 const { chromium } = require('playwright');
-const protocolVersion = 16;
+const protocolVersion = 19;
 const client = { name: 'solid', dir: 'web' };
 const scenarios = ['history-open', 'stream-prose', 'stream-markdown', 'session-status', 'stream-burst'];
 await mkdir(options.out, { recursive: true });
@@ -569,7 +569,7 @@ async function sample(browser, client, scenario) {
           ...list.getEntries().map((e) => ({ start: e.startTime, duration: e.duration })),
         ),
       ).observe({ type: 'longtask', buffered: true });
-      localStorage.setItem('ash.last-session', JSON.stringify({ project: 'p1', id: 's1' }));
+      localStorage.setItem('ash.last-session', JSON.stringify({ id: 's1' }));
     },
     {
       selector: itemSelector,

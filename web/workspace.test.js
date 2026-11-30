@@ -5,11 +5,14 @@ import { execFileSync } from 'node:child_process';
 import {
   waitForApp,
   setTheme,
-  mockConversation,
+  mockTextConversation,
+  mockTurnConversation,
+  conversationTurn,
+  messageItem,
   rpcCall,
   trackTerminalOutput,
   expandProcesses,
-  toolPreview,
+  toolItem,
 } from './test-helpers.js';
 
 const directory = process.env.ASH_WEB_TEST_PROJECT;
@@ -31,6 +34,7 @@ git(
   '-m',
   'browser fixture',
 );
+const fixtureCommit = git('rev-parse', 'HEAD').toString().trim();
 git(
   '-c',
   'user.name=Fixture',
@@ -635,7 +639,7 @@ try {
     (await page.locator('.diff-pane:visible .resource-title').getAttribute('title')).startsWith(headHash),
     'Commit title names the selected commit',
   );
-  await commits.last().click();
+  await commits.and(page.locator(`[data-hash="${fixtureCommit}"]`)).click();
   await diff()
     .locator('[data-line-type="change-addition"]')
     .filter({ hasText: 'original' })
@@ -753,7 +757,11 @@ try {
       'connected',
   );
   await page.getByRole('button', { name: '结束 终端 2', exact: true }).click();
+  await tab('终端 2').waitFor({ state: 'detached' });
   assert.equal(await tab('终端 1').getAttribute('aria-selected'), 'true');
+  await page.waitForFunction(() =>
+    document.activeElement?.matches('.terminal-dock-content:not([hidden]) .xterm-helper-textarea'),
+  );
   assert.ok(
     await input.evaluate((node) => node === document.activeElement),
     'Closing the active terminal focuses its neighbour',
@@ -780,7 +788,7 @@ try {
   await right.focus();
   await page.keyboard.press('ArrowLeft');
   await input.focus();
-  await page.keyboard.type("printf '\\nSIZE='; stty size");
+  await page.keyboard.type(`/bin/sh -c 'printf "\\nSIZE=%s\\n" "$(stty size)"'`);
   await page.keyboard.press('Enter');
   await until(() =>
     /SIZE=\d+ \d+/.test(
@@ -915,7 +923,7 @@ try {
           socket.send(JSON.stringify({ type: 'resize', cols: 120, rows: 35 }));
           socket.send(
             new TextEncoder().encode(
-              'printf \'\\nASH_SHELL_PID=%s\\n\' "$$"; printf \'ASH_SIZE=\'; stty size; printf \'ASH_UTF8=中文✓\\n\'; printf \'ASH_COLOR_ENV=%s,%s,%s\\n\' "$TERM" "$COLORTERM" "${NO_COLOR-unset}"\r',
+              'printf \'\\nASH_SHELL_PID=%s\\n\' "$$"; /bin/sh -c \'printf "ASH_SIZE=%s\\n" "$(stty size)"\'; printf \'ASH_UTF8=中文✓\\n\'; printf \'ASH_COLOR_ENV=%s,%s,%s\\n\' "$TERM" "$COLORTERM" "${NO_COLOR-unset}"\r',
             ),
           );
         };
@@ -923,7 +931,10 @@ try {
           if (event.data instanceof ArrayBuffer) output += decoder.decode(event.data, { stream: true });
           const match = /ASH_SHELL_PID=(\d+)/.exec(output);
           const colorEnv = /\r?\nASH_COLOR_ENV=([^\r\n]*)/.exec(output);
-          if (colorEnv && !/^(?:screen|tmux)(?:-256color)?,truecolor,unset$/.test(colorEnv[1])) {
+          if (
+            colorEnv &&
+            !/^(?:(?:screen|tmux)(?:-256color)?|xterm-256color),truecolor,unset$/.test(colorEnv[1])
+          ) {
             clearTimeout(timer);
             socket.close();
             reject(new Error(`Unexpected PTY color environment: ${colorEnv[1]}`));
@@ -979,31 +990,33 @@ try {
   await messagePage.route(url, (route) =>
     route.fulfill({ contentType: 'text/html', body: '<h1>Local web preview fixture</h1>' }),
   );
-  await mockConversation(
-    messagePage,
-    `File: \`preview-fixture/note.txt:1\`\n\n正文：preview-fixture/note.txt:1，绝对路径 ${sample}/note.txt。\n\n定位：preview-fixture/lines.txt:42。 [\`查看源码\`](preview-fixture/lines.txt:42)\n\n网址：${url}，继续查看文件。 [Website](${url}) \`${url}\``,
-    {
-      directory,
-      tools: [
-        {
-          id: 'edit-preview',
-          name: 'edit',
-          preview: toolPreview('preview-fixture/note.txt', {
-            kind: 'edit',
-            path: 'preview-fixture/note.txt',
-          }),
-          input: {
-            path: 'preview-fixture/note.txt',
-            edits: [{ oldText: 'old fragment\n', newText: 'new fragment\n' }],
-          },
-          result: { kind: 'ok', text: 'Edited preview-fixture/note.txt', attachments: [] },
-        },
-      ],
+  const previewTurn = conversationTurn('preview-turn');
+  const edit = toolItem(previewTurn.id, 'edit-preview', 0, {
+    name: 'edit',
+    description: 'preview-fixture/note.txt',
+    resource: { kind: 'edit', path: 'preview-fixture/note.txt' },
+    input: {
+      path: 'preview-fixture/note.txt',
+      edits: [{ oldText: 'old fragment\n', newText: 'new fragment\n' }],
     },
+    result: { Ok: { text: 'Edited preview-fixture/note.txt', attachments: [] } },
+  });
+  const previewAnswer = messageItem(
+    previewTurn.id,
+    'preview-answer',
+    1,
+    `File: \`preview-fixture/note.txt:1\`\n\n正文：preview-fixture/note.txt:1，绝对路径 ${sample}/note.txt。\n\n定位：preview-fixture/lines.txt:42。 [\`查看源码\`](preview-fixture/lines.txt:42)\n\n网址：${url}，继续查看文件。 [Website](${url}) \`${url}\``,
   );
+  await mockTurnConversation(messagePage, {
+    directory,
+    turns: [previewTurn],
+    items: [edit.item, previewAnswer],
+    details: [edit.detail],
+  });
   await messagePage.goto(new URL('/', page.url()).href);
   await waitForApp(messagePage);
   await expandProcesses(messagePage);
+  await messagePage.getByRole('button', { name: '展开过程分组', exact: true }).click();
   await messagePage.locator('.markdown a[data-resource-path]').first().click();
   await messagePage.locator('.source-view:visible').waitFor();
   assert.equal(
@@ -1090,7 +1103,7 @@ try {
   const touchPage = await touchContext.newPage();
   touchPage.on('pageerror', (error) => errors.push(error.message));
   await touchPage.addInitScript(() => localStorage.setItem('ash:width:right', '280'));
-  await mockConversation(touchPage, 'File: `preview-fixture/README.md`', { directory });
+  await mockTextConversation(touchPage, 'File: `preview-fixture/README.md`', { directory });
   await touchPage.goto(new URL('/', page.url()).href);
   await waitForApp(touchPage);
   await touchPage.getByRole('link', { name: 'preview-fixture/README.md', exact: true }).click();
@@ -1115,9 +1128,10 @@ try {
     localStorage.setItem('ash.last-project', projectId);
   }, fixtureProject.id);
   let rejectConnection = true;
+  let failedConnections = 0;
   await retryContext.routeWebSocket(/\/api\/workspace\/terminal/, async (socket) => {
     if (rejectConnection) {
-      rejectConnection = false;
+      failedConnections++;
       await socket.close({ code: 1011, reason: 'fixture connection failure' });
     } else socket.connectToServer();
   });
@@ -1132,6 +1146,8 @@ try {
     1,
     'Connection failure keeps the tab for retry',
   );
+  assert.ok(failedConnections > 1, 'The connection remained unavailable across automatic retries');
+  rejectConnection = false;
   await retryPage.getByRole('button', { name: '重新连接', exact: true }).click();
   await retryPage.waitForFunction(
     () => document.querySelector('.terminal-pane')?.dataset.status === 'connected',
@@ -1246,7 +1262,7 @@ try {
       active: document.activeElement?.getAttribute('aria-label'),
       terminals: [...document.querySelectorAll('.terminal-pane')].map((node) => ({
         status: node.dataset.status,
-        text: node.querySelector('.terminal-host .xterm-screen')?.innerText,
+        text: window.terminalOutput.get(node.querySelector('.terminal-host'))?.slice(-1200),
       })),
     })),
   );

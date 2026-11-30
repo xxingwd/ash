@@ -8,7 +8,7 @@ use ash_core::{
     AppError, AshError, BranchId, Input, Item, ItemBody, ItemId, MessageSource, ProviderBoundary,
     SessionId, Turn, TurnBranch, TurnCursor, TurnHead, TurnId,
 };
-use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use rusqlite::{params, Connection, Transaction};
 use std::sync::Arc;
 
 fn existing(c: &Connection, id: BranchId) -> Result<Option<TurnBranch>> {
@@ -19,28 +19,16 @@ fn existing(c: &Connection, id: BranchId) -> Result<Option<TurnBranch>> {
     }
 }
 fn initial(c: &Connection, id: TurnId) -> Result<Item> {
-    let turn = transactions::get_turn(c, id)?;
-    let item_id: ItemId = c
-        .query_row(
-            "SELECT id FROM items WHERE turn_id=?1 AND position=0",
-            [id.to_string()],
-            |row| super::id(row, "id"),
-        )
-        .optional()
-        .map_err(db)?
-        .ok_or(AppError::Conflict)?;
-    let item = transactions::get_item(c, item_id)?;
-    if item.position != 0
-        || item.turn_id != turn.id
-        || !matches!(
-            item.body,
-            ItemBody::Message {
-                source: MessageSource::User,
-                submission: Some(_),
-                ..
-            }
-        )
-    {
+    transactions::get_turn(c, id)?;
+    let item = super::turns::read_initial_item(c, id)?;
+    if !matches!(
+        item.body,
+        ItemBody::Message {
+            source: MessageSource::User,
+            submission: Some(_),
+            ..
+        }
+    ) {
         return Err(AppError::Conflict.into());
     }
     Ok(item)

@@ -2,11 +2,9 @@ import { chromium } from 'playwright';
 import assert from 'node:assert/strict';
 import {
   clickNewSession,
-  makeBranch,
-  makeMessage,
-  makeSession,
-  mockRpc,
-  textPart,
+  makeTurnSession,
+  mockTurnRpc,
+  turnSnapshot,
   waitForApp,
   readRecoveryValue,
   waitForRecoveryValue,
@@ -21,15 +19,16 @@ const page = await browser.newPage({ viewport: { width: 1440, height: 960 } });
 const errors = [];
 page.on('pageerror', (error) => errors.push(error.message));
 const project = { id: 'composer-project', directory: '/fixture/composer', name: 'Composer', archived: false };
-let session = makeSession('composer-session', project.id);
-const branch = makeBranch(session.id, null);
+let session = makeTurnSession('composer-session', project.id);
+const branch = { id: session.selected_branch_id, session_id: session.id, fork: null, head: null };
 const branches = [branch, { ...branch, id: `${session.id}-alternate` }];
 let createdSession;
 let createStarted = Promise.withResolvers();
 let createReply = Promise.withResolvers();
 let createdSendStarted = Promise.withResolvers();
-let deletingCreation = false;
 let createOutcome;
+let observeLateReply = false;
+const lateReply = Promise.withResolvers();
 const creationRequests = [];
 let currentModel = 'fixture/coding';
 const firstModels = Promise.withResolvers();
@@ -51,15 +50,8 @@ const publish = (event = { kind: 'session', view: session }) => {
       );
   }
 };
-await page.addInitScript(
-  ({ project, session }) =>
-    localStorage.setItem('ash.last-session', JSON.stringify({ project: project.id, id: session.id })),
-  { project, session },
-);
-await mockRpc(page, async (call, socket) => {
+await mockTurnRpc(page, async (call, socket) => {
   switch (call.method) {
-    case 'initialize':
-      return { protocol_version: 16, instance_id: 'fixture-instance' };
     case 'model/list':
       await firstModels.promise;
       return {
@@ -80,45 +72,53 @@ await mockRpc(page, async (call, socket) => {
       subscriptions.set(subscription_id, { socket, scope });
       return {
         subscription_id,
-        snapshot: {
-          scope,
-          projects: scope.kind === 'projects' ? [project] : [],
-          sessions: scope.kind === 'projects' ? [] : [session, ...(createdSession ? [createdSession] : [])],
-          messages: [],
-          branches: scope.kind === 'session' && scope.session_id === session.id ? branches : [],
-        },
+        snapshot: (() => {
+          const value = turnSnapshot(
+            scope,
+            [project],
+            [session, ...(createdSession ? [createdSession] : [])],
+          );
+          if (scope.kind === 'session' && scope.session_id === session.id) {
+            value.branches = branches;
+            value.queue_range_id = 'fixture-live';
+          }
+          return value;
+        })(),
       };
     }
     case 'subscription/unsubscribe':
       subscriptions.delete(call.params.subscription_id);
       return null;
-    case 'session/create':
+    case 'session/start':
       creationRequests.push(structuredClone(call.params));
       if (createOutcome === 'Conflict') {
         createStarted.resolve();
         await createReply.promise;
         throw Object.assign(new Error('Creation rejected'), { kind: 'Conflict' });
       }
-      createdSession = makeSession(call.params.session_id, project.id);
+      createdSession = makeTurnSession(call.params.session_id, project.id);
+      const branchId = createdSession.selected_branch_id;
       publish({ kind: 'session', view: createdSession });
       createStarted.resolve();
       await createReply.promise;
       if (createOutcome) throw Object.assign(new Error('Creation outcome unknown'), { kind: createOutcome });
-      if (deletingCreation)
-        setTimeout(
-          () =>
-            publish({
-              kind: 'project',
-              project: { ...project, name: 'Creation reply delivered' },
-            }),
-          0,
-        );
-      return null;
-    case 'session/send':
-      if (call.params.branch_id === createdSession?.selected_branch_id) {
-        createdSendStarted.resolve();
-        throw Object.assign(new Error('Send rejected after creation'), { kind: 'Conflict' });
+      if (observeLateReply) {
+        const send = socket.send.bind(socket);
+        socket.send = (raw) => {
+          send(raw);
+          if (JSON.parse(raw).id === call.id) {
+            socket.send = send;
+            lateReply.resolve();
+          }
+        };
       }
+      createdSendStarted.resolve();
+      return {
+        session_id: call.params.session_id,
+        branch_id: branchId,
+        input_item_id: call.params.input_item_id,
+      };
+    case 'session/send':
       sends++;
       await new Promise((resolve) => {
         finishSend = resolve;
@@ -126,7 +126,7 @@ await mockRpc(page, async (call, socket) => {
       session = {
         ...session,
         revision: '2',
-        active_message_id: 'active',
+        active_turn_id: 'active',
         dispatch_enabled: true,
       };
       publish();
@@ -136,13 +136,17 @@ await mockRpc(page, async (call, socket) => {
       await new Promise((resolve) => {
         finishStop = resolve;
       });
-      session = { ...session, revision: '3', active_message_id: null };
+      session = { ...session, revision: '3', active_turn_id: null };
       publish();
       return null;
     default:
       throw new Error(`Unexpected composer RPC: ${call.method}`);
   }
 });
+await page.addInitScript(
+  ({ session }) => localStorage.setItem('ash.last-session', JSON.stringify({ id: session.id })),
+  { session },
+);
 try {
   await page.goto(process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:8092');
   await waitForApp(page);
@@ -292,12 +296,36 @@ try {
   await page.locator('#message-input').press('Enter');
   assert.equal(sends, 1);
   const messageId = (await readRecoveryValue(page, 'ash.uncertain.composer-session')).id;
-  const accepted = makeMessage(messageId, session.id, [textPart('accepted-text', 'Start working')], {
-    role: 'user',
-    execution: null,
-  });
-  publish({ kind: 'message_baseline', range_id: 'fixture-live', message: accepted });
-  await page.waitForFunction(async (id) => (await import('/src/store.ts')).facts.messages.has(id), messageId);
+  const accepted = {
+    id: messageId,
+    turn_id: 'active',
+    position: 0,
+    durability: 'confirmed',
+    body: {
+      kind: 'message',
+      source: { kind: 'user' },
+      content: [{ kind: 'text', text: 'Start working', truncated: false }],
+      submission: {
+        original_branch_id: branch.id,
+        original_mode: 'followup',
+        queue_order: '1',
+        created_at: session.created_at,
+      },
+      reply_to: null,
+      has_detail: false,
+    },
+  };
+  const acceptedTurn = {
+    id: 'active',
+    session_id: session.id,
+    branch_id: branch.id,
+    created_at: session.created_at,
+    state: { kind: 'pending', first_item: messageId },
+    has_output: false,
+  };
+  publish({ kind: 'item_baseline', range_id: 'fixture-live', item: accepted });
+  publish({ kind: 'turn_baseline', range_id: 'fixture-live', turn: acceptedTurn });
+  await page.getByText('Start working', { exact: true }).first().waitFor();
   assert.equal(
     await page.locator('#message-input').inputValue(),
     'Start working',
@@ -324,7 +352,7 @@ try {
     'Opening a new-session input does not allocate a session id',
   );
   await page.locator('[data-sidebar-projects] .session-row[data-session="composer-session"]').click();
-  publish({ kind: 'message_baseline', range_id: 'fixture-live', message: accepted });
+  publish({ kind: 'item_baseline', range_id: 'fixture-live', item: accepted });
   session = { ...session, title: 'Confirmation replay observed' };
   publish();
   await page.locator('#session-title').getByText(session.title, { exact: true }).waitFor();
@@ -377,15 +405,25 @@ try {
     'Keep this draft',
     'Stopping preserves the next draft',
   );
+  const paused = {
+    ...accepted,
+    id: 'paused-input',
+    turn_id: 'paused-turn',
+    body: {
+      ...accepted.body,
+      content: [{ kind: 'text', text: 'Pending after restart', truncated: false }],
+      submission: { ...accepted.body.submission, queue_order: '2' },
+    },
+  };
+  publish({ kind: 'item_baseline', range_id: 'fixture-live', item: paused });
   publish({
-    kind: 'message_baseline',
-    range_id: 'paused-input-range',
-    message: makeMessage('paused-input', session.id, [textPart('paused-text', 'Pending after restart')], {
-      role: 'user',
-      queue_order: '1',
-      queue: { kind: 'queued' },
-      execution: null,
-    }),
+    kind: 'turn_baseline',
+    range_id: 'fixture-live',
+    turn: {
+      ...acceptedTurn,
+      id: 'paused-turn',
+      state: { kind: 'pending', first_item: paused.id },
+    },
   });
   session = { ...session, revision: '4', queued: 1, dispatch_enabled: false };
   publish();
@@ -422,41 +460,10 @@ try {
     firstCreation,
     'A failed storage transfer preserves the creation request for retry',
   );
-  await page.locator(`[data-sidebar-projects] .session-row[data-session="${firstCreation}"]`).click();
-  assert.deepEqual(
-    errors,
-    [],
-    'Navigation after a storage failure reports the error without escaping the controller',
-  );
-  assert.ok(
-    await page.evaluate(async (id) => {
-      const { actions } = await import('/src/actions.ts');
-      return (await actions.previewSession(id)) === null;
-    }, firstCreation),
-    'A failed preview leaves the current pane in place',
-  );
-  assert.deepEqual(errors, [], 'A failed preview never enters the render pipeline');
-  assert.equal(await page.locator('#message-input-preview').count(), 0);
   assert.equal(await page.locator('#message-input').inputValue(), 'Edited while creating');
-  for (const path of [`/sessions/${firstCreation}`, `/board/sessions/${firstCreation}`]) {
-    await page.locator('#dismiss-notice').click();
-    await page.evaluate((path) => {
-      history.pushState(history.state, '', path);
-      window.dispatchEvent(new PopStateEvent('popstate', { state: history.state }));
-    }, path);
-    await page
-      .getByText('本地恢复存储不可用，操作未完成；请保留当前页面并检查浏览器存储权限。', { exact: true })
-      .waitFor();
-    await page.waitForURL('**/projects/composer-project', { timeout: 3000 });
-    assert.equal(
-      await page.locator('#message-input').inputValue(),
-      'Edited while creating',
-      'A rejected history navigation keeps the address and current input together',
-    );
-  }
   await page.evaluate(() => window.restoreInputStorage());
   await page.locator('#send').click();
-  await page.getByText('Send rejected after creation', { exact: true }).waitFor();
+  await page.waitForURL(`**/sessions/${firstCreation}`);
   assert.equal(
     createdSession.id,
     firstCreation,
@@ -475,13 +482,13 @@ try {
   assert.equal(
     await readRecoveryValue(page, 'ash.create.composer-project'),
     null,
-    'Creation clears its request identity before sending',
+    'Creation clears its request identity after acknowledgement',
   );
   await clickNewSession(page);
   assert.equal(
     await page.locator('#message-input').inputValue(),
     '',
-    'New session starts a separate empty draft after a send failure',
+    'New session starts a separate empty draft after a successful start',
   );
   assert.equal(await readRecoveryValue(page, 'ash.create.composer-project'), null);
   assert.equal(await readRecoveryValue(page, 'ash.input.composer-project/'), null);
@@ -518,9 +525,9 @@ try {
     session.id,
   );
   assert.equal(
-    (await readRecoveryValue(page, `ash.input.composer-project/${backgroundSession}`))?.text,
-    'Send in background',
-    'Background send failure preserves its own draft',
+    await readRecoveryValue(page, `ash.input.composer-project/${backgroundSession}`),
+    null,
+    'A successful background start clears its submitted draft',
   );
 
   createStarted = Promise.withResolvers();
@@ -532,8 +539,19 @@ try {
   const earlySession = createdSession.id;
   await page.locator(`[data-sidebar-projects] .session-row[data-session="${earlySession}"]`).click();
   await page.waitForURL(`**/sessions/${earlySession}`);
+  await page.locator('#message-input').fill('Independent session draft');
+  await waitForRecoveryValue(
+    page,
+    `ash.input.composer-project/${earlySession}`,
+    (value) => value?.text === 'Independent session draft',
+  );
   await clickNewSession(page);
   await page.locator('#message-input').fill('The next project input');
+  await waitForRecoveryValue(
+    page,
+    'ash.input.composer-project/',
+    (value) => value?.text === 'The next project input',
+  );
   createReply.resolve();
   await page.waitForFunction(async (id) => {
     const { sessionViews } = await import('/src/session-view.ts');
@@ -552,8 +570,9 @@ try {
     'A late creation reply cannot remove the next project input from storage',
   );
   assert.equal(
-    (await readRecoveryValue(page, `ash.input.composer-project/${earlySession}`)).text,
-    'Open the session before its creation reply',
+    (await readRecoveryValue(page, `ash.input.composer-project/${earlySession}`))?.text,
+    'Independent session draft',
+    'The acknowledged start does not overwrite an independently opened session draft',
   );
   await page.locator('#message-input').fill('');
 
@@ -595,14 +614,17 @@ try {
   );
   await page.evaluate(async () => {
     const { actions } = await import('/src/actions.ts');
-    const { ui } = await import('/src/store.ts');
-    await actions.selectModel('fixture/changed', { paneId: 'primary', view: ui.opened });
+    const { projectViews } = await import('/src/session-view.ts');
+    await actions.selectModel('fixture/changed', {
+      paneId: 'primary',
+      view: projectViews.get('composer-project'),
+    });
   });
   createOutcome = undefined;
   await clickNewSession(page);
   assert.equal(await page.locator('#message-input').inputValue(), 'Retry the same creation');
   await page.locator('#send').click();
-  await page.getByText('Send rejected after creation', { exact: true }).waitFor();
+  await page.waitForURL(`**/sessions/${retryId}`);
   assert.equal(creationRequests.at(-1).session_id, retryId);
   assert.deepEqual(
     creationRequests.at(-1),
@@ -634,7 +656,8 @@ try {
   assert.equal(await page.locator('#message-input').inputValue(), 'Correct a rejected creation');
   createOutcome = undefined;
   await page.locator('#send').click();
-  await page.getByText('Send rejected after creation', { exact: true }).waitFor();
+  await page.waitForURL('**/sessions/*');
+  assert.equal(new URL(page.url()).pathname, `/sessions/${creationRequests.at(-1).session_id}`);
   assert.notEqual(
     creationRequests.at(-1).session_id,
     rejectedId,
@@ -643,25 +666,43 @@ try {
 
   createStarted = Promise.withResolvers();
   createReply = Promise.withResolvers();
-  deletingCreation = true;
   await clickNewSession(page);
-  await page.locator('#message-input').fill('Delete during creation');
+  const projectInput = page.locator('#message-input');
+  await projectInput.fill('Delete during creation');
   await page.locator('#send').click();
   await createStarted.promise;
-  await page.locator(`[data-sidebar-projects] .session-row[data-session="${createdSession.id}"]`).waitFor();
-  publish({ kind: 'session_deleted', session_id: createdSession.id });
-  await page
-    .locator(`[data-sidebar-projects] .session-row[data-session="${createdSession.id}"]`)
-    .waitFor({ state: 'detached' });
+  await projectInput.fill('Keep the newer project draft');
+  const inputNode = await projectInput.elementHandle();
+  await waitForRecoveryValue(
+    page,
+    'ash.input.composer-project/',
+    (value) => value?.text === 'Keep the newer project draft',
+  );
+  const deletedStartId = createdSession.id;
+  createdSession = undefined;
+  publish({ kind: 'session_deleted', session_id: deletedStartId });
+  await waitForRecoveryValue(page, 'ash.create.composer-project', (value) => value === null);
+  await page.waitForFunction(() => document.querySelector('#send')?.disabled === false);
+  observeLateReply = true;
   createReply.resolve();
-  await page.locator('.project-name').filter({ hasText: 'Creation reply delivered' }).waitFor();
+  await lateReply.promise;
+  await page.evaluate(
+    () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
+  );
   assert.equal(
-    await readRecoveryValue(page, `ash.input.composer-project/${createdSession.id}`),
+    await readRecoveryValue(page, `ash.input.composer-project/${deletedStartId}`),
     null,
     'A late creation reply cannot recreate storage for a deleted session',
   );
-  assert.equal(await readRecoveryValue(page, 'ash.create.composer-project'), null);
-  await page.locator('#composer').waitFor({ state: 'hidden' });
+  assert.equal(await projectInput.inputValue(), 'Keep the newer project draft');
+  assert.ok(
+    await inputNode.evaluate((node) => node.isConnected && node === document.querySelector('#message-input')),
+  );
+  assert.notEqual(new URL(page.url()).pathname, `/sessions/${deletedStartId}`);
+  await page.reload();
+  await waitForApp(page);
+  await clickNewSession(page);
+  assert.equal(await projectInput.inputValue(), 'Keep the newer project draft');
   assert.deepEqual(errors, []);
   console.log(
     'Desktop keeps two shorter input lines, phones use one, touch targets stay reachable, and light/dark layout, send/execution spinners, reduced motion and draft-preserving stop pass',

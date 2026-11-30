@@ -2,7 +2,7 @@
 
 更新：2026-11-17。本文是仓库唯一任务清单。**模块是主目录，实施顺序是独立视图**：先说明 Agent 有哪些稳定职责，再列 Harness／SDK 如何装配交付、Workflow 如何组织、Bot／Git／Web 如何使用。
 
-当前行为以 [DESIGN](DESIGN.md)、[PROTOCOL](PROTOCOL.md)、[COLLABORATION](COLLABORATION.md)、[MIGRATING](MIGRATING.md) 及领域文档为准；[Agent SDK／Harness 目标规范](docs/agent-sdk-harness.md) 定义迁移目标。本文未勾选项仍待交付，既有实现保留为基线。当前已交付 DATA、MODEL、SDK／RESULT-01／02／06、OPS、FILE、ASM、POL、ENGINE-01—04、进程内 MULTI-01—05、通用 BOT-01—15（目录回收为显式离线、空目录限定），以及已有 Project 工作区 ENV-01／03—06／08／11／12、Goal 状态、有限续跑与压缩竞态 GOAL-01—10；当前使用 **schema 35／RPC 16**，TURN-01—07 已完成事实模型、默认 Store／Runtime、分层读取和 Web 的联合替换。已勾选的兼容项仅对应实际交付范围，跨层预算及 Workflow／Git 不因有限续跑或兼容勾选而成为已交付产品。实际验证与限制见[迭代记录](docs/iteration-baseline.md)。
+当前行为以 [DESIGN](DESIGN.md)、[PROTOCOL](PROTOCOL.md)、[COLLABORATION](COLLABORATION.md)、[MIGRATING](MIGRATING.md) 及领域文档为准；[Agent SDK／Harness 目标规范](docs/agent-sdk-harness.md) 定义迁移目标。本文未勾选项仍待交付，既有实现保留为基线。当前已交付 DATA、MODEL、SDK／RESULT-01／02／06、OPS、FILE、ASM、POL、ENGINE-01—04、进程内 MULTI-01—05、通用 BOT-01—15（目录回收为显式离线、空目录限定），以及已有 Project 工作区 ENV-01／03—06／08／11／12、Goal 状态、有限续跑与压缩竞态 GOAL-01—10；当前使用 **schema 40／RPC 19**，TURN-01—07 已完成事实模型、默认 Store／Runtime、分层读取和 Web 的联合替换。已勾选的兼容项仅对应实际交付范围，跨层预算及 Workflow／Git 不因有限续跑或兼容勾选而成为已交付产品。实际验证与限制见[迭代记录](docs/iteration-baseline.md)。
 
 **排期更新（2026-11-17，覆盖此前继续实施的安排）**：以下五类统一保留为**后续待办，暂不推进、暂无排期**；待用户明确重新安排后再启动，不因依赖就绪或任务未完成自动实施。
 
@@ -20,7 +20,9 @@
 
 原任务编号保留以便追踪；SDK／ASM／POL 等前缀是任务族，不能再当作同一层级的架构模块。每条复选任务只在一个主归属出现，跨模块依赖通过引用表达。模块划分不预定 crate、trait 或独立模型调用数量。
 
-**模型收敛（已交付）**：[TURN-01—07](#turn-model) 已将默认 App 收敛为 Session／Branch → Turn → Item，复用原 Store actor、Runtime、Scheduler 和 engine。输入与助手正文使用消息 Item；原输入同事务移动，统计查询时派生，过程分组仅为 UI 投影。默认新库为 schema 35，RPC 16 明确拒绝旧客户端。支持的旧库由启动流程持锁备份、迁移并校验，也可显式离线预检或应用迁移，详见[迁移指南](MIGRATING.md)。旧持久类型仅在 `ash-migrate` 的私有迁移模块解码，旧在线 Message／Part 存储及过程接口已删除。联合切换的历史验收和限制见[迭代记录第39节](docs/iteration-baseline.md#turn-cutover-acceptance)。
+**模型收敛（已交付）**：[TURN-01—07](#turn-model) 已将默认 App 收敛为 Session／Branch → Turn → Item，复用原 Store actor、Runtime、Scheduler 和 engine。输入与助手正文使用消息 Item；原输入同事务移动，统计查询时派生，过程分组仅为 UI 投影。默认新库为 schema 40，RPC 19 明确拒绝旧客户端。支持的旧库由启动流程持锁备份、迁移并校验，也可显式离线预检或应用迁移，详见[迁移指南](MIGRATING.md)。旧持久类型仅在 `ash-migrate` 的私有迁移模块解码，旧在线 Message／Part 存储及过程接口已删除。联合切换的历史验收和限制见[迭代记录第39节](docs/iteration-baseline.md#turn-cutover-acceptance)。
+
+架构简化实施进度另见[代码简化 TODO](docs/code-simplification-todo.md)。
 
 导航：[层次与关系](#architecture) · [核心模块](#modules) · [Harness／SDK](#assembly) · [编排能力](#orchestration) · [产品与入口](#products) · [执行顺序](#order) · [实施与验收](#acceptance) · [已完成记录](#completed) · [旧任务映射](#mapping) · [旧条目逐项对照](#legacy-items)
 
@@ -419,7 +421,7 @@ armed。旧message-actions fixture补实际process展开与真实用户reply_to�
 - [x] ASM-02：落定 D02 的持久定义选择；保存可重建配置／版本而非闭包、连接或 dyn 对象，默认装配继续可直接使用。
 - [x] ASM-03：公开受控自定义 Profile／指令／工具／扩展组合，保留默认文件工具、Instructions、Skills、MCP、Collaboration。
 - [x] ASM-04：资源注入与产品配置加载分开，不因 App 启动强制加载所有可选来源，也不让独立 SDK 读取全局配置。
-- [x] ASM-10：用同一 Runtime 演示两种真实装配，不复制 Runner／Scheduler；有第二执行模型消费者再落定 D11，完整外部 Agent 不当模型适配器。
+- [x] ASM-10：用同一 Runtime 演示两种真实装配，不复制 Runner／Scheduler；模型／工具可注入，D11 外部执行后端不接入。
 - [ ] ENGINE-05：有实际消费者才开放摘要模型／提示词、触发／保留、重试或批次选择；策略不能绕过不变量，不为单一函数造插件 trait。
 
 验收：同一宿主用两种真实工具／指令组合运行，不复制 Runner、队列、许可或提交；不同 Profile 不自动变成不同执行后端。
@@ -551,6 +553,8 @@ armed。旧message-actions fixture补实际process展开与真实用户reply_to�
 ### 5.4 DATA：Web 草稿和操作恢复存储
 
 优先级：高；已交付。入口：web/src/recovery.ts、preferences.ts、session-view.ts、controller.ts 及相关 action／测试。实现：idb 薄封装、一个有类型的 recovery 对象仓库；多标签页采用事务 revision CAS 和 tombstone，故障不降级。
+
+本节为 DATA 阶段历史验收；当前 Web 已退役 localStorage 导入与缺失 mode 回退，见 [MIGRATING.md](MIGRATING.md)。
 
 迁移 ash.input／uncertain／create／copy／branch 五类记录；主题、布局等轻量偏好继续 localStorage，完整历史仍在服务端 SQLite。暂保留 Base64 输入结构，不同时重构附件协议、附件仓库或完整离线缓存。
 

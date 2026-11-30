@@ -80,7 +80,7 @@ impl WaitReason {
 
 impl AgentWait {
     fn log(&self, phase: &'static str, outcome: &'static str) {
-        tracing::debug!(target: "ash_app::execution", phase, session_id = %self.context.session_id, execution_id = %self.context.message_id, part_id = %self.context.part_id, outcome, targets = self.targets.len());
+        tracing::debug!(target: "ash_app::execution", phase, session_id = %self.context.session_id, execution_id = %self.context.turn_id, part_id = %self.context.part_id, outcome, targets = self.targets.len());
     }
 }
 

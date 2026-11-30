@@ -185,7 +185,7 @@ async fn migrate(data: &Path, require_policy_ack: bool) {
         target
             .pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))
             .unwrap(),
-        35
+        ash_migrate::CURRENT_SCHEMA_VERSION as u32
     );
     assert_eq!(
         target

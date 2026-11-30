@@ -1,4 +1,5 @@
 mod bot_accounts;
+mod bot_schedules;
 mod goals;
 mod model_discovery;
 
@@ -690,6 +691,22 @@ async fn subscription_snapshot(socket: &mut Socket, subscription: &Value) -> Val
         }
     }
 }
+async fn rpc_page(socket: &mut Socket, method: &str, params: Value) -> Value {
+    let id = params["request_id"].as_str().unwrap();
+    send_rpc(socket, id, method, params.clone()).await;
+    let mut acknowledged = false;
+    loop {
+        let packet = next_json(socket).await;
+        if packet["id"] == id {
+            assert_eq!(packet.get("result"), Some(&Value::Null), "{packet}");
+            acknowledged = true;
+        } else if packet["method"] == "page" && packet["params"]["request_id"] == id {
+            assert!(acknowledged, "page overtook its acknowledgement");
+            return packet["params"]["page"].clone();
+        }
+    }
+}
+
 #[tokio::test]
 async fn model_default_rpcs_require_method_specific_parameters_and_preserve_error_codes() {
     let dir = tempfile::tempdir().unwrap();
@@ -704,7 +721,7 @@ async fn model_default_rpcs_require_method_specific_parameters_and_preserve_erro
         &mut socket,
         "init",
         "initialize",
-        object!({"protocol_version":16}),
+        object!({"protocol_version":19}),
     )
     .await;
     assert!(response(&mut socket, "init").await.get("error").is_none());
@@ -819,7 +836,7 @@ async fn project_order_and_model_preferences_persist_without_broadcasting() {
             socket,
             "init",
             "initialize",
-            object!({"protocol_version":16}),
+            object!({"protocol_version":19}),
         )
         .await;
         assert!(response(socket, "init").await.get("error").is_none());
@@ -937,12 +954,12 @@ async fn websocket_snapshot_precedes_changes_and_send_returns_only_null() {
         &mut socket,
         "init",
         "initialize",
-        object!({ "protocol_version":16}),
+        object!({ "protocol_version":19}),
     )
     .await;
     assert_eq!(
         response(&mut socket, "init").await["result"]["protocol_version"],
-        16
+        19
     );
     send_rpc(
         &mut socket,
@@ -1000,7 +1017,7 @@ async fn input_rpc_requires_a_mode_and_batch_reads_only_inputs_from_the_requeste
         &mut socket,
         "init",
         "initialize",
-        object!({"protocol_version":16}),
+        object!({"protocol_version":19}),
     )
     .await;
     response(&mut socket, "init").await;
@@ -1080,7 +1097,7 @@ async fn archive_rpc_uses_the_explicit_action_and_rejects_legacy_marks() {
         &mut socket,
         "init",
         "initialize",
-        object!({"protocol_version":16}),
+        object!({"protocol_version":19}),
     )
     .await;
     assert!(response(&mut socket, "init").await["error"].is_null());
@@ -1156,7 +1173,7 @@ async fn archive_batch_rpc_rejects_stale_targets_and_publishes_one_project_event
         &mut socket,
         "init",
         "initialize",
-        object!({"protocol_version":16}),
+        object!({"protocol_version":19}),
     )
     .await;
     assert!(response(&mut socket, "init").await.get("error").is_none());
@@ -1216,6 +1233,7 @@ async fn archive_batch_rpc_rejects_stale_targets_and_publishes_one_project_event
         .iter()
         .map(|packet| &packet["params"]["event"])
         .collect();
+    insta::with_settings!({sort_maps => true}, {
     insta::assert_json_snapshot!(changes, @r#"
     [
       {
@@ -1242,6 +1260,7 @@ async fn archive_batch_rpc_rejects_stale_targets_and_publishes_one_project_event
       }
     ]
     "#);
+    });
     assert!(!app.session(above).await.unwrap().session.archived);
     assert!(app.session(first).await.unwrap().session.archived);
     assert_eq!(
@@ -1283,7 +1302,7 @@ async fn history_limits_bound_snapshots_pages_and_branch_replacements_over_rpc()
         &mut socket,
         "init",
         "initialize",
-        object!({"protocol_version":16}),
+        object!({"protocol_version":19}),
     )
     .await;
     response(&mut socket, "init").await;
@@ -1392,7 +1411,7 @@ async fn jsonrpc_parse_errors_batches_and_notifications_obey_standard_envelopes(
         &mut socket,
         "init",
         "initialize",
-        object!({ "protocol_version":16}),
+        object!({ "protocol_version":19}),
     )
     .await;
     response(&mut socket, "init").await;
@@ -1592,12 +1611,12 @@ async fn websocket_initializes_with_a_same_host_https_origin() {
         &mut socket,
         "init",
         "initialize",
-        object!({"protocol_version": 16}),
+        object!({"protocol_version": 19}),
     )
     .await;
     assert_eq!(
         response(&mut socket, "init").await["result"]["protocol_version"],
-        16
+        19
     );
     socket.close(None).await.unwrap();
     server.abort();
@@ -1647,7 +1666,7 @@ async fn stop_is_processed_while_a_compact_rpc_is_waiting() {
         &mut socket,
         "init",
         "initialize",
-        object!({ "protocol_version":16}),
+        object!({ "protocol_version":19}),
     )
     .await;
     response(&mut socket, "init").await;
@@ -1671,13 +1690,25 @@ async fn stop_is_processed_while_a_compact_rpc_is_waiting() {
         .await
         .unwrap();
     let execution = app.session(id).await.unwrap().active_turn_id.unwrap();
-    send_rpc(&mut socket,"items","session/items",object!({"subscription_id":subscription,"request_id":"summary-live","session_id":id,"turn_id":execution,"position":{"kind":"latest"}})).await;
-    let page = loop {
-        let packet = next_json(&mut socket).await;
-        if packet["method"] == "page" && packet["params"]["request_id"] == "summary-live" {
-            break packet["params"]["page"].clone();
-        }
-    };
+    let directory = rpc_page(
+        &mut socket,
+        "session/timeline",
+        object!({"subscription_id":subscription,"request_id":"summary-directory","session_id":id,"turn_id":execution,"position":{"kind":"latest"}}),
+    )
+    .await;
+    let group = directory["page"]["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["kind"] == "group" && row["active"] == true)
+        .unwrap();
+    let page = rpc_page(
+        &mut socket,
+        "session/groupItems",
+        object!({"subscription_id":subscription,"request_id":"summary-live","session_id":id,"turn_id":execution,
+            "group":{"start":group["start"],"end":group["end"]},"position":{"kind":"latest"}}),
+    )
+    .await;
     let live_part = page["page"]["items"]
         .as_array()
         .unwrap()
@@ -1791,7 +1822,7 @@ async fn terminal_notification_closes_socket_while_batch_is_pending() {
         &mut socket,
         "init",
         "initialize",
-        object!({"protocol_version":16}),
+        object!({"protocol_version":19}),
     )
     .await;
     response(&mut socket, "init").await;
@@ -1820,9 +1851,17 @@ async fn terminal_notification_closes_socket_while_batch_is_pending() {
     let execution = app.session(affected).await.unwrap().active_turn_id.unwrap();
     let item_id = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            send_rpc(&mut socket,"probe","session/items",object!({"subscription_id":subscription,"request_id":"probe","session_id":affected,"turn_id":execution,"position":{"kind":"latest"}})).await;
-            let page=loop { let packet=next_json(&mut socket).await; if packet["method"]=="page" && packet["params"]["request_id"]=="probe" { break packet["params"]["page"].clone(); } };
-            if let Some(item) = page["page"]["items"].as_array().unwrap().iter().find(|item| item["body"]["kind"] == "message" && item["body"]["source"]["kind"] == "assistant") { break item["id"].clone(); }
+            let page = rpc_page(
+                &mut socket,
+                "session/timeline",
+                object!({"subscription_id":subscription,"request_id":"probe","session_id":affected,"turn_id":execution,"position":{"kind":"latest"}}),
+            ).await;
+            if let Some(item) = page["page"]["rows"].as_array().unwrap().iter()
+                .filter_map(|row| row.get("item"))
+                .find(|item| item["body"]["kind"] == "message" && item["body"]["source"]["kind"] == "assistant")
+            {
+                break item["id"].clone();
+            }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }).await.unwrap();
@@ -1948,7 +1987,7 @@ async fn tool_details_load_over_rpc_without_exposing_the_initial_context_baselin
         &mut socket,
         "init",
         "initialize",
-        object!({"protocol_version":16}),
+        object!({"protocol_version":19}),
     )
     .await;
     assert!(response(&mut socket, "init").await.get("error").is_none());
@@ -1971,22 +2010,33 @@ async fn tool_details_load_over_rpc_without_exposing_the_initial_context_baselin
         .iter()
         .find(|item| matches!(&item.body, ash_core::ItemBody::Tool { .. }))
         .unwrap();
-    send_rpc(
+    let directory = rpc_page(
         &mut socket,
-        "items",
-        "session/items",
-        object!({
-            "subscription_id":reply["result"]["subscription_id"],"request_id":"items-page",
-            "session_id":id,"turn_id":turn.id,"position":{"kind":"latest"}
-        }),
+        "session/timeline",
+        object!({"subscription_id":reply["result"]["subscription_id"],"request_id":"directory-page",
+            "session_id":id,"turn_id":turn.id,"position":{"kind":"latest"}}),
     )
     .await;
-    let page = loop {
-        let packet = next_json(&mut socket).await;
-        if packet["method"] == "page" && packet["params"]["request_id"] == "items-page" {
-            break packet["params"]["page"].clone();
-        }
-    };
+    assert_eq!(directory["kind"], "timeline");
+    assert!(!directory.to_string().contains("context_baseline"));
+    let group = directory["page"]["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| {
+            row["kind"] == "group"
+                && row["start"]["position"].as_u64().unwrap() <= tool.position
+                && tool.position <= row["end"]["position"].as_u64().unwrap()
+        })
+        .unwrap();
+    let page = rpc_page(
+        &mut socket,
+        "session/groupItems",
+        object!({"subscription_id":reply["result"]["subscription_id"],"request_id":"items-page",
+            "session_id":id,"turn_id":turn.id,"group":{"start":group["start"],"end":group["end"]},
+            "position":{"kind":"latest"}}),
+    )
+    .await;
     assert_eq!(page["kind"], "items");
     assert!(!page.to_string().contains("context_baseline"));
     let visible = page["page"]["items"]
@@ -2081,12 +2131,12 @@ async fn large_utf8_bodies_use_bounded_previews_and_lossless_item_details() {
         &mut socket,
         "init",
         "initialize",
-        object!({"protocol_version":16}),
+        object!({"protocol_version":19}),
     )
     .await;
     assert_eq!(
         response(&mut socket, "init").await["result"]["protocol_version"],
-        16
+        19
     );
     send_rpc(
         &mut socket,
@@ -2273,7 +2323,7 @@ async fn public_message_parts_preserve_images_and_never_expose_provider_continua
         &mut socket,
         "init",
         "initialize",
-        object!({"protocol_version":16}),
+        object!({"protocol_version":19}),
     )
     .await;
     response(&mut socket, "init").await;
@@ -2287,13 +2337,14 @@ async fn public_message_parts_preserve_images_and_never_expose_provider_continua
     let sub = response(&mut socket, "sub").await;
     let snapshot = subscription_snapshot(&mut socket, &sub["result"]["subscription_id"]).await;
     assert!(!snapshot.to_string().contains("provider-private-secret"));
-    send_rpc(&mut socket,"items","session/items",object!({"subscription_id":sub["result"]["subscription_id"],"request_id":"private-page","session_id":session,"turn_id":turn.id,"position":{"kind":"latest"}})).await;
-    let page = loop {
-        let packet = next_json(&mut socket).await;
-        if packet["method"] == "page" && packet["params"]["request_id"] == "private-page" {
-            break packet["params"]["page"].clone();
-        }
-    };
+    let page = rpc_page(
+        &mut socket,
+        "session/debugItems",
+        object!({"subscription_id":sub["result"]["subscription_id"],"request_id":"private-page",
+            "session_id":session,"branch_id":branch,"turn_id":turn.id,"position":{"kind":"latest"}}),
+    )
+    .await;
+    assert_eq!(page["kind"], "debug_items");
     assert!(!page.to_string().contains("provider-private-secret"));
     let items = page["page"]["items"].as_array().unwrap();
     assert!(items.iter().any(
@@ -2668,7 +2719,7 @@ async fn bot_rest_uses_owned_workspaces_and_rejects_retired_profile_and_project_
 }
 
 #[tokio::test]
-async fn protocol_sixteen_rejects_obsolete_versions_and_retires_communications() {
+async fn protocol_nineteen_rejects_obsolete_versions_and_retired_methods() {
     let directory = tempfile::tempdir().unwrap();
     let app = embedded(directory.path()).await;
     let project = app.projects().await.unwrap()[0].id;
@@ -2677,7 +2728,7 @@ async fn protocol_sixteen_rejects_obsolete_versions_and_retires_communications()
         .await
         .unwrap();
     let (mut socket, server) = rpc_server(app.clone()).await;
-    for version in [0, 13, 14, 15] {
+    for version in [0, 13, 14, 15, 16, 17, 18] {
         send_rpc(
             &mut socket,
             "old",
@@ -2691,13 +2742,26 @@ async fn protocol_sixteen_rejects_obsolete_versions_and_retires_communications()
         &mut socket,
         "new",
         "initialize",
-        object!({"protocol_version":16}),
+        object!({"protocol_version":19}),
     )
     .await;
     assert_eq!(
         response(&mut socket, "new").await["result"]["protocol_version"],
-        16
+        19
     );
+    let external = ash_core::SessionId::new();
+    send_rpc(
+        &mut socket,
+        "external-create",
+        "session/create",
+        object!({"session_id":external,"project_id":project,"engine_id":"external"}),
+    )
+    .await;
+    assert_eq!(
+        response(&mut socket, "external-create").await["error"]["code"],
+        -32602
+    );
+    assert!(app.session(external).await.is_err());
     send_rpc(
         &mut socket,
         "sub",
@@ -2709,17 +2773,19 @@ async fn protocol_sixteen_rejects_obsolete_versions_and_retires_communications()
     let subscription = &reply["result"]["subscription_id"];
     let snapshot = subscription_snapshot(&mut socket, subscription).await;
     assert!(snapshot.get("communications").is_none());
-    send_rpc(
-        &mut socket,
-        "retired",
-        "session/communications",
-        object!({"subscription_id":subscription,"request_id":"old-read"}),
-    )
-    .await;
-    assert_eq!(
-        response(&mut socket, "retired").await["error"]["code"],
-        -32601
-    );
+    for method in ["session/communications", "session/items"] {
+        send_rpc(
+            &mut socket,
+            "retired",
+            method,
+            object!({"subscription_id":subscription,"request_id":"old-read"}),
+        )
+        .await;
+        assert_eq!(
+            response(&mut socket, "retired").await["error"]["code"],
+            -32601
+        );
+    }
     socket.close(None).await.unwrap();
     server.abort();
     app.shutdown().await.unwrap();
@@ -3039,4 +3105,42 @@ async fn channel_rest_and_feishu_ingress_keep_platform_messages_off_http() {
     assert_eq!(app.session(binding.bot_id).await.unwrap().queued, 2);
     assert_eq!(app.bot(bot).await.unwrap().threads.len(), 2);
     app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn session_start_returns_stable_receipt_and_rejects_changed_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = embedded(dir.path()).await;
+    let project = app.projects().await.unwrap()[0].id;
+    let session = ash_core::SessionId::new();
+    let item = ash_core::ItemId::new();
+    let (mut socket, server) = rpc_server(app.clone()).await;
+    send_rpc(
+        &mut socket,
+        "init",
+        "initialize",
+        object!({"protocol_version":19}),
+    )
+    .await;
+    assert!(response(&mut socket, "init").await.get("error").is_none());
+    let params = object!({"session_id":session,"project_id":project,"model":"test/model","input_item_id":item,"input":{"content":[{"kind":"text","text":"hello"}]}});
+    send_rpc(&mut socket, "start", "session/start", params.clone()).await;
+    let first = response(&mut socket, "start").await;
+    assert_eq!(first["result"]["session_id"], session.to_string());
+    assert_eq!(first["result"]["input_item_id"], item.to_string());
+    assert!(first["result"]["branch_id"].as_str().is_some());
+    send_rpc(&mut socket, "retry", "session/start", params.clone()).await;
+    assert_eq!(
+        response(&mut socket, "retry").await["result"],
+        first["result"]
+    );
+    let mut changed = params;
+    changed["input"]["content"][0]["text"] = "different".into();
+    send_rpc(&mut socket, "conflict", "session/start", changed).await;
+    assert!(response(&mut socket, "conflict")
+        .await
+        .get("error")
+        .is_some());
+    app.shutdown().await.unwrap();
+    server.abort();
 }

@@ -1,8 +1,9 @@
 import { mkdir } from 'node:fs/promises';
 import { chromium } from 'playwright';
 import assert from 'node:assert/strict';
-import { makeTurnSession, mockTurnRpc, turnSnapshot, setChecked, textPart } from './test-helpers.js';
+import { makeTurnSession, mockTurnRpc, turnSnapshot, setChecked } from './test-helpers.js';
 
+const textStep = (id, text) => ({ id, body: { kind: 'text', text } });
 const browser = await chromium.launch({
   executablePath: process.env.ASH_WEB_BROWSER_PATH,
   args: ['--no-sandbox'],
@@ -25,21 +26,19 @@ const sessions = [
     makeTurnSession(`task-${index}`, project.id, {
       title,
       created_at: `2026-10-16T00:00:0${index + 3}.000000000Z`,
-      current_step: textPart(`step-${index}`, `正在${title}，保留当前执行步骤。`),
+      current_step: textStep(`step-${index}`, `正在${title}，保留当前执行步骤。`),
     }),
   ),
 ];
 let serial = 0,
   projectSubscription;
-await page.addInitScript((project) => {
+await page.addInitScript(() => {
   if (window !== window.top) return;
-  localStorage.setItem('ash.last-session', JSON.stringify({ project: project.id, id: 'root' }));
-}, project);
+  localStorage.setItem('ash.last-session', JSON.stringify({ id: 'root' }));
+});
 const sockets = await mockTurnRpc(page, (call) => {
   calls.push(call);
   switch (call.method) {
-    case 'initialize':
-      return { protocol_version: 16, instance_id: 'fixture-instance' };
     case 'model/list':
       return { current: '', choices: [] };
     case 'subscription/unsubscribe':
@@ -297,7 +296,7 @@ try {
     ),
     'The breathing animation changes only opacity',
   );
-  await update(0, { current_step: textPart('breathing-update', '运行中的预览更新') });
+  await update(0, { current_step: textStep('breathing-update', '运行中的预览更新') });
   assert.ok(await dotNode.evaluate((node) => node.isConnected), 'Streaming updates preserve the dot');
   await page.emulateMedia({ reducedMotion: 'reduce' });
   assert.equal(await dot.evaluate((node) => getComputedStyle(node, '::before').animationName), 'none');
@@ -395,7 +394,7 @@ try {
   await boardScroll.evaluate((node) => (node.scrollTop = 0));
   const shortCardHeight = (await card.boundingBox()).height;
   await update(0, {
-    current_step: textPart(
+    current_step: textStep(
       'scroll-output',
       Array.from({ length: 20 }, (_, index) => `行 ${index + 1}`).join('\n'),
     ),
@@ -541,7 +540,7 @@ try {
   );
   await input.focus();
   const subscribed = retains();
-  await update(1, { current_step: textPart('card-step', '最新原始输出'), revision: '2' });
+  await update(1, { current_step: textStep('card-step', '最新原始输出'), revision: '2' });
   await page
     .locator('[data-board-project] .agent-card[data-session="child"] .agent-step')
     .getByText('最新原始输出')
@@ -662,7 +661,7 @@ try {
   });
   await waitTool.getByText('Send Message · 已完成', { exact: true }).waitFor();
   assert.ok(await toolNode.evaluate((node) => node.isConnected));
-  await update(1, { active_turn_id: null, current_step: textPart('card-answer', '工具结束后的正文') });
+  await update(1, { active_turn_id: null, current_step: textStep('card-answer', '工具结束后的正文') });
   await page
     .locator('[data-board-project] .agent-card[data-session="child"] [data-step="text"]')
     .getByText('工具结束后的正文')
@@ -832,7 +831,7 @@ try {
   await page.locator('.right-rail .agent-row:visible').filter({ hasText: 'root' }).click();
   await page.waitForFunction(() => location.pathname === '/board/sessions/root');
   await page.locator('[data-pane="preview"] [data-item="root-output"] .markdown p').waitFor();
-  await update(1, { current_step: textPart('card-link', 'https://board-resource.example.invalid/') });
+  await update(1, { current_step: textStep('card-link', 'https://board-resource.example.invalid/') });
   assert.equal(
     await page.locator('[data-board-project] .agent-card[data-session="child"] a').count(),
     0,

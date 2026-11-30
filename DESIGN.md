@@ -1,6 +1,6 @@
 # Ash architecture
 
-The default App uses schema 35 and RPC 16: Session and Branch own Turn history, and each Turn
+The default App uses schema 43 and RPC 19: Session and Branch own Turn history, and each Turn
 contains ordered canonical Items. [PROTOCOL.md](PROTOCOL.md) is the wire contract and
 [MIGRATING.md](MIGRATING.md) describes the offline data boundary. This is a breaking cutover;
 remaining integration and acceptance work is tracked separately, not implied complete by this design.
@@ -54,8 +54,8 @@ text attachments share one 64 KiB head/tail budget without reordering images or 
 A Session's AgentConfig is its complete durable definition snapshot: a resolved model, optional
 validated Profile and fixed system instructions. `App::create_session_with_config` exposes that
 existing shape to trusted Rust consumers; it does not persist resource handles or change RPC.
-Profile selection is always strict. Snapshots still serialize `strict_tools: true`; omitting the
-marker also selects strict behavior, and `false` is rejected.
+Profile selection is always strict. Schema 42 snapshots no longer store the `strict_tools` marker;
+older snapshots are normalized before Store startup.
 The original builtin-profile create_session API and Bot/child defaults remain unchanged.
 
 `App::open_with_harness` accepts App-scoped Tool/Extension capabilities separately from Models and
@@ -94,9 +94,9 @@ directory to file/search/shell tools, PromptContext, Instructions, Skills, MCP a
 Missing or redirected canonical directories fail, with no owner-project fallback. Copy preserves
 only the reference; Stop/Delete remain scoped by root and never delete user resource directories.
 
-The Store holds the data directory lock from version detection and migration through shutdown. `ash-migrate` upgrades supported sources before recovery, publishing a backup before replacement. Runtime readers only see schema 35; missing or invalid migration paths abort startup.
+The Store holds the data directory lock from version detection and migration through shutdown. `ash-migrate` upgrades supported sources before recovery, publishing a backup before replacement. Runtime readers only see schema 43; missing or invalid migration paths abort startup.
 Earlier schema 26 added Goal facts and schema 25 Bot-owned markers/grants.
-Older migrations remain versioned and are applied offline. RPC 16 retains typed Goal continuation origin
+Older migrations remain versioned and are applied offline. RPC 19 retains typed Goal continuation origin
 and finite-grant methods; workspace_id remains separate from project_id without changing durable
 Session or Scope shapes.
 Managed Git resources, repository-generation validation and automatic resource collection remain
@@ -155,7 +155,7 @@ and trusted ToolContext. The business transaction may precede engine ToolResult 
 updated_by is operation provenance, not proof a referenced tool Item is confirmed. Same-batch tools may continue
 and external side effects cannot be rolled back by Goal Pause or Clear.
 
-RPC 16 exposes the host Goal input origin and finite continuation operations. A grant belongs only to
+RPC 19 exposes the host Goal input origin and finite continuation operations. A grant belongs only to
 this Runtime process and one ordinary non-Bot root/current Branch. Explicit arm requires Active and
 a matching Goal revision; state reads, Resume, restart and Copy never recreate a grant. It sets
 bounded root-round, stalled-progress and time allowances, not shared token/cost reservations.
@@ -219,7 +219,7 @@ checks, timed capacity requests/wait/expiry, and actual PreparedModelRequest::st
 synchronous adapter error counts as an attempt. ExecutionReport and the memory host's RunResult
 return final statistics; Observer and persistent App outcomes do not acquire a parallel metrics
 store. These counters are not delivery receipts, billing facts, or shared budget reservations.
-The timeout itself changes no schema or wire data; the current host is schema 35/RPC 16.
+The timeout itself changes no schema or wire data; the current host is schema 43/RPC 19.
 See [engine verification](docs/engine-verification.md) and [SDK](docs/embedded-agent.md).
 
 ### Request budgeting and compaction
@@ -394,7 +394,7 @@ See [context-updates.md](docs/context-updates.md) and [COLLABORATION.md](COLLABO
 
 A Bot is a registered root Session, not another execution host. Runtime owns its enablement,
 request/task association and stop barriers; the existing Turn queue owns input and child reports.
-Registration, channel routing and delivery facts are retained in schema 35. Each Bot has at most one exact channel binding. Validated channel
+Registration, channel routing and delivery facts are retained in schema 40. Each Bot has at most one exact channel binding. Validated channel
 inputs retain their trusted origin and request identity; `bot_reply` persists an explicit reply intent
 for that original request rather than accepting a model-provided destination. Final assistant text
 is not implicitly sent to a platform. The transactional `(channel_id, external_id)` receipt mapping

@@ -1,15 +1,14 @@
 import { chromium } from 'playwright';
 import assert from 'node:assert/strict';
 import {
-  makeBranch,
-  makeMessage,
-  makeSession,
-  mockRpc,
-  textPart,
+  makeTurnSession,
+  mockTurnRpc,
+  turnSnapshot,
   waitForApp,
   clickNewSession,
   readRecoveryValue,
   seedRecovery,
+  seedRecoveryAt,
   waitForRecoveryValue,
 } from './test-helpers.js';
 
@@ -33,8 +32,8 @@ const otherProject = {
   archived: false,
 };
 const sessions = [
-  makeSession('session-a', project.id, { model: 'fixture/a', title: 'Session A' }),
-  makeSession('session-b', project.id, { model: 'fixture/b', title: 'Session B' }),
+  makeTurnSession('session-a', project.id, { model: 'fixture/a', title: 'Session A' }),
+  makeTurnSession('session-b', project.id, { model: 'fixture/b', title: 'Session B' }),
 ];
 const subscriptions = new Map();
 let registration = 0,
@@ -55,40 +54,30 @@ function emit(event) {
       socket.send(JSON.stringify({ jsonrpc: '2.0', method: 'event', params: { subscription_id, event } }));
 }
 await page.addInitScript(
-  ({ project, sessions }) => {
-    localStorage.setItem('ash.last-session', JSON.stringify({ project: project.id, id: sessions[0].id }));
-    for (const session of sessions)
-      localStorage.setItem(
-        `ash.branch.${session.id}`,
-        JSON.stringify({
-          action: 'select',
-          target: session.selected_branch_id,
-          params: { session_id: session.id, branch_id: session.selected_branch_id, expected_revision: '1' },
-        }),
-      );
-  },
-  { project, sessions },
+  ({ sessions }) => localStorage.setItem('ash.last-session', JSON.stringify({ id: sessions[0].id })),
+  { sessions },
 );
-await mockRpc(page, async (call, socket) => {
+await seedRecoveryAt(
+  page,
+  process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:8092',
+  sessions.map((session) => [
+    `ash.branch.${session.id}`,
+    {
+      action: 'select',
+      target: session.selected_branch_id,
+      params: { session_id: session.id, branch_id: session.selected_branch_id, expected_revision: '1' },
+    },
+  ]),
+);
+await mockTurnRpc(page, async (call, socket) => {
   switch (call.method) {
-    case 'initialize':
-      return { protocol_version: 16, instance_id: 'fixture-instance' };
     case 'subscription/subscribe': {
       const scope = call.params.scope,
         subscription_id = String(++registration);
       subscriptions.set(subscription_id, { socket, scope });
       return {
         subscription_id,
-        snapshot: {
-          scope,
-          projects: scope.kind === 'projects' ? [project, otherProject] : [],
-          sessions:
-            scope.kind === 'projects' || (scope.kind === 'project' && scope.project_id === otherProject.id)
-              ? []
-              : sessions,
-          messages: [],
-          branches: [],
-        },
+        snapshot: turnSnapshot(scope, [project, otherProject], sessions),
       };
     }
     case 'subscription/unsubscribe':
@@ -124,13 +113,7 @@ await mockRpc(page, async (call, socket) => {
         branchStarted.resolve();
       });
       return {
-        snapshot: {
-          scope: { kind: 'session', session_id: 'session-a' },
-          projects: [],
-          sessions,
-          messages: [],
-          branches: [],
-        },
+        snapshot: turnSnapshot({ kind: 'session', session_id: 'session-a' }, [project], sessions),
         draft: null,
       };
     case 'session/copy':
@@ -160,10 +143,8 @@ async function checkLateConfirmationFeedback() {
     let attempts = 0;
     const requests = [];
     try {
-      await mockRpc(recovery, async (call, socket) => {
+      await mockTurnRpc(recovery, async (call, socket) => {
         switch (call.method) {
-          case 'initialize':
-            return { protocol_version: 16, instance_id: 'confirmation-fixture' };
           case 'model/list':
             return { current: 'fixture/a', choices: [] };
           case 'subscription/subscribe': {
@@ -172,13 +153,11 @@ async function checkLateConfirmationFeedback() {
             observed.set(subscription_id, { socket, scope });
             return {
               subscription_id,
-              snapshot: {
-                scope,
-                projects: scope.kind === 'projects' ? [project] : [],
-                sessions: scope.kind === 'projects' ? [] : sessions,
-                messages: [],
-                branches: scope.kind === 'session' ? [makeBranch(scope.session_id, null)] : [],
-              },
+              snapshot: (() => {
+                const snapshot = turnSnapshot(scope, [project], sessions);
+                if (scope.kind === 'session') snapshot.queue_range_id = 'confirmation-range';
+                return snapshot;
+              })(),
             };
           }
           case 'subscription/unsubscribe':
@@ -206,24 +185,42 @@ async function checkLateConfirmationFeedback() {
         return sessionViews.get('session-a')?.inflight.send === null;
       });
       const pending = await readRecoveryValue(recovery, 'ash.uncertain.session-a');
-      const accepted = makeMessage(
-        pending.id,
-        'session-a',
-        [textPart('confirmation-input', 'Keep uncertain draft A')],
-        { role: 'user', execution: null },
-      );
+      const accepted = {
+        id: pending.id,
+        turn_id: 'confirmation-turn',
+        position: 0,
+        durability: 'confirmed',
+        body: {
+          kind: 'message',
+          source: { kind: 'user' },
+          content: [{ kind: 'text', text: 'Keep uncertain draft A', truncated: false }],
+          submission: {
+            original_branch_id: sessions[0].selected_branch_id,
+            original_mode: 'followup',
+            queue_order: '1',
+            created_at: sessions[0].created_at,
+          },
+          reply_to: null,
+          has_detail: false,
+        },
+      };
+      const turn = {
+        id: accepted.turn_id,
+        session_id: 'session-a',
+        branch_id: sessions[0].selected_branch_id,
+        created_at: sessions[0].created_at,
+        state: { kind: 'pending', first_item: accepted.id },
+        has_output: false,
+      };
       for (const [subscription_id, { socket, scope }] of observed)
         if (scope.kind === 'session' && scope.session_id === 'session-a')
-          socket.send(
-            JSON.stringify({
-              jsonrpc: '2.0',
-              method: 'event',
-              params: {
-                subscription_id,
-                event: { kind: 'message_baseline', range_id: 'confirmation-range', message: accepted },
-              },
-            }),
-          );
+          for (const event of [
+            { kind: 'item_baseline', range_id: 'confirmation-range', item: accepted },
+            { kind: 'turn_baseline', range_id: 'confirmation-range', turn },
+          ])
+            socket.send(
+              JSON.stringify({ jsonrpc: '2.0', method: 'event', params: { subscription_id, event } }),
+            );
       await started.promise;
       assert.deepEqual(requests[1], requests[0], 'Recovery checks the exact uncertain request identity');
       await recovery.evaluate((path) => {
@@ -557,7 +554,7 @@ try {
     'Restored through preview',
     'Direct board entry restores the same persisted draft as formal session navigation',
   );
-  const unvisited = makeSession('unvisited-session', project.id);
+  const unvisited = makeTurnSession('unvisited-session', project.id);
   emit({ kind: 'session', view: unvisited });
   await page.locator('[data-sidebar-projects] .session-row[data-session="unvisited-session"]').waitFor();
   await seedRecovery(page, 'ash.input.controller-project/unvisited-session', {
@@ -575,7 +572,7 @@ try {
     'Restored through preview',
     'Deleting an unvisited session clears its saved input without changing the visible session',
   );
-  const pendingCreation = makeSession('pending-creation', project.id);
+  const pendingCreation = makeTurnSession('pending-creation', project.id);
   emit({ kind: 'session', view: pendingCreation });
   await page.locator('[data-sidebar-projects] .session-row[data-session="pending-creation"]').waitFor();
   await seedRecovery(page, 'ash.create.controller-project', {
@@ -589,7 +586,10 @@ try {
   });
   emit({ kind: 'session_deleted', session_id: pendingCreation.id });
   await waitForRecoveryValue(page, 'ash.create.controller-project', (value) => value === null);
-  await waitForRecoveryValue(page, 'ash.input.controller-project/', (value) => value === null);
+  assert.deepEqual(await readRecoveryValue(page, 'ash.input.controller-project/'), {
+    text: 'Pending creation',
+    attachments: [],
+  });
   await checkLateConfirmationFeedback();
   assert.deepEqual(errors, []);
   console.log(

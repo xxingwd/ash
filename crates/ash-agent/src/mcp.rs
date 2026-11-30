@@ -393,7 +393,7 @@ mod tests {
     fn tool_context() -> ToolContext {
         ToolContext {
             session_id: ash_core::SessionId::new(),
-            message_id: ash_core::MessageId::new(),
+            turn_id: ash_core::TurnId::new(),
             part_id: ash_core::PartId::new(),
             cancellation: CancellationToken::new(),
             deadline: Some(std::time::Instant::now() + std::time::Duration::from_secs(1)),
@@ -778,7 +778,7 @@ mod tests {
         cancellation.cancel();
         let context = ToolContext {
             session_id: ash_core::SessionId::new(),
-            message_id: ash_core::MessageId::new(),
+            turn_id: ash_core::TurnId::new(),
             part_id: ash_core::PartId::new(),
             cancellation,
             deadline: Some(std::time::Instant::now() + std::time::Duration::from_secs(1)),
@@ -793,7 +793,7 @@ mod tests {
     async fn tool_calls_observe_deadlines() {
         let context = ToolContext {
             session_id: ash_core::SessionId::new(),
-            message_id: ash_core::MessageId::new(),
+            turn_id: ash_core::TurnId::new(),
             part_id: ash_core::PartId::new(),
             cancellation: CancellationToken::new(),
             deadline: Some(std::time::Instant::now()),

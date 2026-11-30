@@ -215,8 +215,9 @@ fn branch_head_kind_must_match_running_or_finished_turn_status() {
 
 #[test]
 fn converts_source_request_queue_and_provider_floor_to_real_finished_boundary() {
+    use crate::legacy::MessageResult;
     use crate::legacy::{Branch, Message};
-    use ash_core::{MessageId, MessageResult, TurnCursor, TurnHead};
+    use ash_core::{MessageId, TurnCursor, TurnHead};
     let mut source = Branch::root(BranchId::new(), SessionId::new());
     let mut compaction =
         Message::compaction(MessageId::new(), &source, "2026-01-01T00:00:00Z".into());

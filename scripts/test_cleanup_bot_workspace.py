@@ -1,7 +1,9 @@
 """Safety boundaries of explicit, empty-only retired Bot workspace cleanup."""
+import ast
 import contextlib
 import importlib.util
 import io
+import re
 import sqlite3
 import subprocess
 import tempfile
@@ -255,10 +257,10 @@ class BotWorkspaceCleanupTests(unittest.TestCase):
             self.assertFalse(self.reclaim(False))
             with self.assertRaisesRegex(ValueError, 'Ash is running'):
                 self.reclaim()
-        for version in [24, 29]:
+        for version in [24, 29, 36, 39, 43]:
             self.c.execute(f'PRAGMA user_version={version}')
             self.c.commit()
-            with self.assertRaisesRegex(ValueError, f'requires schema 25, 26, 27, 28 or 35; found {version}'):
+            with self.assertRaisesRegex(ValueError, f'; found {version}$'):
                 self.reclaim()
         self.c.execute(f'PRAGMA user_version={self.version}')
         self.c.commit()
@@ -272,6 +274,7 @@ class Schema28BotWorkspaceCleanupTests(BotWorkspaceCleanupTests):
     version = 28
     schema_dir = Path(__file__).resolve().parents[1] / 'crates/ash-migrate/src/v27'
     schema_prefix = ""
+    schema_suffix = ""
 
     def schema_sql(self, name):
         return (self.schema_dir / name).read_text()
@@ -286,7 +289,7 @@ class Schema28BotWorkspaceCleanupTests(BotWorkspaceCleanupTests):
             'storage/base.sql', 'turn_storage.sql', 'turn_branch_storage.sql',
             'storage/workspaces.sql', 'creation_storage.sql', 'bot_turn_storage.sql',
             'bot_thread_storage.sql',
-        ]) + 'COMMIT;'
+        ]) + self.schema_suffix + 'COMMIT;'
         self.c.executescript(schema)
         self.c.execute('PRAGMA foreign_keys=ON')
         self.c.execute(f'PRAGMA user_version={self.version}')
@@ -326,6 +329,41 @@ class Schema35BotWorkspaceCleanupTests(Schema28BotWorkspaceCleanupTests):
 
     def schema_sql(self, name):
         return (self.schema_dir / Path(name).name).read_text()
+
+
+class Schema40BotWorkspaceCleanupTests(Schema35BotWorkspaceCleanupTests):
+    version = 40
+
+
+def migration_schema(version):
+    # Read the same frozen SQL literals used by the Rust migration, not a copy.
+    source = (Path(__file__).resolve().parents[1] / f'crates/ash-migrate/src/to_v{version}.rs').read_text()
+    match = re.search(r'pub\(super\) const SCHEMA: &str = ("(?:[^"\\]|\\.)*");', source)
+    if match is None:
+        raise ValueError(f'cannot find schema {version} SQL')
+    return ast.literal_eval(match.group(1))
+
+
+class Schema41BotWorkspaceCleanupTests(Schema35BotWorkspaceCleanupTests):
+    version = 41
+    schema_suffix = migration_schema(41)
+
+    def test_start_receipts_are_preserved_in_database_and_backup(self):
+        self.c.execute("INSERT INTO session_starts VALUES('one','p','m','one-b','input','hash')")
+        self.c.commit()
+        self.assertTrue(self.reclaim())
+        for connection in [self.c, sqlite3.connect(self.backups()[0])]:
+            try:
+                self.assertEqual(connection.execute('SELECT session_id FROM session_starts').fetchall(), [('one',)])
+                self.assertEqual(connection.execute('SELECT * FROM session_start_tombstones').fetchall(), [])
+            finally:
+                if connection is not self.c:
+                    connection.close()
+
+
+class Schema42BotWorkspaceCleanupTests(Schema41BotWorkspaceCleanupTests):
+    version = 42
+    schema_suffix = migration_schema(41) + migration_schema(42)
 
 
 class TerminalInspectionTests(unittest.TestCase):

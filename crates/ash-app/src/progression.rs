@@ -8,6 +8,7 @@ pub(crate) enum InputCause {
     Agent(InputMode),
     CompletionReport(InputMode),
     Channel,
+    Scheduled(InputMode),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,12 +22,13 @@ pub(crate) fn input_intent(cause: InputCause) -> Intent {
     match cause {
         InputCause::User(InputMode::Followup | InputMode::Steer)
         | InputCause::Agent(InputMode::Followup) => Intent::StartQueued,
-        InputCause::CompletionReport(InputMode::Followup) | InputCause::Channel => {
-            Intent::WakeEnabledBot
-        }
+        InputCause::CompletionReport(InputMode::Followup)
+        | InputCause::Scheduled(InputMode::Followup)
+        | InputCause::Channel => Intent::WakeEnabledBot,
         InputCause::User(InputMode::Inject)
         | InputCause::Agent(InputMode::Steer | InputMode::Inject)
-        | InputCause::CompletionReport(InputMode::Steer | InputMode::Inject) => Intent::QueueOnly,
+        | InputCause::CompletionReport(InputMode::Steer | InputMode::Inject)
+        | InputCause::Scheduled(InputMode::Steer | InputMode::Inject) => Intent::QueueOnly,
     }
 }
 

@@ -23,9 +23,10 @@ async function connect() {
     if (message.method === 'event') {
       notifications++;
       const event = message.params.event;
-      if (event.kind === 'turn' && event.turn.result) {
-        completed.set(event.turn.session_id, event.turn);
-        waiters.get(event.turn.session_id)?.(event.turn);
+      if (event.kind === 'turn_update' && event.update.state?.kind === 'finished') {
+        const { session_id, state } = event.update;
+        completed.set(session_id, state);
+        waiters.get(session_id)?.(state);
       }
     } else {
       const promise = pending.get(message.id);
@@ -40,7 +41,7 @@ async function connect() {
       pending.set(id, { resolve, reject });
       socket.send(JSON.stringify({ jsonrpc: '2.0', id, method, params }));
     });
-  await call('initialize', { protocol_version: 16 });
+  await call('initialize', { protocol_version: 19 });
   return {
     call,
     end: (id) =>
@@ -87,7 +88,7 @@ try {
           await peer.call('session/send', {
             mode: 'followup',
             branch_id: snapshot.sessions.find((s) => s.id === session_id).selected_branch_id,
-            message_id: randomUUID(),
+            input_item_id: randomUUID(),
             input: { content: [{ kind: 'text', text: 'concurrency' }] },
           });
           enqueue.push(performance.now() - started);
@@ -96,7 +97,7 @@ try {
           assert.equal(turn.result.kind, 'stopped');
           const page = await peer.call('session/read', { session_id });
           assert.deepEqual(
-            page.messages.map((message) => message.role),
+            page.items.filter((item) => item.body.kind === 'message').map((item) => item.body.source.kind),
             ['user', 'assistant'],
           );
         }),

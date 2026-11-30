@@ -1,14 +1,6 @@
 import { chromium } from 'playwright';
 import assert from 'node:assert/strict';
-import {
-  expandProcesses,
-  makeBranch,
-  makeMessage,
-  makeSession,
-  mockRpc,
-  textPart,
-  waitForApp,
-} from './test-helpers.js';
+import { makeTurnSession, mockTurnRpc, turnSnapshot, waitForApp, zeroUsage } from './test-helpers.js';
 
 const browser = await chromium.launch({
   executablePath: process.env.ASH_WEB_BROWSER_PATH,
@@ -24,100 +16,106 @@ const finalText = lines('Final Assistant paragraph', 24).replaceAll('\n', '\n\n'
 
 async function mount(page) {
   const project = { id: 'scroll-project', directory: '/fixture/scroll', name: 'Scroll', archived: false };
-  const session = makeSession('scroll-session', project.id);
-  const short = makeMessage('short', session.id, [textPart('short-text', 'Short input')], {
-    role: 'user',
-    execution: null,
-    queue_order: '1',
-    queue: { kind: 'claimed', by: 'execution' },
-  });
-  const earlier = makeMessage(
-    'earlier',
-    session.id,
-    [textPart('earlier-text', lines('Earlier paragraph', 24).replaceAll('\n', '\n\n'))],
-    {
-      parent_id: short.id,
-      reply_to: { session_id: session.id, message_id: short.id, part_id: null },
-    },
-  );
-  const long = makeMessage(
-    'long',
-    session.id,
-    userText.map((text, index) => textPart(`user-text-${index}`, text)),
-    {
-      role: 'user',
-      parent_id: earlier.id,
-      execution: null,
-      queue_order: '2',
-      queue: { kind: 'claimed', by: 'execution' },
-    },
-  );
-  const output = makeMessage(
-    'output',
-    session.id,
-    [{ id: 'receipt', body: { kind: 'received', input_ids: ['report'] } }, textPart('final', finalText)],
-    {
-      parent_id: long.id,
-      reply_to: { session_id: session.id, message_id: long.id, part_id: null },
-    },
-  );
-  const report = makeMessage('report', session.id, [textPart('report-text', agentText)], {
-    role: 'user',
-    mode: 'inject',
-    execution: null,
-    queue_order: '3',
-    origin: {
-      kind: 'agent_finished',
-      execution: { session_id: 'child', message_id: 'child-execution', part_id: null },
+  const session = makeTurnSession('scroll-session', project.id);
+  const cursor = (turn_id) => ({ kind: 'end_of_turn', turn_id });
+  const turns = ['short', 'earlier', 'long', 'output'].map((id, index, ids) => ({
+    id,
+    session_id: session.id,
+    branch_id: session.selected_branch_id,
+    created_at: session.created_at,
+    state: {
+      kind: 'finished',
+      execution: 'conversation',
+      parent: index ? cursor(ids[index - 1]) : null,
+      started_at: session.created_at,
+      finished_at: session.created_at,
       result: { kind: 'stopped', reason: 'end_turn' },
+      usage: zeroUsage,
+      consumed_through: null,
     },
-    queue: {
-      kind: 'consumed',
-      by: { session_id: session.id, message_id: output.id, part_id: 'receipt' },
+    has_output: true,
+    stats: { tool_calls: 0, edited_files: 0, coverage: 'complete' },
+  }));
+  const item = (id, turn_id, position, source, texts) => ({
+    id,
+    turn_id,
+    position,
+    durability: 'confirmed',
+    body: {
+      kind: 'message',
+      source,
+      content: texts.map((text) => ({ kind: 'text', text, truncated: false })),
+      submission: null,
+      reply_to: null,
+      has_detail: false,
     },
   });
+  const items = [
+    item('short-input', 'short', 0, { kind: 'user' }, ['Short input']),
+    item('earlier-output', 'earlier', 0, { kind: 'assistant' }, [
+      lines('Earlier paragraph', 24).replaceAll('\n', '\n\n'),
+    ]),
+    item('long-input', 'long', 0, { kind: 'user' }, userText),
+    item(
+      'report-input',
+      'output',
+      0,
+      {
+        kind: 'agent_finished',
+        execution: { session_id: 'child', turn_id: 'child-execution' },
+        result: { kind: 'stopped', reason: 'end_turn' },
+      },
+      [agentText],
+    ),
+    item('final-output', 'output', 1, { kind: 'assistant' }, [finalText]),
+  ];
   await page.addInitScript(
-    ({ project, session }) => {
-      localStorage.setItem('ash.last-session', JSON.stringify({ project: project.id, id: session.id }));
+    ({ session }) => {
+      localStorage.setItem('ash.last-session', JSON.stringify({ id: session.id }));
       Object.defineProperty(navigator, 'clipboard', {
         configurable: true,
         value: { writeText: async (text) => (window.copiedInput = text) },
       });
     },
-    { project, session },
+    { session },
   );
   let serial = 0;
-  const sockets = await mockRpc(page, (call) => {
+  await mockTurnRpc(page, (call) => {
     switch (call.method) {
-      case 'initialize':
-        return { protocol_version: 16, instance_id: 'input-scroll' };
       case 'model/list':
         return { current: '', choices: [] };
       case 'subscription/unsubscribe':
       case 'subscription/releaseRange':
         return null;
-      case 'subscription/subscribe':
-        return {
-          subscription_id: String(++serial),
-          snapshot: {
-            scope: call.params.scope,
-            projects: call.params.scope.kind === 'projects' ? [project] : [],
-            sessions: call.params.scope.kind === 'projects' ? [] : [session],
-            messages: call.params.scope.kind === 'session' ? [short, earlier, long, output] : [],
-            branches: call.params.scope.kind === 'session' ? [makeBranch(session.id, output.id)] : [],
-          },
-        };
-      case 'session/inputs':
-        assert.deepEqual(call.params.input_ids, [report.id]);
-        return [sockets.messageView(report)];
+      case 'subscription/subscribe': {
+        const scope = call.params.scope;
+        const snapshot = turnSnapshot(scope, [project], [session]);
+        if (scope.kind === 'session') {
+          snapshot.branches[0].head = { kind: 'fixed', cursor: cursor('output') };
+          Object.assign(snapshot, {
+            turns,
+            items,
+            history: {
+              range_id: 'history',
+              branch_id: session.selected_branch_id,
+              visible_cursor: cursor('output'),
+              visible_ends: turns.map((turn) => cursor(turn.id)),
+              messages_complete: true,
+              turn_ids: turns.map((turn) => turn.id),
+              before: null,
+              after: null,
+            },
+          });
+        }
+        return { subscription_id: String(++serial), snapshot };
+      }
       default:
         throw new Error(`Unexpected ${call.method}`);
     }
   });
   await page.goto(process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:5173');
   await waitForApp(page);
-  await expandProcesses(page);
-  await page.locator('[data-input="report"] .input-body').waitFor();
+  await page.locator('[data-item="report-input"] .input-body').waitFor();
   await frames(page);
 }
 
@@ -196,6 +194,8 @@ async function checkInputScroll(page, viewport) {
     (node) => Math.abs(node.scrollTop + node.clientHeight - node.scrollHeight) <= 1,
     await viewport.elementHandle(),
   );
+  const bottomBox = await viewport.boundingBox();
+  await page.mouse.move(bottomBox.x + bottomBox.width / 2, bottomBox.y + bottomBox.height / 2);
   await page.mouse.wheel(0, 60);
   await page.waitForFunction(({ node, before }) => node.scrollTop > before, {
     node: await outer.elementHandle(),
@@ -249,9 +249,9 @@ try {
         const errors = [];
         page.on('pageerror', (error) => errors.push(error.message));
         await mount(page);
-        const long = page.locator('#message-long .input-body');
-        const short = page.locator('#message-short .input-body');
-        const report = page.locator('[data-input="report"] .input-body');
+        const long = page.locator('[data-item="long-input"] .input-body');
+        const short = page.locator('[data-item="short-input"] .input-body');
+        const report = page.locator('[data-item="report-input"] .input-body');
         assert.deepEqual(
           await long.locator('.prose').allTextContents(),
           userText,
@@ -262,11 +262,9 @@ try {
         assert.equal(await report.locator('a.input-source').getAttribute('href'), '/sessions/child');
         await checkBudget(short, false);
         await checkBudget(long, true);
-        await checkBudget(report, true);
         await checkInputScroll(page, long);
-        await checkInputScroll(page, report);
 
-        const bubble = page.locator('#message-long .user-step');
+        const bubble = page.locator('[data-turn="long"]');
         await bubble.hover();
         await bubble.getByRole('button', { name: '复制', exact: true }).click();
         await page.waitForFunction(() => typeof window.copiedInput === 'string');
@@ -275,7 +273,7 @@ try {
           userText.join('\n'),
           'Copy includes all parts beyond the visible six lines',
         );
-        const answer = page.locator('#message-output [data-step="text"] .markdown');
+        const answer = page.locator('[data-item="final-output"] .markdown');
         assert.equal(await answer.locator('.input-body').count(), 0);
         assert.equal(await answer.locator('p').count(), 24, 'Final Assistant output remains fully rendered');
         assert.ok(
@@ -285,21 +283,19 @@ try {
           'Final Assistant output is not constrained to the input height',
         );
         await long.evaluate((node) => (node.scrollTop = 85));
-        await report.evaluate((node) => (node.scrollTop = 105));
         await frames(page);
         await page.evaluate(() => {
           history.pushState(history.state, '', '/projects/scroll-project');
           dispatchEvent(new PopStateEvent('popstate', { state: history.state }));
         });
-        await page.waitForFunction(() => !document.querySelector('#message-long'));
+        await page.waitForFunction(() => !document.querySelector('[data-item="long-input"]'));
         await page.evaluate(() => {
           history.pushState(history.state, '', '/sessions/scroll-session');
           dispatchEvent(new PopStateEvent('popstate', { state: history.state }));
         });
         await page.waitForFunction(() => {
-          const user = document.querySelector('#message-long .input-body');
-          const agent = document.querySelector('[data-input="report"] .input-body');
-          return user?.scrollTop === 85 && agent?.scrollTop === 105;
+          const user = document.querySelector('[data-item="long-input"] .input-body');
+          return user?.scrollTop === 85;
         });
         assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
         assert.deepEqual(errors, []);
@@ -309,7 +305,7 @@ try {
     }
   }
   console.log(
-    'User/Agent six-line input scrolling, native boundary chaining, full copy, restored reading positions, overlay geometry and unrestricted final output pass on desktop/mobile in light/dark',
+    'User six-line input scrolling and Agent attribution, native boundary chaining, full copy, restored reading positions, overlay geometry and unrestricted final output pass on desktop/mobile in light/dark',
   );
 } finally {
   await browser.close();

@@ -8,7 +8,7 @@
 
 **当前排期：Workflow／Git 工作流及其流程验收、版本化 Artifact（FLOW、GIT、RESULT-03—05）标注待定，暂不实施。**本文相关规范仅作候选设计约束，不表示继续实施承诺；恢复前先确认需求和最小范围。已交付 SDK／程序协作与独立共享底座不受影响；Goal、进程内动态协调按各自真实需求评估。任务范围和计数只在根 TODO 维护。
 
-**消息模型目标补充**：2026-11-16 新增的 [TURN-01—07](../todo.md#turn-model) 是下一轮事实模型替换：Session／Branch → Turn → Item，Turn 唯一承载执行生命周期，消息 Item 内含有序 Content；不是在 Assistant Message 上再包 Turn。下文沿用 Message／Part／Delivery／Received 的现有 API、身份和原子边界作为迁移基线，不要求保留同职责的旧容器；具体类型、消费、引用和前缀去向已由 [TURN-01 契约](turn-model.md)落定，旧执行内模型序列已直接更名为 `ModelItem`；存储与 Runtime 仍待 TURN-02—07 切换。输入参数和内部模型投影不等于新增持久 Input／Item 日志；旧验收不能直接算新模型通过。当前生产仍为 schema27／RPC14，不在规划中预占新版本。
+**消息模型目标补充**：2026-11-16 新增的 [TURN-01—07](../todo.md#turn-model) 是下一轮事实模型替换：Session／Branch → Turn → Item，Turn 唯一承载执行生命周期，消息 Item 内含有序 Content；不是在 Assistant Message 上再包 Turn。下文沿用 Message／Part／Delivery／Received 的现有 API、身份和原子边界作为迁移基线，不要求保留同职责的旧容器；具体类型、消费、引用和前缀去向已由 [TURN-01 契约](turn-model.md)落定，旧执行内模型序列已直接更名为 `ModelItem`；存储与 Runtime 仍待 TURN-02—07 切换。输入参数和内部模型投影不等于新增持久 Input／Item 日志；旧验收不能直接算新模型通过。上述待切换状态描述当时的 schema 27／RPC 14 基线；现行实现已完成 Turn／Item 切换，版本与升级操作见[迁移指南](../MIGRATING.md)。
 
 ## N01. 目标与适用范围
 
@@ -93,7 +93,7 @@ Harness 选择和组合上述机制及宿主能力，SDK 提供公开交付 API�
 | Environment | 执行使用的目录及实际资源绑定 | 与 Project 的产品归属分开；工作目录不是沙箱 |
 | Artifact | 可用于交付或验收的产物引用 | 必须有来源与版本依据；不能只保存“已完成”文本 |
 
-当前 SDK／Message 模型以 Assistant MessageId 作为执行事实身份，独立嵌入可分配 SessionId／MessageId／PartId 而无需创建 SQLite Session 行；这是已交付基线，不是 TURN 目标继续保留 Assistant Message 的约束。新模型的执行 Turn、内容 Item、精确 Content／Slice 及调用来源引用已在 [Turn 契约](turn-model.md)区分；实际存储／调用边界由 TURN-02—04 实施并验收，不能仅加别名或复制一套日志来回避替换。新增 ID 必须有独立生命周期或寻址需求。
+当前 SDK 以 TurnId 作为执行事实身份，独立嵌入可分配 SessionId／TurnId／PartId 而无需创建 SQLite Session 行。新模型的执行 Turn、内容 Item、精确 Content／Slice 及调用来源引用已在 [Turn 契约](turn-model.md)区分；实际存储／调用边界由 TURN-02—04 实施并验收，不能仅加别名或复制一套日志来回避替换。新增 ID 必须有独立生命周期或寻址需求。
 
 WorkflowRun、Step、Goal 只有在对应能力实现时才需要具体 Rust 类型或表。本文词汇不预先要求全部公开。
 
@@ -400,7 +400,7 @@ subscriber可启用会输出原始MCP帧等内容的依赖日志，不属于本�
 
 | 编号 | 待定项 | 默认倾向 | 必须落定的时点 |
 | --- | --- | --- | --- |
-| D01 | 内存宿主 API 与提交／输入接口形状 | 先直接组合现有类型，保留 MessageId | SDK 公开示例实现时 |
+| D01 | 内存宿主 API 与提交／输入接口形状 | 直接组合现有类型，使用 TurnId | SDK 公开示例实现时 |
 | D02 | Harness 定义选择如何持久化 | 可解析配置或注册标识，固定定义与资源分开 | App 装配入口实现时 |
 | D03 | Environment 绑定到任务还是单次执行 | 任务可复用，活动执行固定环境身份与目录；来源按边界刷新 | worktree 绑定实现时 |
 | D04 | 宿主工作流身份与控制范围 | 可信入口构造，不能从模型参数反序列化授权 | 程序协作操作实现时 |
@@ -410,11 +410,11 @@ subscriber可启用会输出原始MCP帧等内容的依赖日志，不属于本�
 | D08 | Goal 绑定、数量和验收级别 | 已落定根单目标与轻量完成主张；普通非Bot根显式有限续跑，持久Active不授权，grant不持久 | schema27／RPC14；压缩/编辑/人工/限额/重开组合已覆盖，共享成本账本未交付 |
 | D09 | 累计预算的精度、并发预留与跨范围归属 | 先使用可可靠计量的指标，未知保持未知 | 跨执行限额实现时 |
 | D10 | Git 远端操作、PR 与自动反馈的授权范围 | **工作流集成待定、暂不实施**；未来仍从用户请求和流程配置得出，合并单独明确 | Git 工作流恢复需求确认后、外部效果接入前 |
-| D11 | 外部 Agent／ACP 后端接口 | 有实际消费者再做，完整执行器不降格为模型 | 第二执行后端接入时 |
+| D11 | 外部执行后端 | **不接入**；只保留原生执行路径，模型／工具注入不是独立执行后端 | 不在当前范围 |
 
 已落定的最小决策（2026-11-14）：
 
-- **D01**：公开 `ash_agent::memory::run`、RunRequest／RunHandle／Observer／RunResult，直接注入已有模型、Agent、ModelContext 和共享 Limits；可分配或接受 Message／Session 身份。只接初始 current input，不暴露运行中注入或持久多轮；内部确认由内存宿主应答，调用者不消费 EngineEvent 控制消息。watch 观察仅提供有界可替换预览，完整确认事实从最终结果取得。
+- **D01**：公开 `ash_agent::memory::run`、RunRequest／RunHandle／Observer／RunResult，直接注入已有模型、Agent、ModelContext 和共享 Limits；可分配或接受 Turn／Session 身份。只接初始 current input，不暴露运行中注入或持久多轮；内部确认由内存宿主应答，调用者不消费 EngineEvent 控制消息。watch 观察仅提供有界可替换预览，完整确认事实从最终结果取得。
 - **D06**：`engine::run_with_failure` 与原 `run` 共用 Runner；运行时额外保留原始 AshError，不改变旧 MessageResult 的持久形状。Inspect／确认错误不再假装成 Provider 字符串错误。正常停止、Yield、取消、中断、截断继续用 typed MessageResult；版本化 Artifact 和业务验收仍未交付。
 
 - **D04**：受信 Rust 程序通过 `App::collaboration(owner, source)` 建立字段私有的 Session 操作句柄；真实 source 仅 provenance，不伪造 ToolContext／Part，也不向 RPC 参数开放宿主身份构造。工具／宿主各自认证后共用 typed 领域操作，OperationId 以 owner 为范围保存至 owner 删除，target 删除保留原收据而不重建。宿主等待仅进程内有界，持久 Workflow 等待后续另做，见 [程序协作](programmatic-collaboration.md)。
@@ -427,8 +427,7 @@ subscriber可启用会输出原始MCP帧等内容的依赖日志，不属于本�
 
 - **D08（状态与有限驱动）**：schema26新增每根Session一个Goal，默认Paused，修订独立于Session，Clear留tombstone。共享App／RPC／根工具CAS，模型参数无caller/target授权；Completed是有来源主张，不verified，证据只接当前根/直属子Store已确认证据。goal/current Section仅读当前事实，下一正常边界确认更新/撤销，旧历史不改。schema27／RPC14增加typed Goal输入与显式arm/disarm/continuation，普通非Bot根只有有限轮数/无进展/时长的进程grant才可准入；状态读取/Activate/Resume本身不授权，模型无arm工具。Store同事务校验/入队/认领，不留自动queued预留；人工输入（含子）、Stop、Goal编辑/实际分支操作/归档/删除/重启均不保留未来资格。Copy不复制Goal或grant，进度仅当前精确自动执行可前移授权修订；迟到回调不能触碰新grant。限额/无进展/到期撤grant等待人工，不自动把Goal判完成/Blocked或杀在途。摘要后以通用ModelRequest边界重观察动态来源与结构化Goal，连同新工具声明纳入同一候选确认；Core/Profile固定值仍拒变，历史冻结Parts不回写。公开压缩竞态组合覆盖摘要前/期间Edit/Clear/完成、人工优先、无进展/摘要失败以及重开未授权。费用共享账本和独立验证仍未交付。见[Goal](goals.md)。
 
-D07／D10 保持 Workflow 待定；D09／D11 等待真实消费者决定，不因本次 Bot／进程内协调而
-预建累计费用或第二执行后端。全部决策的当前方案、未落地范围及最迟时点见
+D07／D10 保持 Workflow 待定；D09 等待真实消费者决定，不预建累计费用。D11 不再推进。全部决策的当前方案、未落地范围及最迟时点见
 [差异与决策基线](remaining-baseline.md)。
 
 ## N24. 来源与维护

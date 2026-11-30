@@ -13,10 +13,9 @@ use ash_app::{
 };
 use ash_core::{
     AppError, AshError, BranchId, CancellationToken, Input, InputMode, Item, ItemBody, ItemId,
-    MessageContent, MessageId, MessageKind, MessageResult, MessageSource, ModelClient,
-    ModelContext, ModelEvent, ModelId, ModelItem, ModelRequest, ModelStream, ModelUsage, Part,
-    PartBody, PartId, ProjectId, ProtocolError, SessionId, StopReason, TurnId, TurnResult,
-    TurnState, Usage,
+    MessageContent, MessageKind, MessageSource, ModelClient, ModelContext, ModelEvent, ModelId,
+    ModelItem, ModelRequest, ModelStream, ModelUsage, Part, PartBody, PartId, ProjectId,
+    ProtocolError, SessionId, StopReason, TurnId, TurnResult, TurnState, Usage,
 };
 use rusqlite::Connection;
 use std::{
@@ -79,35 +78,7 @@ fn initialize(c: &mut Connection, directory: &std::path::Path) -> Session {
     session
 }
 fn item(part: &Part, session: SessionId, turn: TurnId, position: u64) -> Item {
-    let body = match &part.body {
-        PartBody::Text { text } => ItemBody::Message {
-            source: MessageSource::Assistant,
-            content: vec![MessageContent::Text { text: text.clone() }],
-            submission: None,
-            reply_to: None,
-        },
-        PartBody::Reasoning {
-            text,
-            elapsed_seconds,
-        } => ItemBody::Reasoning {
-            text: text.clone(),
-            elapsed_seconds: *elapsed_seconds,
-        },
-        PartBody::ContextBaseline { values, system } => ItemBody::ContextBaseline {
-            values: values.clone(),
-            system: system.clone(),
-        },
-        PartBody::Context { update } => ItemBody::Context {
-            update: update.clone(),
-        },
-        PartBody::ResponseEnd { budget } => ItemBody::ResponseEnd {
-            budget: budget.clone(),
-        },
-        PartBody::ContinuationReset => ItemBody::ContinuationReset,
-        unexpected => {
-            panic!("no-tools fixture received an unimplemented Part variant: {unexpected:?}")
-        }
-    };
+    let body = part.body.output().expect("output part").clone();
     Item {
         id: uuid::Uuid::from(part.id).into(),
         session_id: session,
@@ -129,22 +100,24 @@ fn apply(parts: &mut Vec<Part>, change: PartChange) {
         }
         PartChange::Append { part_id, text } => {
             let part = parts.iter_mut().find(|part| part.id == part_id).unwrap();
-            let (PartBody::Text { text: body } | PartBody::Reasoning { text: body, .. }) =
-                &mut part.body
-            else {
-                panic!("append to non-text fixture Part");
-            };
-            body.push_str(&text);
+            match part.body.output_mut() {
+                Some(ItemBody::Message { content, .. }) => match content.as_mut_slice() {
+                    [MessageContent::Text { text: body }] => body.push_str(&text),
+                    _ => panic!("append to non-text fixture Part"),
+                },
+                Some(ItemBody::Reasoning { text: body, .. }) => body.push_str(&text),
+                _ => panic!("append to non-text fixture Part"),
+            }
         }
         PartChange::FinishReasoning {
             part_id,
             elapsed_seconds,
         } => {
             let part = parts.iter_mut().find(|part| part.id == part_id).unwrap();
-            let PartBody::Reasoning {
+            let Some(ItemBody::Reasoning {
                 elapsed_seconds: actual,
                 ..
-            } = &mut part.body
+            }) = part.body.output_mut()
             else {
                 panic!("finish non-reasoning fixture Part");
             };
@@ -170,7 +143,6 @@ async fn host(
     extras: Vec<ItemId>,
 ) -> Hosted {
     let (acknowledged, batch_committed) = signals;
-    let message = MessageId::from(uuid::Uuid::from(turn));
     let mut temporary = vec![];
     let mut staged: Option<Arc<[Part]>> = None;
     let mut next = 1;
@@ -184,8 +156,8 @@ async fn host(
     };
     while let Some(event) = receiver.recv().await {
         match event {
-            EngineEvent::AcceptInput { message_id, reply } => {
-                assert_eq!(message_id, message);
+            EngineEvent::AcceptInput { turn_id, reply } => {
+                assert_eq!(turn_id, turn);
                 let result = turns::confirm(
                     c,
                     turn,
@@ -214,12 +186,12 @@ async fn host(
                 }
                 let _ = reply.send(result.map(|_| ()));
             }
-            EngineEvent::Stage { message_id, parts } => {
-                assert_eq!(message_id, message);
+            EngineEvent::Stage { turn_id, parts } => {
+                assert_eq!(turn_id, turn);
                 assert!(staged.replace(parts).is_none());
             }
             EngineEvent::Commit(request) => {
-                assert_eq!(request.message_id, message);
+                assert_eq!(request.turn_id, turn);
                 let parts = staged.take().expect("commit requires its preceding Stage");
                 assert_eq!(
                     request.part_ids,
@@ -257,7 +229,7 @@ async fn host(
                 let reject = reject_text
                     && parts
                         .iter()
-                        .any(|part| matches!(part.body, PartBody::Text { .. }));
+                        .any(|part| matches!(part.body.output(), Some(ItemBody::Message { content, .. }) if matches!(content.as_slice(), [MessageContent::Text { .. }])));
                 let result = turns::confirm(
                     c,
                     turn,
@@ -295,24 +267,22 @@ async fn host(
                 }
             }
             EngineEvent::Change {
-                message_id,
-                changes,
-                ..
+                turn_id, changes, ..
             } => {
-                assert_eq!(message_id, message);
+                assert_eq!(turn_id, turn);
                 for change in changes {
                     apply(&mut temporary, change);
                 }
                 hosted.saw_temporary_text |= temporary
                     .iter()
-                    .any(|part| matches!(part.body, PartBody::Text { .. }));
+                    .any(|part| matches!(part.body.output(), Some(ItemBody::Message { content, .. }) if matches!(content.as_slice(), [MessageContent::Text { .. }])));
             }
-            EngineEvent::Inspect { message_id, reply } => {
-                assert_eq!(message_id, message);
+            EngineEvent::Inspect { turn_id, reply } => {
+                assert_eq!(turn_id, turn);
                 let _ = reply.send(Ok(temporary.clone()));
             }
-            EngineEvent::Inbox { message_id, reply } => {
-                assert_eq!(message_id, message);
+            EngineEvent::Inbox { turn_id, reply } => {
+                assert_eq!(turn_id, turn);
                 let batch = if hosted.consumed.is_empty() && !extras.is_empty() {
                     let pending =
                         turns::pending(c, turns::get_turn(c, turn).unwrap().branch_id).unwrap();
@@ -351,7 +321,7 @@ async fn host(
                                 })
                                 .collect();
                             InboxInput {
-                                id: MessageId::from(uuid::Uuid::from(*id)),
+                                id: *id,
                                 content: Arc::new(Input { content }),
                             }
                         })
@@ -365,8 +335,8 @@ async fn host(
                 };
                 let _ = reply.send(Ok(batch));
             }
-            EngineEvent::CloseInbox { message_id, reply } => {
-                assert_eq!(message_id, message);
+            EngineEvent::CloseInbox { turn_id, reply } => {
+                assert_eq!(turn_id, turn);
                 assert_eq!(hosted.consumed, extras);
                 hosted.closes += 1;
                 let _ = reply.send(Ok(()));
@@ -428,7 +398,6 @@ async fn execute(reject_text: bool) {
     let accepted = Arc::new(AtomicBool::new(false));
     let acknowledged = Arc::new(AtomicBool::new(false));
     let (sender, receiver) = engine::channel(32);
-    let message = MessageId::from(uuid::Uuid::from(turn.id));
     let run = engine::run_with_failure(
         Arc::new(Answer {
             accepted: accepted.clone(),
@@ -442,8 +411,8 @@ async fn execute(reject_text: bool) {
         Execution {
             session_id: session.id,
             kind: MessageKind::Normal,
-            committer: Committer::new(message, sender.clone()),
-            events: Events::new(message, "fixture".into(), sender).with_inbox(),
+            committer: Committer::new(turn.id, sender.clone()),
+            events: Events::new(turn.id, "fixture".into(), sender).with_inbox(),
             cancellation: CancellationToken::new(),
             limits: Limits {
                 models: Arc::new(Semaphore::new(1)),
@@ -485,7 +454,7 @@ async fn execute(reject_text: bool) {
             report.error,
             Some(AshError::App(AppError::Conflict))
         ));
-        assert!(matches!(report.outcome.result, MessageResult::Failed(_)));
+        assert!(matches!(report.outcome.result, TurnResult::Failed(_)));
         assert!(!persisted.iter().any(|item| matches!(
             &item.body,
             ItemBody::Message {
@@ -493,7 +462,7 @@ async fn execute(reject_text: bool) {
                 ..
             }
         )));
-        let MessageResult::Failed(reason) = report.outcome.result else {
+        let TurnResult::Failed(reason) = report.outcome.result else {
             unreachable!()
         };
         TurnResult::Failed(reason)
@@ -502,7 +471,7 @@ async fn execute(reject_text: bool) {
         assert!(report.error.is_none());
         assert_eq!(
             report.outcome.result,
-            MessageResult::Stopped(StopReason::EndTurn)
+            TurnResult::Stopped(StopReason::EndTurn)
         );
         assert!(persisted.iter().any(|item| matches!(&item.body, ItemBody::Message { source: MessageSource::Assistant, content, .. }
             if matches!(content.as_slice(), [MessageContent::Text { text }] if text == "confirmed answer"))));
@@ -617,7 +586,6 @@ async fn first_checkpoint_precedes_ordered_steer_and_inject_in_same_execution() 
         batch_committed: batch_committed.clone(),
     });
     let (sender, receiver) = engine::channel(32);
-    let message = MessageId::from(uuid::Uuid::from(turn.id));
     let run = engine::run_with_failure(
         model.clone(),
         Agent::new(ModelId::new("fixture"), vec![]),
@@ -628,8 +596,8 @@ async fn first_checkpoint_precedes_ordered_steer_and_inject_in_same_execution() 
         Execution {
             session_id: session.id,
             kind: MessageKind::Normal,
-            committer: Committer::new(message, sender.clone()),
-            events: Events::new(message, "fixture".into(), sender).with_inbox(),
+            committer: Committer::new(turn.id, sender.clone()),
+            events: Events::new(turn.id, "fixture".into(), sender).with_inbox(),
             cancellation: CancellationToken::new(),
             limits: Limits {
                 models: Arc::new(Semaphore::new(1)),
@@ -656,7 +624,7 @@ async fn first_checkpoint_precedes_ordered_steer_and_inject_in_same_execution() 
     assert!(report.error.is_none());
     assert_eq!(
         report.outcome.result,
-        MessageResult::Stopped(StopReason::EndTurn)
+        TurnResult::Stopped(StopReason::EndTurn)
     );
     assert_eq!(model.calls.load(Ordering::SeqCst), 1);
     assert_eq!(report.stats.capacity_requests, 1);

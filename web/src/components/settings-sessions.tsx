@@ -2,7 +2,7 @@ import { IconButton } from './icon-button';
 import { createMemo, For } from 'solid-js';
 import { actions } from '../actions';
 import { recentActivityOrder } from '../session-order';
-import { facts, interactionLocked, projectName, projectRegistry, projects } from '../store';
+import { facts, header, sessionInteractionLocked, projectName, projectRegistry, projects } from '../store';
 import { Icon } from './icon';
 import { rpc } from '../rpc';
 import { setDeleteSessionTarget } from '../overlays';
@@ -15,9 +15,9 @@ export function ArchivedSessionsSettings() {
       .sort(recentActivityOrder)
       .map((session) => session.id);
   });
-  const busy = () => {
-    projects.version();
-    return !rpc.connected || interactionLocked();
+  const busy = (id: string) => {
+    header.version();
+    return !rpc.connected || sessionInteractionLocked(id);
   };
   return (
     <ul class="archived-sessions" aria-label="归档会话">
@@ -47,7 +47,7 @@ export function ArchivedSessionsSettings() {
                   class="icon-button"
                   aria-label="取消归档"
                   tooltip="取消归档"
-                  disabled={busy()}
+                  disabled={busy(id)}
                   onClick={() => actions.setSessionArchived(id, false)}
                 >
                   <Icon name="restore" />
@@ -57,7 +57,7 @@ export function ArchivedSessionsSettings() {
                   class="icon-button danger-text"
                   aria-label="永久删除"
                   tooltip="永久删除"
-                  disabled={busy()}
+                  disabled={busy(id)}
                   onClick={(event) =>
                     setDeleteSessionTarget({
                       id,

@@ -1,10 +1,10 @@
 use super::{EngineEvent, Sender};
-use ash_core::{AshError, Input, MessageId, ModelItem, Part, PartBody, PartId};
+use ash_core::{AshError, Input, ItemId, ModelItem, Part, PartBody, PartId, TurnId};
 use std::sync::Arc;
 use tokio::sync::oneshot;
 
 pub struct InboxInput {
-    pub id: MessageId,
+    pub id: ItemId,
     pub content: Arc<Input>,
 }
 
@@ -32,18 +32,18 @@ impl InputBatch {
 
 #[derive(Clone)]
 pub(super) struct Inbox {
-    message_id: MessageId,
+    turn_id: TurnId,
     sender: Sender,
 }
 impl Inbox {
-    pub(super) fn new(message_id: MessageId, sender: Sender) -> Self {
-        Self { message_id, sender }
+    pub(super) fn new(turn_id: TurnId, sender: Sender) -> Self {
+        Self { turn_id, sender }
     }
     pub(super) async fn receive(&self) -> Result<Option<InputBatch>, AshError> {
         let (reply, result) = oneshot::channel();
         self.sender
             .send(EngineEvent::Inbox {
-                message_id: self.message_id,
+                turn_id: self.turn_id,
                 reply,
             })
             .await?;
@@ -55,7 +55,7 @@ impl Inbox {
         let (reply, result) = oneshot::channel();
         self.sender
             .send(EngineEvent::CloseInbox {
-                message_id: self.message_id,
+                turn_id: self.turn_id,
                 reply,
             })
             .await?;

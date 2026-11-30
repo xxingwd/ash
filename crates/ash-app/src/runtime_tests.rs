@@ -1,5 +1,91 @@
 use super::*;
-use ash_core::{SummaryProgress, ToolCallId, ToolProgress};
+use ash_core::{ItemSummary, ToolCallId, ToolProgress, TurnCursor};
+
+impl Runtime {
+    async fn send_user_input(
+        &mut self,
+        branch_id: BranchId,
+        item_id: ItemId,
+        input: Input,
+        in_reply_to: Option<ItemId>,
+        mode: ash_core::InputMode,
+    ) -> Result<()> {
+        let (reply, received) = oneshot::channel();
+        self.handle(Command::Send {
+            branch_id,
+            item_id,
+            input,
+            in_reply_to,
+            mode,
+            reply,
+        })
+        .await?;
+        received.await.unwrap()
+    }
+}
+
+#[tokio::test]
+async fn committed_input_is_acknowledged_even_when_session_publication_fails() {
+    let (_dir, mut runtime, context, _) = inbox_fixture().await;
+    let session = context.session_id;
+    let branch = runtime.active[&session].turn.branch_id;
+    let (watcher, mut events, _) = Watcher::new();
+    runtime.watchers.insert(1, watcher);
+    runtime
+        .subscribe(
+            1,
+            1,
+            Scope::Session {
+                session_id: session,
+            },
+            crate::HistoryLimit::default(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        events.recv().await,
+        Some(Observed::Snapshot { .. })
+    ));
+
+    // Inject skips workspace admission. The subsequent projection still needs it.
+    runtime
+        .store
+        .call(move |db| {
+            db.execute(
+                "DELETE FROM session_workspaces WHERE session_id=?1",
+                [session.to_string()],
+            )
+            .unwrap();
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert!(runtime.publish_session(session).await.is_err());
+
+    let id = ItemId::new();
+    for _ in 0..2 {
+        runtime
+            .send_user_input(
+                branch,
+                id,
+                "injected context".into(),
+                None,
+                ash_core::InputMode::Inject,
+            )
+            .await
+            .unwrap();
+    }
+    let saved = runtime.store.item(id).await.unwrap();
+    assert_eq!(saved.session_id, session);
+    assert!(
+        matches!(events.try_recv(), Ok(Observed::Change { change, .. })
+        if matches!(change.as_ref(), Change::QueueChanged { session_id } if *session_id == session))
+    );
+    assert!(
+        events.try_recv().is_err(),
+        "replay must not publish a second change"
+    );
+}
 
 #[tokio::test]
 async fn shutdown_rejects_undispatched_commands_before_confirming_store_close() {
@@ -127,10 +213,10 @@ async fn process_baseline_and_later_operations_share_the_runtime_order() {
         receiver.recv().await,
         Some(Observed::Snapshot { .. })
     ));
-    let message_id = context.message_id;
+    let turn_id = context.turn_id;
     let mut text = Part::text("first");
     let call_id = ToolCallId::new();
-    let mut tool = Part::new(PartBody::Tool {
+    let mut tool = Part::new(ash_core::ItemBody::Tool {
         preview: Default::default(),
         call_id: call_id.clone(),
         name: "bash".into(),
@@ -141,7 +227,7 @@ async fn process_baseline_and_later_operations_share_the_runtime_order() {
     let answer = Part::text("answer");
     runtime
         .engine_event(EngineEvent::Change {
-            message_id,
+            turn_id,
             changes: vec![
                 PartChange::Put(Box::new(text.clone())),
                 PartChange::Put(Box::new(tool.clone())),
@@ -158,9 +244,9 @@ async fn process_baseline_and_later_operations_share_the_runtime_order() {
             observer: 1,
             registration: 1,
             request_id: "process".into(),
-            request: crate::ReadRequest::Items {
+            request: crate::ReadRequest::Timeline {
                 session_id: context.session_id,
-                turn_id: ash_core::TurnId::from(uuid::Uuid::from(message_id)),
+                turn_id,
                 position: crate::ItemPosition::Latest,
             },
         })
@@ -168,7 +254,7 @@ async fn process_baseline_and_later_operations_share_the_runtime_order() {
     // Events accepted while the request is queued belong in its baseline.
     runtime
         .engine_event(EngineEvent::Change {
-            message_id,
+            turn_id,
             changes: vec![PartChange::Append {
                 part_id: text.id,
                 text: " before baseline".into(),
@@ -177,7 +263,7 @@ async fn process_baseline_and_later_operations_share_the_runtime_order() {
         })
         .await
         .unwrap();
-    tool.body = PartBody::Tool {
+    tool.body = PartBody::Output(ash_core::ItemBody::Tool {
         preview: Default::default(),
         call_id,
         name: "bash".into(),
@@ -185,10 +271,10 @@ async fn process_baseline_and_later_operations_share_the_runtime_order() {
             input: serde_json::json!({"command":"true"}),
             result: Ok(ToolOutput::from("done")),
         },
-    };
+    });
     runtime
         .engine_event(EngineEvent::Tool {
-            message_id,
+            turn_id,
             part: Box::new(tool.clone()),
         })
         .await
@@ -206,7 +292,7 @@ async fn process_baseline_and_later_operations_share_the_runtime_order() {
     // Do not consume the baseline yet: subsequent events must remain behind it.
     runtime
         .engine_event(EngineEvent::Change {
-            message_id,
+            turn_id,
             changes: vec![PartChange::Append {
                 part_id: text.id,
                 text: " after baseline".into(),
@@ -216,13 +302,16 @@ async fn process_baseline_and_later_operations_share_the_runtime_order() {
         .await
         .unwrap();
     runtime.flush_messages();
-    if let PartBody::Text { text } = &mut text.body {
+    if let Some(ash_core::ItemBody::Message { content, .. }) = text.body.output_mut() {
+        let [ash_core::MessageContent::Text { text }] = content.as_mut_slice() else {
+            panic!("expected text")
+        };
         *text = "first before baseline after baseline".into();
     }
     let parts: Arc<[Part]> = vec![text.clone(), tool.clone(), answer.clone()].into();
     runtime
         .engine_event(EngineEvent::Stage {
-            message_id,
+            turn_id,
             parts: parts.clone(),
         })
         .await
@@ -230,7 +319,7 @@ async fn process_baseline_and_later_operations_share_the_runtime_order() {
     let (reply, committed) = oneshot::channel();
     runtime
         .commit(CommitRequest {
-            message_id,
+            turn_id,
             part_ids: parts.iter().map(|part| part.id).collect(),
             usage: Usage::default(),
             reply,
@@ -241,7 +330,7 @@ async fn process_baseline_and_later_operations_share_the_runtime_order() {
     let revoked = Part::text("must not survive cancellation");
     runtime
         .engine_event(EngineEvent::Change {
-            message_id,
+            turn_id,
             changes: vec![PartChange::Put(Box::new(revoked.clone()))],
             usage: Usage::default(),
         })
@@ -253,8 +342,8 @@ async fn process_baseline_and_later_operations_share_the_runtime_order() {
         .completed(Ok((
             task_id,
             engine::ExecutionOutcome {
-                message_id,
-                result: MessageResult::Cancelled,
+                turn_id,
+                result: TurnResult::Cancelled,
                 usage: Usage::default(),
             },
         )))
@@ -275,26 +364,15 @@ async fn process_baseline_and_later_operations_share_the_runtime_order() {
     while let Ok(event) = receiver.try_recv() {
         match event {
             Observed::Page {
-                page: crate::ReadPage::Items { page },
+                page: crate::ReadPage::Timeline { page },
                 ..
             } => {
                 assert!(matches!(
-                    &page.items.iter().find(|item| item.id == text_id).unwrap().body,
+                    &page.rows.iter().find_map(|row| match row { crate::TimelineRow::Item { item } if item.id == text_id => Some(&item.body), _ => None }).unwrap(),
                     crate::ItemPreview::Message { content, .. }
                         if matches!(content.as_slice(), [crate::MessageContentView::Text { text, .. }] if text == "first before baseline")
                 ));
-                assert!(matches!(
-                    &page
-                        .items
-                        .iter()
-                        .find(|item| item.id == tool_id)
-                        .unwrap()
-                        .body,
-                    crate::ItemPreview::Tool {
-                        phase: crate::ItemPhase::Finished,
-                        ..
-                    }
-                ));
+                assert!(page.rows.iter().any(|row| matches!(row, crate::TimelineRow::Group { start, .. } if start.item_id == tool_id)));
                 events.push(ProcessEvent::Baseline);
             }
             Observed::Change { change, .. } => match change.as_ref() {
@@ -386,9 +464,7 @@ async fn resume_authorizes_one_injected_execution_and_preserves_future_followups
         runtime.store.item(first.id).await.unwrap().turn_id,
         execution
     );
-    runtime
-        .close_inbox(MessageId::from(uuid::Uuid::from(execution)))
-        .unwrap();
+    runtime.close_inbox(execution).unwrap();
     let (later, _) = runtime
         .store
         .send_mode(
@@ -518,7 +594,7 @@ pub(super) async fn inbox_fixture() -> (tempfile::TempDir, Runtime, ToolContext,
     let cancellation = CancellationToken::new();
     let context = ToolContext {
         session_id: root,
-        message_id: MessageId::from(uuid::Uuid::from(execution.id)),
+        turn_id: execution.id,
         part_id: PartId::new(),
         cancellation: cancellation.clone(),
         deadline: None,
@@ -545,7 +621,7 @@ pub(super) async fn inbox_fixture() -> (tempfile::TempDir, Runtime, ToolContext,
             compact_reply: None,
             reservations: Default::default(),
             promoted: Default::default(),
-            receipt_endpoints: Default::default(),
+            receipt_ids: Default::default(),
             receiving: Receiving::Open,
             staged: None,
         },
@@ -660,8 +736,7 @@ async fn session_lists_reuse_the_session_rows_already_read() {
     assert!(views
         .iter()
         .any(|view| view.session.id == context.session_id
-            && view.active_turn_id
-                == Some(ash_core::TurnId::from(uuid::Uuid::from(context.message_id)))));
+            && view.active_turn_id == Some(context.turn_id)));
     assert!(views.iter().any(|view| view.session.id == child.id
         && view.session.parent_id == Some(context.session_id)
         && view.active_turn_id.is_none()
@@ -857,7 +932,7 @@ async fn host_waits_are_bounded_release_on_cancel_and_never_discount_execution_c
                 compact_reply: None,
                 reservations: Default::default(),
                 promoted: Default::default(),
-                receipt_endpoints: Default::default(),
+                receipt_ids: Default::default(),
                 receiving: Receiving::Open,
                 staged: None,
             },
@@ -937,7 +1012,7 @@ async fn extension_save_invalidates_sources_even_when_the_caller_drops_its_reply
     let cancellation = CancellationToken::new();
     let preparation = ash_core::PrepareContext {
         session_id: SessionId::new(),
-        message_id: MessageId::new(),
+        turn_id: TurnId::new(),
         working_directory: dir.path(),
         cancellation: &cancellation,
         boundary: ash_core::PrepareBoundary::ModelRequest,
@@ -1009,7 +1084,7 @@ async fn receipts_and_context_do_not_hide_the_latest_displayable_step() {
     let text = Part::text("latest answer");
     runtime
         .engine_event(EngineEvent::Stage {
-            message_id: context.message_id,
+            turn_id: context.turn_id,
             parts: vec![text.clone()].into(),
         })
         .await
@@ -1017,7 +1092,7 @@ async fn receipts_and_context_do_not_hide_the_latest_displayable_step() {
     let (reply, committed) = oneshot::channel();
     runtime
         .commit(CommitRequest {
-            message_id: context.message_id,
+            turn_id: context.turn_id,
             part_ids: vec![text.id],
             usage: Usage::default(),
             reply,
@@ -1026,16 +1101,20 @@ async fn receipts_and_context_do_not_hide_the_latest_displayable_step() {
         .unwrap();
     committed.await.unwrap().unwrap();
     let active = runtime.active.get_mut(&context.session_id).unwrap();
-    let receipt = Part::new(PartBody::Received {
-        input_ids: vec![MessageId::new()],
-    });
+    let receipt = Part {
+        id: ash_core::PartId::new(),
+        body: PartBody::Received {
+            input_ids: vec![ash_core::ItemId::new()],
+        },
+        provider: None,
+    };
     let text_id = ash_core::ItemId::from(uuid::Uuid::from(text.id));
     assert_eq!(active.current_step().unwrap().id, text_id);
     active.temporary_parts.put(receipt, true).unwrap();
     active
         .temporary_parts
         .put(
-            Part::new(PartBody::ContextBaseline {
+            Part::new(ash_core::ItemBody::ContextBaseline {
                 values: vec![],
                 system: String::new(),
             }),
@@ -1075,7 +1154,7 @@ async fn followup_waits_while_steer_and_inject_are_received_in_queue_order() {
         "followup unexpectedly released the wait: {result:?}"
     );
     assert!(runtime
-        .receive_inputs(context.message_id)
+        .receive_inputs(context.turn_id)
         .await
         .unwrap()
         .is_none());
@@ -1097,7 +1176,7 @@ async fn followup_waits_while_steer_and_inject_are_received_in_queue_order() {
         "input_available"
     );
     let batch = runtime
-        .receive_inputs(context.message_id)
+        .receive_inputs(context.turn_id)
         .await
         .unwrap()
         .unwrap();
@@ -1148,11 +1227,7 @@ async fn stopping_accepts_original_promoted_submission_retry_but_rejects_conflic
         .await
         .unwrap();
     runtime
-        .promote_input(
-            branch,
-            input,
-            ash_core::TurnId::from(uuid::Uuid::from(context.message_id)),
-        )
+        .promote_input(branch, input, context.turn_id)
         .await
         .unwrap();
     assert!(runtime.active[&context.session_id]
@@ -1257,11 +1332,7 @@ async fn repeated_promotion_does_not_publish_or_advance_revision() {
         .unwrap()
         .revision;
     runtime
-        .promote_input(
-            branch,
-            input,
-            ash_core::TurnId::from(uuid::Uuid::from(context.message_id)),
-        )
+        .promote_input(branch, input, context.turn_id)
         .await
         .unwrap();
     assert!(runtime.active[&context.session_id]
@@ -1272,11 +1343,7 @@ async fn repeated_promotion_does_not_publish_or_advance_revision() {
         Err(mpsc::error::TryRecvError::Empty)
     ));
     runtime
-        .promote_input(
-            branch,
-            input,
-            ash_core::TurnId::from(uuid::Uuid::from(context.message_id)),
-        )
+        .promote_input(branch, input, context.turn_id)
         .await
         .unwrap();
     assert_eq!(
@@ -1351,15 +1418,9 @@ async fn promotion_rejects_a_closed_or_different_execution_without_changing_the_
             .await,
         Err(AshError::App(AppError::Conflict))
     ));
-    runtime.close_inbox(context.message_id).unwrap();
+    runtime.close_inbox(context.turn_id).unwrap();
     assert!(matches!(
-        runtime
-            .promote_input(
-                branch,
-                input,
-                ash_core::TurnId::from(uuid::Uuid::from(context.message_id))
-            )
-            .await,
+        runtime.promote_input(branch, input, context.turn_id).await,
         Err(AshError::App(AppError::Conflict))
     ));
     let item = runtime.store.item(input).await.unwrap();
@@ -1418,7 +1479,7 @@ async fn one_local_input_releases_all_waits_and_late_waits_without_consuming_it(
             Some(ash_core::Reference::Invocation {
                 target: ash_core::InvocationRef {
                     session_id: context.session_id,
-                    turn_id: ash_core::TurnId::from(uuid::Uuid::from(context.message_id)),
+                    turn_id: context.turn_id,
                     tool_item_id: ash_core::ItemId::from(uuid::Uuid::from(context.part_id)),
                 },
             }),
@@ -1500,7 +1561,7 @@ async fn closing_receiving_preserves_reports_and_followups_on_both_sides_of_the_
                 .await
                 .unwrap();
         }
-        runtime.close_inbox(context.message_id).unwrap();
+        runtime.close_inbox(context.turn_id).unwrap();
         if !task_before_close {
             runtime
                 .send_user_input(
@@ -1514,7 +1575,7 @@ async fn closing_receiving_preserves_reports_and_followups_on_both_sides_of_the_
                 .unwrap();
         }
         assert!(runtime.scheduler.is_enabled(&context.session_id));
-        assert!(runtime.receive_inputs(context.message_id).await.is_err());
+        assert!(runtime.receive_inputs(context.turn_id).await.is_err());
         assert!(runtime.active[&context.session_id].reservations.is_empty());
         assert_pending(&runtime.store, report.id).await;
         assert_pending(&runtime.store, task_id).await;
@@ -1552,7 +1613,7 @@ async fn a_reserved_input_cannot_be_withdrawn_and_only_its_receipt_can_confirm_i
         .await
         .unwrap();
     let batch = runtime
-        .receive_inputs(context.message_id)
+        .receive_inputs(context.turn_id)
         .await
         .unwrap()
         .unwrap();
@@ -1563,13 +1624,13 @@ async fn a_reserved_input_cannot_be_withdrawn_and_only_its_receipt_can_confirm_i
     let receipt = batch.part();
     let mut partial = receipt.clone();
     partial.body = PartBody::Received {
-        input_ids: vec![MessageId::from(uuid::Uuid::from(id))],
+        input_ids: vec![id],
     };
     runtime.active.get_mut(&context.session_id).unwrap().staged = Some(vec![partial].into());
     let (reply, response) = oneshot::channel();
     runtime
         .commit(CommitRequest {
-            message_id: context.message_id,
+            turn_id: context.turn_id,
             part_ids: vec![receipt.id],
             usage: Usage::default(),
             reply,
@@ -1588,7 +1649,7 @@ async fn a_reserved_input_cannot_be_withdrawn_and_only_its_receipt_can_confirm_i
     let (reply, response) = oneshot::channel();
     runtime
         .commit(CommitRequest {
-            message_id: context.message_id,
+            turn_id: context.turn_id,
             part_ids: vec![receipt.id],
             usage: Usage::default(),
             reply,
@@ -1597,7 +1658,7 @@ async fn a_reserved_input_cannot_be_withdrawn_and_only_its_receipt_can_confirm_i
         .unwrap();
     response.await.unwrap().unwrap();
     assert!(runtime.active[&context.session_id].reservations.is_empty());
-    let turn_id = ash_core::TurnId::from(uuid::Uuid::from(context.message_id));
+    let turn_id = context.turn_id;
     let first = runtime.store.item(id).await.unwrap();
     let second = runtime.store.item(second).await.unwrap();
     assert_eq!(first.turn_id, turn_id);
@@ -1679,7 +1740,7 @@ async fn cancelling_a_queued_read_publishes_one_error_and_never_registers_its_ra
 
 #[test]
 fn tool_arguments_do_not_publish_steps_but_execution_phases_do() {
-    let mut part = Part::new(PartBody::Tool {
+    let mut part = Part::new(ash_core::ItemBody::Tool {
         preview: Default::default(),
         call_id: ToolCallId::new(),
         name: "wait_agent".into(),
@@ -1709,9 +1770,9 @@ fn tool_arguments_do_not_publish_steps_but_execution_phases_do() {
         ),
     ] {
         let previous = part.clone();
-        if let PartBody::Tool {
+        if let Some(ash_core::ItemBody::Tool {
             progress: current, ..
-        } = &mut part.body
+        }) = part.body.output_mut()
         {
             *current = progress;
         }
@@ -1721,20 +1782,21 @@ fn tool_arguments_do_not_publish_steps_but_execution_phases_do() {
 
 #[test]
 fn summary_completion_publishes_the_result_with_the_same_part_identity() {
-    let part = Part::new(PartBody::Summary {
-        progress: SummaryProgress::Running {
+    let part = Part::new(ash_core::ItemBody::Summary {
+        progress: ItemSummary::Running {
             started_at: "now".into(),
         },
     });
     let completed = Part {
-        body: PartBody::Summary {
-            progress: SummaryProgress::Finished {
+        body: PartBody::Output(ash_core::ItemBody::Summary {
+            progress: ItemSummary::Finished {
                 text: "summary".into(),
-                covered_part: None,
-                covered_through: MessageId::new(),
+                covered: TurnCursor::EndOfTurn {
+                    turn_id: TurnId::new(),
+                },
                 elapsed_seconds: 1,
             },
-        },
+        }),
         ..part.clone()
     };
     assert!(step_changed(Some(&part), Some(&completed)));
@@ -1742,15 +1804,15 @@ fn summary_completion_publishes_the_result_with_the_same_part_identity() {
 
 #[test]
 fn reasoning_duration_and_text_do_not_publish_steps_but_rollback_does() {
-    let part = Part::new(PartBody::Reasoning {
+    let part = Part::new(ash_core::ItemBody::Reasoning {
         text: "first".into(),
         elapsed_seconds: 0,
     });
     let updated = Part {
-        body: PartBody::Reasoning {
+        body: PartBody::Output(ash_core::ItemBody::Reasoning {
             text: "first second".into(),
             elapsed_seconds: 2,
-        },
+        }),
         ..part.clone()
     };
     assert!(!step_changed(Some(&part), Some(&updated)));

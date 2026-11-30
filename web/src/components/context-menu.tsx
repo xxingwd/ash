@@ -2,19 +2,20 @@ import { createEffect, onCleanup, Show, type JSX } from 'solid-js';
 import { ContextMenu, useContextMenuContext } from '@kobalte/core/context-menu';
 import { useMenuContext } from '@kobalte/core/menu';
 import { actions } from '../actions';
-import { facts, header, interactionLocked, projectOrderBusy, projects, ui } from '../store';
+import { facts, header, sessionInteractionLocked, projectOrderBusy, projects, ui } from '../store';
 import type { Project } from '../protocol';
 import { modalOpen, setDeleteSessionTarget, setRenameSessionTarget } from '../overlays';
 
-let activeMenu: ((restoreFocus?: boolean) => void) | null = null;
+let activeMenu: ((restoreFocus: boolean) => HTMLElement | null) | null = null;
 export function isMenuOpen() {
   return activeMenu !== null;
 }
 export function closeContextMenu(restoreFocus = true) {
-  activeMenu?.(restoreFocus);
+  return activeMenu?.(restoreFocus) ?? null;
 }
 export function MenuTrigger(props: {
   focus: { restore: boolean };
+  focusTarget: () => HTMLElement | null;
   children: JSX.Element;
   class?: string;
   ref?: (element: HTMLDivElement) => void;
@@ -25,8 +26,10 @@ export function MenuTrigger(props: {
   let trigger!: HTMLDivElement;
   let held = false;
   const close = (restoreFocus = true) => {
+    const target = props.focusTarget();
     props.focus.restore = restoreFocus;
     menu.close();
+    return target;
   };
   createEffect(() => {
     if (menu.isOpen()) {
@@ -79,9 +82,10 @@ export function RowMenu(props: {
 }) {
   let trigger!: HTMLDivElement;
   const focus = { restore: true };
+  const focusTarget = () => trigger.querySelector<HTMLElement>('button');
   const busy = () => {
     header.version();
-    return interactionLocked();
+    return props.session !== undefined && sessionInteractionLocked(props.session);
   };
   const projectIndex = () => {
     projects.version();
@@ -99,7 +103,9 @@ export function RowMenu(props: {
   return (
     <ContextMenu modal={false} placement="right-start" flip slide shift={8} gutter={2}>
       <div ref={trigger} class="row-menu-anchor">
-        <MenuTrigger focus={focus}>{props.children}</MenuTrigger>
+        <MenuTrigger focus={focus} focusTarget={focusTarget}>
+          {props.children}
+        </MenuTrigger>
       </div>
       <ContextMenu.Portal>
         <ContextMenu.Content
@@ -108,8 +114,7 @@ export function RowMenu(props: {
           aria-label={props.session ? '会话操作' : '项目操作'}
           onCloseAutoFocus={(event) => {
             event.preventDefault();
-            if (focus.restore && !modalOpen())
-              trigger.querySelector<HTMLElement>('button')?.focus({ preventScroll: true });
+            if (focus.restore && !modalOpen()) focusTarget()?.focus({ preventScroll: true });
           }}
         >
           <Show
@@ -188,6 +193,7 @@ export function RowMenu(props: {
             <ContextMenu.Item
               as="button"
               data-menu-action="archive"
+              disabled={busy()}
               onSelect={() => actions.setSessionArchived(props.session!, true)}
             >
               归档会话

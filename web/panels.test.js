@@ -2,7 +2,7 @@ import { chromium } from 'playwright';
 import assert from 'node:assert/strict';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { execFileSync } from 'node:child_process';
-import { mockConversation, waitForApp, rpcCall, setTheme } from './test-helpers.js';
+import { mockTextConversation, waitForApp, rpcCall, setTheme } from './test-helpers.js';
 const directory = process.env.ASH_WEB_TEST_PROJECT,
   base = process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:8092';
 assert.ok(directory?.startsWith('/tmp/'));
@@ -182,7 +182,7 @@ const checkToggle = async (label, content) => {
   assert.equal(reads, readsBefore, 'Activating the whole browser does not refetch resources');
 };
 try {
-  await mockConversation(
+  await mockTextConversation(
     page,
     'File: `panel-fixture/note.txt`\n\nDirectory: `panel-fixture/`\n\nWebsite: https://example.invalid/document',
     { directory },
@@ -432,11 +432,15 @@ try {
   await page.getByRole('link', { name: 'https://example.invalid/document', exact: true }).click();
   await page.frameLocator('.web-preview:visible').getByRole('heading', { name: 'Bound browser' }).waitFor();
   await page.setViewportSize({ width: 375, height: 812 });
+  // ScrollArea measures the resized viewport in its ResizeObserver and next animation frame.
+  await page.evaluate(
+    () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
+  );
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
   const macPage = await browser.newPage({ viewport: { width: 1440, height: 960 } });
   macPage.on('pageerror', (e) => errors.push(e.message));
   await macPage.addInitScript(() => Object.defineProperty(navigator, 'platform', { value: 'MacIntel' }));
-  await mockConversation(macPage, 'Mac shortcut fixture', { directory });
+  await mockTextConversation(macPage, 'Mac shortcut fixture', { directory });
   await macPage.goto(base);
   await waitForApp(macPage);
   const macTab = macPage.getByRole('tab', { name: '文件', exact: true });

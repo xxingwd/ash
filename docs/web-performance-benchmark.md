@@ -1,6 +1,6 @@
 # Web 性能基准
 
-## 当前入口（RPC 16）
+## 当前入口（RPC 19）
 
 `scripts/benchmark-web.mjs` 只构建本仓库内的 `web`（Solid）；不再依赖已移出的 `web-new`。安装 `web` 的依赖和 Playwright Chromium 后，可用以下命令做快速验证。若使用已有 Chromium，可设置 `ASH_WEB_BROWSER_PATH` 指向其可执行文件。
 
@@ -9,7 +9,11 @@ node scripts/benchmark-web.mjs --runs 1 --updates 3 --cpu 1 --interval 16 \
   --out "$(mktemp -d /tmp/ash-web-benchmark.XXXXXX)"
 ```
 
-脚本仍测量历史打开、纯文本流、Markdown 流、会话状态和单任务突发五种场景。它只启动本地静态资源服务器，使用 RPC 16 合成快照与读取页，不启动 Ash 后端、不连数据库、不调用模型。历史固定载入 20 个 Turn；由于正文按视口挂载，分别报告 `loadedTurns` 和 `renderedTurns`。长回复使用有界 Item 预览和详情租约；流式更新模拟 Item 概览及 UTF-16 详情追加，验证累计尾文本、稳定段落节点和输入焦点／草稿。会话状态场景仍使用 200 个会话，验证最新标题。下方旧结果使用不同客户端和数据协议，不能作为当前 RPC 16 的可比基线。
+脚本仍测量历史打开、纯文本流、Markdown 流、会话状态和单任务突发五种场景。它只启动本地静态资源服务器，使用 RPC 19 合成快照与读取页，不启动 Ash 后端、不连数据库、不调用模型。历史固定载入 20 个 Turn；由于正文按视口挂载，分别报告 `loadedTurns` 和 `renderedTurns`。长回复使用有界 Item 预览和详情租约；流式更新模拟 Item 概览及 UTF-16 详情追加，验证累计尾文本、稳定段落节点和输入焦点／草稿。会话状态场景仍使用 200 个会话，验证最新标题。下方旧结果使用不同客户端和数据协议，不能作为当前 RPC 19 的可比基线。
+
+## 后端读取剖析
+
+`cargo run --release -p ash-web --example read_profile -- 400 1 512` 使用隔离的合成数据测量真实后端读取。`--copy <临时目录> [--serve]` 仅接受已单独迁移至当前 schema 的临时副本；旧版本会在 App 打开前拒绝，因此 `open_ms` 不包含自动迁移。不得使用用户数据。副本需包含可读取的工具历史；App 打开和关闭可能修改该副本。
 
 ## 历史报告：Web / Web New（2026-11-12）
 

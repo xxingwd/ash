@@ -3,7 +3,7 @@
 //! These functions never open a path, schedule work, grant permission, or recover
 //! an execution. The caller owns the connection and admission authority. They are
 //! the storage boundary for the ongoing cutover, not an alternative App Runtime.
-use super::{db, decode, encode, foundation, id, integer, query, turns};
+use super::{db, decode, encode, id, integer, query, turns};
 use crate::{Project, Session};
 use ash_core::{
     AppError, AshError, BranchId, Content, Input, InputMode, Item, ItemBody, ItemId, ItemSummary,
@@ -86,42 +86,47 @@ pub fn initialize(c: &mut Connection, project: &Project, session: &Session) -> R
     {
         return Err(AppError::Conflict.into());
     }
-    let facts = foundation::Foundation {
-        projects: vec![foundation::ProjectRecord {
-            project: project.clone(),
-            sort_order: 0,
-        }],
-        sessions: vec![session.clone()],
-        session_json: vec![foundation::SessionJson {
-            session_id: session.id,
-            config: encode(&session.config)?,
-            origin: session.origin.as_ref().map(encode).transpose()?,
-        }],
-        preferences: vec![],
-        workspaces: vec![(session.id, project.id)],
-    };
-    let branch = TurnBranch {
-        id: session.selected_branch_id,
-        session_id: session.id,
-        fork: None,
-        head: None,
-        request: serde_json::json!({"kind":"root"}),
-        provider_floor: None,
-        next_queue: QueueOrder(1),
-    };
-    foundation::validate(&facts, std::slice::from_ref(&branch))?;
+    let config = encode(&session.config)?;
+    let origin = session.origin.as_ref().map(encode).transpose()?;
+    let decoded_config: ash_agent::AgentConfig = serde_json::from_str(&config).map_err(db)?;
+    let decoded_origin: Option<crate::Origin> = origin
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()
+        .map_err(db)?;
+    if decoded_config != session.config || decoded_origin != session.origin {
+        return Err(db("base session data or selected branch is inconsistent"));
+    }
     c.execute_batch("PRAGMA foreign_keys=ON;").map_err(db)?;
     let tx = transaction(c)?;
     ash_migrate::initialize_schema(&tx).map_err(db)?;
     tx.execute_batch("PRAGMA defer_foreign_keys=ON;")
         .map_err(db)?;
-    foundation::write(&tx, &facts)?;
+    tx.execute(
+        "INSERT INTO projects(id,directory,name,archived,sort_order) VALUES(?1,?2,?3,?4,0)",
+        params![
+            project.id.to_string(),
+            project
+                .directory
+                .to_str()
+                .ok_or_else(|| db("non-UTF-8 project path"))?,
+            project.name,
+            project.archived
+        ],
+    )
+    .map_err(db)?;
+    tx.execute("INSERT INTO sessions(id,project_id,parent_id,root_id,selected_branch_id,name,title,config,archived,revision,origin,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",params![session.id.to_string(),session.project_id.to_string(),session.parent_id.map(|id| id.to_string()),session.root_id.to_string(),session.selected_branch_id.to_string(),session.name,session.title,config,session.archived,integer(session.revision)?,origin,session.created_at,session.updated_at]).map_err(db)?;
+    tx.execute(
+        "INSERT INTO session_workspaces(session_id,project_id) VALUES(?1,?2)",
+        params![session.id.to_string(), project.id.to_string()],
+    )
+    .map_err(db)?;
     tx.execute(
         "INSERT INTO branches(id,session_id,request,next_queue) VALUES(?1,?2,?3,1)",
         params![
-            branch.id.to_string(),
-            branch.session_id.to_string(),
-            encode(&branch.request)?
+            session.selected_branch_id.to_string(),
+            session.id.to_string(),
+            encode(&serde_json::json!({"kind":"root"}))?
         ],
     )
     .map_err(db)?;
@@ -400,7 +405,6 @@ pub fn admit_in(
             &sql,
             rusqlite::named_params! {
                 ":branch": branch_id.to_string(), ":resume": matches!(permission,Admission::Resume),
-                ":fixture": cfg!(test),
             },
             turns::turn_row,
         )

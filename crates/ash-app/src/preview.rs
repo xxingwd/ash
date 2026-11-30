@@ -1,4 +1,4 @@
-use ash_core::{ItemId, Part, PartBody, SummaryProgress, ToolProgress};
+use ash_core::{ItemBody, ItemId, MessageContent, Part, ToolProgress};
 use serde::{Deserialize, Serialize};
 
 /// Maximum Unicode scalar values in each overview string. Full content belongs to history.
@@ -111,33 +111,30 @@ impl StepPreview {
         Some(Self { id: view.id, body })
     }
     pub(crate) fn from_part(part: &Part) -> Option<Self> {
-        let body = match &part.body {
-            PartBody::Received { .. }
-            | PartBody::Context { .. }
-            | PartBody::ContextBaseline { .. }
-            | PartBody::ResponseEnd { .. }
-            | PartBody::ContinuationReset => return None,
-            PartBody::Text { text } => StepPreviewBody::Text {
+        let body = match part.body.output()? {
+            ItemBody::Context { .. }
+            | ItemBody::ContextBaseline { .. }
+            | ItemBody::ResponseEnd { .. }
+            | ItemBody::ContinuationReset => return None,
+            ItemBody::Message { content, .. } => match content.as_slice() {
+                [MessageContent::Text { text }] => StepPreviewBody::Text {
+                    text: bounded(text),
+                },
+                [MessageContent::Image { alt, .. }] => StepPreviewBody::Image {
+                    alt: alt.as_deref().map(bounded),
+                },
+                _ => return None,
+            },
+            ItemBody::Reasoning { text, .. } => StepPreviewBody::Reasoning {
                 text: bounded(text),
             },
-            PartBody::Reasoning { text, .. } => StepPreviewBody::Reasoning {
-                text: bounded(text),
-            },
-            PartBody::Image { alt, .. } => StepPreviewBody::Image {
-                alt: alt.as_deref().map(bounded),
-            },
-            PartBody::Tool {
+            ItemBody::Tool {
                 name,
                 preview,
                 progress,
                 ..
             } => {
-                let phase = match progress {
-                    ToolProgress::Preparing { .. } => StepPhase::Preparing,
-                    ToolProgress::Running { .. } => StepPhase::Running,
-                    ToolProgress::Finished { result: Ok(_), .. } => StepPhase::Finished,
-                    ToolProgress::Finished { result: Err(_), .. } => StepPhase::Failed,
-                };
+                let phase = step_phase(crate::ItemPhase::tool(progress));
                 let waiting_for_agent =
                     matches!(progress, ToolProgress::Running { .. }) && preview.waiting_for_agent;
                 StepPreviewBody::Tool {
@@ -146,13 +143,8 @@ impl StepPreview {
                     waiting_for_agent,
                 }
             }
-            PartBody::Summary { progress } => StepPreviewBody::Summary {
-                phase: match progress {
-                    SummaryProgress::Running { .. } => StepPhase::Running,
-                    SummaryProgress::Finished { .. } => StepPhase::Finished,
-                    SummaryProgress::Failed { .. } => StepPhase::Failed,
-                    SummaryProgress::Cancelled { .. } => StepPhase::Cancelled,
-                },
+            ItemBody::Summary { progress } => StepPreviewBody::Summary {
+                phase: step_phase(crate::ItemPhase::summary(progress)),
             },
         };
         Some(Self {
@@ -230,7 +222,7 @@ mod tests {
         let part = Part {
             id: "00000000-0000-0000-0000-000000000001".parse().unwrap(),
             provider: None,
-            body: PartBody::Tool {
+            body: ash_core::PartBody::Output(ash_core::ItemBody::Tool {
                 preview: Default::default(),
                 name: "send_message".into(),
                 call_id: ToolCallId::new(),
@@ -238,7 +230,7 @@ mod tests {
                     input: json!({"message":"private input"}),
                     result: Ok(ToolOutput::from("private result")),
                 },
-            },
+            }),
         };
         insta::assert_json_snapshot!(StepPreview::from_part(&part), @r#"
         {

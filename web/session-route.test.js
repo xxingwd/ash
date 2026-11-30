@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { chromium } from 'playwright';
-import { makeSession, mockRpc } from './test-helpers.js';
+import { makeTurnSession, mockTurnRpc } from './test-helpers.js';
 
 const base = process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:5207';
 const project = {
@@ -9,13 +9,16 @@ const project = {
   directory: '/fixture/independent',
   archived: false,
 };
-const session = makeSession('independent-session', project.id, { title: '独立会话', active_turn_id: null });
-const child = makeSession('independent-child', project.id, {
+const session = makeTurnSession('independent-session', project.id, {
+  title: '独立会话',
+  active_turn_id: null,
+});
+const child = makeTurnSession('independent-child', project.id, {
   name: '子任务',
   parent_id: session.id,
   root_id: session.id,
 });
-const delayed = makeSession('delayed-session', project.id, { title: '稍后可用', active_turn_id: null });
+const delayed = makeTurnSession('delayed-session', project.id, { title: '稍后可用', active_turn_id: null });
 const branch = session.selected_branch_id;
 const turn = {
   id: 'independent-turn',
@@ -70,10 +73,10 @@ async function fixture(browser, settings = {}, extraSessions = []) {
   let failure = false;
   let delayedAvailable = false;
   let publishSession;
-  const socket = await mockRpc(page, async ({ method, params }, connection) => {
+  const handler = async ({ method, params }, connection) => {
     switch (method) {
       case 'initialize':
-        return { protocol_version: 16, instance_id: `independent-fixture-${instance}` };
+        return { protocol_version: 19, instance_id: `independent-fixture-${instance}` };
       case 'model/list':
         return { current: 'fixture/model', choices: [] };
       case 'subscription/unsubscribe':
@@ -135,7 +138,8 @@ async function fixture(browser, settings = {}, extraSessions = []) {
       default:
         throw new Error(`Unexpected RPC: ${method}`);
     }
-  });
+  };
+  const socket = await mockTurnRpc(page, handler, { initialize: false });
   return {
     page,
     errors,
@@ -161,6 +165,37 @@ const browser = await chromium.launch({
   args: ['--no-sandbox'],
 });
 try {
+  for (const saved of ['{broken', 'null', '{"id":42}']) {
+    const { page, gates, errors } = await fixture(browser);
+    for (const gate of Object.values(gates)) gate.release.resolve();
+    await page.addInitScript(
+      ({ saved, projectId }) => {
+        localStorage.setItem('ash.last-session', saved);
+        localStorage.setItem('ash.last-project', projectId);
+      },
+      { saved, projectId: project.id },
+    );
+    await page.goto(base);
+    await page.waitForURL(`**/projects/${project.id}`);
+    await page.locator('#message-input').waitFor();
+    assert.deepEqual(errors, []);
+    await page.close();
+  }
+  for (const saved of [{ id: session.id }, { project: project.id, id: session.id }]) {
+    const { page, gates, errors } = await fixture(browser);
+    for (const gate of Object.values(gates)) gate.release.resolve();
+    await page.addInitScript(
+      (value) => localStorage.setItem('ash.last-session', JSON.stringify(value)),
+      saved,
+    );
+    await page.goto(base);
+    await page.locator('#conversation').getByText(body, { exact: true }).waitFor();
+    assert.deepEqual(await page.evaluate(() => JSON.parse(localStorage.getItem('ash.last-session'))), {
+      id: session.id,
+    });
+    assert.deepEqual(errors, []);
+    await page.close();
+  }
   {
     const { page, gates, calls, errors } = await fixture(browser);
     await page.goto(base + sessionPath);
@@ -301,7 +336,7 @@ try {
     await page.close();
   }
   {
-    const extra = Array.from({ length: 7 }, (_, i) => makeSession(`recent-extra-${i}`, project.id));
+    const extra = Array.from({ length: 7 }, (_, i) => makeTurnSession(`recent-extra-${i}`, project.id));
     const { page, gates, errors, publishSession } = await fixture(browser, {}, extra);
     gates.projects.release.resolve();
     gates.project.release.resolve();

@@ -1,14 +1,6 @@
 import { chromium } from 'playwright';
 import assert from 'node:assert/strict';
-import {
-  makeSession,
-  makeMessage,
-  makeBranch,
-  textPart,
-  mockRpc,
-  waitForApp,
-  clickNewSession,
-} from './test-helpers.js';
+import { makeTurnSession, turnSnapshot, mockTurnRpc, waitForApp, clickNewSession } from './test-helpers.js';
 
 const browser = await chromium.launch({
   executablePath: process.env.ASH_WEB_BROWSER_PATH,
@@ -24,27 +16,24 @@ const project = {
   archived: false,
 };
 const sessions = ['a', 'b', 'c'].map((id) =>
-  makeSession(id, project.id, { title: `Session ${id.toUpperCase()}` }),
+  makeTurnSession(id, project.id, { title: `Session ${id.toUpperCase()}` }),
 );
 const held = new Map(),
   observations = new Map(),
   calls = [],
   reads = [];
-const creationObserved = Promise.withResolvers(),
+const creationStarted = Promise.withResolvers(),
+  creationReceipt = Promise.withResolvers(),
+  creationObserved = Promise.withResolvers(),
   creationSnapshot = Promise.withResolvers();
 let registration = 0,
   hold = true,
   finishModels;
 let projectSnapshotGate;
-await page.addInitScript(
-  ({ project }) => localStorage.setItem('ash.last-session', JSON.stringify({ project: project.id, id: 'a' })),
-  { project },
-);
-await mockRpc(page, async (call, socket) => {
+await page.addInitScript(() => localStorage.setItem('ash.last-session', JSON.stringify({ id: 'a' })));
+await mockTurnRpc(page, async (call, socket) => {
   calls.push(call);
   switch (call.method) {
-    case 'initialize':
-      return { protocol_version: 16, instance_id: 'fixture-instance' };
     case 'model/list':
       await new Promise((resolve) => {
         finishModels = resolve;
@@ -79,32 +68,27 @@ await mockRpc(page, async (call, socket) => {
         creationObserved.resolve();
         await creationSnapshot.promise;
       }
-      const messages = selected
-        ? [
-            makeMessage(`${selected.id}-message`, selected.id, [
-              textPart(
-                `${selected.id}-text`,
-                `${selected.title} content\n\nFile: \`note.md\`\n\nLine: \`note.md:120\`\n\nLine: \`note.md:180\``,
-              ),
-            ]),
-          ]
-        : [];
       return {
         subscription_id: id,
-        snapshot: {
+        snapshot: turnSnapshot(
           scope,
-          projects: scope.kind === 'projects' ? [project] : [],
-          sessions: scope.kind === 'projects' ? [] : selected ? [selected] : sessions,
-          messages,
-          branches: selected ? [makeBranch(selected.id, messages[0].id)] : [],
-        },
+          [project],
+          sessions,
+          selected
+            ? `${selected.title} content\n\nFile: \`note.md\`\n\nLine: \`note.md:120\`\n\nLine: \`note.md:180\``
+            : undefined,
+        ),
       };
     }
-    case 'session/create':
-      sessions.push(makeSession(call.params.session_id, project.id, { title: 'Created draft' }));
-      return null;
-    case 'session/send':
-      return null;
+    case 'session/start':
+      sessions.push(makeTurnSession(call.params.session_id, project.id, { title: 'Created draft' }));
+      creationStarted.resolve();
+      await creationReceipt.promise;
+      return {
+        session_id: call.params.session_id,
+        branch_id: `${call.params.session_id}-branch`,
+        input_item_id: call.params.input_item_id,
+      };
     default:
       throw new Error(`Unexpected navigation RPC ${call.method}`);
   }
@@ -138,9 +122,9 @@ const selected = (id) =>
 const content = (id) =>
   page.locator('#conversation').getByText(`Session ${id.toUpperCase()} content`, { exact: false }).waitFor();
 try {
-  await page.goto(process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:5207');
-  await waitForApp(page);
-  await selected('a');
+  await page.goto(`${process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:5207'}/sessions/a`);
+  // The deep link remains loading until its intentionally held observation is released.
+  await page.locator('[data-sidebar-projects] .session-row[data-session="a"]').waitFor();
   assert.equal(
     new URL(page.url()).pathname,
     '/sessions/a',
@@ -238,12 +222,29 @@ try {
   await page.waitForFunction(
     () => document.querySelector('.workspace-tab-content:not([hidden]) .source-view')?.scrollTop > 1000,
   );
+  await page.locator('.source-view:visible').getByText('Retained line 120', { exact: true }).waitFor();
   const firstLinePosition = await page.locator('.source-view:visible').evaluate((node) => node.scrollTop);
+  const sourceNode = await page.locator('.source-view:visible').elementHandle();
+  const fileReads = reads.filter((path) => path.endsWith('/file')).length;
   await page.getByRole('link', { name: 'note.md:180', exact: true }).click();
   await page.waitForFunction(
     (top) =>
       document.querySelector('.workspace-tab-content:not([hidden]) .source-view')?.scrollTop > top + 400,
     firstLinePosition,
+  );
+  await page.locator('.source-view:visible').getByText('Retained line 180', { exact: true }).waitFor();
+  assert.ok(
+    await sourceNode.evaluate(
+      (node) =>
+        node.isConnected &&
+        node === document.querySelector('.workspace-tab-content:not([hidden]) .source-view'),
+    ),
+    'A different line keeps the same mounted source viewport',
+  );
+  assert.equal(
+    reads.filter((path) => path.endsWith('/file')).length,
+    fileReads,
+    'A line jump does not reread the file',
   );
   assert.equal(
     await page.getByRole('tab', { name: 'note.md', exact: true }).count(),
@@ -267,28 +268,37 @@ try {
   const documentToken = await page.evaluate(() => (window.navigationDocument = crypto.randomUUID()));
   await page.locator('#message-input').fill('Create once');
   await page.locator('#message-input').press('Enter');
-  await creationObserved.promise;
+  await creationStarted.promise;
   await page.evaluate(
     () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
   );
   assert.equal(
     new URL(page.url()).pathname,
     `/projects/${project.id}`,
-    'Creation waits for its snapshot before publishing a detail URL',
+    'Creation waits for its receipt before publishing a detail URL',
   );
-  assert.equal(await page.getByText('找不到该会话。', { exact: true }).count(), 0);
+  assert.equal(await page.getByRole('heading', { name: '会话不存在' }).count(), 0);
   assert.equal(await page.locator('#message-input').inputValue(), 'Create once');
   assert.equal(
     calls.filter((call) => call.method === 'session/send').length,
     0,
-    'The first send waits for the branch snapshot',
+    'The first send does not use the existing-session RPC',
+  );
+  creationReceipt.resolve();
+  await creationObserved.promise;
+  const created = sessions.find((session) => session.title === 'Created draft');
+  await page.waitForURL(`**/sessions/${created.id}`);
+  await page.waitForFunction(() => document.querySelector('#message-input')?.value === '');
+  assert.equal(
+    await composer.evaluate((node) => node === document.querySelector('#message-input')),
+    true,
+    'The acknowledged start retains its composer while the snapshot is pending',
   );
   creationSnapshot.resolve();
   await page
     .locator('[data-sidebar-projects] .session-row.selected')
     .filter({ hasText: 'Created draft' })
     .waitFor();
-  const created = sessions.find((session) => session.title === 'Created draft');
   await page.waitForURL(`**/sessions/${created.id}`);
   await page.waitForFunction(() => document.querySelector('#message-input')?.value === '');
   assert.equal(
@@ -307,9 +317,10 @@ try {
     'Creating a durable session keeps the draft workspace',
   );
   await page.locator('.markdown-preview:visible').getByText('Session-owned file').waitFor();
-  assert.equal(calls.filter((call) => call.method === 'session/create').length, 1);
-  assert.equal(calls.filter((call) => call.method === 'session/send').length, 1);
-  assert.equal(calls.find((call) => call.method === 'session/send').params.branch_id, `${created.id}-branch`);
+  assert.equal(calls.filter((call) => call.method === 'session/start').length, 1);
+  assert.equal(calls.filter((call) => call.method === 'session/create').length, 0);
+  assert.equal(calls.filter((call) => call.method === 'session/send').length, 0);
+  assert.equal(calls.find((call) => call.method === 'session/start').params.session_id, created.id);
   await page.goBack();
   await selected('a');
   assert.equal(new URL(page.url()).pathname, '/sessions/a', 'Promotion replaces the draft history entry');
@@ -323,10 +334,10 @@ try {
     `/sessions/${created.id}`,
     'Refresh restores the explicit detail URL',
   );
-  assert.equal(calls.filter((call) => call.method === 'session/create').length, 1);
+  assert.equal(calls.filter((call) => call.method === 'session/start').length, 1);
   assert.equal(
     calls.filter((call) => call.method === 'session/send').length,
-    1,
+    0,
     'History and refresh never repeat the first send',
   );
 
@@ -355,8 +366,12 @@ try {
 
   await page.goto(`${base}/sessions/missing`);
   await waitForApp(page);
-  await page.getByText('找不到该会话。', { exact: true }).waitFor();
-  assert.equal(new URL(page.url()).pathname, '/');
+  await page.getByRole('heading', { name: '会话不存在' }).waitFor();
+  assert.equal(
+    new URL(page.url()).pathname,
+    '/sessions/missing',
+    'Missing sessions retain their requested URL',
+  );
   assert.equal(
     await page.locator('#message-input').isVisible(),
     false,
@@ -364,7 +379,7 @@ try {
   );
   assert.deepEqual(errors, []);
   console.log(
-    'Navigation: delayed and reversed responses, stale errors, shared leases, retained workspace, snapshot-before-send creation, history and refresh pass',
+    'Navigation: delayed and reversed responses, stale errors, shared leases, retained workspace, receipt-before-snapshot creation, history and refresh pass',
   );
 } catch (error) {
   console.error(await page.locator('body').innerText());

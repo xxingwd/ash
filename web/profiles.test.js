@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { chromium } from 'playwright';
 import { createServer } from 'vite-plus';
-import { mockConversation, setTheme, waitForApp } from './test-helpers.js';
+import { mockTextConversation, setTheme, waitForApp } from './test-helpers.js';
 
 const profiles = [
   {
@@ -42,7 +42,7 @@ try {
       const errors = [];
       page.on('pageerror', (error) => errors.push(error.stack));
       const firstLoad = Promise.withResolvers();
-      await mockConversation(page, 'Profile catalog');
+      await mockTextConversation(page, 'Profile catalog');
       await page.route('**/api/**', async (route) => {
         const request = route.request();
         assert.equal(request.method(), 'GET', 'The fixture must not write settings');

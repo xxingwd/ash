@@ -1,8 +1,9 @@
 //! Schema 27 decoders used exclusively by the stopped-directory migrator.
 use super::{db, decode, encode, id, natural, optional_id, query, Result};
 use crate::legacy::{Branch, Delivery, Message, MessageExecution, MessageState};
+use crate::legacy::{Part, PartBody};
 use ash_core::{Content, ToolProgress};
-use ash_core::{MessageId, Part, PartBody, PartId, QueueOrder, SessionId, Usage};
+use ash_core::{MessageId, PartId, QueueOrder, SessionId, Usage};
 use rusqlite::{params, Connection, Row};
 use serde::Deserialize;
 use std::{collections::HashMap, sync::Arc};
@@ -33,7 +34,7 @@ enum LegacyContent {
         progress: LegacyToolProgress,
     },
     Summary {
-        progress: ash_core::SummaryProgress,
+        progress: crate::legacy::SummaryProgress,
     },
 }
 #[derive(Deserialize)]

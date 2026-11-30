@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use ash_core::{
-    BudgetCheckpoint, Input, ModelContext, ModelId, ModelItem, ModelRequest, Part, PartBody,
+    BudgetCheckpoint, Input, ItemBody, ModelContext, ModelId, ModelItem, ModelRequest, Part,
     RequestEstimate, RequestScope, REQUEST_ESTIMATE_VERSION,
 };
 
@@ -85,7 +85,7 @@ fn appending_a_new_response_boundary_preserves_the_measured_prefix() {
 
 #[test]
 fn response_boundaries_snapshot_nonempty_checkpoint_persistence() {
-    let body = PartBody::ResponseEnd {
+    let body = ItemBody::ResponseEnd {
         budget: Some(BudgetCheckpoint {
             // Persisted version 1 remains readable after the live estimator advances.
             version: 1,
@@ -113,14 +113,14 @@ fn response_boundaries_snapshot_nonempty_checkpoint_persistence() {
       }
     }
     "#);
-    let restored: PartBody = serde_json::from_value(serde_json::to_value(&body).unwrap()).unwrap();
+    let restored: ItemBody = serde_json::from_value(serde_json::to_value(&body).unwrap()).unwrap();
     assert_eq!(restored, body);
 }
 
 #[test]
 fn checkpoints_round_trip_without_entering_the_provider_projection() {
     let request = request(vec![]);
-    let part = Part::new(PartBody::ResponseEnd {
+    let part = Part::new(ItemBody::ResponseEnd {
         budget: Some(checkpoint(&request)),
     });
     let restored: Part = serde_json::from_value(serde_json::to_value(&part).unwrap()).unwrap();
@@ -136,21 +136,11 @@ fn checkpoint_payload_bytes_are_counted_by_response_parts() {
     let request = request(vec![]);
     let checkpoint = checkpoint(&request);
     let serialized_len = serde_json::to_vec(&checkpoint).unwrap().len();
-    let with = Part::new(PartBody::ResponseEnd {
+    let with = Part::new(ItemBody::ResponseEnd {
         budget: Some(checkpoint),
     });
-    let without = Part::new(PartBody::ResponseEnd { budget: None });
+    let without = Part::new(ItemBody::ResponseEnd { budget: None });
     assert_eq!(with.byte_len() - without.byte_len(), serialized_len);
-}
-
-#[test]
-fn old_response_boundaries_deserialize_without_a_checkpoint() {
-    let body: PartBody = serde_json::from_str(r#"{"kind":"response_end"}"#).unwrap();
-    assert_eq!(body, PartBody::ResponseEnd { budget: None });
-    assert_eq!(
-        serde_json::to_string(&body).unwrap(),
-        r#"{"kind":"response_end"}"#
-    );
 }
 
 #[test]

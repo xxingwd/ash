@@ -79,7 +79,9 @@ async fn a_new_execution_definition_confirms_a_new_window_before_sending_and_pre
         };
         assert!(model.requests.lock().unwrap().is_empty());
         assert_eq!(baseline.parts.len(), 1);
-        let PartBody::ContextBaseline { values, system } = &baseline.parts[0].body else {
+        let PartBody::Output(ash_core::ItemBody::ContextBaseline { values, system }) =
+            &baseline.parts[0].body
+        else {
             panic!("definition changes must open a baseline, not append ordinary context updates");
         };
         assert!(values.contains(&fixed("core", "new core")));
@@ -97,7 +99,7 @@ async fn a_new_execution_definition_confirms_a_new_window_before_sending_and_pre
             }
         }
     });
-    assert_eq!(result.unwrap(), MessageResult::Stopped(StopReason::EndTurn));
+    assert_eq!(result.unwrap(), TurnResult::Stopped(StopReason::EndTurn));
     let requests = model.requests.lock().unwrap();
     let request = &requests[0];
     assert!(request.system.as_deref().unwrap().contains("new core"));
@@ -136,7 +138,7 @@ async fn rejecting_the_new_definition_baseline_preserves_state_and_never_calls_t
                 assert!(matches!(
                     commit.parts.as_slice(),
                     [Part {
-                        body: PartBody::ContextBaseline { .. },
+                        body: PartBody::Output(ash_core::ItemBody::ContextBaseline { .. }),
                         ..
                     }]
                 ));
@@ -207,7 +209,7 @@ async fn tool_batch_observations_cannot_change_either_fixed_prompt_source() {
     let cancellation = CancellationToken::new();
     let context = ash_core::PrepareContext {
         session_id: SessionId::new(),
-        message_id: MessageId::new(),
+        turn_id: TurnId::new(),
         working_directory: std::path::Path::new(""),
         cancellation: &cancellation,
         boundary: PrepareBoundary::ToolBatch,

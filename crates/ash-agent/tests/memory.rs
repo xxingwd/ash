@@ -4,9 +4,9 @@ use ash_agent::{
     Agent,
 };
 use ash_core::{
-    define_tool, AppError, AshError, CancellationToken, Input, MessageResult, ModelClient,
-    ModelContext, ModelEvent, ModelRequest, ModelStream, ModelUsage, PartBody, ProtocolError,
-    StopReason, ToolCallId, ToolContext, ToolError, ToolOutput, ToolProgress,
+    define_tool, AppError, AshError, CancellationToken, Input, ModelClient, ModelContext,
+    ModelEvent, ModelRequest, ModelStream, ModelUsage, PartBody, ProtocolError, StopReason,
+    ToolCallId, ToolContext, ToolError, ToolOutput, ToolProgress, TurnResult,
 };
 use serde_json::Value;
 use std::{
@@ -81,7 +81,7 @@ async fn public_run_confirms_tool_facts_final_text_and_cumulative_usage_without_
     assert!(result.error.is_none(), "{:?}", result.error);
     assert_eq!(
         result.outcome.result,
-        MessageResult::Stopped(StopReason::EndTurn)
+        TurnResult::Stopped(StopReason::EndTurn)
     );
     assert_eq!(
         (
@@ -93,8 +93,52 @@ async fn public_run_confirms_tool_facts_final_text_and_cumulative_usage_without_
     assert!(result
         .parts
         .iter()
-        .any(|part| matches!(&part.body, PartBody::Text { text } if text == "finished")));
-    assert!(result.parts.iter().any(|part| matches!(&part.body, PartBody::Tool { progress: ToolProgress::Finished { result: Ok(output), .. }, .. } if output.text == "tool fact")));
+        .any(|part| part.body.text() == Some("finished")));
+    assert!(result.parts.iter().any(|part| matches!(&part.body, PartBody::Output(ash_core::ItemBody::Tool { progress: ToolProgress::Finished { result: Ok(output), .. }, .. }) if output.text == "tool fact")));
+}
+
+#[tokio::test]
+async fn supplied_turn_id_reaches_extensions_tools_and_outcome() {
+    struct Observe(Arc<std::sync::Mutex<Vec<ash_core::TurnId>>>);
+
+    #[async_trait::async_trait]
+    impl ash_core::Extension for Observe {
+        fn id(&self) -> &str {
+            "identity"
+        }
+
+        async fn prepare(
+            &self,
+            context: &ash_core::PrepareContext<'_>,
+        ) -> Result<ash_core::PrepareOutput, AshError> {
+            self.0.lock().unwrap().push(context.turn_id);
+            Ok(ash_core::PrepareOutput::default())
+        }
+    }
+
+    let prepared = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let executed = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = executed.clone();
+    let tool = define_tool("echo", "echo", move |context: ToolContext, _: Value| {
+        seen.lock().unwrap().push(context.turn_id);
+        async { Ok::<ToolOutput, ToolError>("tool fact".into()) }
+    })
+    .unwrap();
+    let request = request();
+    let turn_id = request.turn_id;
+    let (mut handle, _) = memory::run(
+        Arc::new(Roundtrip(AtomicUsize::new(0))),
+        Agent::new(ash_core::ModelId::new("mock"), vec![tool])
+            .with_extensions(vec![Arc::new(Observe(prepared.clone()))]),
+        request,
+    )
+    .unwrap();
+    let result = wait(&mut handle).await;
+    assert!(result.error.is_none(), "{:?}", result.error);
+    assert_eq!(result.outcome.turn_id, turn_id);
+    assert!(!prepared.lock().unwrap().is_empty());
+    assert!(prepared.lock().unwrap().iter().all(|id| *id == turn_id));
+    assert_eq!(*executed.lock().unwrap(), vec![turn_id]);
 }
 
 struct Pending {
@@ -136,7 +180,7 @@ async fn cancel_drops_pending_model_and_releases_model_permit() {
     started.notified().await;
     handle.cancel();
     let result = wait(&mut handle).await;
-    assert_eq!(result.outcome.result, MessageResult::Cancelled);
+    assert_eq!(result.outcome.result, TurnResult::Cancelled);
     assert!(matches!(result.error, Some(AshError::Cancelled)));
     assert_eq!(dropped.load(Ordering::SeqCst), 1);
     assert_eq!(models.available_permits(), 1);
@@ -206,15 +250,15 @@ async fn cancel_waits_for_tool_cleanup_and_keeps_confirmed_cancelled_tool_fact()
     started.notified().await;
     handle.cancel();
     let result = wait(&mut handle).await;
-    assert_eq!(result.outcome.result, MessageResult::Cancelled);
+    assert_eq!(result.outcome.result, TurnResult::Cancelled);
     assert_eq!(dropped.load(Ordering::SeqCst), 1);
     assert_eq!(tools.available_permits(), 1);
     assert!(result.parts.iter().any(|part| matches!(
         &part.body,
-        PartBody::Tool {
+        PartBody::Output(ash_core::ItemBody::Tool {
             progress: ToolProgress::Finished { result: Err(_), .. },
             ..
-        }
+        })
     )));
 }
 
@@ -253,7 +297,7 @@ async fn slow_observer_keeps_bounded_preview_but_result_keeps_full_confirmed_tex
     assert!(result
         .parts
         .iter()
-        .any(|part| matches!(&part.body, PartBody::Text { text } if text.len() == 84_000)));
+        .any(|part| part.body.text().is_some_and(|text| text.len() == 84_000)));
 }
 #[tokio::test]
 async fn temporary_text_preview_is_utf8_bounded_and_never_confirmed() {
@@ -288,10 +332,7 @@ async fn temporary_text_preview_is_utf8_bounded_and_never_confirmed() {
     .unwrap();
     handle.cancel();
     let result = wait(&mut handle).await;
-    assert!(!result
-        .parts
-        .iter()
-        .any(|part| matches!(part.body, PartBody::Text { .. })));
+    assert!(!result.parts.iter().any(|part| part.body.text().is_some()));
     let snapshot = observer.snapshot();
     assert!(snapshot.temporary.is_empty());
     assert_eq!(snapshot.confirmed_parts, result.parts.len());
@@ -343,8 +384,8 @@ async fn rejected_confirmation_retains_typed_failure_and_stops_before_requesting
     let execution = Execution {
         session_id: request.session_id,
         kind: ash_core::MessageKind::Normal,
-        committer: Committer::new(request.message_id, sender.clone()),
-        events: Events::new(request.message_id, "test".into(), sender),
+        committer: Committer::new(request.turn_id, sender.clone()),
+        events: Events::new(request.turn_id, "test".into(), sender),
         cancellation: request.cancellation,
         limits: request.limits,
     };
@@ -436,7 +477,7 @@ async fn yielding_tool_confirms_its_fact_without_another_model_request() {
     )
     .unwrap();
     let result = wait(&mut handle).await;
-    assert_eq!(result.outcome.result, MessageResult::Yielded);
+    assert_eq!(result.outcome.result, TurnResult::Yielded);
     assert!(result.error.is_none());
     assert_eq!(model.0.load(Ordering::SeqCst), 1);
 }
@@ -480,15 +521,15 @@ async fn tool_business_failure_is_confirmed_and_does_not_fail_the_run() {
     let result = wait(&mut handle).await;
     assert_eq!(
         result.outcome.result,
-        MessageResult::Stopped(StopReason::EndTurn)
+        TurnResult::Stopped(StopReason::EndTurn)
     );
     assert!(result.error.is_none());
     assert!(result.parts.iter().any(|part| matches!(
         &part.body,
-        PartBody::Tool {
+        PartBody::Output(ash_core::ItemBody::Tool {
             progress: ToolProgress::Finished { result: Err(_), .. },
             ..
-        }
+        })
     )));
 }
 
@@ -541,10 +582,7 @@ async fn non_retryable_failure_revokes_observed_partial_text_before_observer_end
         result.error,
         Some(AshError::Protocol(ProtocolError::Auth { .. }))
     ));
-    assert!(!result
-        .parts
-        .iter()
-        .any(|part| matches!(part.body, PartBody::Text { .. })));
+    assert!(!result.parts.iter().any(|part| part.body.text().is_some()));
     let snapshot = observer.snapshot();
     assert!(snapshot.temporary.is_empty());
     assert_eq!(snapshot.confirmed_parts, result.parts.len());
@@ -584,8 +622,8 @@ async fn inspect_rejection_retains_host_error_and_usage_without_confirming_respo
         let execution = Execution {
             session_id: request.session_id,
             kind: ash_core::MessageKind::Normal,
-            committer: Committer::new(request.message_id, sender.clone()),
-            events: EngineEvents::new(request.message_id, "test".into(), sender),
+            committer: Committer::new(request.turn_id, sender.clone()),
+            events: EngineEvents::new(request.turn_id, "test".into(), sender),
             cancellation: request.cancellation,
             limits: request.limits,
         };
@@ -607,7 +645,10 @@ async fn inspect_rejection_retains_host_error_and_usage_without_confirming_respo
                 panic!("missing baseline commit")
             };
             assert_eq!(parts.len(), 1);
-            assert!(matches!(parts[0].body, PartBody::ContextBaseline { .. }));
+            assert!(matches!(
+                parts[0].body,
+                PartBody::Output(ash_core::ItemBody::ContextBaseline { .. })
+            ));
             commit.reply.send(Ok(parts)).unwrap();
             let mut inspected = false;
             while let Some(event) = receiver.recv().await {

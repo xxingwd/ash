@@ -61,7 +61,7 @@ async fn checkpoint_response(
     };
     let parts = [
         Part::text("answer"),
-        Part::new(PartBody::ResponseEnd {
+        Part::new(ash_core::ItemBody::ResponseEnd {
             budget: Some(checkpoint.clone()),
         }),
     ];
@@ -73,11 +73,7 @@ async fn checkpoint_response(
             session_id: execution.session_id,
             turn_id: execution.id,
             position: index as u64 + 1,
-            body: crate::turn_parts::body(part, |_, _| {
-                unreachable!("no summary in checkpoint fixture")
-            })
-            .unwrap()
-            .unwrap(),
+            body: part.body.output().unwrap().clone(),
             provider: None,
         })
         .collect();

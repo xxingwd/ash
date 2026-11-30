@@ -5,10 +5,10 @@ use ash_agent::{
     Agent, AgentConfig, Profile,
 };
 use ash_core::{
-    define_tool, AshError, CancellationToken, ContextUpdate, Extension, Input, MessageResult,
-    ModelClient, ModelContext, ModelEvent, ModelId, ModelRequest, ModelStream, PartBody,
-    PrepareContext, PrepareOutput, ProtocolError, SkillEntry, StopReason, Tool, ToolCallId,
-    ToolContribution, ToolEffect, ToolOutput, ToolPolicy, ToolProgress,
+    define_tool, AshError, CancellationToken, ContextUpdate, Extension, Input, ModelClient,
+    ModelContext, ModelEvent, ModelId, ModelRequest, ModelStream, PartBody, PrepareContext,
+    PrepareOutput, ProtocolError, SkillEntry, StopReason, Tool, ToolCallId, ToolContribution,
+    ToolEffect, ToolOutput, ToolPolicy, ToolProgress, TurnResult,
 };
 use std::{
     sync::{
@@ -169,7 +169,7 @@ async fn run(profile: Profile, source: Arc<dyn Extension>, model: Arc<ScriptedMo
 }
 
 fn assert_missing(result: &RunResult, name: &str, model: &ScriptedModel) {
-    assert!(matches!(&result.outcome.result, MessageResult::Failed(error) if error.contains(name)));
+    assert!(matches!(&result.outcome.result, TurnResult::Failed(error) if error.contains(name)));
     assert!(matches!(&result.error, Some(AshError::Config(_))));
     assert!(model.requests.lock().unwrap().is_empty());
 }
@@ -191,14 +191,14 @@ async fn arbitrary_source_vocabulary_accepts_optional_names_without_creating_exe
     assert!(result.error.is_none(), "{:?}", result.error);
     assert_eq!(
         result.outcome.result,
-        MessageResult::Stopped(StopReason::EndTurn)
+        TurnResult::Stopped(StopReason::EndTurn)
     );
     assert_eq!(executions.load(Ordering::SeqCst), 1);
     assert!(result.parts.iter().any(|part| matches!(&part.body,
-        PartBody::Tool { name, progress: ToolProgress::Finished { result: Ok(output), .. }, .. }
+        PartBody::Output(ash_core::ItemBody::Tool { name, progress: ToolProgress::Finished { result: Ok(output), .. }, .. })
             if name == "read" && output.text == "read executed")));
     assert!(result.parts.iter().any(|part| matches!(&part.body,
-        PartBody::Tool { name, progress: ToolProgress::Finished { result: Err(error), .. }, .. }
+        PartBody::Output(ash_core::ItemBody::Tool { name, progress: ToolProgress::Finished { result: Err(error), .. }, .. })
             if name == "optional" && error.contains("unknown tool: optional"))));
     let requests = model.requests.lock().unwrap();
     assert_eq!(requests.len(), 3);
@@ -283,18 +283,18 @@ async fn empty_contributions_withdraw_executors_without_reviving_them_from_loade
     assert!(result.error.is_none(), "{:?}", result.error);
     assert_eq!(
         result.outcome.result,
-        MessageResult::Stopped(StopReason::EndTurn)
+        TurnResult::Stopped(StopReason::EndTurn)
     );
     assert_eq!(executions.load(Ordering::SeqCst), 1);
     let calls = result
         .parts
         .iter()
         .filter_map(|part| match &part.body {
-            PartBody::Tool {
+            PartBody::Output(ash_core::ItemBody::Tool {
                 name,
                 progress: ToolProgress::Finished { result, .. },
                 ..
-            } if name == "read" => Some(result),
+            }) if name == "read" => Some(result),
             _ => None,
         })
         .collect::<Vec<_>>();

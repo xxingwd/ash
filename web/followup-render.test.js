@@ -1,6 +1,14 @@
 import assert from 'node:assert/strict';
 import { chromium } from 'playwright';
-import { makeBranch, makeMessage, makeSession, mockRpc, textPart, waitForApp } from './test-helpers.js';
+import {
+  conversationItem,
+  conversationTurn,
+  makeTurnSession,
+  messageItem,
+  mockTurnConversation,
+  turnSnapshot,
+  waitForApp,
+} from './test-helpers.js';
 
 const browser = await chromium.launch({
   executablePath: process.env.ASH_WEB_BROWSER_PATH,
@@ -9,114 +17,107 @@ const browser = await chromium.launch({
 const page = await browser.newPage();
 const errors = [];
 page.on('pageerror', (error) => errors.push(error.message));
-const project = { id: 'p', directory: '/fixture', name: 'Fixture', archived: false };
-const session = makeSession('s', project.id);
-const sender = makeSession('root', project.id, { name: 'planner' });
-const source = { session_id: sender.id, message_id: 'send', part_id: 'tool' };
-const notice = makeMessage('notice', session.id, [textPart('notice-text', '状态更新')], {
-  role: 'user',
-  mode: 'inject',
-  execution: null,
-  origin: { kind: 'agent', source },
-  queue_order: '1',
-  queue: { kind: 'claimed', by: 'out' },
+const sessionId = 's';
+const noticeTurn = conversationTurn('notice-turn', { sessionId, hasOutput: false });
+const taskTurn = conversationTurn('out', {
+  sessionId,
+  parent: { kind: 'end_of_turn', turn_id: noticeTurn.id },
 });
-const task = makeMessage('task', session.id, [textPart('task-text', '继续检查折叠')], {
-  role: 'user',
-  mode: 'followup',
-  execution: null,
-  parent_id: notice.id,
-  origin: { kind: 'agent', source },
-  queue_order: '2',
-  queue: { kind: 'claimed', by: 'out' },
+const source = { kind: 'agent', source: { kind: 'turn', target: { session_id: 'root', turn_id: 'send' } } };
+const submission = (mode, order) => ({
+  original_branch_id: `${sessionId}-branch`,
+  original_mode: mode,
+  queue_order: String(order),
+  created_at: taskTurn.created_at,
 });
-const steer = makeMessage('steer', session.id, [textPart('steer-text', '补充一下')], {
-  role: 'user',
-  mode: 'steer',
-  execution: null,
-  queue_order: '3',
-  queue: { kind: 'consumed', by: { session_id: session.id, message_id: 'out', part_id: 'receipt' } },
-});
-const output = makeMessage(
-  'out',
-  session.id,
-  [
-    { id: 'thought', body: { kind: 'reasoning', text: '先看代码', elapsed_seconds: 1, finished: true } },
-    { id: 'receipt', body: { kind: 'received', input_ids: [steer.id] } },
-    textPart('final', '最终回复'),
-  ],
-  {
-    parent_id: task.id,
-    reply_to: { session_id: session.id, message_id: task.id, part_id: null },
-    user_receipts: [{ part_id: 'receipt', position: 1, input_ids: [steer.id] }],
-  },
-);
-await page.addInitScript(
-  ({ project, session }) =>
-    localStorage.setItem('ash.last-session', JSON.stringify({ project: project.id, id: session.id })),
-  { project, session },
-);
-const sockets = await mockRpc(page, (call) => {
-  switch (call.method) {
-    case 'initialize':
-      return { protocol_version: 16, instance_id: 'followup-render' };
-    case 'model/list':
-      return { current: '', choices: [] };
-    case 'subscription/unsubscribe':
-      return null;
-    case 'subscription/subscribe': {
-      const scope = call.params.scope;
+const items = [
+  messageItem(noticeTurn.id, 'notice', 0, '状态更新', { source, submission: submission('inject', 1) }),
+  messageItem(taskTurn.id, 'task', 0, '继续检查折叠', { source, submission: submission('followup', 2) }),
+  conversationItem(taskTurn.id, 'thought', 1, {
+    kind: 'reasoning',
+    text: '先看代码',
+    elapsed_seconds: 1,
+    finished: true,
+  }),
+  messageItem(taskTurn.id, 'steer', 2, '补充一下', {
+    source: { kind: 'user' },
+    submission: submission('steer', 3),
+  }),
+  messageItem(taskTurn.id, 'final', 3, '最终回复'),
+];
+const project = {
+  id: 'render-project',
+  directory: '/fixture/render',
+  name: 'Render fixture',
+  archived: false,
+};
+const session = makeTurnSession(sessionId, project.id);
+const sender = makeTurnSession('root', project.id, { name: 'planner' });
+await mockTurnConversation(page, {
+  id: sessionId,
+  turns: [noticeTurn, taskTurn],
+  items,
+  handle(call) {
+    if (call.method === 'subscription/subscribe' && call.params.scope.kind === 'project')
       return {
-        subscription_id: JSON.stringify(scope),
-        snapshot: {
-          scope,
-          projects: scope.kind === 'projects' ? [project] : [],
-          sessions: scope.kind === 'projects' ? [] : [session, sender],
-          messages: scope.kind === 'session' ? [notice, task, output] : [],
-          branches: scope.kind === 'session' ? [makeBranch(session.id, output.id)] : [],
-        },
+        subscription_id: 'sender-project',
+        snapshot: turnSnapshot(call.params.scope, [project], [session, sender]),
       };
-    }
-    case 'session/inputs':
-      assert.deepEqual(call.params, { session_id: session.id, input_ids: [steer.id] });
-      return [sockets.messageView(steer)];
-    default:
-      throw new Error(`Unexpected RPC ${call.method}`);
-  }
+  },
 });
 try {
   await page.goto(process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:5176');
   await waitForApp(page);
-  const taskBubble = page.locator('#message-task .user-step');
+  const taskBubble = page.locator('[data-item="task"]');
   await taskBubble.waitFor();
   assert.equal(await taskBubble.innerText(), 'planner 继续检查折叠');
   assert.equal(await taskBubble.locator('a.input-source').getAttribute('href'), '/sessions/root');
-  assert.equal(await page.locator('#message-task .process-label').count(), 0);
-  assert.equal(await page.locator('#message-task').getByRole('button', { name: '撤回输入' }).count(), 0);
-  const noticeBubble = page.locator('#message-notice .user-step');
+  const taskNode = await taskBubble.elementHandle();
+  assert.ok(taskNode);
+  assert.equal(await taskBubble.getByRole('button', { name: '撤回输入' }).count(), 0);
+  const noticeBubble = page.locator('[data-item="notice"]');
   await noticeBubble.waitFor();
   assert.equal(await noticeBubble.innerText(), 'planner 状态更新');
-  assert.equal(await noticeBubble.locator('a.input-source').count(), 1);
-  assert.equal(await page.locator('#message-notice .process-label').count(), 0);
-  const steerBubble = page.locator('.user-step').filter({ has: page.locator('[data-input="steer"]') });
+  assert.equal(await noticeBubble.locator('a.input-source').getAttribute('href'), '/sessions/root');
+  const entry = page.locator('[data-turn="out"]');
+  const steerBubble = entry.locator('[data-item="steer"]');
   assert.equal(
     await steerBubble.count(),
     0,
-    'a folded history receipt is not mounted until its process is expanded',
+    'A folded history input is not mounted until its process is expanded',
   );
-  await page.getByRole('button', { name: '展开过程', exact: true }).click();
+  const final = entry.locator('[data-item="final"] .markdown');
+  await final.waitFor();
+  const answer = await final.elementHandle();
+  assert.ok(answer);
+  await entry.getByRole('button', { name: '展开执行过程', exact: true }).click();
   await steerBubble.waitFor();
   assert.equal(await steerBubble.innerText(), '补充 补充一下');
-  assert.equal(
-    await page.locator('#message-out .process-window').locator('[data-input="steer"]').count(),
-    1,
-    'the steer stays inside the process fold',
+  assert.ok(
+    await taskNode.evaluate(
+      (node) => node.isConnected && node === document.querySelector('[data-item="task"]'),
+    ),
   );
-  await page.getByRole('button', { name: '收起过程', exact: true }).click();
+  assert.ok(
+    await answer.evaluate(
+      (node) => node.isConnected && node === document.querySelector('[data-item="final"] .markdown'),
+    ),
+  );
+  await entry.getByRole('button', { name: '收起执行过程', exact: true }).click();
   assert.equal(await steerBubble.isVisible(), false);
-  assert.equal(await page.locator('#message-out').getByText('最终回复', { exact: true }).isVisible(), true);
+  assert.equal(await final.isVisible(), true);
+  assert.ok(
+    await taskNode.evaluate(
+      (node) => node.isConnected && node === document.querySelector('[data-item="task"]'),
+    ),
+  );
+  assert.ok(
+    await answer.evaluate(
+      (node) => node.isConnected && node === document.querySelector('[data-item="final"] .markdown'),
+    ),
+  );
   assert.deepEqual(errors, []);
-  console.log('Agent follow-up renders as a user message; folded steers stay hidden');
+  console.log('Agent inject and follow-up render as inputs; folded steer and final node continuity passed');
 } finally {
   await browser.close();
 }

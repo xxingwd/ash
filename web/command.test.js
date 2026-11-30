@@ -1,6 +1,6 @@
 import { chromium } from 'playwright';
 import assert from 'node:assert/strict';
-import { makeSession, mockRpc, waitForApp } from './test-helpers.js';
+import { makeTurnSession, mockTurnRpc, turnSnapshot, waitForApp } from './test-helpers.js';
 
 const browser = await chromium.launch({
   executablePath: process.env.ASH_WEB_BROWSER_PATH,
@@ -11,7 +11,7 @@ const errors = [];
 page.on('pageerror', (error) => errors.push(error.message));
 const project = { id: 'commands-project', directory: '/fixture/commands', name: 'Commands', archived: false };
 const sessions = Array.from({ length: 40 }, (_, index) =>
-  makeSession(`command-session-${index}`, project.id, {
+  makeTurnSession(`command-session-${index}`, project.id, {
     title: `面板测试会话 ${index}`,
     updated_at: `2026-10-20T00:00:${String(59 - index).padStart(2, '0')}.000000000Z`,
   }),
@@ -19,8 +19,7 @@ const sessions = Array.from({ length: 40 }, (_, index) =>
 let serial = 0;
 let projectSubscription;
 let sessionSubscriptions = 0;
-const sockets = await mockRpc(page, (call) => {
-  if (call.method === 'initialize') return { protocol_version: 16, instance_id: 'fixture-instance' };
+const sockets = await mockTurnRpc(page, (call) => {
   if (call.method === 'model/defaults') return { model: 'fixture/coding', child_model: null };
   if (call.method === 'model/list')
     return {
@@ -35,25 +34,14 @@ const sockets = await mockRpc(page, (call) => {
     if (scope.kind === 'session') sessionSubscriptions++;
     return {
       subscription_id: id,
-      snapshot: {
-        scope,
-        projects: scope.kind === 'projects' ? [project] : [],
-        sessions:
-          scope.kind === 'projects'
-            ? []
-            : scope.kind === 'session'
-              ? sessions.filter((session) => session.id === scope.session_id)
-              : sessions,
-        messages: [],
-        branches: [],
-      },
+      snapshot: turnSnapshot(scope, [project], sessions),
     };
   }
   throw new Error(`Unexpected command RPC: ${call.method}`);
 });
-await page.addInitScript((project) => {
-  localStorage.setItem('ash.last-session', JSON.stringify({ project: project.id, id: 'command-session-0' }));
-}, project);
+await page.addInitScript(() => {
+  localStorage.setItem('ash.last-session', JSON.stringify({ id: 'command-session-0' }));
+});
 const search = page.getByRole('combobox', { name: '搜索命令或会话' });
 const palette = page.locator('#command-palette');
 const highlighted = page.locator('.command-option[data-highlighted]');

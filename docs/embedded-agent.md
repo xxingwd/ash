@@ -5,7 +5,7 @@
 
 执行内序列的公开 Rust 类型现为 `ash_core::ModelItem`（原 `Item`），ModelContext 与三种
 Provider 适配器直接使用它；没有旧名兼容别名。它不带持久身份／队列／执行生命周期，不是
-[Turn 模型](turn-model.md)的持久 Item。当前 App 使用 schema 35／RPC16；内存 SDK 无需
+[Turn 模型](turn-model.md)的持久 Item。当前 App 使用 schema 40／RPC19；内存 SDK 无需
 这些持久表。外部 Rust 调用者须使用 `ModelItem` 构造模型投影，不能用持久的
 `ash_core::Item` 替代它，也不能从内存 SDK 的执行局部身份推导持久队列或权限。
 
@@ -49,14 +49,15 @@ async fn execute(model: Arc<dyn ModelClient>) -> Result<(), Box<dyn std::error::
 ```
 
 模型、工具、指令、Profile、扩展及上下文预算通过现有公开类型装配。调用者可显式提供
-SessionId／MessageId，也可使用 `RunRequest::new` 分配；这些身份无需 SQLite 行。初始输入必须
+SessionId／TurnId，也可使用 `RunRequest::new` 分配；这些身份无需 SQLite 行。初始输入必须
 是 ModelContext 的 current exchange；缺失时启动前报错。SDK 不读取今天的项目资源补造既有历史。
 
 ## 结果、观察与控制
 
 - `RunResult.parts` 是按确认顺序保存的完整已确认输出，含必要的内部上下文事实；不包含被放弃的
-  临时文本。它不是网页 DTO，不应直接向不可信客户端序列化内部 Provider 或宿主信息。
-- `RunResult.outcome` 保持原有 MessageResult／usage 形状；`error: Option<AshError>` 单独保留运行时
+  临时文本。输出 body 为 `PartBody::Output(ItemBody)`，不包含输入收据。它不是网页 DTO，
+  不应直接向不可信客户端序列化内部 Provider 或宿主信息。
+- `RunResult.outcome` 返回 `turn_id`、`TurnResult` 与 usage；调用者提供的 TurnId 即结果中的 TurnId。`error: Option<AshError>` 单独保留运行时
   原始错误类型。正常停止、Yield、取消、中断、截断仍从 outcome.result 判断，业务是否完成不能
   仅由正常终态推导。工具返回的业务错误仍是工具 Part 事实，不等于整次执行错误。
 - `RunResult.stats` 是独立的本地 `engine::ModelCallStats`：prepare次数/失败、请求准入拒绝、

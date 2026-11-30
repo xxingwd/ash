@@ -159,6 +159,37 @@ fn failed_non_utf8_foundation_rolls_back_schema_and_all_initial_rows() {
 }
 
 #[test]
+fn initialization_rejects_invalid_root_session_without_creating_schema() {
+    for invalid in 0..5 {
+        let mut c = Connection::open_in_memory().unwrap();
+        let (mut project, mut session) = foundation("/root-fixture".into());
+        match invalid {
+            0 => session.project_id = ProjectId::new(),
+            1 => session.parent_id = Some(SessionId::new()),
+            2 => session.root_id = SessionId::new(),
+            3 => session.archived = true,
+            4 => project.archived = true,
+            _ => unreachable!(),
+        }
+        let before = facts(&c);
+        assert!(turns::initialize(&mut c, &project, &session).is_err());
+        assert_eq!(facts(&c), before);
+        assert!(c.is_autocommit());
+    }
+}
+
+#[test]
+fn initialization_rolls_back_schema_when_revision_cannot_fit_in_sqlite() {
+    let mut c = Connection::open_in_memory().unwrap();
+    let (project, mut session) = foundation("/root-fixture".into());
+    session.revision = u64::MAX;
+    let before = facts(&c);
+    assert!(turns::initialize(&mut c, &project, &session).is_err());
+    assert_eq!(facts(&c), before);
+    assert!(c.is_autocommit());
+}
+
+#[test]
 fn initialization_rejects_occupied_databases_without_touching_existing_data_or_version() {
     let mut c = Connection::open_in_memory().unwrap();
     c.execute_batch("CREATE TABLE existing(value TEXT); INSERT INTO existing VALUES('keep this row'); PRAGMA user_version=73;").unwrap();

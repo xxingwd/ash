@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdir, mkdtemp } from 'node:fs/promises';
 import { join } from 'node:path';
 import { chromium } from 'playwright';
-import { rpcCall, waitForApp } from './test-helpers.js';
+import { rpcCall, waitForApp, waitForRecoveryValue } from './test-helpers.js';
 
 const base = process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:8092';
 const api = process.env.ASH_WEB_API_URL || base;
@@ -26,7 +26,7 @@ await page.routeWebSocket('**/rpc', (route) => {
   route.onMessage(async (raw) => {
     const call = JSON.parse(String(raw));
     calls.push(call);
-    if (call.method === 'session/create' && pauseCreation) {
+    if (call.method === 'session/start' && pauseCreation) {
       const pause = pauseCreation;
       pauseCreation = undefined;
       pause.started.resolve();
@@ -47,7 +47,8 @@ async function send(text) {
   const node = await input.elementHandle();
   await input.fill(text);
   await input.press('Enter');
-  await page.locator('.right-rail').getByText(`Fixture reply: ${text}`, { exact: true }).waitFor();
+  await page.locator('.right-rail').getByText(`Fixture reply: ${text} 😀`, { exact: true }).waitFor();
+  await page.locator('[data-pane="preview"] .message-result').getByText('Worked', { exact: true }).waitFor();
   await page.waitForURL('**/board/sessions/*');
   assert.ok(await node.evaluate((node) => node.isConnected), 'Creation retains the draft input node');
   assert.ok(await page.locator('.board-list').isVisible(), 'Sending stays on the board');
@@ -56,6 +57,14 @@ async function send(text) {
 async function board() {
   await page.getByRole('link', { name: '看板', exact: true }).click();
   await heading.waitFor();
+}
+async function openMenu(target) {
+  await target.scrollIntoViewIfNeeded();
+  // A board scroll dismisses menus; deliver the scroll before opening one.
+  await page.evaluate(
+    () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
+  );
+  await target.click({ button: 'right' });
 }
 try {
   await page.goto(`${base}/board`);
@@ -72,8 +81,11 @@ try {
   const previewInput = page.locator('#message-input-preview');
   await previewInput.fill('共享项目草稿');
   await page.getByRole('link', { name: '项目', exact: true }).click();
-  await page.getByRole('button', { name: '折叠 看板操作', exact: true }).hover();
-  await page.getByRole('button', { name: '在 看板操作 中新建会话', exact: true }).click();
+  const sidebarProject = page
+    .locator('.project-group')
+    .filter({ has: page.locator(`[data-project-label="${path}"]`) });
+  await sidebarProject.getByRole('button', { name: '折叠 看板操作', exact: true }).hover();
+  await sidebarProject.getByRole('button', { name: '在 看板操作 中新建会话', exact: true }).click();
   await page.waitForURL(`**/projects/${project.id}`);
   assert.equal(await page.locator('#message-input').inputValue(), '共享项目草稿');
   await page.locator('#message-input').fill('从会话列表编辑的草稿');
@@ -82,20 +94,28 @@ try {
   // Save and restore use the existing draft storage, not a board-specific copy.
   await page.locator('#message-input-preview').blur();
   await page.evaluate(() => window.dispatchEvent(new Event('pagehide')));
+  await waitForRecoveryValue(
+    page,
+    `ash.input.${project.id}/`,
+    (value) => value?.text === '从会话列表编辑的草稿',
+  );
   await page.reload();
   await waitForApp(page);
+  await page.waitForFunction(
+    () => document.querySelector('#message-input-preview')?.value === '从会话列表编辑的草稿',
+  );
   assert.equal(await previewInput.inputValue(), '从会话列表编辑的草稿');
   assert.equal(
-    calls.filter((call) => call.method === 'session/create').length,
+    calls.filter((call) => ['session/create', 'session/start'].includes(call.method)).length,
     0,
     'New-session navigation only opens a draft',
   );
   const first = await send('board first');
-  await board();
-  await heading.click({ button: 'right' });
+  await heading.waitFor();
+  await openMenu(heading);
   assert.deepEqual(
     (await page.getByRole('menuitem').allTextContents()).map((text) => text.trim()),
-    ['新建会话', '复制项目路径', '移出项目列表'],
+    ['新建会话', '上移项目', '下移项目', '复制项目路径', '移出项目列表'],
   );
   await page.getByRole('menuitem', { name: '新建会话', exact: true }).click();
   await page.waitForURL(`**/board/projects/${project.id}`);
@@ -106,6 +126,7 @@ try {
   // Completing a slow creation must not steal the pane back after a card switch.
   await heading.hover();
   await add.click();
+  await page.waitForURL(`**/board/projects/${project.id}`);
   const pause = { started: Promise.withResolvers(), release: Promise.withResolvers() };
   pauseCreation = pause;
   await previewInput.fill('board background');
@@ -116,7 +137,7 @@ try {
   const retainedInput = await previewInput.elementHandle();
   const retainedUrl = page.url();
   pause.release.resolve();
-  await cards.getByText('Fixture reply: board background', { exact: true }).waitFor();
+  await cards.getByText('Fixture reply: board background 😀', { exact: true }).waitFor();
   assert.equal(page.url(), retainedUrl, 'Background creation does not navigate the selected pane');
   assert.equal(await previewInput.inputValue(), 'Keep the selected session draft');
   assert.ok(await retainedInput.evaluate((node) => node.isConnected));
@@ -142,7 +163,7 @@ try {
     (id) => document.activeElement?.closest('.agent-card')?.dataset.session === id,
     second,
   );
-  await card(second).click({ button: 'right' });
+  await openMenu(card(second));
   await page.getByRole('menuitem', { name: '重命名', exact: true }).click();
   const rename = page.getByRole('dialog', { name: '重命名会话', exact: true });
   await rename.getByRole('textbox', { name: '会话名称', exact: true }).fill('看板重命名');
@@ -151,13 +172,13 @@ try {
   await card(second).getByText('看板重命名', { exact: true }).waitFor();
   assert.equal((await read(second)).sessions.find((session) => session.id === second).title, '看板重命名');
 
-  await card(second).click({ button: 'right' });
+  await openMenu(card(second));
   await page.getByRole('menuitem', { name: '删除会话', exact: true }).click();
   const confirmation = page.getByRole('alertdialog', { name: '永久删除会话', exact: true });
   await confirmation.getByRole('button', { name: '取消', exact: true }).click();
   await confirmation.waitFor({ state: 'hidden' });
   assert.ok(await card(second).isVisible(), 'Cancelling deletion retains the target');
-  await card(second).click({ button: 'right' });
+  await openMenu(card(second));
   await page.getByRole('menuitem', { name: '删除会话', exact: true }).click();
   await confirmation.getByRole('button', { name: '永久删除', exact: true }).click();
   await card(second).waitFor({ state: 'detached' });
@@ -177,19 +198,25 @@ try {
   );
 
   const recentCard = page.locator(`[data-board-recent] .agent-card[data-session="${first}"]`);
-  await recentCard.scrollIntoViewIfNeeded();
-  await page.evaluate(
-    () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
-  );
-  await recentCard.click({ button: 'right' });
+  await openMenu(recentCard);
   await page.getByRole('menuitem', { name: '复制会话', exact: true }).click();
   await page.waitForURL((url) => url.pathname.startsWith('/sessions/') && !url.pathname.endsWith(first));
   const copy = await page.locator('.session-row.selected').first().getAttribute('data-session');
   const copied = await read(copy);
   assert.equal(copied.sessions.find((session) => session.id === copy).origin.session_id, first);
-  assert.equal(copied.messages.length, (await read(first)).messages.length);
+  const source = await read(first);
+  const visibleText = (snapshot) =>
+    snapshot.items
+      .filter((item) => item.body.kind === 'message')
+      .flatMap((item) => item.body.content.filter((part) => part.kind === 'text').map((part) => part.text));
+  assert.ok(source.turns.length > 0, 'The original has history to copy');
+  assert.equal(copied.turns.length, source.turns.length, 'Copy retains the selected Turn history');
+  assert.ok(visibleText(source).includes('board first'), 'Original input is present in the history');
+  assert.ok(visibleText(source).includes('Fixture reply: board first 😀'), 'Original reply is present');
+  assert.deepEqual(visibleText(copied), visibleText(source), 'Copy preserves visible input and reply text');
   await board();
-  await card(copy).click({ button: 'right' });
+  await page.locator('#message-input-preview').waitFor();
+  await openMenu(card(copy));
   await page.getByRole('menuitem', { name: '归档会话', exact: true }).click();
   await card(copy).waitFor({ state: 'detached' });
   assert.equal((await read(copy)).sessions.find((session) => session.id === copy).archived, true);
@@ -204,6 +231,7 @@ try {
         (theme) => window.dispatchEvent(new CustomEvent('ash-set-theme', { detail: theme })),
         theme,
       );
+      await page.keyboard.press('Tab');
       await heading.focus();
       await page.waitForFunction((theme) => document.documentElement.dataset.theme === theme, theme);
       const button = await add.boundingBox();
@@ -211,10 +239,13 @@ try {
       assert.equal(await add.evaluate((node) => getComputedStyle(node).opacity), '1');
       await heading.press('Shift+F10');
       const menu = page.getByRole('menu', { name: '项目操作', exact: true });
+      await menu.waitFor();
       const bounds = await menu.boundingBox();
       assert.ok(bounds.x >= 0 && bounds.x + bounds.width <= width);
       if ([1440, 375].includes(width))
-        await page.screenshot({ path: new URL(`board-actions-${width}-${theme}.png`, artifacts).pathname });
+        await page.screenshot({
+          path: new URL(`board-actions-${width}-${theme}.png`, artifacts).pathname,
+        });
       await page.keyboard.press('Escape');
       await page.waitForFunction(() => document.documentElement.scrollWidth <= window.innerWidth);
     }

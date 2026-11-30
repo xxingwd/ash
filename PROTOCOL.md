@@ -1,8 +1,10 @@
-# Ash Web 协议 v16
+# Ash Web 协议 v19
 
-客户端与服务端必须同步升级。`initialize` 仅接受版本 16，版本 15 及更早版本不会协商、降级或兼容。准确 JSON 字段及可选值以 `crates/ash-web/src/dto.rs`、`dto/read.rs` 和生成的 `web/src/protocol.ts` 为准；不要手改生成文件。架构见 [DESIGN.md](DESIGN.md)，旧库离线迁移见 [MIGRATING.md](MIGRATING.md)。
+客户端与服务端必须同步升级。`initialize` 仅接受版本 19，版本 18 及更早版本不会协商、降级或兼容。准确 JSON 字段及可选值以 `crates/ash-web/src/dto.rs`、`dto/read.rs` 和生成的 `web/src/protocol.ts` 为准；不要手改生成文件。架构见 [DESIGN.md](DESIGN.md)，旧库离线迁移见 [MIGRATING.md](MIGRATING.md)。
 
-RPC 16 退役右侧栏专用的协作历史投影：快照不再包含 `communications`，不再发送 `communications` 页或 `communication` 事件；`session/communications` 不保留别名，返回 `-32601`。协作输入仍通过会话的队列与 Turn／Item 历史公开，原有协作执行和持久数据不变。
+RPC 19 仅支持 Ash 原生会话。升级行为见[迁移指南](MIGRATING.md)。
+
+历史变更（RPC 16）：退役右侧栏专用的协作历史投影：快照不再包含 `communications`，不再发送 `communications` 页或 `communication` 事件；`session/communications` 不保留别名，返回 `-32601`。协作输入仍通过会话的队列与 Turn／Item 历史公开，原有协作执行和持久数据不变。
 
 ## 传输和身份
 
@@ -127,7 +129,7 @@ WebSocket；微信用出站 HTTPS 长轮询。飞书和 QQ 的 `transport` 为 `
 
 | 方法 | 参数 → 结果 |
 | --- | --- |
-| `initialize` | `{protocol_version:16}` → `{protocol_version:16,instance_id}` |
+| `initialize` | `{protocol_version:19}` → `{protocol_version:19,instance_id}` |
 | `project/list`、`project/read` | `{}`；`{project_id}` → 项目列表／项目 |
 | `project/create`、`project/rename` | `{directory,name?}`；`{project_id,name?}` |
 | `project/reorder`、`project/remove` | `{project_id,before_project_id?}`；`{project_id}` → null |
@@ -135,6 +137,7 @@ WebSocket；微信用出站 HTTPS 长轮询。飞书和 QQ 的 `transport` 为 `
 | `model/list` | `{current?}` → 模型目录，不含凭据 |
 | `model/defaults`、`model/setDefault`、`model/setChildDefault` | `{}` → defaults；`{model}` → null；子默认可为 null |
 | `session/create`、`session/read` | `{session_id,project_id,profile?,model?}` → null；`{session_id}` → Snapshot |
+| `session/start` | `{session_id,project_id,model,input_item_id,input}` → `{session_id,branch_id,input_item_id}` |
 | `goal/read`、`goal/update`、`goal/arm`、`goal/disarm`、`goal/continuation` | 见 Goal 一节 |
 | `session/send` | `{branch_id,input_item_id,input,in_reply_to?,mode}` → null |
 | `session/promote` | `{branch_id,input_item_id,turn_id}` → null |
@@ -153,7 +156,6 @@ WebSocket；微信用出站 HTTPS 长轮询。飞书和 QQ 的 `transport` 为 `
 | `session/history` | `{subscription_id,request_id,branch_id,position,limit?}` → null，异步 history page |
 | `session/timeline` | `{subscription_id,request_id,session_id,turn_id,position}` → null，异步 timeline 目录页 |
 | `session/groupItems` | `{subscription_id,request_id,session_id,turn_id,group:{start,end},position}` → null，异步组内 items page |
-| `session/items` | `{subscription_id,request_id,session_id,turn_id,position}` → null，异步平铺 items page |
 | `session/itemDetail` | `{subscription_id,request_id,session_id,item_id}` → null，异步 item_detail page |
 | `session/queue` | `{subscription_id,request_id,branch_id,after?}` → null，异步 queue page |
 | `session/debugTurns` | `{subscription_id,request_id,session_id,branch_id?,before?}` → null，异步 debug_turns page |
@@ -166,7 +168,9 @@ WebSocket；微信用出站 HTTPS 长轮询。飞书和 QQ 的 `transport` 为 `
 
 `session/archiveBatch` 只归档客户端快照明确列出的会话，不重新计算列表或递归归档子会话。`sessions` 须非空且无重复，每项必须是该 `project_id` 下未归档的根会话，且仍匹配 `expected_revision`。会话或项目不存在返回 `NotFound`，跨项目或非根返回 `Forbidden`，已归档或版本过期返回 `Conflict`，待完成分支操作返回 `Busy`，空批次或重复身份返回 `InvalidParams`。整批在一个事务内保存，每项仅设置 `archived=true` 并增加 revision，不改变 `updated_at`；任何失败均不部分归档。和单条归档一样，提交后解除相应 Goal 的续跑授权，不取消已经运行的 Turn。
 
-`session/send` 的 `input={content:[{kind:"text",text}|{kind:"image",media_type,data}]}`，mode 必须显式为 `followup`、`steer` 或 `inject`。返回 null 只证明入队，不证明执行。保存原 BranchId、Input ItemId、原始 mode 和输入用于重试；同身份同请求幂等，变更内容、原 mode 或分支冲突。Followup 等待下一次执行；Steer／Inject 在活动执行安全边界接收，Inject 不自动唤醒空闲会话。Promote 针对确定 Turn 的排队用户 Followup，不改原始提交身份；未消费时可回退。`withdraw` 撤回未领取且未预留的用户输入；`cancelInput` 与 `cancel` 取消执行，不等于撤回。
+`session/start` 在一次事务中创建普通根会话、初始分支并将首条用户输入作为 Followup 入队。回执只确认持久入队，不承诺开始执行，不读取历史、不要求订阅。重试须原样提交原 SessionId、ProjectId、模型、Input ItemId 和输入；完整匹配返回原回执（包括原 BranchId），不再次入队或唤醒调度。不同请求、或该 ID 已由其他路径创建时冲突；原先经此方法创建的会话已删除时返回 `NotFound`，不会重建。`session/create` 仍可独立创建空会话。
+
+`session/send` 的 `input={content:[{kind:"text",text}|{kind:"image",media_type,data}]}`，mode 必须显式为 `followup`、`steer` 或 `inject`。事务提交后即返回 null，不等待执行或会话投影；存储结果不确定时返回 `OutcomeUnknown`。保存原 BranchId、Input ItemId、原始 mode 和输入用于重试；同身份同请求幂等，变更内容、原 mode 或分支冲突。Followup 等待下一次执行；Steer／Inject 在活动执行安全边界接收，Inject 不自动唤醒空闲会话。Promote 针对确定 Turn 的排队用户 Followup，不改原始提交身份；未消费时可回退。`withdraw` 撤回未领取且未预留的用户输入；`cancelInput` 与 `cancel` 取消执行，不等于撤回。
 
 Fork 以 `after_cursor:null` 表示空前缀，否则使用固定 TurnCursor；不复制历史。Regenerate 指定 Turn 和新 Input ItemId；Edit 指定 ItemId 并返回草稿。`BranchChange={snapshot,draft:Input|null}`；Fork、Edit 和 Select 不自行启动执行。写入前核验 revision 和目标；活动执行须先收尾才能切换。Copy 创建独立 Session 和内部身份，保留历史、分支及用量，不复制 Goal、续跑授权或原 Agent 控制关系，默认不自动调度。未知写入结果须按原身份确认，不能因一次未查到就生成新身份重试。
 
@@ -174,7 +178,7 @@ Fork 以 `after_cursor:null` 表示空前缀，否则使用固定 TurnCursor；�
 
 Turn 是输入排队或一次执行的身份；`state.kind` 为 `pending {first_item}`、`withdrawn {first_item,at}`、`running {execution,parent,started_at,usage,consumed_through}` 或 `finished`（增加 `finished_at,result`）。execution 为 conversation／compaction；result 的 kind 为 yielded、stopped、cancelled、interrupted、truncated、failed，精确结构见 DTO。Session 的 `active_turn_id` 和 GoalContinuation 的 `in_flight` 是 TurnId，不是输入 ItemId。
 
-一个 canonical Item 只有一个内容事实及 ItemId。消费排队输入时其 owner Turn 可改变，但不重新创建正文或更改原始 `submission {original_branch_id,original_mode,queue_order,created_at}`；`source` 是 typed assistant、user、goal、channel、agent、agent_finished 或 request_cancelled，不能从角色或正文猜授权。Item 的持久 `position` 在所属 Turn 中排序，不是数组身份；`durability` 为 temporary 或 confirmed，已 confirmed 的原始内容不可改。Message、reasoning、tool、context 和 summary 是 Item body 的不同 kind，并非旧 Message/Part 包装。
+一个 canonical Item 只有一个内容事实及 ItemId。消费排队输入时其 owner Turn 可改变，但不重新创建正文或更改原始 `submission {original_branch_id,original_mode,queue_order,created_at}`；`source` 是 typed assistant、user、goal、scheduled_task、channel、agent、agent_finished 或 request_cancelled，不能从角色或正文猜授权。`scheduled_task` 为可信的自动输入，包含 UUID 字符串 `schedule_id` 和 Unix 毫秒十进制字符串 `scheduled_at`；它不是用户或频道输入。Item 的持久 `position` 在所属 Turn 中排序，不是数组身份；`durability` 为 temporary 或 confirmed，已 confirmed 的原始内容不可改。Message、reasoning、tool、context 和 summary 是 Item body 的不同 kind，并非旧 Message/Part 包装。
 
 `TurnCursor` 为 `{kind:"through_item",turn_id,item_id}` 或 `{kind:"end_of_turn",turn_id}`；前者固定包含指定 Item 的前缀，后者固定结束于整个 Turn。Branch 的 `head` 为 null、`{kind:"running",turn_id}` 或 `{kind:"fixed",cursor}`；running head 不是固定 EndOfTurn。公开 Branch 仅含 id、session_id、fork、head，不公开内部 request 或 provider_floor。不能用整个 Turn 的数据推断部分分支前缀。
 
@@ -195,10 +199,6 @@ Turn 是输入排队或一次执行的身份；`state.kind` 为 `pending {first_
 - 目录租约只观察已返回直接行的正文更新，不订阅折叠组全部成员。`timeline_changed {session_id,turn_id}` 表示目录结构、可见性、组状态或统计变化，客户端刷新必要目录页；正文逐 token 追加不触发目录重读。组成员和单项详情各有独立租约。
 - `active` 表示组内存在尚未结束的工具、思考或摘要，`failed` 表示组内工具／摘要失败；不能把 active 当作 Turn 的执行状态。每组 stats 独立按其可见范围计算，不得复制整轮 stats 或把组计数相加当作去重文件总数。
 
-### 不分组的 Item 读取
-
-`session/items` 按持久 position 返回选中分支可见的 Turn 内公开 Item 概览，可以跨过程组分页，不需要先读取目录；完整内容仍通过 `session/itemDetail` 获取。平铺尾页的租约（`after:null`）在同一 Turn 活动时可接收新追加的 Item；组成员租约不会跟随到后续组。需要折叠和按组展开的客户端使用 `session/timeline` 与 `session/groupItems`，不要用平铺页自行推断组边界。
-
 ## 快照、分页与变化
 
 会话观察的首份快照在 `projects` 中带回该会话的产品归属项目（若该项目在项目列表中可见），不包含其它项目或执行工作区。Bot 专属隐藏项目保持为空。客户端可据此独立加载中间会话，无须先订阅侧栏项目列表。
@@ -211,7 +211,7 @@ ItemOverview 的 message content 最多 64 项、单条文字概览最多 16 KiB
 
 工具概览包含 `call_id,name,description,phase,resource,waiting_for_agent`。description 是工具生产者提供的摘要，最多 160 个 Unicode 字符；它不是完整参数，也不保证脱敏。概览不读取完整 input/result；无资源的命令、搜索及 MCP 调用可直接显示该摘要。`item_detail` 的工具 body 另含 `input` 与 `result`：Preparing 的两者为 null，Running 有输入、无结果，Finished 的结果为 `{Ok:{text,attachments,...}}` 或 `{Err:string}`。成功输入可以是 JSON null，不能仅以 input 为 null 判断尚未执行。图片附件仍按 ItemId 与原 attachments 索引从资源接口读取，不把图片字节塞回概览。
 
-这些读取先返回 RPC null acknowledgement；结果以 `page` notification 的 `{subscription_id,request_id,page}` 通过同一观察流有序交付。ReadPage kind 为 `history`、`timeline`、`items`、`item_detail`、`queue`、`debug_turns`、`debug_items`、`debug_item_detail` 或 `error`。读取错误通过 `error {kind,message,item_id}` 表达。history／timeline／items／queue／item_detail 安装相应 range／详情租约以接收后续变更；使用完调用 releaseRange，取消在途读取用 cancelRead。范围不再需要时释放，不能因收到其他范围而擅自延长可见性。
+这些读取先返回 RPC null acknowledgement；结果以 `page` notification 的 `{subscription_id,request_id,page}` 通过同一观察流有序交付。ReadPage kind 为 `history`、`timeline`、`items`、`item_detail`、`queue`、`debug_turns`、`debug_items`、`debug_item_detail` 或 `error`。读取错误通过 `error {kind,message,item_id}` 表达。history／timeline／groupItems／queue／item_detail 安装相应 range／详情租约以接收后续变更；使用完调用 releaseRange，取消在途读取用 cancelRead。范围不再需要时释放，不能因收到其他范围而擅自延长可见性。
 
 `event` notification 包含 subscription_id 和 Change：project、session、sessions_archived、session_deleted、branch、turn_baseline、item_baseline、queue_changed、turn_update、item_update、item_detail_update、items_removed、timeline_changed。活跃 Turn 的 baseline 与 Item baseline 各自有 range_id；客户端需以业务 ID 合并而不是以对象／数组身份替换整个历史。详情增量为 `text_append {content_index,utf16_offset,text}`、`reasoning_append {utf16_offset,text}` 或 `replace {detail:ItemDetail}`；Rust 的 Box 不产生 JSON 包装。offset 使用 UTF-16 code unit；出现缺口或不匹配须重新读取基线，不能盲目拼接；已 confirmed 原始内容不随迟到增量改写。连接和订阅释放不取消执行。
 
@@ -219,7 +219,7 @@ ItemOverview 的 message content 最多 64 项、单条文字概览最多 16 KiB
 
 ### Debug 固定读取
 
-Debug 走同一订阅／异步 page 管线，但这三个读取是固定持久 confirmed 事实，不安装 live tail 或详情租约。`debugTurns` 按服务端索引顺序最新优先、每页最多 20 个，`before` 为 TurnId；客户端保留页面顺序，不按时间戳重排；每项有 Turn、独立 stats、visible_end、item_count 和可选首输入概览。`debugItems` 的 ItemPosition／50 项规则与普通 Items 一致，`debugItemDetail` 仅返回经过滤的 confirmed 详情。
+Debug 走同一订阅／异步 page 管线，但这三个读取是固定持久 confirmed 事实，不安装 live tail 或详情租约。`debugTurns` 按服务端索引顺序最新优先、每页最多 20 个，`before` 为 TurnId；客户端保留页面顺序，不按时间戳重排；每项有 Turn、独立 stats、visible_end、item_count 和可选首输入概览。`debugItems` 使用 ItemPosition，每页最多 50 项，`debugItemDetail` 仅返回经过滤的 confirmed 详情。
 
 `branch_id:null` 在该 Session 内遍历所有持久事实，包括 detached 分支；指定 BranchId 只读取该分支精确路径前缀和该分支 queued／withdrawn 首输入。读取授权不授予执行、跨会话访问或切换产品分支权限。每页 stats 属于其所请求的范围：完整 Turn 统计不可被主分支 partial stats 替代，反之亦然。范围切换后必须丢弃迟到旧页，不能替换当前 Debug 索引或主会话正文。内部 `rowid_ordered` 是查询加速元数据，不是公开身份或排序承诺；非单调数据可走慢路径，用户可见范围语义不变。
 
@@ -227,7 +227,7 @@ Debug 走同一订阅／异步 page 管线，但这三个读取是固定持久 c
 
 JSON-RPC 解析和参数错误使用标准错误；业务错误使用 -32000，`data.kind` 为 Busy、Conflict、NotFound、Forbidden、Overloaded、PayloadTooLarge、ItemTooLarge、StorageUnavailable、OutcomeUnknown 或 ReadCancelled。观察队列受 128 条／64 MiB 限制，过载关闭观察而非静默跳事件；入站 WebSocket 消息和帧上限为 16 MiB，单条出站编码上限为 32 MiB。没有通用 replay、ACK、JSON Patch 或公开 provider continuation。
 
-`session/message`、`session/inputs`、`session/process`、`session/detail`、`session/toolInput`、`session/toolResult`、`session/debugMessages` 已退役，不存在旧方法别名或双模式。旧 Message/Part 仅作为离线迁移输入，不是在线事实模型。运行 `cargo run -p ash-web --no-default-features --example export_protocol` 生成 TypeScript，并结合 DTO、真实 JSON、附件权限、快照及流式回归验证契约。
+`session/items`、`session/message`、`session/inputs`、`session/process`、`session/detail`、`session/toolInput`、`session/toolResult`、`session/debugMessages` 已退役，不存在旧方法别名或双模式。旧 Message/Part 仅作为离线迁移输入，不是在线事实模型。运行 `cargo run -p ash-web --no-default-features --example export_protocol` 生成 TypeScript，并结合 DTO、真实 JSON、附件权限、快照及流式回归验证契约。
 
 ## Project terminal resources
 
@@ -248,7 +248,7 @@ chunks and a 64 KiB unacknowledged window; after xterm consumes bytes, the same 
 A WebSocket close releases only its attach client. `{"type":"detached"}` replaces the old `exit`
 control; refresh the live list to distinguish Shell exit from detach. Hidden panels detach, showing
 one reconnects to the existing TerminalId, and unexpected disconnects have three bounded retries.
-Old/new terminal clients and servers must be upgraded together; RPC v16 does not independently
+Old/new terminal clients and servers must be upgraded together; RPC v19 does not independently
 negotiate this WebSocket resource framing. See [terminal integration](docs/terminal-integration.md).
 Use `terminal/stop` for explicit termination, affecting every attached browser.
 Terminal list reads on panel open, project restoration, focus and RPC reconnection refresh local tabs.

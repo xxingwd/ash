@@ -4,29 +4,16 @@ import { randomUUID } from 'node:crypto';
 import {
   rpcCall,
   waitForApp,
-  makeSession,
+  makeTurnSession,
+  turnSnapshot,
   botRestView,
-  mockRpc,
+  mockTurnRpc,
   waitForRecoveryValue,
 } from './test-helpers.js';
 
 const base = process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:8092';
 const api = process.env.ASH_WEB_API_URL || base;
 const directory = process.env.ASH_WEB_TEST_PROJECT;
-const emptySnapshotFacts = {
-  turns: [],
-  items: [],
-  history: null,
-  queue_range_id: null,
-  queue_next: null,
-};
-const branch = (sessionId, cursor = null) => ({
-  id: `${sessionId}-branch`,
-  session_id: sessionId,
-  fork: null,
-  head: cursor ? { kind: 'fixed', cursor } : null,
-});
-
 const botDetails = (page) => page.getByRole('region', { name: 'Bot 详情', exact: true });
 async function openBotInfo(page) {
   await page.getByRole('tab', { name: '信息', exact: true }).click();
@@ -173,7 +160,8 @@ try {
   const row = await page.locator(`[data-bot="${botId}"]`).elementHandle();
   const snapshot = (await json('/api/bots')).bots[0];
   const remoteConfig = {
-    ...snapshot.configuration,
+    model: snapshot.configuration.model,
+    allowed_projects: snapshot.configuration.allowed_projects,
     name: 'Remote Bot Name',
     enabled: false,
   };
@@ -344,12 +332,12 @@ async function mockDeepLink() {
     directory: '/fixture/bots/hidden-workspace',
     archived: false,
   };
-  const root = makeSession('bot-root', workspace.id, {
+  const root = makeTurnSession('bot-root', workspace.id, {
     title: 'Deep link Bot',
     bot_enabled: false,
     workspace_id: workspace.id,
   });
-  const child = makeSession('bot-child', workspace.id, {
+  const child = makeTurnSession('bot-child', workspace.id, {
     title: 'Cross workspace child',
     parent_id: root.id,
     root_id: root.id,
@@ -377,10 +365,8 @@ async function mockDeepLink() {
   const releaseProjects = Promise.withResolvers();
   async function mockRoute(target, lookup) {
     let serial = 0;
-    const sockets = await mockRpc(target, async ({ method, params }) => {
+    const sockets = await mockTurnRpc(target, async ({ method, params }) => {
       switch (method) {
-        case 'initialize':
-          return { protocol_version: 16, instance_id: 'bot-deep-link' };
         case 'model/list':
           return { current: 'fixture/coding', choices: [] };
         case 'terminal/list':
@@ -392,16 +378,7 @@ async function mockDeepLink() {
           if (scope.kind === 'projects') await releaseProjects.promise;
           return {
             subscription_id: String(++serial),
-            snapshot: {
-              scope,
-              projects: scope.kind === 'projects' ? [business] : [],
-              sessions:
-                scope.kind === 'session' || (scope.kind === 'project' && scope.project_id === workspace.id)
-                  ? [root, child]
-                  : [],
-              ...emptySnapshotFacts,
-              branches: scope.kind === 'session' ? [branch(child.id)] : [],
-            },
+            snapshot: turnSnapshot(scope, [business], [root, child]),
           };
         }
         default:
@@ -485,7 +462,7 @@ async function mockDeepLink() {
   }
 }
 
-// Transport-only fixture: real Solid components consume current v16 observation snapshots/events.
+// Transport-only fixture: real Solid components consume current RPC19 observation snapshots/events.
 async function mockRegression() {
   const fixtureBrowser = await chromium.launch({
     executablePath: process.env.ASH_WEB_BROWSER_PATH,
@@ -508,7 +485,7 @@ async function mockRegression() {
   });
   const wire = (id, title = id, config) => ({
     session: {
-      ...makeSession(id, 'a', { title, bot_enabled: true, workspace_id: 'a' }),
+      ...makeTurnSession(id, 'a', { title, bot_enabled: true, workspace_id: 'a' }),
       revision: 1,
     },
     configuration: config ?? {
@@ -525,53 +502,6 @@ async function mockRegression() {
   const configs = new Map(initial.map((bot) => [bot.session.id, bot]));
   let sessions = initial.map((bot) => ({ ...bot.session, revision: '1' }));
   const scopes = new Map();
-  const botATurn = {
-    id: 'bot-a-turn',
-    branch_id: 'bot-a-branch',
-    session_id: 'bot-a',
-    created_at: sessions[0].created_at,
-    state: {
-      kind: 'finished',
-      execution: 'conversation',
-      parent: null,
-      result: { kind: 'yielded' },
-      started_at: sessions[0].created_at,
-      finished_at: sessions[0].created_at,
-      usage: sessions[0].usage,
-      consumed_through: null,
-    },
-    has_output: true,
-  };
-  const botAEnd = { kind: 'end_of_turn', turn_id: botATurn.id };
-  const botAHistory = {
-    turns: [botATurn],
-    items: [
-      {
-        id: 'bot-a-text',
-        turn_id: botATurn.id,
-        position: 1,
-        durability: 'confirmed',
-        body: {
-          kind: 'message',
-          source: { kind: 'assistant' },
-          submission: null,
-          reply_to: null,
-          has_detail: false,
-          content: [{ kind: 'text', text: 'Bot A history', truncated: false }],
-        },
-      },
-    ],
-    history: {
-      range_id: 'bot-a-history',
-      branch_id: botATurn.branch_id,
-      turn_ids: [botATurn.id],
-      visible_ends: [botAEnd],
-      visible_cursor: botAEnd,
-      messages_complete: true,
-      before: null,
-      after: null,
-    },
-  };
   let serial = 0;
   let modelCalls = 0;
   let holdModels = false;
@@ -586,27 +516,17 @@ async function mockRegression() {
     const current =
       sessions.find((session) => session.id === sessionId) ??
       (localCreation?.session.id === sessionId ? { ...localCreation.session, revision: '1' } : undefined);
-    const readBotA = sessionId === 'bot-a';
-    return {
+    const snapshotSessions =
+      current && !sessions.some((session) => session.id === current.id) ? [...sessions, current] : sessions;
+    return turnSnapshot(
       scope,
-      projects: scope.kind === 'projects' ? projects : [],
-      sessions:
-        scope.kind === 'project'
-          ? sessions.filter((session) => session.project_id === scope.project_id)
-          : current
-            ? [current]
-            : [],
-      ...emptySnapshotFacts,
-      ...(readBotA ? botAHistory : {}),
-      branches: sessionId ? [branch(sessionId, readBotA ? botAEnd : null)] : [],
-    };
+      projects,
+      snapshotSessions,
+      sessionId === 'bot-a' ? 'Bot A history' : undefined,
+    );
   };
-  const sockets = await mockRpc(page, (call) => {
+  const sockets = await mockTurnRpc(page, (call) => {
     switch (call.method) {
-      case 'initialize':
-        return { protocol_version: 16, instance_id: 'bot-lifecycle-fixture' };
-      case 'session/read':
-        return snapshot({ kind: 'session', session_id: call.params.session_id });
       case 'terminal/list':
         return [];
       case 'model/list':
@@ -856,7 +776,7 @@ async function mockRegression() {
               method: 'snapshot',
               params: {
                 subscription_id: id,
-                snapshot: { scope, projects: [], sessions, ...emptySnapshotFacts, branches: [] },
+                snapshot: turnSnapshot(scope, projects, sessions),
               },
             }),
           );
@@ -940,7 +860,7 @@ async function mockRegression() {
       'First empty RPC snapshot cannot be overridden by an old REST-only Bot',
     );
     assert.deepEqual(errors, []);
-    console.log('bots v16 mocked lifecycle regression passed');
+    console.log('bots RPC19 mocked lifecycle regression passed');
   } finally {
     releaseList?.();
     for (const resolve of modelReplies) resolve(catalog('fixture/cleanup'));

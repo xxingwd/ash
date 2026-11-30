@@ -6,8 +6,8 @@ use crate::{feishu_ws, qq, weixin, WebState};
 #[cfg(test)]
 use ash_app::DeliveryState;
 use ash_app::{
-    App, BotAutoAccount, ChannelConfiguration, ChannelDelivery, ChannelInput, ChannelReceipt,
-    ChannelTransport, DeliveryOutcome,
+    App, BotAutoAccount, ChannelConfiguration, ChannelDelivery, ChannelInput, ChannelPlatform,
+    ChannelReceipt, ChannelTransport, DeliveryOutcome,
 };
 use ash_core::{AppError, AshError, CancellationToken, Input, SessionId};
 use reqwest::Url;
@@ -317,7 +317,7 @@ async fn deliver(
     delivery: &ChannelDelivery,
     configuration: &ChannelConfiguration,
 ) -> DeliveryOutcome {
-    let Some(account) = configuration.transport.account_id() else {
+    let Some((platform, account)) = configuration.transport.platform_account() else {
         return failed("非原生渠道不支持投递");
     };
     let credential = match state.app.channel_credential(account).await {
@@ -326,17 +326,14 @@ async fn deliver(
         Err(_) => return failed("无法读取渠道凭据"),
     };
     tokio::time::timeout(DELIVERY_DEADLINE, async {
-        match &configuration.transport {
-            ChannelTransport::Local => failed("非原生渠道不支持投递"),
-            ChannelTransport::Feishu { .. } => {
+        match platform {
+            ChannelPlatform::Feishu => {
                 feishu
                     .deliver(client, delivery, configuration, &credential)
                     .await
             }
-            ChannelTransport::Qq { .. } => {
-                qq::deliver(client, delivery, configuration, &credential).await
-            }
-            ChannelTransport::Weixin { .. } => {
+            ChannelPlatform::Qq => qq::deliver(client, delivery, configuration, &credential).await,
+            ChannelPlatform::Weixin => {
                 weixin::deliver(client, delivery, configuration, &credential).await
             }
         }

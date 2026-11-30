@@ -34,12 +34,11 @@ Ash 将手填或扫码取得的凭证保存在宿主 SQLite 中（Unix 数据库
 
 ### 数据目录与升级
 
-当前 schema 为 **35**，支持按[迁移指南](../MIGRATING.md)升级旧库，RPC **v16**，历史与入站身份使用 Turn／canonical Item；
-渠道接受收据返回 `input_item_id`，原请求和投递 ledger 的身份保留，不从来源恢复执行资格。
-27 是 typed Goal 续跑输入的历史兼容门槛；
-26新增可选根Goal状态（Active本身不续跑），
-25 保存 Bot 自有 Project 标记和额外工作区 grants，
-24 保存 Session 固定引用，23 保存程序协作身份，模型覆盖仍来自 22。`configuration.model`
+历史与入站身份使用 Turn／canonical Item；渠道接受收据返回 `input_item_id`，原请求和投递
+ledger 的身份保留，不从来源恢复执行资格。当前版本、自动升级支持范围及预检、备份操作统一见
+[迁移指南](../MIGRATING.md)。
+
+`configuration.model`
 （null／string）与 `session.config.model` 分别表达跟随意图和已解析实际模型；
 通用会话切模型对 Bot 同时保存显式覆盖，不能被下一轮跟随悄悄覆盖。
 普通与子默认唯一保存在 SQLite preferences，模型 YAML 只保存目录；子默认空时跟随普通默认，
@@ -47,44 +46,9 @@ Bot 跟随普通默认，不采用子默认。已有子 Agent 不随父或 Bot �
 模型目录后来删掉覆盖引用时，执行准备沿用普通默认回退，但保留覆盖选择供管理页核对；新保存的
 无效引用拒绝。跟随／覆盖的变更不改变渠道 request_id 和运行资格。
 
-schema 21 曾在 web schema 20 上增加 Bot、渠道、入站去重和
-出站投递表；项目顺序、Session、Message/Part、图片和 context 正文不改写。遵循仓库原有
-约定，不自动升级数据库。新建独立数据目录最安全；已有库停止宿主后逐级预览、显式迁移：
-
-```sh
-python3 scripts/migrate-schema21.py --data-dir /path/to/data
-python3 scripts/migrate-schema21.py --data-dir /path/to/data --apply
-python3 scripts/migrate-schema22.py --data-dir /path/to/data
-python3 scripts/migrate-schema22.py --data-dir /path/to/data --apply
-python3 scripts/migrate-schema23.py --data-dir /path/to/data
-python3 scripts/migrate-schema23.py --data-dir /path/to/data --apply
-python3 scripts/migrate-schema24.py --data-dir /path/to/data
-python3 scripts/migrate-schema24.py --data-dir /path/to/data --apply
-python3 scripts/migrate-schema25.py --data-dir /path/to/data
-# 已有 Bot 增加通用本地能力，需先审阅并显式接受；不可转换的自定义约束仍会拒绝：
-python3 scripts/migrate-schema25.py --data-dir /path/to/data --apply --accept-bot-policy-change
-python3 scripts/migrate-schema26.py --data-dir /path/to/data
-python3 scripts/migrate-schema26.py --data-dir /path/to/data --apply
-python3 scripts/migrate-schema27.py --data-dir /path/to/data
-python3 scripts/migrate-schema27.py --data-dir /path/to/data --apply
-# 到 schema27 后，使用当前显式预检和带新备份文件的 apply；不会自动升级：
-cargo run -p ash-migrate --locked -- --data-dir /path/to/data
-cargo run -p ash-migrate --locked -- --data-dir /path/to/data --apply --backup /path/to/new-backup.sqlite3
-```
-
-迁移沿用离线锁、0600 备份和事务检查。25 不移动旧根／子／Copy 的目录，不把业务目录标为
-Bot 自有；只在显式接受策略变化且原严格策略可转换时更新未来定义及原始创建配置。自定义
-Profile／system_prompt 不能表达时明确拒绝；历史 Context/baseline 不回写。完整链仍需逐级
-`18 → 19 → 20 → 21 → 22 → 23 → 24 → 25 → 26 → 27`，再显式离线转换至 35。
-停止 Ash 及所有外部 SQLite 客户端后才操作，备份路径必须尚不存在；35 保留实际 Bot、渠道、
-投递和原请求事实。26 只增 Goal 表，27 只升级 payload 门槛，
-均不改Bot策略；有限Goal续跑目前仅普通非Bot根使用，Bot仍沿原enablement/渠道调度，
-详情和回退规则见 [MIGRATING](../MIGRATING.md)。
-
-Bot worktree 曾把另一套布局也标记为 schema 20：它已经包含 Bot 表，但没有 web schema 20
-的 `projects.sort_order` 和统一 context 边界。该异构 schema 20 不会被运行时接受，也不会
-被 `migrate-schema21.py` 当作 web schema 20 自动导入或救援；请保留在独立数据目录，或
-人工核对后迁移。不要同时用两个宿主打开一个数据目录。
+历史上的 Bot 自有工作区迁移不移动旧根／子／Copy 的目录，也不会将业务目录标记为 Bot 自有。
+无法转换的旧自定义 Profile 或 `system_prompt` 会拒绝迁移；历史 Context 不回写。旧 Bot
+worktree 的异构 schema 20 不属于正式升级链，处置方式见[迁移指南](../MIGRATING.md)。
 
 ## 内部 Profile 与托管工作区范围
 
@@ -153,6 +117,26 @@ Bot 的确认表示持久入队/委派成功，只有投递状态 Sent 表示平
   平台断线后的补发能力受其协议限制，不能承诺断线期间零丢失。
 - 重启后 Sending 标为 Unknown，绝不盲目重发；Pending 仅在对应 Bot 启用时继续投递。
 - Claimed/Consumed 输入不回队，Resume 不重做认领的工作或工具副作用。
+
+## Bot 定时任务
+
+定时任务归 Bot 管理，**只投递到该 Bot 的 Web 主会话**。不跟随当前打开的会话，不创建新的平级会话，也不发往外部渠道。定时器不选项目或派活；主会话可用现有 `spawn_agent` 在获准的工作区创建直属子 Agent，或用 `followup_task` 继续原工作。
+
+首版通过本地 REST 管理：
+
+- `GET /api/bots/{bot_id}/schedules` 查询配置、下次运行、在途状态和最近结果。
+- `POST /api/bots/{bot_id}/schedules` 创建，直接提交配置，例如：
+
+  ```json
+  {"name":"检查项目","enabled":true,"interval_seconds":300,"action":{"kind":"prompt","prompt":"检查是否有值得委派的新工作。"}}
+  ```
+
+- `PUT /api/bots/{bot_id}/schedules/{id}` 提交 `{ "config": { ... }, "expected_revision": 1 }`，启停也走此接口。改变间隔或重新启用单个任务时，从保存时重新计时。
+- `DELETE /api/bots/{bot_id}/schedules/{id}?expected_revision=1` 删除。编辑或删除不会撤回已经入队的消息。
+
+提示词以 `Followup` 入队，空闲时唤醒、忙时排队。脚本使用 `{"kind":"script","script":"...","notify":"none"}`，默认只记录结果；可改成 `inject`（入队但不唤醒）或 `followup`（同提示词）。仅成功且 stdout 非空白的脚本才会通知，stderr 只保存在结果中。收到的消息标明定时来源，不冒充用户或频道消息。同一任务已有待处理输入时，不再往当前队列堆积重复检查。
+
+脚本仅支持有 `/bin/sh` 的 Unix 宿主，由操作者配置，以宿主账户权限在 Bot 工作目录运行；这不是沙箱，勿配置不可信脚本。运行上限 30 秒，stdout 和 stderr 各限 16 KiB，同一任务不并行。Stop 或停用 Bot 后不再启动新的触发，取消在途脚本并抑制其迟到通知；已发生的脚本副作用无法撤销。宿主恢复时不补跑全部错过的周期，只处理最近一个到期周期；中途退出的脚本标记为中断，同一触发不会重跑。最近结果记录的是调度或脚本结果，不表示模型已经完成其后的工作。
 
 ## 可靠 IO 与安全边界
 

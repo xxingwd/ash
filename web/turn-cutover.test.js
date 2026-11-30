@@ -415,7 +415,7 @@ if (process.env.ASH_WEB_TEST_PHASE === 'prefix') {
       'primary detail range release on pane switch',
     );
     await screenshot('board-preview');
-    await page.getByRole('link', { name: '会话', exact: true }).click();
+    await page.locator(`[data-sidebar-projects] .session-row[data-session="${session}"]`).click();
     await page.locator('.conversation-pane[data-pane="primary"]').waitFor();
     await long.getByText('process long', { exact: true }).waitFor();
 

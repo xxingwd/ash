@@ -458,7 +458,7 @@ mod tests {
         tool.execute(
             ash_core::ToolContext {
                 session_id: ash_core::SessionId::new(),
-                message_id: ash_core::MessageId::new(),
+                turn_id: ash_core::TurnId::new(),
                 part_id: ash_core::PartId::new(),
                 cancellation: ash_core::CancellationToken::new(),
                 deadline: None,
@@ -922,7 +922,7 @@ mod tests {
             &Default::default(),
             &ash_core::PrepareContext {
                 session_id: ash_core::SessionId::new(),
-                message_id: ash_core::MessageId::new(),
+                turn_id: ash_core::TurnId::new(),
                 working_directory: std::path::Path::new("."),
                 cancellation: &cancellation,
                 boundary: ash_core::PrepareBoundary::Start,

@@ -129,10 +129,12 @@ export class Projection {
     return (this.childrenByParent = index);
   }
   private putSession(session: Session) {
-    if (visibleParent(this.sessions.get(session.id)) !== visibleParent(session))
-      this.childrenByParent = undefined;
+    const previous = this.sessions.get(session.id);
+    if (visibleParent(previous) !== visibleParent(session)) this.childrenByParent = undefined;
     this.deletedSessions.delete(session.id);
     this.sessionRows.set(session.id, session);
+    if (previous && previous.selected_branch_id !== session.selected_branch_id)
+      this.dropForeignOfflineHistory(session.id);
   }
   resetInstance() {
     this.childrenByParent = undefined;
@@ -700,11 +702,12 @@ export class Projection {
       if (!entry.cached) this.releaseRange(entry.sessionId, id);
       changed.add(entry.sessionId);
     }
+    const reading = new Set([...this.readers.values()].map((reader) => reader.sessionId));
     const recovering = this.offlineHistories();
     for (const [id, entry] of this.ranges) {
       if (!overLimit()) break;
       if (
-        recovering.has(entry.sessionId) ||
+        (reading.has(entry.sessionId) && recovering.has(entry.sessionId)) ||
         entry.range.turn_ids.some(
           (turnId) => protectedIds.has(turnId) || this.turns.get(turnId)?.state.kind === 'running',
         ) ||

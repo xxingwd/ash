@@ -127,12 +127,10 @@ async fn overflowing_current_images_use_the_confirmed_execution_plan() {
         ),
     );
     let cursor = PartId::new();
-    runner.confirmed_tail = Some(cursor);
-    let covered = MessageId::new();
+    runner.confirmed_tail = Some(ItemId::from(uuid::Uuid::from(cursor)));
+    let covered = TurnId::new();
     runner.state.compaction = Some(Arc::new(CompactionPlan {
-        covered: ash_core::TurnCursor::EndOfTurn {
-            turn_id: uuid::Uuid::from(covered).into(),
-        },
+        covered: ash_core::TurnCursor::EndOfTurn { turn_id: covered },
         execution: false,
         prefix,
     }));
@@ -142,10 +140,10 @@ async fn overflowing_current_images_use_the_confirmed_execution_plan() {
         summary
     };
     let (result, summary) = tokio::join!(runner.run_loop(), serve);
-    assert_eq!(result.unwrap(), MessageResult::Stopped(StopReason::EndTurn));
+    assert_eq!(result.unwrap(), TurnResult::Stopped(StopReason::EndTurn));
     assert!(matches!(&summary[0].body,
-        PartBody::Summary { progress: SummaryProgress::Finished { covered_through, covered_part: Some(part), .. } }
-        if *covered_through == runner.committer.message_id && *covered_through != covered && *part == cursor));
+        PartBody::Output(ash_core::ItemBody::Summary { progress: ash_core::ItemSummary::Finished { covered: ash_core::TurnCursor::ThroughItem { turn_id, item_id }, .. } })
+        if *turn_id == runner.committer.turn_id && uuid::Uuid::from(*turn_id) != uuid::Uuid::from(covered) && *item_id == ItemId::from(uuid::Uuid::from(cursor))));
     let started = model.started.lock().unwrap();
     assert_eq!(started.len(), 2);
     assert!(is_summary(&started[0]));
@@ -195,11 +193,9 @@ async fn earliest_history_image_compacts_at_eighty_percent_and_continues() {
         count, 1,
         "an image in the earliest exchange must not block the prefix"
     );
-    let covered = MessageId::new();
+    let covered = TurnId::new();
     runner.state.compaction = Some(Arc::new(CompactionPlan {
-        covered: ash_core::TurnCursor::EndOfTurn {
-            turn_id: uuid::Uuid::from(covered).into(),
-        },
+        covered: ash_core::TurnCursor::EndOfTurn { turn_id: covered },
         execution: false,
         prefix,
     }));
@@ -209,10 +205,10 @@ async fn earliest_history_image_compacts_at_eighty_percent_and_continues() {
         summary
     };
     let (result, summary) = tokio::join!(runner.run_loop(), serve);
-    assert_eq!(result.unwrap(), MessageResult::Stopped(StopReason::EndTurn));
+    assert_eq!(result.unwrap(), TurnResult::Stopped(StopReason::EndTurn));
     assert!(matches!(&summary[0].body,
-        PartBody::Summary { progress: SummaryProgress::Finished { covered_through, covered_part: None, .. } }
-        if *covered_through == covered));
+        PartBody::Output(ash_core::ItemBody::Summary { progress: ash_core::ItemSummary::Finished { covered: ash_core::TurnCursor::EndOfTurn { turn_id }, .. } })
+        if uuid::Uuid::from(*turn_id) == uuid::Uuid::from(covered)));
     let started = model.started.lock().unwrap();
     assert_eq!(started.len(), 2, "summarize before sending the 80% request");
     assert!(is_summary(&started[0]));
@@ -248,7 +244,7 @@ async fn duplicate_first_two_summary_prompts_do_not_skip_a_smaller_third_candida
     );
     let plan = CompactionPlan {
         covered: ash_core::TurnCursor::EndOfTurn {
-            turn_id: uuid::Uuid::from(MessageId::new()).into(),
+            turn_id: TurnId::new(),
         },
         execution: false,
         prefix,
@@ -313,7 +309,7 @@ async fn confirmed_inbox_batch_streams_the_request_admitted_before_confirmation(
             .send(Ok(Some(InputBatch {
                 part_id: receipt,
                 inputs: vec![InboxInput {
-                    id: MessageId::new(),
+                    id: ItemId::new(),
                     content: Arc::new(Input::user("supplement")),
                 }],
             })))
@@ -327,7 +323,7 @@ async fn confirmed_inbox_batch_streams_the_request_admitted_before_confirmation(
         reply.send(Ok(())).unwrap();
     };
     let (result, ()) = tokio::join!(runner.run_loop(), serve);
-    assert_eq!(result.unwrap(), MessageResult::Stopped(StopReason::EndTurn));
+    assert_eq!(result.unwrap(), TurnResult::Stopped(StopReason::EndTurn));
     assert_eq!(runner.stats.preparations, 1);
     assert_eq!(runner.stats.capacity_requests, 1);
     let started = model.started.lock().unwrap();
@@ -360,7 +356,7 @@ async fn oversized_pending_batch_is_not_consumed_or_compacted_repeatedly() {
                 vec![Arc::new(ModelItem::Text("confirmed evidence".into()))],
             ),
     );
-    runner.confirmed_tail = Some(PartId::new());
+    runner.confirmed_tail = Some(ItemId::new());
     runner.events = runner.events.with_inbox();
     let receipt = PartId::new();
     let input = Arc::new(Input::user("PENDING oversized batch"));
@@ -372,7 +368,7 @@ async fn oversized_pending_batch_is_not_consumed_or_compacted_repeatedly() {
             .send(Ok(Some(InputBatch {
                 part_id: receipt,
                 inputs: vec![InboxInput {
-                    id: MessageId::new(),
+                    id: ItemId::new(),
                     content: input.clone()
                 }],
             })))
@@ -441,7 +437,12 @@ async fn inbox_overflow_compacts_image_history_before_receipt_and_preserves_rece
     result.unwrap();
     let cursor = first
         .iter()
-        .find(|part| matches!(part.body, PartBody::ResponseEnd { .. }))
+        .find(|part| {
+            matches!(
+                part.body,
+                PartBody::Output(ash_core::ItemBody::ResponseEnd { .. })
+            )
+        })
         .unwrap()
         .id;
     let (result, _) = tokio::join!(
@@ -451,7 +452,7 @@ async fn inbox_overflow_compacts_image_history_before_receipt_and_preserves_rece
     result.unwrap();
     runner.events = runner.events.with_inbox();
     let receipt = PartId::new();
-    let input_id = MessageId::new();
+    let input_id = ItemId::new();
     let pending = Arc::new(Input::user("PENDING inbox task"));
     let serve = async {
         let EngineEvent::Inbox { reply, .. } = receiver.receiver.recv().await.unwrap() else {
@@ -478,8 +479,8 @@ async fn inbox_overflow_compacts_image_history_before_receipt_and_preserves_rece
     let (result, summary) = tokio::join!(runner.receive(), serve);
     assert!(result.unwrap().is_some());
     assert!(matches!(&summary[0].body,
-        PartBody::Summary { progress: SummaryProgress::Finished { covered_through, covered_part: Some(part), .. } }
-        if *covered_through == runner.committer.message_id && *part == cursor));
+        PartBody::Output(ash_core::ItemBody::Summary { progress: ash_core::ItemSummary::Finished { covered: ash_core::TurnCursor::ThroughItem { turn_id, item_id }, .. } })
+        if *turn_id == runner.committer.turn_id && *item_id == ItemId::from(uuid::Uuid::from(cursor))));
     let (_, items) = runner.state.context.current().unwrap();
     assert!(items
         .iter()
@@ -538,7 +539,12 @@ async fn partial_execution_uses_the_real_confirmed_boundary_and_preserves_recent
     result.unwrap();
     let cursor = first
         .iter()
-        .find(|part| matches!(part.body, PartBody::ResponseEnd { .. }))
+        .find(|part| {
+            matches!(
+                part.body,
+                PartBody::Output(ash_core::ItemBody::ResponseEnd { .. })
+            )
+        })
         .unwrap()
         .id;
     let (result, _) = tokio::join!(
@@ -550,7 +556,7 @@ async fn partial_execution_uses_the_real_confirmed_boundary_and_preserves_recent
     assert_eq!(
         plan.covered,
         ash_core::TurnCursor::ThroughItem {
-            turn_id: uuid::Uuid::from(runner.committer.message_id).into(),
+            turn_id: runner.committer.turn_id,
             item_id: uuid::Uuid::from(cursor).into(),
         }
     );
@@ -565,7 +571,7 @@ async fn partial_execution_uses_the_real_confirmed_boundary_and_preserves_recent
     let (result, summary) = tokio::join!(runner.compact(), accept_commit(&mut receiver));
     result.unwrap();
     assert!(
-        matches!(&summary[0].body, PartBody::Summary { progress: SummaryProgress::Finished { covered_part: Some(id), .. } } if *id == cursor)
+        matches!(&summary[0].body, PartBody::Output(ash_core::ItemBody::Summary { progress: ash_core::ItemSummary::Finished { covered: ash_core::TurnCursor::ThroughItem { item_id, .. }, .. } }) if *item_id == ItemId::from(uuid::Uuid::from(cursor)))
     );
     let (_, items) = runner.state.context.current().unwrap();
     let texts = items
@@ -601,7 +607,7 @@ async fn no_gain_confirms_summary_failure_without_installing_the_candidate() {
         matches!(result, Err(AshError::Config(error)) if error.downcast_ref::<compaction::CompactionError>().or_else(|| error.source()?.downcast_ref::<compaction::CompactionError>()).is_some_and(|error| matches!(error, compaction::CompactionError::InsufficientGain { .. })))
     );
     assert!(
-        matches!(committed.as_slice(), [Part { body: PartBody::Summary { progress: SummaryProgress::Failed { error, .. } }, .. }] if error.contains("insufficient compaction gain"))
+        matches!(committed.as_slice(), [Part { body: PartBody::Output(ash_core::ItemBody::Summary { progress: ash_core::ItemSummary::Failed { error, .. } }), .. }] if error.contains("insufficient compaction gain"))
     );
     assert_eq!(runner.state.context, original);
     assert!(Arc::ptr_eq(
@@ -660,13 +666,18 @@ async fn retry_checkpoint_uses_only_the_final_attempt_and_requires_successful_co
                         .parts
                         .iter()
                         .find_map(|part| match &part.body {
-                            PartBody::ResponseEnd { budget } => budget.as_ref(),
+                            PartBody::Output(ash_core::ItemBody::ResponseEnd { budget }) => {
+                                budget.as_ref()
+                            }
                             _ => None,
                         })
                         .unwrap();
                     assert_eq!(checkpoint.observed_input, 7);
                     assert_eq!(checkpoint.estimated_input, 20);
-                    assert!(!commit.parts.iter().any(|part| matches!(&part.body, PartBody::Text { text } if text.contains("discarded"))));
+                    assert!(!commit.parts.iter().any(|part| part
+                        .body
+                        .text()
+                        .is_some_and(|text| text.contains("discarded"))));
                     let result = if accept {
                         Ok(commit.parts.into())
                     } else {
@@ -679,7 +690,7 @@ async fn retry_checkpoint_uses_only_the_final_attempt_and_requires_successful_co
         };
         let (result, ()) = tokio::join!(runner.run_loop(), serve);
         if accept {
-            assert_eq!(result.unwrap(), MessageResult::Stopped(StopReason::EndTurn));
+            assert_eq!(result.unwrap(), TurnResult::Stopped(StopReason::EndTurn));
             assert_eq!(
                 runner
                     .state
@@ -736,9 +747,9 @@ async fn actual_context_rejection_allows_one_compaction_recovery_but_not_another
             let summary = accept_commit(&mut receiver).await;
             assert!(matches!(
                 &summary[0].body,
-                PartBody::Summary {
-                    progress: SummaryProgress::Finished { .. }
-                }
+                PartBody::Output(ash_core::ItemBody::Summary {
+                    progress: ash_core::ItemSummary::Finished { .. }
+                })
             ));
             if !reject_again {
                 accept_commit(&mut receiver).await;
@@ -750,7 +761,7 @@ async fn actual_context_rejection_allows_one_compaction_recovery_but_not_another
                 matches!(result, Err(AshError::Protocol(ProtocolError::ContextLimit { message })) if message.contains("context_length_exceeded"))
             );
         } else {
-            assert_eq!(result.unwrap(), MessageResult::Stopped(StopReason::EndTurn));
+            assert_eq!(result.unwrap(), TurnResult::Stopped(StopReason::EndTurn));
         }
         let started = model.started.lock().unwrap();
         assert_eq!(started.len(), 3);
@@ -797,7 +808,7 @@ async fn summary_transport_retries_and_smaller_inputs_share_three_actual_attempt
     );
     runner.state.compaction = Some(Arc::new(CompactionPlan {
         covered: ash_core::TurnCursor::EndOfTurn {
-            turn_id: uuid::Uuid::from(MessageId::new()).into(),
+            turn_id: TurnId::new(),
         },
         execution: false,
         prefix,
@@ -810,9 +821,9 @@ async fn summary_transport_retries_and_smaller_inputs_share_three_actual_attempt
     ));
     assert!(matches!(
         &committed[0].body,
-        PartBody::Summary {
-            progress: SummaryProgress::Failed { .. }
-        }
+        PartBody::Output(ash_core::ItemBody::Summary {
+            progress: ash_core::ItemSummary::Failed { .. }
+        })
     ));
     assert_eq!(runner.state.context, original);
     let started = model.started.lock().unwrap();
@@ -898,7 +909,7 @@ fn representative_raw_estimate_fixtures_leave_headroom_without_claiming_summary_
                 compaction::execution_prefix_len(&context, BUDGET, |tail| Ok(estimate(tail)))
                     .unwrap()
                     .unwrap();
-            CompactionPlan::for_execution_prefix(&context, MessageId::new(), PartId::new(), count)
+            CompactionPlan::for_execution_prefix(&context, TurnId::new(), ItemId::new(), count)
                 .unwrap()
         } else {
             let count = compaction::history_prefix_len(&context, BUDGET, |tail| Ok(estimate(tail)))
@@ -910,7 +921,7 @@ fn representative_raw_estimate_fixtures_leave_headroom_without_claiming_summary_
             }
             CompactionPlan {
                 covered: ash_core::TurnCursor::EndOfTurn {
-                    turn_id: uuid::Uuid::from(MessageId::new()).into(),
+                    turn_id: TurnId::new(),
                 },
                 execution: false,
                 prefix,
@@ -971,11 +982,15 @@ async fn encoded_payload_limit_is_independent_of_visual_token_admission() {
     assert_eq!(model.0.load(Ordering::SeqCst), 0);
     assert!(!parts.iter().any(|part| matches!(
         part.body,
-        PartBody::Text { .. } | PartBody::Tool { .. } | PartBody::ResponseEnd { .. }
+        PartBody::Output(
+            ash_core::ItemBody::Message { .. }
+                | ash_core::ItemBody::Tool { .. }
+                | ash_core::ItemBody::ResponseEnd { .. }
+        )
     )));
     assert_eq!(
         outcome.result,
-        MessageResult::Failed(AppError::PayloadTooLarge.to_string())
+        TurnResult::Failed(AppError::PayloadTooLarge.to_string())
     );
 }
 
@@ -1020,7 +1035,7 @@ async fn a_threshold_summary_releases_the_initial_conversation_permit_before_its
     })
     .await
     .expect("a one-slot summary must not deadlock behind the held conversation permit");
-    assert_eq!(result.unwrap(), MessageResult::Stopped(StopReason::EndTurn));
+    assert_eq!(result.unwrap(), TurnResult::Stopped(StopReason::EndTurn));
     assert_eq!(runner.stats.attempts, 2);
     assert_eq!(runner.stats.capacity_requests, 3);
     assert!(runner.initial_permit.is_none());

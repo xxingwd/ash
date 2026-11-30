@@ -1,6 +1,6 @@
 import { chromium } from 'playwright';
 import assert from 'node:assert/strict';
-import { mockConversation, waitForApp, makeMessage, textPart, zeroUsage } from './test-helpers.js';
+import { mockTurnConversation, conversationTurn, messageItem, waitForApp } from './test-helpers.js';
 
 const url = process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:5194';
 const browser = await chromium.launch({
@@ -13,30 +13,37 @@ const fence = (language, source) => `\`\`\`${language}\n${source}\n\`\`\``;
 async function conversation(id, source) {
   const page = await browser.newPage({ viewport: { width: 1440, height: 960 } });
   page.on('pageerror', (error) => errors.push(error.message));
-  const fixture = await mockConversation(page, 'Earlier completed reply');
+  const earlier = conversationTurn('earlier');
+  const turn = conversationTurn(id, { parent: { kind: 'end_of_turn', turn_id: earlier.id }, running: true });
+  const item = messageItem(id, `${id}-text`, 0, source, {}, 'temporary');
+  const fixture = await mockTurnConversation(page, {
+    turns: [earlier, turn],
+    items: [messageItem(earlier.id, 'earlier-text', 0, 'Earlier completed reply'), item],
+  });
   await page.goto(url);
   await waitForApp(page);
-  const message = makeMessage(id, 'render-session', [textPart(`${id}-text`, source)], {
-    parent_id: 'output-entry',
-    execution: { kind: 'running', started_at: new Date().toISOString(), usage: zeroUsage },
-  });
-  fixture.emit(message);
-  const root = page.locator(`#message-${id}`);
+  const root = page.locator(`[data-turn="${id}"]`);
   await root.locator('.markdown').waitFor();
   return {
     page,
     root,
     update(text, complete = false) {
-      // Keep the same temporary Text identity: confirmed bodies cannot be streamed.
-      message.parts[0].body.text = text;
-      if (complete)
-        message.execution = {
-          ...message.execution,
-          kind: 'finished',
-          finished_at: new Date().toISOString(),
-          result: { kind: 'stopped', reason: 'end_turn' },
-        };
-      fixture.emit(message);
+      item.body.content[0].text = text;
+      if (complete) item.durability = 'confirmed';
+      fixture.event({ kind: 'item_update', update: { session_id: 'render-session', turn_id: id, item } });
+      if (complete) {
+        const state = conversationTurn(id, { parent: turn.state.parent }).state;
+        fixture.event({
+          kind: 'turn_update',
+          update: {
+            session_id: 'render-session',
+            turn_id: id,
+            state,
+            has_output: true,
+            copy_item_id: item.id,
+          },
+        });
+      }
     },
   };
 }
@@ -57,8 +64,11 @@ async function retainPrefix(root, selectors) {
     const selection = getSelection();
     selection.removeAllRanges();
     selection.addRange(range);
+    const focused = host.contains(document.activeElement) ? document.activeElement : null;
     window.markdownRetention = {
       nodes,
+      focused,
+      focusLost: false,
       selectors,
       text: selection.toString(),
       anchor: selection.anchorNode,
@@ -67,11 +77,20 @@ async function retainPrefix(root, selectors) {
       focusOffset: selection.focusOffset,
       removed: false,
     };
+    focused?.addEventListener(
+      'focusout',
+      () => {
+        window.markdownRetention.focusLost = true;
+      },
+      { once: true },
+    );
+    // Connected moveBefore relocations produce removal records without disconnecting
+    // the node; a true removal is still a regression even if final markup matches.
     const observer = new MutationObserver((records) => {
       if (
         records.some((record) =>
           [...record.removedNodes].some((removed) =>
-            nodes.some((node) => removed === node || removed.contains(node)),
+            nodes.some((node) => (removed === node || removed.contains(node)) && !node.isConnected),
           ),
         )
       )
@@ -91,6 +110,7 @@ async function assertRetained(root) {
           (node, index) => node.isConnected && node === host.querySelector(saved.selectors[index]),
         ),
         removed: saved.removed,
+        focus: !saved.focusLost && (!saved.focused || document.activeElement === saved.focused),
         selection:
           selection.toString() === saved.text &&
           selection.anchorNode === saved.anchor &&
@@ -99,7 +119,7 @@ async function assertRetained(root) {
           selection.focusOffset === saved.focusOffset,
       };
     }),
-    { nodes: true, removed: false, selection: true },
+    { nodes: true, removed: false, focus: true, selection: true },
     'Stable Markdown nodes and the exact selected prefix survive every update',
   );
 }
@@ -271,7 +291,7 @@ try {
       releaseRenderer();
     }
     await page.waitForFunction(() => {
-      const image = document.querySelector('#message-markdown-replacement .mermaid-diagram');
+      const image = document.querySelector('[data-turn="markdown-replacement"] .mermaid-diagram');
       return image && decodeURIComponent(image.src).includes('FRESH');
     });
     assert.equal(

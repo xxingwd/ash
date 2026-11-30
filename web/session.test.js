@@ -10,6 +10,12 @@ import {
   waitForRecoveryValue,
 } from './test-helpers.js';
 const base = process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:8092';
+const project = process.env.ASH_WEB_TEST_PROJECT_ID;
+assert.ok(project, 'Use an isolated browser fixture project');
+const fixture = await rpcCall(base, 'project/read', { project_id: project });
+assert.ok(fixture.directory.startsWith('/tmp/ash-browser-'), 'Use an isolated browser fixture project');
+const session = crypto.randomUUID();
+await rpcCall(base, 'session/create', { project_id: project, session_id: session });
 const browser = await chromium.launch({
   executablePath: process.env.ASH_WEB_BROWSER_PATH,
   args: ['--no-sandbox'],
@@ -23,26 +29,22 @@ context.on('page', (page) =>
   }),
 );
 const page = await context.newPage();
-let blocked, identity, committed;
-const commit = new Promise((resolve) => {
-  committed = resolve;
-});
+let blocked, identity;
+const commit = Promise.withResolvers();
 await page.routeWebSocket('**/rpc', (route) => {
   const server = route.connectToServer();
   route.onMessage(async (raw) => {
     const request = JSON.parse(String(raw));
     if (request.method === 'session/send' && request.params.input.content[0].text === 'lost response') {
       blocked = request.id;
-      identity = await readRecoveryValue(
-        page,
-        `ash.uncertain.${await page.locator('.session-row.selected').first().getAttribute('data-session')}`,
-      );
-      assert.equal(
-        identity.id,
-        request.params.message_id,
-        'Identity is durable before the send reaches the network',
-      );
-      assert.equal(identity.text, 'lost response');
+      try {
+        identity = await readRecoveryValue(page, `ash.uncertain.${session}`);
+        assert.equal(identity.id, request.params.input_item_id, 'Identity is durable before sending');
+        assert.equal(identity.text, 'lost response');
+      } catch (error) {
+        commit.reject(error);
+        return;
+      }
     }
     server.send(raw);
   });
@@ -50,8 +52,8 @@ await page.routeWebSocket('**/rpc', (route) => {
     const response = JSON.parse(String(raw));
     if (blocked) {
       if (response.id === blocked) {
-        assert.equal(response.result, null);
-        committed();
+        if (response.error) commit.reject(new Error(response.error.message));
+        else commit.resolve(response.result);
       }
       return;
     }
@@ -59,12 +61,25 @@ await page.routeWebSocket('**/rpc', (route) => {
   });
 });
 try {
-  await page.goto(base);
+  await page.goto(`${base}/sessions/${session}`);
   await waitForApp(page);
-  await clickNewSession(page);
   await page.locator('#message-input').fill('lost response');
-  await page.locator('#message-input').press('Enter');
-  await commit;
+  const committed = Promise.race([
+    commit.promise,
+    new Promise((_, reject) => {
+      const timeout = setTimeout(
+        () => reject(new Error('Missing real session/send acknowledgement')),
+        30_000,
+      );
+      timeout.unref();
+      void commit.promise.then(
+        () => clearTimeout(timeout),
+        () => clearTimeout(timeout),
+      );
+    }),
+  ]);
+  const [result] = await Promise.all([committed, page.locator('#message-input').press('Enter')]);
+  assert.equal(result, null);
   await page.close();
   const scopes = [];
   let deleteGate,
@@ -107,23 +122,29 @@ try {
       server.send(raw);
     });
   });
-  await current.goto(base);
+  await current.goto(`${base}/sessions/${session}`);
   await waitForApp(current);
-  await current.getByText('Fixture reply: lost response', { exact: true }).waitFor();
+  await current.getByText('Fixture reply: lost response 😀', { exact: true }).waitFor();
   await waitForRecoveryValue(current, `ash.uncertain.${identity.session}`, (value) => value === null);
   assert.equal(await readRecoveryValue(current, `ash.uncertain.${identity.session}`), null);
   const original = await rpcCall(base, 'session/read', { session_id: identity.session });
-  assert.equal(original.messages.filter((e) => e.role === 'user').length, 1);
-  assert.equal(original.messages.find((e) => e.role === 'user').id, identity.id);
+  assert.equal(
+    original.items.filter((item) => item.body.kind === 'message' && item.body.source.kind === 'user').length,
+    1,
+  );
+  assert.equal(
+    original.items.find((item) => item.body.kind === 'message' && item.body.source.kind === 'user').id,
+    identity.id,
+  );
   await rpcCall(base, 'session/send', {
     mode: 'followup',
     branch_id: identity.branch,
-    message_id: identity.id,
+    input_item_id: identity.id,
     input: { content: [{ kind: 'text', text: identity.text }] },
   });
   assert.equal(
-    (await rpcCall(base, 'session/read', { session_id: identity.session })).messages.length,
-    original.messages.length,
+    (await rpcCall(base, 'session/read', { session_id: identity.session })).items.length,
+    original.items.length,
   );
   await current.locator('.session-row.selected').first().click({ button: 'right' });
   assert.deepEqual(
@@ -206,8 +227,8 @@ try {
   );
   const copy = await current.locator('.session-row.selected').first().getAttribute('data-session');
   const snapshot = await rpcCall(base, 'session/read', { session_id: copy });
-  assert.equal(snapshot.messages.length, original.messages.length);
-  assert.ok(snapshot.messages.every((e) => !original.messages.some((o) => o.id === e.id)));
+  assert.equal(snapshot.items.length, original.items.length);
+  assert.ok(snapshot.items.every((e) => !original.items.some((o) => o.id === e.id)));
   assert.equal(snapshot.sessions.find((s) => s.id === copy).origin.session_id, identity.session);
   await current.locator('.session-row.selected').first().click({ button: 'right' });
   await current.locator('[data-menu-action="archive"]').click();
@@ -226,6 +247,9 @@ try {
   ]) {
     await current.setViewportSize(viewport);
     await current.emulateMedia({ reducedMotion: 'reduce' });
+    await current.evaluate(
+      () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
+    );
     for (const theme of ['light', 'dark']) {
       await current.evaluate(
         (theme) => window.dispatchEvent(new CustomEvent('ash-set-theme', { detail: theme })),
@@ -234,7 +258,7 @@ try {
       const fits = await current
         .locator('.settings-panels')
         .evaluate((node) => node.scrollWidth <= node.clientWidth);
-      assert.ok(fits, 'Archived conversations fit the settings panel');
+      assert.ok(fits, `Archived conversations fit the settings panel at ${viewport.width}px ${theme}`);
       for (const name of ['取消归档', '永久删除']) {
         const button = archived.getByRole('button', { name, exact: true });
         await button.focus();
@@ -256,24 +280,26 @@ try {
   await current.locator(`.session-row[data-session="${copy}"]`).first().waitFor();
   await current.locator('#message-input').fill('fail');
   await current.locator('#message-input').press('Enter');
-  const retry = current.getByRole('button', { name: '重试输入', exact: true });
-  await retry.waitFor();
+  const failedInput = current.locator('.conversation-step[data-step="input"]').filter({ hasText: 'fail' });
+  const retry = failedInput.getByRole('button', { name: '撤回输入', exact: true });
+  await retry.waitFor({ state: 'attached' });
   await rpcCall(base, 'session/read', { session_id: copy });
+  await failedInput.hover();
   await retry.click();
   await current.waitForFunction(() => document.querySelector('#message-input').value === 'fail');
   assert.equal(await current.locator('#message-input').inputValue(), 'fail');
   assert.equal(
-    (await rpcCall(base, 'session/read', { session_id: copy })).messages.filter(
-      (m) => m.role === 'user' && m.queue?.kind === 'queued',
+    (await rpcCall(base, 'session/read', { session_id: copy })).turns.filter(
+      (turn) => turn.state.kind === 'pending',
     ).length,
     0,
-    'Retry forks before input and fills a draft without submitting',
+    'Withdrawing the failed input forks and fills a draft without submitting',
   );
   await current.getByRole('button', { name: '固定 root 面板', exact: true }).click();
   await clickNewSession(current);
   await current.locator('#message-input').fill('other agent view');
   await current.locator('#message-input').press('Enter');
-  await current.getByText('Fixture reply: other agent view', { exact: true }).waitFor();
+  await current.getByText('Fixture reply: other agent view 😀', { exact: true }).waitFor();
   const other = await current.locator('.session-row.selected').first().getAttribute('data-session');
   assert.notEqual(other, copy);
   // Return to the workspace with the bound panel for the reconnect check.
@@ -299,7 +325,7 @@ try {
   );
   assert.ok(!restored.includes(other), 'Unmounted session observations are not restored');
   await current.locator(`.session-row[data-session="${other}"]`).first().click();
-  await current.getByText('Fixture reply: other agent view', { exact: true }).waitFor();
+  await current.getByText('Fixture reply: other agent view 😀', { exact: true }).waitFor();
   // Deleting another conversation preserves the current rows, content, controls and reading position.
   const disposable = crypto.randomUUID();
   await rpcCall(base, 'session/copy', { source_session_id: identity.session, session_id: disposable });
@@ -460,7 +486,7 @@ try {
   await current.locator('[data-menu-action="delete"]').click();
   await confirmation(current).getByRole('button', { name: '永久删除', exact: true }).click();
   await current.locator(`.session-row[data-session="${other}"]`).first().waitFor({ state: 'detached' });
-  await current.getByRole('heading', { name: '从一个想法开始', exact: true }).waitFor();
+  await current.getByRole('heading', { name: '会话不存在', exact: true }).waitFor();
   assert.ok(
     await current.evaluate(() => {
       const { states, observer } = window.currentDeletion;

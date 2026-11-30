@@ -131,7 +131,7 @@ mod tests {
         let cancellation = ash_core::CancellationToken::new();
         let context = |boundary| PrepareContext {
             session_id: ash_core::SessionId::new(),
-            message_id: ash_core::MessageId::new(),
+            turn_id: ash_core::TurnId::new(),
             working_directory: directory.path(),
             cancellation: &cancellation,
             boundary,
@@ -179,7 +179,7 @@ mod tests {
         let output = Instructions::new(Some(global))
             .prepare(&PrepareContext {
                 session_id: ash_core::SessionId::new(),
-                message_id: ash_core::MessageId::new(),
+                turn_id: ash_core::TurnId::new(),
                 working_directory: &cwd,
                 cancellation: &ash_core::CancellationToken::new(),
                 boundary: ash_core::PrepareBoundary::Start,

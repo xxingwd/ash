@@ -1,7 +1,15 @@
 import { chromium } from 'playwright';
 import assert from 'node:assert/strict';
 import { mkdir } from 'node:fs/promises';
-import { makeSession, mockRpc, openSettings, waitForApp } from './test-helpers.js';
+import { setTimeout as delay } from 'node:timers/promises';
+import {
+  makeTurnSession,
+  mockTurnRpc,
+  turnSnapshot,
+  openSettings,
+  waitForApp,
+  waitForRecoveryValue,
+} from './test-helpers.js';
 
 const browser = await chromium.launch({
   executablePath: process.env.ASH_WEB_BROWSER_PATH,
@@ -24,15 +32,16 @@ const project = {
   archived: false,
 };
 const sessions = ['a', 'b', 'child'].map((id) =>
-  makeSession(id, project.id, {
+  makeTurnSession(id, project.id, {
     title: `Task ${id}`,
     parent_id: id === 'child' ? 'a' : null,
+    root_id: id === 'child' ? 'a' : id,
     last_result: { kind: 'stopped', reason: 'end_turn' },
   }),
 );
 let registration = 0;
-await page.addInitScript((project) => {
-  localStorage.setItem('ash.last-session', JSON.stringify({ project: project.id, id: 'a' }));
+await page.addInitScript(() => {
+  localStorage.setItem('ash.last-session', JSON.stringify({ id: 'a' }));
   Object.defineProperty(document, 'hasFocus', { value: () => true });
   window.permissionRequests = 0;
   const request = Notification.requestPermission.bind(Notification);
@@ -46,12 +55,12 @@ await page.addInitScript((project) => {
     window.notificationDeliveries.push({ title, ...options });
     return show.call(this, title, options);
   };
-}, project);
+});
 const handleRpc = (call, socket) => {
   calls.push(call);
   if (call.method === 'initialize') {
     observations.clear();
-    return { protocol_version: 16, instance_id: 'fixture-instance' };
+    return { protocol_version: 19, instance_id: 'fixture-instance' };
   }
   if (call.method === 'model/defaults') return { model: 'fixture/coding', child_model: null };
   if (call.method === 'model/list') return { current: 'fixture/coding', choices: [] };
@@ -65,23 +74,12 @@ const handleRpc = (call, socket) => {
     observations.set(id, { scope, socket });
     return {
       subscription_id: id,
-      snapshot: {
-        scope,
-        projects: scope.kind === 'projects' ? [project] : [],
-        sessions:
-          scope.kind === 'projects'
-            ? []
-            : scope.kind === 'project'
-              ? sessions
-              : sessions.filter((s) => s.id === scope.session_id),
-        messages: [],
-        branches: [],
-      },
+      snapshot: turnSnapshot(scope, [project], sessions),
     };
   }
   throw new Error(`Unexpected notification RPC ${call.method}`);
 };
-await mockRpc(page, handleRpc);
+await mockTurnRpc(page, handleRpc, { initialize: false });
 async function emit(id, patch) {
   const index = sessions.findIndex((session) => session.id === id);
   const view = (sessions[index] = {
@@ -98,18 +96,19 @@ async function emit(id, patch) {
           params: { subscription_id, event: { kind: 'session', view } },
         }),
       );
+  if (id === 'child') return; // The collapsed child has no visible status row.
   await page.waitForFunction(
     ({ id, active }) => {
       // The status indicator observes the same project events as notification delivery.
       const row = document.querySelector(`.session-row[data-session="${id}"]`);
-      return !row || !!row.querySelector('.session-state.loading') === !!active;
+      return row && !!row.querySelector('.session-state.loading') === !!active;
     },
-    { id, active: view.active_message_id },
+    { id, active: view.active_turn_id },
   );
 }
-const run = (id) => emit(id, { active_message_id: `${id}-${crypto.randomUUID()}`, last_result: null });
+const run = (id) => emit(id, { active_turn_id: `${id}-${crypto.randomUUID()}`, last_result: null });
 const finish = (id, result = { kind: 'stopped', reason: 'end_turn' }) =>
-  emit(id, { active_message_id: null, last_result: result });
+  emit(id, { active_turn_id: null, last_result: result });
 async function notifications() {
   return page.evaluate(async () => {
     const registration = await navigator.serviceWorker.getRegistration();
@@ -123,12 +122,18 @@ async function notifications() {
       : [];
   });
 }
-async function waitForCount(count) {
-  await page.waitForFunction(
-    async (expected) => (await (await navigator.serviceWorker.ready).getNotifications()).length === expected,
-    count,
-  );
+async function waitForNotifications(matches) {
+  const deadline = Date.now() + 10000;
+  let current;
+  do {
+    current = await notifications();
+    if (matches(current)) return current;
+    await delay(20);
+  } while (Date.now() < deadline);
+  assert.fail(`Notifications did not match: ${JSON.stringify(current)}`);
 }
+const waitForCount = (count) => waitForNotifications((current) => current.length === count);
+const readySession = (id) => page.locator(`.conversation-pane[data-session="${id}"][data-ready="true"]`);
 const clear = () =>
   page.evaluate(async () => {
     for (const n of await (await navigator.serviceWorker.ready).getNotifications()) n.close();
@@ -136,6 +141,8 @@ const clear = () =>
 try {
   await page.goto(base);
   await waitForApp(page);
+  await readySession('a').waitFor();
+  await page.locator('.session-row[data-session="b"]').first().waitFor();
   await page.waitForFunction(() => localStorage.getItem('ash.notifications') === 'true');
   assert.equal(await page.evaluate(() => window.permissionRequests), 0, 'Existing permission is reused');
   assert.equal(await page.evaluate(() => navigator.serviceWorker.getRegistration().then(Boolean)), true);
@@ -144,14 +151,12 @@ try {
   await finish('a');
   await run('b');
   await finish('b');
-  await waitForCount(1);
-  assert.equal((await notifications())[0].title, 'Task b');
+  const [completed] = await waitForCount(1);
+  assert.equal(completed.title, 'Task b');
   await finish('b');
   await run('b');
   await finish('b', { kind: 'failed', error: 'private error details' });
-  await page.waitForFunction(async () =>
-    (await (await navigator.serviceWorker.ready).getNotifications())[0]?.body.includes('失败'),
-  );
+  await waitForNotifications((current) => current[0]?.body.includes('失败'));
   assert.equal(
     (await notifications()).length,
     1,
@@ -166,10 +171,14 @@ try {
   await run('b');
   await finish('b', { kind: 'yielded' });
   await run('b');
-  await finish('b', { kind: 'preserved' });
+  await emit('b', {
+    active_turn_id: null,
+    selected_branch_id: 'b-preserved-branch',
+    last_result: { kind: 'stopped', reason: 'end_turn' },
+  });
   await run('b');
   await emit('b', {
-    active_message_id: null,
+    active_turn_id: null,
     last_result: { kind: 'stopped', reason: 'end_turn' },
     queued: 1,
     dispatch_enabled: true,
@@ -195,7 +204,10 @@ try {
     document.dispatchEvent(new Event('visibilitychange'));
   });
   await page.locator('.session-row[data-session="b"]').first().click();
-  await page.locator('#message-input').fill('Keep draft B');
+  const draft = readySession('b').locator('#message-input');
+  await draft.fill('Keep draft B');
+  await draft.blur();
+  await waitForRecoveryValue(page, `ash.input.${project.id}/b`, (value) => value?.text === 'Keep draft B');
   const documentToken = await page.evaluate(() => (window.notificationDocument = crypto.randomUUID()));
   const worker = context.serviceWorkers()[0];
   await worker.evaluate(async () => {
@@ -222,12 +234,16 @@ try {
     'Notification clicks reuse the router without reloading',
   );
   await page.locator('.session-row[data-session="b"]').first().click();
-  assert.equal(await page.locator('#message-input').inputValue(), 'Keep draft B');
+  await page.waitForFunction(
+    () =>
+      document.querySelector('.conversation-pane[data-session="b"] #message-input')?.value === 'Keep draft B',
+  );
+  assert.equal(await draft.inputValue(), 'Keep draft B');
 
   await run('a');
   sessions[0] = {
     ...sessions[0],
-    active_message_id: null,
+    active_turn_id: null,
     last_result: { kind: 'stopped', reason: 'end_turn' },
   };
   await page.keyboard.press('Control+k');
@@ -325,7 +341,7 @@ try {
   const unsupported = await context.newPage();
   unsupported.on('pageerror', (error) => errors.push(error.message));
   await unsupported.addInitScript(() => Object.defineProperty(window, 'Notification', { value: undefined }));
-  await mockRpc(unsupported, handleRpc);
+  await mockTurnRpc(unsupported, handleRpc, { initialize: false });
   await unsupported.goto(base);
   await waitForApp(unsupported);
   await openSettings(unsupported, '通知');
@@ -354,7 +370,7 @@ try {
         return permission;
       };
     }, result);
-    await mockRpc(onboarding, handleRpc);
+    await mockTurnRpc(onboarding, handleRpc, { initialize: false });
     await onboarding.goto(new URL('/sessions/a', base).href);
     await waitForApp(onboarding);
     await onboarding.mouse.click(5, 5); // Supply the user activation required by permission prompts.
@@ -414,7 +430,7 @@ try {
       return attempts === 1 ? Promise.reject(new Error('worker unavailable')) : register(...args);
     };
   });
-  await mockRpc(failedPage, handleRpc);
+  await mockTurnRpc(failedPage, handleRpc, { initialize: false });
   await failedPage.goto(base);
   await waitForApp(failedPage);
   await failedPage.mouse.click(5, 5);

@@ -67,7 +67,7 @@ function snapshot(scope, running, items) {
   };
   return {
     scope,
-    projects: scope.kind === 'projects' ? [project] : [],
+    projects: scope.kind === 'projects' || scope.kind === 'session' ? [project] : [],
     sessions: scope.kind === 'projects' ? [] : [view],
     branches:
       scope.kind === 'session'
@@ -225,7 +225,13 @@ export async function previewFixture(page, outside) {
       running = false;
       event({
         kind: 'turn_update',
-        update: { session_id: session, turn_id: turnId, state: state(false), has_output: true },
+        update: {
+          session_id: session,
+          turn_id: turnId,
+          state: state(false),
+          has_output: true,
+          copy_item_id: item.id,
+        },
       });
       event({ kind: 'timeline_changed', session_id: session, turn_id: turnId });
     },

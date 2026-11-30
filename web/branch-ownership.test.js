@@ -2,13 +2,12 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { chromium } from 'playwright';
 import {
-  makeBranch,
-  makeMessage,
-  makeSession,
-  mockRpc,
+  makeTurnSession,
+  mockTurnRpc,
   readRecoveryValue,
   rpcCall,
-  textPart,
+  seedRecoveryAt,
+  turnSnapshot,
   waitForApp,
   waitForRecoveryValue,
 } from './test-helpers.js';
@@ -27,15 +26,9 @@ const project = {
   archived: false,
 };
 const sessions = [
-  makeSession('session-a', project.id, { title: 'Session A' }),
-  makeSession('session-b', project.id, { title: 'Session B' }),
+  makeTurnSession('session-a', project.id, { title: 'Session A' }),
+  makeTurnSession('session-b', project.id, { title: 'Session B' }),
 ];
-const messages = sessions.map((session) =>
-  makeMessage(`${session.id}-reply`, session.id, [
-    textPart(`${session.id}-text`, `${session.title} conversation`),
-  ]),
-);
-const branches = sessions.map((session, index) => makeBranch(session.id, messages[index].id));
 const pending = (session) => ({
   action: 'select',
   target: session.selected_branch_id,
@@ -45,16 +38,10 @@ const pending = (session) => ({
     expected_revision: session.revision,
   },
 });
-const snapshot = (scope) => ({
-  scope,
-  projects: scope.kind === 'projects' ? [project] : [],
-  sessions:
-    scope.kind === 'session' || (scope.kind === 'project' && scope.project_id === project.id) ? sessions : [],
-  messages:
-    scope.kind === 'session' ? messages.filter((message) => message.session_id === scope.session_id) : [],
-  branches:
-    scope.kind === 'session' ? branches.filter((branch) => branch.session_id === scope.session_id) : [],
-});
+const snapshot = (scope) => {
+  const session = sessions.find(({ id }) => id === scope.session_id);
+  return turnSnapshot(scope, [project], sessions, session && `${session.title} conversation`);
+};
 
 async function check(delivery) {
   const page = await browser.newPage({ viewport: { width: 1440, height: 960 } });
@@ -64,38 +51,20 @@ async function check(delivery) {
   const started = Promise.withResolvers(),
     response = Promise.withResolvers();
   let registration = 0;
-  await page.addInitScript(
-    ({ project, sessions }) => {
-      localStorage.setItem('ash.last-session', JSON.stringify({ project: project.id, id: sessions[0].id }));
-      localStorage.setItem(
-        `ash.input.${project.id}/${sessions[0].id}`,
-        JSON.stringify({ text: 'Draft A unsent', attachments: [] }),
-      );
-      localStorage.setItem(
-        `ash.input.${project.id}/${sessions[1].id}`,
-        JSON.stringify({ text: 'Draft B unsent', attachments: [] }),
-      );
-      for (const session of sessions)
-        localStorage.setItem(
-          `ash.branch.${session.id}`,
-          JSON.stringify({
-            action: 'select',
-            target: session.selected_branch_id,
-            params: {
-              session_id: session.id,
-              branch_id: session.selected_branch_id,
-              expected_revision: session.revision,
-            },
-          }),
-        );
-    },
-    { project, sessions },
+  await seedRecoveryAt(
+    page,
+    base,
+    sessions.flatMap((session, index) => [
+      [
+        `ash.input.${project.id}/${session.id}`,
+        { text: `Draft ${index === 0 ? 'A' : 'B'} unsent`, attachments: [] },
+      ],
+      [`ash.branch.${session.id}`, pending(session)],
+    ]),
   );
-  await mockRpc(page, async (call) => {
+  await mockTurnRpc(page, async (call) => {
     calls.push(call.method);
     switch (call.method) {
-      case 'initialize':
-        return { protocol_version: 16, instance_id: 'branch-owner-fixture' };
       case 'model/list':
         return { current: 'fixture/coding', choices: [] };
       case 'subscription/subscribe': {
@@ -114,7 +83,7 @@ async function check(delivery) {
     }
   });
   try {
-    await page.goto(base);
+    await page.goto(`${base}/sessions/${sessions[0].id}`);
     await waitForApp(page);
     const confirm = page.getByRole('button', { name: '确认上次分支结果', exact: true });
     await confirm.waitFor();
@@ -292,22 +261,12 @@ async function checkReal(delivery) {
   const page = await browser.newPage({ viewport: { width: 1440, height: 960 } });
   const errors = [];
   page.on('pageerror', (error) => errors.push(error.message));
-  await page.addInitScript(
-    ({ projectId, a, b, aPending, bPending }) => {
-      localStorage.setItem('ash.last-session', JSON.stringify({ project: projectId, id: a.id }));
-      localStorage.setItem(
-        `ash.input.${projectId}/${a.id}`,
-        JSON.stringify({ text: 'Real draft A', attachments: [] }),
-      );
-      localStorage.setItem(
-        `ash.input.${projectId}/${b.id}`,
-        JSON.stringify({ text: 'Real draft B', attachments: [] }),
-      );
-      localStorage.setItem(`ash.branch.${a.id}`, JSON.stringify(aPending));
-      localStorage.setItem(`ash.branch.${b.id}`, JSON.stringify(bPending));
-    },
-    { projectId: realProject.id, a, b, aPending, bPending },
-  );
+  await seedRecoveryAt(page, base, [
+    [`ash.input.${realProject.id}/${a.id}`, { text: 'Real draft A', attachments: [] }],
+    [`ash.input.${realProject.id}/${b.id}`, { text: 'Real draft B', attachments: [] }],
+    [`ash.branch.${a.id}`, aPending],
+    [`ash.branch.${b.id}`, bPending],
+  ]);
   const started = Promise.withResolvers();
   const held = [];
   let branchRequests = 0;
@@ -340,7 +299,7 @@ async function checkReal(delivery) {
     };
   });
   try {
-    await page.goto(base);
+    await page.goto(`${base}/sessions/${a.id}`);
     await waitForApp(page);
     const confirm = page.getByRole('button', { name: '确认上次分支结果', exact: true });
     await confirm.waitFor();

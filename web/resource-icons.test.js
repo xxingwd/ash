@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { mkdir } from 'node:fs/promises';
 import { chromium } from 'playwright';
-import { mockConversation, waitForApp, setTheme } from './test-helpers.js';
+import { mockTextConversation, waitForApp, setTheme } from './test-helpers.js';
 
 const browser = await chromium.launch({
   executablePath: process.env.ASH_WEB_BROWSER_PATH,
@@ -20,7 +20,7 @@ const files = [
 ];
 const url = 'https://preview.example.invalid/document';
 try {
-  await mockConversation(page, '[Website](' + url + ')\n\nFile: `main.rs`');
+  await mockTextConversation(page, '[Website](' + url + ')\n\nFile: `main.rs`');
   await page.route(url, (route) =>
     route.fulfill({ contentType: 'text/html', body: '<h1>Local preview</h1>' }),
   );

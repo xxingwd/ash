@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright';
 import { createServer } from 'vite-plus';
-import { makeBranch, makeMessage, makeSession, mockRpc, textPart, waitForApp } from './test-helpers.js';
+import { makeTurnSession, mockTurnRpc, turnSnapshot, waitForApp, zeroUsage } from './test-helpers.js';
+import { notify } from './test-fixtures/rpc.js';
 
 const server = await createServer({
   root: fileURLToPath(new URL('.', import.meta.url)),
@@ -23,30 +24,43 @@ async function fixture(page) {
     name: 'Queue motion',
     archived: false,
   };
-  const session = makeSession('queue-a', project.id, {
+  const session = makeTurnSession('queue-a', project.id, {
     title: 'Queue A',
-    active_message_id: 'history',
+    active_turn_id: 'queue-a-turn',
     queued: 8,
   });
-  const other = makeSession('queue-b', project.id, { title: 'Queue B', queued: 1 });
-  const pending = (id, order, sessionId = session.id) =>
-    makeMessage(id, sessionId, [textPart(`text-${id}`, `Queue input ${id}`)], {
-      role: 'user',
-      mode: 'followup',
-      queue_order: String(order),
-      queue: { kind: 'queued' },
-      execution: null,
-    });
-  const entries = new Map(
-    Array.from({ length: 8 }, (_, i) => {
-      const entry = pending(`q${i}`, i + 1);
-      return [entry.id, entry];
-    }),
-  );
-  const otherEntry = pending('other', 1, other.id);
-  const history = makeMessage('history', session.id, [
-    textPart('history-text', 'Retained answer for a stable selection.'),
-  ]);
+  const other = makeTurnSession('queue-b', project.id, { title: 'Queue B', queued: 1 });
+  const pending = (id, order, owner = session) => ({
+    item: {
+      id,
+      turn_id: `turn-${id}`,
+      position: 0,
+      durability: 'confirmed',
+      body: {
+        kind: 'message',
+        source: { kind: 'user' },
+        content: [{ kind: 'text', text: `Queue input ${id}`, truncated: false }],
+        submission: {
+          original_branch_id: owner.selected_branch_id,
+          original_mode: 'followup',
+          queue_order: String(order),
+          created_at: owner.created_at,
+        },
+        reply_to: null,
+        has_detail: false,
+      },
+    },
+    turn: {
+      id: `turn-${id}`,
+      session_id: owner.id,
+      branch_id: owner.selected_branch_id,
+      created_at: owner.created_at,
+      state: { kind: 'pending', first_item: id },
+      has_output: false,
+    },
+  });
+  const entries = new Map(Array.from({ length: 8 }, (_, i) => [`q${i}`, pending(`q${i}`, i + 1)]));
+  const otherEntry = pending('other', 1, other);
   const observations = new Map();
   let registration = 0;
   let completeCancel;
@@ -55,7 +69,38 @@ async function fixture(page) {
   const emit = (event) => {
     for (const [subscription_id, { socket, scope }] of observations)
       if (scope.kind === 'session' && scope.session_id === session.id)
-        socket.send(JSON.stringify({ jsonrpc: '2.0', method: 'event', params: { subscription_id, event } }));
+        notify(socket, 'event', { subscription_id, event });
+  };
+  const snapshot = (scope) => {
+    const isSource = scope.kind === 'session' && scope.session_id === session.id;
+    const value = turnSnapshot(
+      scope,
+      [project],
+      [session, other],
+      isSource ? 'Retained answer for a stable selection.' : undefined,
+    );
+    if (scope.kind === 'session') {
+      const list = isSource ? [...entries.values()] : [otherEntry];
+      const history = value.turns[0];
+      if (history) {
+        history.state = {
+          kind: 'running',
+          execution: 'conversation',
+          parent: null,
+          started_at: session.created_at,
+          usage: zeroUsage,
+          consumed_through: null,
+        };
+        value.branches[0].head = { kind: 'running', turn_id: history.id };
+        value.history.visible_cursor = null;
+        value.history.visible_ends = [null];
+      }
+      value.turns.push(...list.map(({ turn }) => turn));
+      value.items.push(...list.map(({ item }) => item));
+      value.queue_range_id = isSource ? 'queue-a-range' : 'queue-b-range';
+      value.queue_next = isSource && !paged ? '8' : null;
+    }
+    return value;
   };
   await page.addInitScript(() => {
     window.queueAnimations = [];
@@ -69,10 +114,8 @@ async function fixture(page) {
       return animation;
     };
   });
-  await mockRpc(page, async (call, socket) => {
+  await mockTurnRpc(page, async (call, socket) => {
     switch (call.method) {
-      case 'initialize':
-        return { protocol_version: 16, instance_id: 'queue-motion-fixture' };
       case 'model/list':
         return {
           current: 'fixture/coding',
@@ -84,78 +127,93 @@ async function fixture(page) {
         const scope = call.params.scope;
         const subscription_id = String(++registration);
         observations.set(subscription_id, { socket, scope });
-        return {
-          subscription_id,
-          snapshot: {
-            scope,
-            projects: scope.kind === 'projects' ? [project] : [],
-            sessions: scope.kind === 'projects' ? [] : [session, other],
-            messages:
-              scope.kind !== 'session'
-                ? []
-                : scope.session_id === session.id
-                  ? [history, ...entries.values()]
-                  : [otherEntry],
-            branches:
-              scope.kind === 'session'
-                ? [makeBranch(scope.session_id, scope.session_id === session.id ? history.id : null)]
-                : [],
-            queue_next: scope.kind === 'session' && scope.session_id === session.id && !paged ? '8' : null,
-          },
-        };
+        return { subscription_id, snapshot: snapshot(scope) };
       }
       case 'subscription/unsubscribe':
         observations.delete(call.params.subscription_id);
         return null;
-      case 'session/queue': {
-        const entry = pending('page', 9);
-        entries.set(entry.id, entry);
-        paged = true;
-        socket.send(
-          JSON.stringify({
-            jsonrpc: '2.0',
-            method: 'page',
-            params: {
-              subscription_id: call.params.subscription_id,
-              request_id: call.params.request_id,
-              page: {
-                kind: 'queue',
-                range_id: 'queue-more',
-                branch_id: session.selected_branch_id,
-                after: call.params.after,
-                messages: [entry],
-                next: null,
+      case 'session/timeline': {
+        const entry =
+          [...entries.values()].find(({ turn }) => turn.id === call.params.turn_id) ??
+          (() => {
+            const value = turnSnapshot(
+              { kind: 'session', session_id: session.id },
+              [project],
+              [session],
+              'Retained answer for a stable selection.',
+            );
+            return value.turns[0].id === call.params.turn_id
+              ? { turn: value.turns[0], item: value.items[0] }
+              : undefined;
+          })();
+        if (!entry) throw new Error(`Unexpected timeline ${call.params.turn_id}`);
+        notify(socket, 'page', {
+          subscription_id: call.params.subscription_id,
+          request_id: call.params.request_id,
+          page: {
+            kind: 'timeline',
+            page: {
+              range: {
+                range_id: `timeline-${entry.turn.id}`,
+                session_id: session.id,
+                turn_id: entry.turn.id,
+                start: 0,
+                end: 1,
+                before: null,
+                after: null,
               },
+              rows: [{ kind: 'item', item: entry.item }],
             },
-          }),
-        );
+          },
+        });
         return null;
       }
-      case 'session/withdraw':
+      case 'session/queue': {
+        const entry = pending('page', 9);
+        entries.set(entry.item.id, entry);
+        paged = true;
+        notify(socket, 'page', {
+          subscription_id: call.params.subscription_id,
+          request_id: call.params.request_id,
+          page: {
+            kind: 'queue',
+            range_id: 'queue-more',
+            page: {
+              branch_id: session.selected_branch_id,
+              after: call.params.after,
+              turns: [entry.turn],
+              items: [entry.item],
+              next: null,
+            },
+          },
+        });
+        return null;
+      }
+      case 'session/withdraw': {
         await new Promise((resolve) => {
           completeCancel = resolve;
         });
-        entries.set(call.params.message_id, {
-          ...entries.get(call.params.message_id),
-          queue: { kind: 'withdrawn', at: new Date().toISOString() },
-        });
+        const entry = entries.get(call.params.input_item_id);
+        entry.turn = {
+          ...entry.turn,
+          state: { kind: 'withdrawn', first_item: entry.item.id, at: session.created_at },
+        };
         emit({
-          kind: 'message_baseline',
-          range_id: 'queue-live',
-          message: entries.get(call.params.message_id),
+          kind: 'turn_update',
+          update: {
+            session_id: session.id,
+            turn_id: entry.turn.id,
+            state: entry.turn.state,
+            has_output: null,
+          },
         });
         return null;
+      }
       case 'session/promote':
         await new Promise((resolve) => {
           completePromote = resolve;
         });
-        entries.set(call.params.message_id, { ...entries.get(call.params.message_id), mode: 'steer' });
-        emit({
-          kind: 'message_baseline',
-          range_id: 'queue-live',
-          message: entries.get(call.params.message_id),
-        });
-        return {};
+        return null;
       default:
         throw new Error(`Unexpected queue motion RPC: ${call.method}`);
     }
@@ -165,17 +223,33 @@ async function fixture(page) {
     add(id, order) {
       const entry = pending(id, order);
       entries.set(id, entry);
-      emit({ kind: 'message_baseline', range_id: 'queue-live', message: entry });
+      emit({ kind: 'item_baseline', range_id: 'queue-a-range', item: entry.item });
+      emit({ kind: 'turn_baseline', range_id: 'queue-a-range', turn: entry.turn });
     },
     start(id) {
-      const entry = {
-        ...entries.get(id),
-        parent_id: history.id,
-        queue: { kind: 'claimed', by: 'next' },
+      const entry = entries.get(id);
+      entry.turn = {
+        ...entry.turn,
+        state: {
+          kind: 'running',
+          execution: 'conversation',
+          parent: { kind: 'end_of_turn', turn_id: 'queue-a-turn' },
+          started_at: session.created_at,
+          usage: zeroUsage,
+          consumed_through: null,
+        },
       };
-      entries.set(id, entry);
-      emit({ kind: 'message_baseline', range_id: 'queue-live', message: entry });
-      emit({ kind: 'branch', branch: makeBranch(session.id, id) });
+      emit({
+        kind: 'branch',
+        branch: {
+          id: session.selected_branch_id,
+          session_id: session.id,
+          fork: null,
+          head: { kind: 'running', turn_id: entry.turn.id },
+        },
+      });
+      emit({ kind: 'turn_baseline', range_id: 'queue-a-turn-history', turn: entry.turn });
+      emit({ kind: 'item_baseline', range_id: 'queue-a-turn-history', item: entry.item });
     },
     cancel() {
       assert.ok(completeCancel);
@@ -219,7 +293,7 @@ try {
           await input.fill('Draft kept while the queue changes');
           await input.evaluate((node) => node.setSelectionRange(5, 9));
           const originalInput = await input.elementHandle();
-          const answer = page.locator('[data-part="history-text"] p');
+          const answer = page.locator('.step-content');
           const originalAnswer = await answer.elementHandle();
           await answer.evaluate((node) => {
             window.getSelection().selectAllChildren(node);
@@ -357,7 +431,7 @@ try {
           // A second structural update cancels the previous effects instead of stacking them.
           data.start('q2');
           await row('q2').waitFor({ state: 'detached' });
-          await page.locator('#message-q2 .user-step, #message-q2.user-step').waitFor();
+          await page.getByText('Queue input q2', { exact: true }).waitFor();
           await settle(page);
           assert.equal(
             await page.getByText('Queue input q2', { exact: true }).count(),

@@ -101,32 +101,35 @@ pub(crate) fn from_part(
     position: u64,
     active: bool,
 ) -> Option<Fact> {
-    use ash_core::{PartBody, SummaryProgress, ToolProgress};
+    use ash_core::{ItemBody, ItemSummary, MessageContent, ToolProgress};
     let cursor = ItemCursor {
         turn_id: turn,
         item_id: ash_core::ItemId::from(uuid::Uuid::from(part.id)),
         position,
     };
-    let input = match &part.body {
-        PartBody::Text { text } => Classification::Message {
-            initial: false,
-            user_direct: false,
-            assistant: true,
-            text: !text.trim().is_empty(),
-            image: false,
+    let input = match part.body.output()? {
+        ItemBody::Message { content, .. } => match content.as_slice() {
+            [MessageContent::Text { text }] => Classification::Message {
+                initial: false,
+                user_direct: false,
+                assistant: true,
+                text: !text.trim().is_empty(),
+                image: false,
+            },
+            [MessageContent::Image { .. }] => Classification::Message {
+                initial: false,
+                user_direct: false,
+                assistant: true,
+                text: false,
+                image: true,
+            },
+            _ => return None,
         },
-        PartBody::Image { .. } => Classification::Message {
-            initial: false,
-            user_direct: false,
-            assistant: true,
-            text: false,
-            image: true,
-        },
-        PartBody::Reasoning { text, .. } => Classification::Reasoning {
+        ItemBody::Reasoning { text, .. } => Classification::Reasoning {
             visible: !text.trim().is_empty(),
             active,
         },
-        PartBody::Tool {
+        ItemBody::Tool {
             name,
             preview,
             progress,
@@ -142,15 +145,14 @@ pub(crate) fn from_part(
                 success,
             }
         }
-        PartBody::Summary { progress } => Classification::Summary {
+        ItemBody::Summary { progress } => Classification::Summary {
             active,
-            failed: matches!(progress, SummaryProgress::Failed { .. }),
+            failed: matches!(progress, ItemSummary::Failed { .. }),
         },
-        PartBody::Context { .. } => Classification::Context,
-        PartBody::Received { .. }
-        | PartBody::ContextBaseline { .. }
-        | PartBody::ResponseEnd { .. }
-        | PartBody::ContinuationReset => return None,
+        ItemBody::Context { .. } => Classification::Context,
+        ItemBody::ContextBaseline { .. }
+        | ItemBody::ResponseEnd { .. }
+        | ItemBody::ContinuationReset => return None,
     };
     classify(cursor, input)
 }
@@ -1135,7 +1137,7 @@ mod tests {
     use rusqlite::params;
     fn fixture() -> (Connection, SessionId, TurnId) {
         let c = Connection::open_in_memory().unwrap();
-        c.execute_batch("CREATE TABLE turns(id TEXT PRIMARY KEY,session_id TEXT); CREATE TABLE items(id TEXT PRIMARY KEY,session_id TEXT,turn_id TEXT,position INTEGER,body TEXT,kind TEXT GENERATED ALWAYS AS (json_extract(body,'$.kind')) VIRTUAL, UNIQUE(turn_id,position), UNIQUE(id,turn_id,session_id), UNIQUE(id,session_id)); CREATE INDEX items_turn ON items(turn_id,position); CREATE TABLE item_images(item_id TEXT,content_index INTEGER,data BLOB, PRIMARY KEY(item_id,content_index));").unwrap();
+        c.execute_batch("CREATE TABLE turns(id TEXT PRIMARY KEY,session_id TEXT); CREATE TABLE items(id TEXT PRIMARY KEY,session_id TEXT,turn_id TEXT,position INTEGER,body TEXT,kind TEXT GENERATED ALWAYS AS (json_extract(body,'$.kind')) VIRTUAL, UNIQUE(turn_id,position), UNIQUE(id,turn_id,session_id), UNIQUE(id,session_id)); CREATE TABLE item_images(item_id TEXT,content_index INTEGER,data BLOB, PRIMARY KEY(item_id,content_index));").unwrap();
         let session = SessionId::new();
         let turn = TurnId::new();
         c.execute(

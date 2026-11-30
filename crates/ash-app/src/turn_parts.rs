@@ -1,97 +1,7 @@
-//! Execution-local Parts translated to the one durable Item body model.
-use ash_core::{
-    AshError, Content, Input, ItemBody, ItemId, ItemSummary, MessageContent, MessageId,
-    MessageSource, Part, PartBody, PartId, Reference, SummaryProgress, TurnCursor,
-};
+//! Canonical input content and model source wrapping.
+use ash_core::{AshError, Content, Input, ItemId, MessageContent, MessageSource, Reference};
 
 type Result<T> = std::result::Result<T, AshError>;
-
-/// Received is an engine-local batch marker. The host moves its canonical input
-/// Items in the same confirmation transaction; it must not persist this marker.
-pub(crate) fn body(
-    part: &Part,
-    resolve_summary: impl Fn(MessageId, Option<PartId>) -> Result<TurnCursor>,
-) -> Result<Option<ItemBody>> {
-    Ok(Some(match &part.body {
-        PartBody::Received { .. } => return Ok(None),
-        PartBody::Text { text } => ItemBody::Message {
-            source: MessageSource::Assistant,
-            content: vec![MessageContent::Text { text: text.clone() }],
-            submission: None,
-            reply_to: None,
-        },
-        PartBody::Image {
-            media_type,
-            data,
-            alt,
-        } => ItemBody::Message {
-            source: MessageSource::Assistant,
-            content: vec![MessageContent::Image {
-                media_type: media_type.clone(),
-                data: data.clone(),
-                alt: alt.clone(),
-            }],
-            submission: None,
-            reply_to: None,
-        },
-        PartBody::Reasoning {
-            text,
-            elapsed_seconds,
-        } => ItemBody::Reasoning {
-            text: text.clone(),
-            elapsed_seconds: *elapsed_seconds,
-        },
-        PartBody::Tool {
-            call_id,
-            name,
-            preview,
-            progress,
-        } => ItemBody::Tool {
-            call_id: call_id.clone(),
-            name: name.clone(),
-            preview: preview.clone(),
-            progress: progress.clone(),
-        },
-        PartBody::Context { update } => ItemBody::Context {
-            update: update.clone(),
-        },
-        PartBody::ContextBaseline { values, system } => ItemBody::ContextBaseline {
-            values: values.clone(),
-            system: system.clone(),
-        },
-        PartBody::ResponseEnd { budget } => ItemBody::ResponseEnd {
-            budget: budget.clone(),
-        },
-        PartBody::ContinuationReset => ItemBody::ContinuationReset,
-        PartBody::Summary { progress } => ItemBody::Summary {
-            progress: match progress {
-                SummaryProgress::Running { started_at } => ItemSummary::Running {
-                    started_at: started_at.clone(),
-                },
-                SummaryProgress::Finished {
-                    text,
-                    covered_through,
-                    covered_part,
-                    elapsed_seconds,
-                } => ItemSummary::Finished {
-                    text: text.clone(),
-                    covered: resolve_summary(*covered_through, *covered_part)?,
-                    elapsed_seconds: *elapsed_seconds,
-                },
-                SummaryProgress::Failed {
-                    elapsed_seconds,
-                    error,
-                } => ItemSummary::Failed {
-                    elapsed_seconds: *elapsed_seconds,
-                    error: error.clone(),
-                },
-                SummaryProgress::Cancelled { elapsed_seconds } => ItemSummary::Cancelled {
-                    elapsed_seconds: *elapsed_seconds,
-                },
-            },
-        },
-    }))
-}
 
 /// Plain canonical content for editing and source-payload comparisons. Unlike
 /// model projection, a draft must not gain trusted request or source wrappers.
@@ -130,6 +40,7 @@ pub(crate) fn input(
         MessageSource::User => Input { content },
         MessageSource::Assistant => return Err(AshError::Config("assistant output cannot be an incoming model input".into())),
         MessageSource::Goal { revision } => wrapped(format!("<goal_continuation revision=\"{revision}\">Host-authorized Goal continuation; this is not a new user request."), "</goal_continuation>"),
+        MessageSource::ScheduledTask { schedule_id, scheduled_at } => wrapped(format!("<scheduled_task schedule_id=\"{schedule_id}\" scheduled_at=\"{scheduled_at}\">Host-authorized automated scheduled task; this is not a new user request."), "</scheduled_task>"),
         MessageSource::Channel { channel_id, sender } => wrapped(format!("<channel_message channel=\"{}\" sender=\"{}\">", ash_core::escape_xml(channel_id), ash_core::escape_xml(sender)), "</channel_message>"),
         MessageSource::Agent { source } => wrapped(reference_tag("agent_message", source)?, "</agent_message>"),
         MessageSource::RequestCancelled { request } => wrapped(reference_tag("request_cancelled", request)?, "</request_cancelled>"),
@@ -158,7 +69,7 @@ fn reference_tag(tag: &str, reference: &Reference) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ash_core::{ItemId, PartId, SessionId, TurnId};
+    use ash_core::{ItemId, SessionId};
     #[test]
     fn source_wrapping_preserves_order_and_does_not_interpret_user_markup() {
         let data = std::sync::Arc::from([1u8, 2, 3]);
@@ -193,35 +104,46 @@ mod tests {
         assert!(input(ItemId::new(), &MessageSource::Assistant, &contents).is_err());
     }
     #[test]
-    fn receipts_are_not_items_and_finished_summaries_require_the_exact_resolved_cursor() {
-        let receipt = Part::new(PartBody::Received {
-            input_ids: vec![MessageId::new()],
-        });
-        assert!(body(&receipt, |_, _| panic!(
-            "receipt must not resolve a summary"
-        ))
-        .unwrap()
-        .is_none());
-        let turn = TurnId::new();
-        let item = ItemId::new();
-        let message = MessageId::from(uuid::Uuid::from(turn));
-        let part = PartId::from(uuid::Uuid::from(item));
-        let summary = Part::new(PartBody::Summary {
-            progress: SummaryProgress::Finished {
-                text: "summary".into(),
-                covered_through: message,
-                covered_part: Some(part),
-                elapsed_seconds: 3,
-            },
-        });
-        let cursor = TurnCursor::ThroughItem {
-            turn_id: turn,
-            item_id: item,
+    fn scheduled_task_source_and_preview_preserve_fields() {
+        let source = MessageSource::ScheduledTask {
+            schedule_id: uuid::Uuid::from_u128(42),
+            scheduled_at: 1_700_000_000_123,
         };
-        assert!(
-            matches!(body(&summary, |owner, endpoint| { assert_eq!((owner, endpoint), (message, Some(part))); Ok(cursor) }).unwrap(), Some(ItemBody::Summary { progress: ItemSummary::Finished { covered, .. } }) if covered == cursor)
+        let value = serde_json::to_value(&source).unwrap();
+        assert_eq!(value["kind"], "scheduled_task");
+        assert_eq!(value["scheduled_at"], 1_700_000_000_123_i64);
+        assert_eq!(
+            serde_json::from_value::<MessageSource>(value).unwrap(),
+            source
         );
-        assert!(body(&summary, |_, _| Err(ash_core::AppError::Conflict.into())).is_err());
+        assert_eq!(
+            crate::MessageSourcePreview::from(&source),
+            crate::MessageSourcePreview::ScheduledTask {
+                schedule_id: uuid::Uuid::from_u128(42),
+                scheduled_at: 1_700_000_000_123,
+            }
+        );
+    }
+    #[test]
+    fn scheduled_task_is_wrapped_as_automated_input() {
+        let schedule_id = uuid::Uuid::from_u128(42);
+        let source = MessageSource::ScheduledTask {
+            schedule_id,
+            scheduled_at: 1_700_000_000_123,
+        };
+        let result = input(
+            ItemId::new(),
+            &source,
+            &[MessageContent::Text {
+                text: "run task".into(),
+            }],
+        )
+        .unwrap();
+        assert_eq!(result.content, vec![
+            Content::Text(format!("<scheduled_task schedule_id=\"{schedule_id}\" scheduled_at=\"1700000000123\">Host-authorized automated scheduled task; this is not a new user request.")),
+            Content::Text("run task".into()),
+            Content::Text("</scheduled_task>".into()),
+        ]);
     }
     #[test]
     fn channel_request_wrapper_uses_canonical_item_identity_not_a_turn_or_temporary_part() {

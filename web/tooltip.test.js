@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { chromium } from 'playwright';
-import { mockConversation, waitForApp } from './test-helpers.js';
+import { mockTextConversation, waitForApp } from './test-helpers.js';
 
 const browser = await chromium.launch({
   executablePath: process.env.ASH_WEB_BROWSER_PATH,
@@ -10,7 +10,7 @@ const page = await browser.newPage({ viewport: { width: 1440, height: 960 } });
 const errors = [];
 page.on('pageerror', (error) => errors.push(error.message));
 try {
-  await mockConversation(page, 'Tooltip copy fixture\n\n```text\ncode fixture\n```');
+  await mockTextConversation(page, 'Tooltip copy fixture\n\n```text\ncode fixture\n```');
   await page.addInitScript(() => {
     window.copiedTexts = [];
     Object.defineProperty(navigator, 'clipboard', {
@@ -36,6 +36,7 @@ try {
     'Tooltip leaves focus on the existing button',
   );
   await copy.press('Enter');
+  await page.waitForFunction(() => window.copiedTexts.length === 1);
   await tip.waitFor({ state: 'hidden' });
   assert.deepEqual(
     await page.evaluate(() => window.copiedTexts),

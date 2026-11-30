@@ -1,149 +1,113 @@
 import assert from 'node:assert/strict';
 import { chromium } from 'playwright';
+import { fileURLToPath } from 'node:url';
+import { createServer } from 'vite-plus';
+import { waitForApp, expandProcesses } from './test-helpers.js';
 import {
-  expandProcesses,
-  makeBranch,
-  makeMessage,
-  makeSession,
-  mockRpc,
-  textPart,
-  toolPreview,
-  waitForApp,
-} from './test-helpers.js';
+  conversationItem,
+  conversationTurn,
+  messageItem,
+  mockTurnConversation,
+  toolItem,
+} from './test-fixtures/conversation.js';
+import { notify } from './test-fixtures/rpc.js';
 
-const base = process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:8092';
+const server = await createServer({
+  root: fileURLToPath(new URL('.', import.meta.url)),
+  configFile: fileURLToPath(new URL('./vite.config.ts', import.meta.url)),
+  server: { host: '127.0.0.1', port: 0, open: false },
+});
+
 const markdown =
   '# Shared heading\n\nShared paragraph **emphasis**.\n\n> Quoted paragraph with **emphasis**.\n>\n> | Quoted | table |\n> | --- | --- |\n> | Quoted **cell** | value |\n\n```text\nshared code\n```';
 
-function tool(id, resource = null) {
-  return {
-    id,
-    body: {
-      kind: 'tool',
-      call_id: id,
-      name: resource ? 'webfetch' : 'bash',
-      progress: {
-        kind: 'finished',
-        preview: toolPreview(resource ? resource.url : 'printf raw', resource),
-        result: { success: true },
-      },
-    },
-  };
-}
-
 async function fixture(page) {
-  const project = { id: 'styles-project', directory: '/fixture/styles', name: 'Styles', archived: false };
-  const session = makeSession('styles-session', project.id);
-  const output = makeMessage('styles-output', session.id, [
-    {
-      id: 'thought',
-      body: { kind: 'reasoning', text: markdown, elapsed_seconds: 1, finished: true },
+  const id = 'styles-session';
+  const turn = conversationTurn('styles-turn', { sessionId: id });
+  const thought = conversationItem(turn.id, 'thought', 0, {
+    kind: 'reasoning',
+    text: markdown,
+    elapsed_seconds: 1,
+    finished: true,
+  });
+  const summary = conversationItem(turn.id, 'summary', 1, {
+    kind: 'summary',
+    phase: 'finished',
+    text: markdown,
+  });
+  const raw = toolItem(turn.id, 'raw', 2, {
+    name: 'bash',
+    description: 'printf raw',
+    input: { command: 'printf raw' },
+    result: { Ok: { text: 'Recovered raw output', attachments: [] } },
+  });
+  const url = toolItem(turn.id, 'url', 3, {
+    name: 'webfetch',
+    description: 'https://example.com/styles',
+    resource: { kind: 'url', url: 'https://example.com/styles' },
+    input: { url: 'https://example.com/styles' },
+    result: { Ok: { text: markdown, attachments: [] } },
+  });
+  const report = messageItem(turn.id, 'report', 5, 'Recovered Agent report', {
+    source: {
+      kind: 'agent_finished',
+      execution: { session_id: 'child', turn_id: 'child-output' },
+      result: { kind: 'stopped', reason: 'end_turn' },
     },
+    submission: {
+      original_branch_id: `${id}-branch`,
+      original_mode: 'inject',
+      queue_order: '1',
+      created_at: turn.created_at,
+    },
+  });
+  const details = [
+    { ...thought, body: { kind: 'reasoning', text: markdown, elapsed_seconds: 1 } },
     {
-      id: 'summary',
+      ...summary,
       body: {
         kind: 'summary',
         progress: {
           kind: 'finished',
-          elapsed_seconds: 1,
           text: markdown,
-          covered_through: null,
-          covered_part: null,
+          elapsed_seconds: 1,
+          covered: { kind: 'end_of_turn', turn_id: turn.id },
         },
       },
     },
-    textPart('process-text', markdown),
-    tool('raw'),
-    tool('url', { kind: 'url', url: 'https://example.com/styles' }),
-    { id: 'receipt', body: { kind: 'received', input_ids: ['report'] } },
-    textPart('answer', markdown),
-  ]);
-  const report = makeMessage('report', session.id, [textPart('report-text', 'Recovered Agent report')], {
-    role: 'user',
-    mode: 'inject',
-    execution: null,
-    queue_order: '1',
-    origin: {
-      kind: 'agent_finished',
-      execution: { session_id: 'child', message_id: 'child-output', part_id: null },
-      result: { kind: 'stopped', reason: 'end_turn' },
-    },
-    queue: {
-      kind: 'consumed',
-      by: { session_id: session.id, message_id: output.id, part_id: 'receipt' },
-    },
-  });
+    raw.detail,
+    url.detail,
+  ];
   const attempts = new Map();
-  let serial = 0;
-  await page.addInitScript(
-    ({ project, session }) => {
-      localStorage.setItem('ash.last-session', JSON.stringify({ project: project.id, id: session.id }));
+  await mockTurnConversation(page, {
+    id,
+    directory: '/fixture/styles',
+    turns: [turn],
+    items: [
+      thought,
+      summary,
+      raw.item,
+      url.item,
+      messageItem(turn.id, 'process-text', 4, markdown),
+      report,
+      messageItem(turn.id, 'answer', 6, markdown),
+    ],
+    details,
+    handle: (call, socket) => {
+      if (call.method !== 'session/itemDetail' || call.params.item_id !== 'raw') return undefined;
+      const count = (attempts.get('raw') ?? 0) + 1;
+      attempts.set('raw', count);
+      if (attempts.get('allow')) return undefined;
+      notify(socket, 'page', {
+        subscription_id: call.params.subscription_id,
+        request_id: call.params.request_id,
+        page: {
+          kind: 'error',
+          error: { kind: 'Conflict', message: 'tool detail fixture failure', item_id: 'raw' },
+        },
+      });
+      return null;
     },
-    { project, session },
-  );
-  const sockets = await mockRpc(page, (call, socket) => {
-    switch (call.method) {
-      case 'initialize':
-        return { protocol_version: 16, instance_id: 'transcript-styles' };
-      case 'model/list':
-        return { current: '', choices: [] };
-      case 'subscription/unsubscribe':
-        return null;
-      case 'subscription/subscribe': {
-        const scope = call.params.scope;
-        return {
-          subscription_id: String(++serial),
-          snapshot: {
-            scope,
-            projects: scope.kind === 'projects' ? [project] : [],
-            sessions: scope.kind === 'projects' ? [] : [session],
-            messages: scope.kind === 'session' ? [output] : [],
-            branches: scope.kind === 'session' ? [makeBranch(session.id, output.id)] : [],
-          },
-        };
-      }
-      case 'session/inputs':
-        assert.deepEqual(call.params.input_ids, [report.id]);
-        return [sockets.messageView(report)];
-      case 'session/toolInput':
-      case 'session/toolResult':
-      case 'session/detail': {
-        const key = `${call.method}/${call.params.part_id ?? call.params.message_id}`;
-        const attempt = (attempts.get(key) ?? 0) + 1;
-        attempts.set(key, attempt);
-        if (call.params.part_id !== 'url' && attempt === 1) throw new Error(`${call.method} fixture failure`);
-        if (call.method === 'session/detail') {
-          assert.equal(call.params.message_id, report.id);
-          socket.send(
-            JSON.stringify({
-              jsonrpc: '2.0',
-              method: 'page',
-              params: {
-                subscription_id: call.params.subscription_id,
-                request_id: call.params.request_id,
-                page: { kind: 'message', range_id: 'report-detail', message: sockets.messageView(report) },
-              },
-            }),
-          );
-          return null;
-        }
-        return {
-          kind: 'available',
-          part_id: call.params.part_id,
-          durability: 'confirmed',
-          content:
-            call.method === 'session/toolInput'
-              ? { command: 'printf raw' }
-              : {
-                  kind: 'ok',
-                  text: call.params.part_id === 'url' ? markdown : 'Recovered raw output',
-                  attachments: [],
-                },
-        };
-      }
-      default:
-        throw new Error(`Unexpected fixture RPC: ${call.method}`);
-    }
   });
   return attempts;
 }
@@ -245,6 +209,7 @@ const browser = await chromium.launch({
   args: ['--no-sandbox'],
 });
 try {
+  await server.listen();
   for (const width of [1440, 375]) {
     for (const colorScheme of ['light', 'dark']) {
       const page = await browser.newPage({
@@ -254,28 +219,32 @@ try {
       const errors = [];
       page.on('pageerror', (error) => errors.push(error.message));
       const attempts = await fixture(page);
-      await page.goto(base);
+      await page.goto(server.resolvedUrls.local[0]);
       await waitForApp(page);
       await expandProcesses(page);
-      const entry = page.locator('#message-styles-output');
-      const raw = entry.locator('[data-part="raw"]');
+      const entry = page.locator('[data-turn="styles-turn"]');
+      const answerNode = await entry.locator('[data-item="answer"] .markdown').elementHandle();
+      assert.ok(answerNode);
+      const group = entry.locator('[data-process-group]').first();
+      await group.getByRole('button', { name: /过程分组/ }).click();
+      const raw = entry.locator('[data-item="raw"]');
       await raw.locator('.tool-name').click();
-      for (const method of ['session/toolInput', 'session/toolResult']) {
-        const alert = raw.locator('.read-error').filter({ hasText: `${method} fixture failure` });
-        await assertReadError(alert, width === 375);
-        await alert.getByRole('button', { name: '重试', exact: true }).click();
-        await alert.waitFor({ state: 'detached' });
-        assert.equal(attempts.get(`${method}/raw`), 2, `${method} retries exactly once`);
-      }
+      const alert = raw.locator('.read-error').filter({ hasText: 'tool detail fixture failure' });
+      await assertReadError(alert, width === 375);
+      const previousAttempts = attempts.get('raw');
+      attempts.set('allow', true);
+      await alert.getByRole('button', { name: '重试', exact: true }).dispatchEvent('click');
+      await alert.waitFor({ state: 'detached' });
+      assert.equal(attempts.get('raw'), previousAttempts + 1, 'Retry requests the Item detail exactly once');
       await raw
         .locator('.tool-output .tool-text')
         .getByText('Recovered raw output', { exact: true })
         .waitFor();
-      const reportBody = page.locator('[data-input="report"] .prose');
+      const reportBody = page.locator('[data-item="report"] .prose');
       await reportBody.filter({ hasText: 'Recovered Agent report' }).waitFor();
       assert.match(await reportBody.innerText(), /Recovered Agent report/);
       assert.equal(
-        await reportBody.getByRole('link').getAttribute('href'),
+        await entry.locator('[data-item="report"] a.input-source').getAttribute('href'),
         '/sessions/child',
         'The recovered report keeps its source session link separate from its message body',
       );
@@ -283,40 +252,22 @@ try {
 
       assert.equal(await entry.locator('.transcript-current').count(), 0, 'No split current region');
       assert.equal(await entry.locator('.process-window').count(), 1);
-      assert.ok(
-        await entry
-          .locator('.process-window')
-          .evaluate((window) =>
-            [...window.querySelectorAll(':scope > .conversation-step')].every(
-              (step) => step.querySelector('[data-part]') && step.parentElement === window,
-            ),
-          ),
-        'Every Step shares the single timeline parent',
-      );
-      await entry.locator('[data-part="thought"] .disclosure-trigger').click();
-      await entry.locator('[data-part="summary"] .disclosure-trigger').click();
-      await entry.locator('[data-part="url"] .tool-name').click();
+      await entry.locator('[data-item="thought"] .disclosure-trigger').click();
+      await entry.locator('[data-item="summary"] .disclosure-trigger').click();
+      await entry.locator('[data-item="url"] .tool-name').click();
       for (const id of ['thought', 'summary', 'url'])
-        await entry.locator(`[data-part="${id}"] .markdown p`).first().waitFor();
+        await entry.locator(`[data-item="${id}"] .markdown p`).first().waitFor();
 
-      const answer = entry.locator('[data-part="answer"]');
-      const processText = entry.locator('[data-part="process-text"]');
+      const answer = entry.locator('[data-item="answer"]');
+      const processText = entry.locator('[data-item="process-text"]');
       const answerStyle = await fingerprint(answer);
       const processStyle = await fingerprint(processText);
       assert.equal(answerStyle.section, 'text');
-      assert.equal(
-        await answer.evaluate((node) => node.closest('.conversation-step').hasAttribute('data-retained')),
-        true,
-      );
       assert.equal(processStyle.section, 'text');
-      assert.equal(
-        await processText.evaluate((node) => node.closest('.conversation-step').hasAttribute('data-process')),
-        true,
-      );
       assert.deepEqual(
         processStyle,
         answerStyle,
-        'Text keeps identical body, heading, quote and code style inside the folded prefix',
+        'Separate text Items keep identical body, heading, quote and code styles',
       );
       assert.equal(answerStyle.code.size, '12px');
       assert.equal(answerStyle.code.weight, '400');
@@ -334,41 +285,41 @@ try {
       assert.equal(answerStyle.paragraph.color, colors.text);
       assert.equal(answerStyle.quote.color, colors.muted, 'Text quotes keep the muted markdown color');
 
-      // data-process is only placement metadata; removing it must not change Text computation.
-      const processStep = await processText.evaluateHandle((node) => node.closest('.conversation-step'));
-      await processStep.evaluate((node) => node.removeAttribute('data-process'));
-      assert.deepEqual(
-        await fingerprint(processText),
-        processStyle,
-        'data-process does not contribute any Text typography',
-      );
-      await processStep.evaluate((node) => node.setAttribute('data-process', ''));
-
-      const thoughtStyle = await fingerprint(entry.locator('[data-part="thought"]'));
-      assert.equal(thoughtStyle.paragraph.color, colors.thinking);
+      const thoughtStyle = await fingerprint(entry.locator('[data-item="thought"]'));
+      assert.equal(thoughtStyle.paragraph.color, colors.tool);
       assert.equal(thoughtStyle.paragraph.size, '13px');
-      assert.equal(thoughtStyle.paragraph.weight, '400');
-      assert.equal(thoughtStyle.quote.color, colors.thinking);
+      assert.equal(thoughtStyle.paragraph.weight, '500');
+      assert.equal(thoughtStyle.quote.color, colors.tool);
       assert.equal(thoughtStyle.code.padding, '8px 10px', 'Reasoning details keep compact code padding');
-      assert.equal(thoughtStyle.card.margin, '4px 0px');
+      assert.equal(thoughtStyle.card.margin, width === 375 ? '10px 0px 0px' : '4px 0px 0px');
 
       for (const [id, expectedColor] of [
         ['summary', colors.tool],
         ['url', colors.tool],
       ]) {
-        const style = await fingerprint(entry.locator(`[data-part="${id}"]`));
+        const style = await fingerprint(entry.locator(`[data-item="${id}"]`));
         assert.equal(style.paragraph.color, expectedColor, `${id} preserves its semantic color`);
         assert.equal(style.quote.color, expectedColor, `${id} quote preserves its semantic color`);
         assert.equal(style.paragraph.size, '13px');
         assert.equal(style.paragraph.weight, '500');
         assert.equal(style.code.padding, '8px 10px', `${id} code keeps one compact padding layer`);
         assert.equal(style.card.padding, '0px', `${id} card does not double code padding`);
-        assert.equal(style.card.margin, '4px 0px', `${id} card keeps compact vertical spacing`);
+        assert.equal(
+          style.card.margin,
+          width === 375 ? '10px 0px 0px' : '4px 0px 0px',
+          `${id} card keeps compact vertical spacing`,
+        );
         assert.equal(style.codeHeading.weight, '400', `${id} heading does not inherit emphasis`);
         assert.equal(style.code.size, '12px');
         assert.equal(style.code.color, colors.text);
       }
 
+      assert.ok(
+        await answerNode.evaluate(
+          (node) => node.isConnected && node === document.querySelector('[data-item="answer"] .markdown'),
+        ),
+        'Expanding and retrying process details preserves the answer node',
+      );
       const rawStyle = await fingerprint(raw);
       assert.deepEqual(rawStyle.toolText, {
         size: '13px',
@@ -392,4 +343,5 @@ try {
   }
 } finally {
   await browser.close();
+  await server.close();
 }

@@ -321,6 +321,10 @@ pub enum MessageSourcePreview {
     Goal {
         revision: u64,
     },
+    ScheduledTask {
+        schedule_id: uuid::Uuid,
+        scheduled_at: i64,
+    },
     Channel {
         channel_id: String,
         sender: String,
@@ -364,6 +368,13 @@ impl From<&MessageSource> for MessageSourcePreview {
             MessageSource::Goal { revision } => Self::Goal {
                 revision: *revision,
             },
+            MessageSource::ScheduledTask {
+                schedule_id,
+                scheduled_at,
+            } => Self::ScheduledTask {
+                schedule_id: *schedule_id,
+                scheduled_at: *scheduled_at,
+            },
             MessageSource::Channel { channel_id, sender } => Self::Channel {
                 channel_id: bounded(channel_id),
                 sender: bounded(sender),
@@ -406,6 +417,25 @@ pub enum ItemPhase {
     Finished,
     Failed,
     Cancelled,
+}
+impl ItemPhase {
+    pub(crate) fn tool(progress: &ash_core::ToolProgress) -> Self {
+        match progress {
+            ash_core::ToolProgress::Preparing { .. } => Self::Preparing,
+            ash_core::ToolProgress::Running { .. } => Self::Running,
+            ash_core::ToolProgress::Finished { result: Ok(_), .. } => Self::Finished,
+            ash_core::ToolProgress::Finished { result: Err(_), .. } => Self::Failed,
+        }
+    }
+
+    pub(crate) fn summary(progress: &ash_core::ItemSummary) -> Self {
+        match progress {
+            ash_core::ItemSummary::Running { .. } => Self::Running,
+            ash_core::ItemSummary::Finished { .. } => Self::Finished,
+            ash_core::ItemSummary::Failed { .. } => Self::Failed,
+            ash_core::ItemSummary::Cancelled { .. } => Self::Cancelled,
+        }
+    }
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -453,7 +483,7 @@ impl ItemOverview {
         durability: ItemDurability,
         budget: &mut usize,
     ) -> Option<Self> {
-        use ash_core::{ItemBody, ItemSummary, MessageContent, ToolProgress};
+        use ash_core::{ItemBody, ItemSummary, MessageContent};
         let bounded = |value: &str| value.chars().take(PREVIEW_CHARS).collect::<String>();
         let body = match &item.body {
             ItemBody::Message {
@@ -521,12 +551,7 @@ impl ItemOverview {
                 preview,
                 progress,
             } => {
-                let phase = match progress {
-                    ToolProgress::Preparing { .. } => ItemPhase::Preparing,
-                    ToolProgress::Running { .. } => ItemPhase::Running,
-                    ToolProgress::Finished { result: Ok(_), .. } => ItemPhase::Finished,
-                    ToolProgress::Finished { result: Err(_), .. } => ItemPhase::Failed,
-                };
+                let phase = ItemPhase::tool(progress);
                 ItemPreview::Tool {
                     call_id: call_id.clone(),
                     name: bounded(name),
@@ -544,12 +569,12 @@ impl ItemOverview {
                 text: bounded(&update.text),
             },
             ItemBody::Summary { progress } => {
-                let (phase, text) = match progress {
-                    ItemSummary::Running { .. } => (ItemPhase::Running, ""),
-                    ItemSummary::Finished { text, .. } => (ItemPhase::Finished, text.as_str()),
-                    ItemSummary::Failed { error, .. } => (ItemPhase::Failed, error.as_str()),
-                    ItemSummary::Cancelled { .. } => (ItemPhase::Cancelled, ""),
+                let text = match progress {
+                    ItemSummary::Finished { text, .. } => text.as_str(),
+                    ItemSummary::Failed { error, .. } => error.as_str(),
+                    _ => "",
                 };
+                let phase = ItemPhase::summary(progress);
                 ItemPreview::Summary {
                     phase,
                     text: bounded(text),
@@ -765,11 +790,6 @@ pub enum ReadRequest {
         #[serde(default)]
         limit: HistoryLimit,
     },
-    Items {
-        session_id: SessionId,
-        turn_id: TurnId,
-        position: ItemPosition,
-    },
     Timeline {
         session_id: SessionId,
         turn_id: TurnId,
@@ -870,6 +890,16 @@ pub struct Attachment {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn flat_items_read_request_is_rejected() {
+        let request = serde_json::json!({
+            "kind": "items",
+            "session_id": SessionId::new(),
+            "turn_id": TurnId::new(),
+            "position": { "kind": "latest" },
+        });
+        assert!(serde_json::from_value::<ReadRequest>(request).is_err());
+    }
     #[test]
     fn tool_overview_exposes_only_bounded_preview_not_input_or_result() {
         let item = ash_core::Item {

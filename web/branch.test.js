@@ -1,14 +1,15 @@
 import assert from 'node:assert/strict';
 import { chromium } from 'playwright';
 import {
-  makeBranch,
-  makeMessage,
-  makeSession,
-  mockRpc,
-  textPart,
-  waitForApp,
+  conversationTurn,
+  makeTurnSession,
+  messageItem,
+  mockTurnRpc,
   readRecoveryValue,
+  turnSnapshot,
+  waitForApp,
 } from './test-helpers.js';
+import { notify } from './test-fixtures/rpc.js';
 
 const browser = await chromium.launch({
   executablePath: process.env.ASH_WEB_BROWSER_PATH,
@@ -24,31 +25,56 @@ async function checkEdit(delivery) {
     calls = [];
   page.on('pageerror', (error) => errors.push(error.message));
   const project = { id: 'project', directory: '/fixture/branch', name: 'Branch fixture', archived: false };
-  let session = makeSession('session', project.id);
-  const prefix = makeMessage('prefix', session.id, [
-    textPart('prefix-text', Array.from({ length: 90 }, (_, i) => `Stable paragraph ${i}`).join('\n\n')),
-  ]);
-  const input = makeMessage('edited-input', session.id, [textPart('input-text', 'Edit this input')], {
-    parent_id: prefix.id,
-    role: 'user',
-    execution: null,
-    queue_order: '1',
-    queue: { kind: 'consumed', by: { session_id: session.id, message_id: 'reply', part_id: null } },
+  let session = makeTurnSession('session', project.id);
+  const end = (turn) => ({ kind: 'end_of_turn', turn_id: turn.id });
+  const prefix = conversationTurn('prefix', { sessionId: session.id });
+  const reply = conversationTurn('reply', { sessionId: session.id, parent: end(prefix) });
+  const prefixItem = messageItem(
+    prefix.id,
+    'prefix-text',
+    0,
+    Array.from({ length: 90 }, (_, i) => `Stable paragraph ${i}`).join('\n\n'),
+  );
+  const input = messageItem(reply.id, 'edited-input', 0, 'Edit this input', {
+    source: { kind: 'user' },
+    submission: {
+      original_branch_id: reply.branch_id,
+      original_mode: 'followup',
+      queue_order: '1',
+      created_at: reply.created_at,
+    },
   });
-  const reply = makeMessage('reply', session.id, [textPart('reply-text', 'Reply to remove')], {
-    parent_id: input.id,
+  const output = messageItem(reply.id, 'reply-text', 1, 'Reply to remove');
+  const branchAt = (id, turn, fork = null) => ({
+    id,
+    session_id: session.id,
+    fork,
+    head: { kind: 'fixed', cursor: end(turn) },
   });
-  let messages = [prefix, input, reply],
-    branches = [makeBranch(session.id, reply.id)],
+  let turns = [prefix, reply],
+    items = [prefixItem, input, output],
+    branches = [branchAt(reply.branch_id, reply)],
     editSnapshot,
     deleted = false;
-  const snapshot = (scope) => ({
-    scope,
-    projects: scope.kind === 'projects' ? [project] : [],
-    sessions: scope.kind === 'projects' || deleted ? [] : [session],
-    messages: scope.kind === 'session' ? messages : [],
-    branches: scope.kind === 'session' ? branches : [],
-  });
+  const snapshot = (scope) => {
+    const value = turnSnapshot(scope, [project], deleted ? [] : [session]);
+    if (scope.kind === 'session' && !deleted) {
+      value.turns = turns;
+      value.items = items;
+      value.branches = branches;
+      value.history = {
+        range_id: `history-${session.revision}`,
+        branch_id: session.selected_branch_id,
+        visible_cursor: end(turns.at(-1)),
+        visible_ends: turns.map(end),
+        turn_ids: turns.map(({ id }) => id),
+        messages_complete: true,
+        before: null,
+        after: null,
+      };
+    }
+    return value;
+  };
   const started = Promise.withResolvers(),
     response = Promise.withResolvers();
   let registration = 0,
@@ -56,14 +82,10 @@ async function checkEdit(delivery) {
     registrySubscription,
     subscription,
     socket;
-  await page.addInitScript(() =>
-    localStorage.setItem('ash.last-session', JSON.stringify({ project: 'project', id: 'session' })),
-  );
-  await mockRpc(page, async (call, connection) => {
+  await page.addInitScript(() => localStorage.setItem('ash.last-session', JSON.stringify({ id: 'session' })));
+  await mockTurnRpc(page, async (call, connection) => {
     calls.push(call.method);
     switch (call.method) {
-      case 'initialize':
-        return { protocol_version: 16, instance_id: 'fixture-instance' };
       case 'model/list':
         return { current: 'fixture/coding', choices: [] };
       case 'subscription/unsubscribe':
@@ -78,6 +100,8 @@ async function checkEdit(delivery) {
         return { subscription_id: id, snapshot: snapshot(call.params.scope) };
       }
       case 'session/edit': {
+        assert.equal(call.params.item_id, input.id);
+        assert.equal(call.params.expected_revision, '1');
         requestedBranch = call.params.branch_id;
         started.resolve();
         await response.promise;
@@ -125,9 +149,9 @@ async function checkEdit(delivery) {
     await waitForApp(page);
     await page.locator('#message-input').fill('Existing draft');
     const button = page
-      .locator('#message-edited-input')
+      .locator('[data-turn=reply] .user-step')
       .getByRole('button', { name: '撤回输入', exact: true });
-    await page.locator('#message-edited-input').hover();
+    await page.locator('[data-turn=reply] .user-step').hover();
     await button.click();
     await started.promise;
     if (delivery === 'submit') {
@@ -190,7 +214,7 @@ async function checkEdit(delivery) {
       'The edit starts with tail following paused',
     );
     await page.evaluate(() => {
-      const prefix = document.getElementById('message-prefix');
+      const prefix = document.querySelector('[data-turn=prefix]');
       const host = document.getElementById('conversation');
       const nodes = [prefix, ...prefix.querySelectorAll('.conversation-step,.markdown,p')];
       const anchor = [...prefix.querySelectorAll('p')].find(
@@ -214,51 +238,50 @@ async function checkEdit(delivery) {
     });
     const subscriptions = calls.filter((method) => method === 'subscription/subscribe').length;
     if (!failed) {
-      const branch = {
-        ...makeBranch(session.id, prefix.id),
-        id: requestedBranch,
-        fork_message_id: prefix.id,
-      };
+      const branch = branchAt(requestedBranch, prefix, end(prefix));
       branches = [...branches, branch];
       session = { ...session, revision: '2', selected_branch_id: branch.id };
-      messages = [prefix];
+      turns = [prefix];
+      items = [prefixItem];
       editSnapshot = snapshot({ kind: 'session', session_id: session.id });
     }
     if (delivery === 'newer-snapshot' || delivery === 'newer-branch') {
       if (delivery === 'newer-branch') {
         push();
-        await page.locator('#message-edited-input').waitFor({ state: 'detached' });
+        await page.locator('[data-turn=reply]').waitFor({ state: 'detached' });
       }
-      const newer = makeMessage('newer-output', session.id, [textPart('newer-text', 'A newer reply')], {
-        parent_id: prefix.id,
-        branch_id: session.selected_branch_id,
-      });
-      messages = [prefix, newer];
+      const branchId = delivery === 'newer-snapshot' ? 'other-client-branch' : session.selected_branch_id;
+      const newer = {
+        ...conversationTurn('newer-output', { sessionId: session.id, parent: end(prefix) }),
+        branch_id: branchId,
+      };
+      const newerItem = messageItem(newer.id, 'newer-text', 0, 'A newer reply');
+      const branch = branchAt(branchId, newer, end(prefix));
+      turns = [prefix, newer];
+      items = [prefixItem, newerItem];
+      branches = [...branches.filter(({ id }) => id !== branchId), branch];
       if (delivery === 'newer-snapshot') {
-        const branch = { ...makeBranch(session.id, newer.id), id: 'other-client-branch' };
-        session = { ...session, revision: '3', title: 'Newer version', selected_branch_id: branch.id };
-        branches = [...branches, branch];
-        messages = [prefix, { ...newer, branch_id: branch.id }];
+        session = { ...session, revision: '3', title: 'Newer version', selected_branch_id: branchId };
         push();
       } else {
-        // A claim publishes the message and cursor before the new session revision arrives.
+        const range_id = 'fixture-live';
+        const { result: _result, finished_at: _finished, ...state } = newer.state;
         for (const event of [
-          { kind: 'message_baseline', range_id: 'fixture-live', message: newer },
-          { kind: 'branch', branch: { ...branches.at(-1), head_message_id: newer.id } },
+          { kind: 'turn_baseline', range_id, turn: { ...newer, state: { ...state, kind: 'running' } } },
+          { kind: 'item_baseline', range_id, item: newerItem },
+          {
+            kind: 'turn_update',
+            update: { session_id: newer.session_id, turn_id: newer.id, state: newer.state, has_output: true },
+          },
+          { kind: 'branch', branch },
         ])
-          socket.send(
-            JSON.stringify({
-              jsonrpc: '2.0',
-              method: 'event',
-              params: { subscription_id: subscription, event },
-            }),
-          );
+          notify(socket, 'event', { subscription_id: subscription, event });
       }
       await page.getByText('A newer reply', { exact: true }).waitFor();
     }
     if (delivery === 'push-first') {
       push();
-      await page.locator('#message-edited-input').waitFor({ state: 'detached' });
+      await page.locator('[data-turn=reply] .user-step').waitFor({ state: 'detached' });
       await frames(page);
       assert.equal(
         await page.getByRole('button', { name: '确认上次分支结果', exact: true }).count(),
@@ -270,14 +293,14 @@ async function checkEdit(delivery) {
     response.resolve();
     if (failed) {
       await page.getByText('Edit rejected', { exact: true }).waitFor();
-      assert.equal(await page.locator('#message-edited-input').count(), 1);
+      assert.equal(await page.locator('[data-turn=reply] .user-step').count(), 1);
       assert.equal(await page.locator('textarea#message-input').inputValue(), 'Existing draft');
     } else {
       await page.waitForFunction(
         () => document.querySelector('textarea#message-input').value === 'Edit this input\n\nExisting draft',
       );
       if (delivery === 'response-first') push();
-      await page.locator('.conversation-entry[data-message="reply"]').waitFor({ state: 'detached' });
+      await page.locator('[data-turn=reply]').waitFor({ state: 'detached' });
       await page.waitForFunction(
         () => document.activeElement === document.querySelector('textarea#message-input'),
       );

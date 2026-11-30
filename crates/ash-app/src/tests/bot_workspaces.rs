@@ -1,6 +1,6 @@
 use crate::{
-    AgentTask, App, AppConfig, BotConfiguration, BotView, ChannelConfiguration, ChannelInput,
-    ChannelTransport, CreateAgent, CreateBot, Models, OperationId,
+    AgentTask, App, AppConfig, BotConfiguration, BotView, ChannelInput, ChannelTransport,
+    CreateAgent, CreateBot, Models, OperationId,
 };
 use ash_core::{
     AppError, AshError, ContextUpdate, ItemBody, ItemId, ModelClient, ModelEvent, ModelRequest,
@@ -112,33 +112,46 @@ async fn drain(app: &App, root: SessionId) {
         .unwrap()
         .unwrap();
 }
-async fn source(app: &App, bot: SessionId) -> ItemId {
-    let channel = format!("local-{bot}");
-    app.save_channel(ChannelConfiguration {
-        id: channel.clone(),
-        name: "Local".into(),
-        bot_id: bot,
-        transport: ChannelTransport::Local,
-        conversation: "conversation".into(),
-        enabled: true,
-    })
+fn private_account(owner: SessionId) -> crate::BotAutoAccount {
+    crate::BotAutoAccount {
+        bot_id: owner,
+        transport: ChannelTransport::Qq {
+            app_id: "workspace-test".into(),
+        },
+    }
+}
+async fn receive(app: &App, owner: SessionId, external_id: &str, text: &str) -> ItemId {
+    let account = private_account(owner);
+    let version = app
+        .channel_credential_versions()
+        .await
+        .unwrap()
+        .remove(&account.transport.account_id().unwrap());
+    app.receive_from_account(
+        account,
+        version,
+        ChannelInput {
+            external_id: external_id.into(),
+            conversation: "c2c:trusted".into(),
+            sender: "trusted".into(),
+            reply_context: None,
+            input: text.into(),
+        },
+        "Trusted".into(),
+    )
     .await
-    .unwrap();
-    let receipt = app
-        .receive_channel(
-            channel,
-            ChannelInput {
-                external_id: "source".into(),
-                conversation: "conversation".into(),
-                sender: "trusted".into(),
-                reply_context: None,
-                input: "original channel request".into(),
-            },
-        )
+    .unwrap()
+    .unwrap()
+    .input_item_id
+}
+async fn source(app: &App, owner: SessionId) -> (SessionId, ItemId) {
+    app.save_bot_auto_account(private_account(owner), Some("fixture-secret".into()))
         .await
         .unwrap();
-    drain(app, bot).await;
-    receipt.input_item_id
+    let request = receive(app, owner, "source", "original channel request").await;
+    let id = app.item(request).await.unwrap().session_id;
+    drain(app, id).await;
+    (id, request)
 }
 fn child(request: ItemId) -> CreateAgent {
     CreateAgent {
@@ -239,8 +252,8 @@ async fn trusted_bot_delegation_checks_current_grants_without_changing_ownership
     let allowed = project(&app, temp.path(), "allowed").await;
     let denied = project(&app, temp.path(), "denied").await;
     let bot = bot(&app, vec![allowed.id]).await;
-    let id = bot.session.session.id;
-    let request = source(&app, id).await;
+    let owner = bot.session.session.id;
+    let (id, request) = source(&app, owner).await;
     let host = app.collaboration(id, request).await.unwrap();
     let inherited = host
         .create(OperationId::new(), child(request))
@@ -293,9 +306,9 @@ async fn trusted_bot_delegation_checks_current_grants_without_changing_ownership
         Err(AshError::App(AppError::Forbidden))
     ));
     let other_bot = self::bot(&app, vec![]).await;
-    let revision = app.session(id).await.unwrap().session.revision;
+    let revision = app.session(owner).await.unwrap().session.revision;
     assert!(matches!(
-        app.update_bot(id, configuration(vec![other_bot.workspace.id]), revision)
+        app.update_bot(owner, configuration(vec![other_bot.workspace.id]), revision)
             .await,
         Err(AshError::App(AppError::Forbidden))
     ));
@@ -309,8 +322,8 @@ async fn revocation_keeps_active_work_and_reports_but_blocks_new_executions() {
     let app = open(&temp.path().join("data"), model.clone()).await;
     let allowed = project(&app, temp.path(), "allowed").await;
     let bot = bot(&app, vec![allowed.id]).await;
-    let id = bot.session.session.id;
-    let request = source(&app, id).await;
+    let owner = bot.session.session.id;
+    let (id, request) = source(&app, owner).await;
     let host = app.collaboration(id, request).await.unwrap();
     let receipt = host
         .create_in_workspace(OperationId::new(), child(request), allowed.id)
@@ -339,7 +352,7 @@ async fn revocation_keeps_active_work_and_reports_but_blocks_new_executions() {
     host.followup(OperationId::new(), receipt.agent_id, task())
         .await
         .unwrap();
-    update(&app, id, configuration(vec![])).await;
+    update(&app, owner, configuration(vec![])).await;
     let in_flight = app
         .session(receipt.agent_id)
         .await
@@ -475,22 +488,28 @@ async fn model_workspace_tools_reveal_metadata_without_granting_control_or_unlis
         .await
         .unwrap();
     let bot = bot(&app, vec![allowed.id]).await;
-    let id = bot.session.session.id;
-    let request = source(&app, id).await;
+    let owner = bot.session.session.id;
+    let (id, request) = source(&app, owner).await;
+    let host = app.collaboration(id, request).await.unwrap();
+    let first_child = host
+        .create_in_workspace(OperationId::new(), child(request), allowed.id)
+        .await
+        .unwrap()
+        .agent_id;
+    let second_child = host
+        .create_in_workspace(OperationId::new(), child(request), allowed.id)
+        .await
+        .unwrap()
+        .agent_id;
+    drain(&app, id).await;
     model.programs.lock().unwrap().insert(id, VecDeque::from([
         ("list_workspaces", json!({})),
         ("query_workspace_agents", json!({"workspace":allowed.id})),
         ("spawn_agent", json!({"name":"allowed-worker","message":"bounded work","request_id":request,"workspace":allowed.id})),
         ("spawn_agent", json!({"name":"denied-worker","message":"not allowed","request_id":request,"workspace":denied.id})),
     ]));
-    app.followup(
-        bot.session.session.selected_branch_id,
-        ItemId::new(),
-        "inspect and delegate".into(),
-        None,
-    )
-    .await
-    .unwrap();
+    let next = receive(&app, owner, "inspect", "inspect and delegate").await;
+    assert_eq!(app.item(next).await.unwrap().session_id, id);
     drain(&app, id).await;
     let history = app.export_history(id).await.unwrap();
     let outputs = history
@@ -538,10 +557,26 @@ async fn model_workspace_tools_reveal_metadata_without_granting_control_or_unlis
             .text,
     )
     .unwrap();
-    assert_eq!(visible.as_array().unwrap().len(), 1);
-    assert_eq!(visible[0]["id"], json!(unrelated));
-    assert_eq!(visible[0]["controllable"], false);
-    assert!(visible[0].get("config").is_none());
+    assert_eq!(visible.as_array().unwrap().len(), 3);
+    let unrelated_view = visible
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["id"] == json!(unrelated))
+        .unwrap();
+    assert_eq!(unrelated_view["controllable"], false);
+    assert_eq!(unrelated_view["can_start_work"], false);
+    assert!(unrelated_view.get("config").is_none());
+    for child in [first_child, second_child] {
+        let entry = visible
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["id"] == json!(child))
+            .unwrap();
+        assert_eq!(entry["controllable"], true);
+        assert_eq!(entry["can_start_work"], true);
+    }
     let spawned = outputs
         .iter()
         .filter(|(name, _)| *name == "spawn_agent")
@@ -614,8 +649,8 @@ fn creation_rechecks_the_latest_grant_after_filesystem_preflight() {
         let app = open(&temp.path().join("data"), Arc::new(Model::default())).await;
         let allowed = project(&app, temp.path(), "allowed").await;
         let bot = bot(&app, vec![allowed.id]).await;
-        let id = bot.session.session.id;
-        let source = source(&app, id).await;
+        let owner = bot.session.session.id;
+        let (id, source) = source(&app, owner).await;
         let host = app.collaboration(id, source).await.unwrap();
         let (release, wait) = std::sync::mpsc::channel();
         let (entered, ready) = tokio::sync::oneshot::channel();
@@ -625,8 +660,8 @@ fn creation_rechecks_the_latest_grant_after_filesystem_preflight() {
         let (created, updated) = tokio::join!(biased;
             host.create_in_workspace(operation, child(source), allowed.id),
             async {
-                let revision = app.session(id).await.unwrap().session.revision;
-                let updated = tokio::time::timeout(Duration::from_secs(5), app.update_bot(id, configuration(vec![]), revision)).await;
+                let revision = app.session(owner).await.unwrap().session.revision;
+                let updated = tokio::time::timeout(Duration::from_secs(5), app.update_bot(owner, configuration(vec![]), revision)).await;
                 let _ = release.send(());
                 updated
             }
@@ -635,7 +670,7 @@ fn creation_rechecks_the_latest_grant_after_filesystem_preflight() {
         updated.unwrap().unwrap();
         assert!(matches!(created, Err(AshError::App(AppError::Forbidden))));
         assert_eq!(app.sessions(None, Some(id)).await.unwrap().len(), 1);
-        update(&app, id, configuration(vec![allowed.id])).await;
+        update(&app, owner, configuration(vec![allowed.id])).await;
         let created = host.create_in_workspace(operation, child(source), allowed.id).await.unwrap();
         drain(&app, id).await;
         assert_eq!(app.workspace(created.agent_id).await.unwrap(), allowed);

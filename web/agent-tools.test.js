@@ -1,45 +1,54 @@
 import { chromium } from 'playwright';
 import assert from 'node:assert/strict';
-import { expandProcesses, makeSession, mockConversation, toolPreview, waitForApp } from './test-helpers.js';
+import {
+  conversationTurn,
+  expandProcesses,
+  makeTurnSession,
+  messageItem,
+  mockTurnConversation,
+  toolItem,
+  waitForApp,
+} from './test-helpers.js';
 
-const ok = (text = '') => ({ kind: 'ok', text, attachments: [] });
+const ok = (text = '') => ({ Ok: { text, attachments: [] } });
 const agentMessage = '**Raw agent instruction**\n' + 'unbroken-agent-message-'.repeat(30) + ' end';
 const tools = [
   {
     name: 'spawn_agent',
-    preview: toolPreview(agentMessage.slice(0, 160)),
+    description: agentMessage.slice(0, 160),
     input: { name: 'reviewer', message: agentMessage, profile: 'review' },
     result: ok('{"agent_id":"child","message_id":"task"}'),
   },
   {
     name: 'send_message',
-    preview: toolPreview('**Raw message**'),
+    description: '**Raw message**',
     input: { agent_id: 'child', message: '**Raw message**' },
     result: ok(),
   },
   {
     name: 'followup_task',
-    preview: toolPreview('Continue the review'),
+    description: 'Continue the review',
     input: { agent_id: 'child', message: 'Continue the review' },
     result: ok('{"agent_id":"child","message_id":"followup"}'),
   },
   {
     name: 'list_agents',
-    preview: toolPreview(),
+    description: '',
     input: {},
     result: ok('[{"id":"child","name":"reviewer"}]'),
   },
   {
     name: 'wait_agent',
-    preview: toolPreview('child'),
+    description: 'child',
     input: { agent_ids: ['child'], timeout: 30 },
     result: ok('{"reason":"input_available","agents":[{"agent_id":"child","state":"idle"}]}'),
   },
   {
     name: 'interrupt_agent',
-    preview: toolPreview('child'),
+    description: 'child',
     input: { agent_id: 'child' },
-    result: { kind: 'error', error: 'Cannot interrupt child' },
+    phase: 'failed',
+    result: { Err: 'Cannot interrupt child' },
   },
 ].map((tool) => ({ ...tool, id: tool.name }));
 
@@ -53,10 +62,18 @@ try {
       const page = await browser.newPage({ viewport: { width, height: 960 }, colorScheme });
       const errors = [];
       page.on('pageerror', (error) => errors.push(error.message));
-      const fixture = await mockConversation(page, 'Agent tools', { tools });
+      const turn = conversationTurn('agent-tools');
+      const entries = tools.map((tool, position) => toolItem(turn.id, tool.id, position, tool));
+      const answer = messageItem(turn.id, 'agent-tools-answer', entries.length, 'Agent tools');
+      const fixture = await mockTurnConversation(page, {
+        turns: [turn],
+        items: [...entries.map(({ item }) => item), answer],
+        details: entries.map(({ detail }) => detail),
+      });
       await page.goto(process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:8092');
       await waitForApp(page);
       await expandProcesses(page);
+      await page.getByRole('button', { name: '展开过程分组', exact: true }).click();
       await page.evaluate(() =>
         Object.defineProperty(navigator, 'clipboard', {
           configurable: true,
@@ -68,7 +85,7 @@ try {
         }),
       );
       const publishChild = (name) => {
-        const view = makeSession('child', 'render-project', {
+        const view = makeTurnSession('child', 'render-project', {
           parent_id: 'render-session',
           root_id: 'render-session',
           name,
@@ -76,14 +93,8 @@ try {
           profile: 'review',
           revision: name === 'reviewer' ? '1' : '2',
         });
-        for (const socket of fixture.sockets)
-          socket.send(
-            JSON.stringify({
-              jsonrpc: '2.0',
-              method: 'event',
-              params: { subscription_id: '2', event: { kind: 'session', view } },
-            }),
-          );
+        fixture.event({ kind: 'session', view }, 'project');
+        fixture.event({ kind: 'session', view });
       };
       publishChild('reviewer');
       const childToggle = page
@@ -134,19 +145,18 @@ try {
       for (const tool of tools) {
         const card = page.locator(`.tool-card[data-tool="${tool.name}"]`);
         const control = card.locator('button.tool-name');
+        await control.waitFor();
         await control.focus();
         await page.keyboard.press('Enter');
         const body = card.locator('.tool-card-body');
-        await body.waitFor();
+        await body.locator('.tool-input pre').waitFor();
         assert.equal(
           await body.locator('.tool-input pre').textContent(),
           JSON.stringify(tool.input, null, 2),
         );
-        const expected = tool.result.kind === 'error' ? tool.result.error : tool.result.text;
+        const expected = tool.result.Err ?? tool.result.Ok.text;
         assert.equal(
-          await body
-            .locator(tool.result.kind === 'error' ? '[role="alert"]' : '.tool-output pre')
-            .textContent(),
+          await body.locator(tool.result.Err ? '[role="alert"]' : '.tool-output pre').textContent(),
           expected,
         );
         assert.equal(
@@ -154,9 +164,9 @@ try {
           0,
           'Expanded Agent tools only show raw input and output',
         );
-        await body.getByRole('button', { name: '复制结果', exact: true }).click();
+        await body.getByRole('button', { name: '复制输出', exact: true }).click();
         assert.equal(await page.evaluate(() => window.copiedAgentTool), expected);
-        await body.getByRole('button', { name: '复制参数', exact: true }).click();
+        await body.getByRole('button', { name: '复制输入', exact: true }).click();
         assert.equal(await page.evaluate(() => window.copiedAgentTool), JSON.stringify(tool.input, null, 2));
         if (tool.name === 'spawn_agent') {
           const originalBody = await body.elementHandle();

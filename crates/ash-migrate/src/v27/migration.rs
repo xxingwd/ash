@@ -104,7 +104,7 @@ pub(crate) fn convert(
     let preserved_prefixes = snapshot
         .messages
         .iter()
-        .filter(|message| message.result() == Some(&ash_core::MessageResult::Preserved))
+        .filter(|message| message.result() == Some(&crate::legacy::MessageResult::Preserved))
         .count();
     let raw_promotions = snapshot
         .message_metadata

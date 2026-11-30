@@ -47,7 +47,7 @@ async function connect(client: RpcClient) {
   const socket = Socket.instances.at(-1)!;
   socket.onopen?.();
   await Promise.resolve();
-  socket.respond({ protocol_version: 16, instance_id: 'test-instance' });
+  socket.respond({ protocol_version: 19, instance_id: 'test-instance' });
   await connected;
   return socket;
 }
@@ -62,15 +62,15 @@ afterEach(() => {
 });
 
 describe('RPC connection boundaries', () => {
-  it('requires protocol v16 and rejects obsolete versions', async () => {
-    for (const protocol_version of [15, 14, 13, 12, 11, 10, 8]) {
+  it('requires protocol v19 and rejects obsolete versions', async () => {
+    for (const protocol_version of [18, 17, 16, 15, 14, 13, 12, 11, 10, 8]) {
       const client = new RpcClient();
       const pending = client.connect();
       const rejected = expect(pending).rejects.toThrow('服务协议不匹配');
       const socket = Socket.instances.at(-1)!;
       socket.onopen?.();
       await Promise.resolve();
-      expect(socket.sent.at(-1)).toMatchObject({ method: 'initialize', params: { protocol_version: 16 } });
+      expect(socket.sent.at(-1)).toMatchObject({ method: 'initialize', params: { protocol_version: 19 } });
       socket.respond({ protocol_version, instance_id: 'old-instance' });
       await rejected;
       expect(socket.readyState).toBe(3);
@@ -162,16 +162,16 @@ describe('RPC connection boundaries', () => {
       jsonrpc: '2.0',
       method: 'observation/closed',
       params: {
-        kind: 'MessageTooLarge',
-        message: 'public message message-42 exceeds the byte limit',
-        message_id: 'message-42',
+        kind: 'ItemTooLarge',
+        message: 'public item item-42 exceeds the read budget',
+        item_id: 'item-42',
       },
     });
     socket.onclose?.();
     await rejected;
     expect(client.terminalError).toMatchObject({
-      kind: 'MessageTooLarge',
-      message: '观察已终止：MessageTooLarge — public message message-42 exceeds the byte limit',
+      kind: 'ItemTooLarge',
+      message: '观察已终止：ItemTooLarge — public item item-42 exceeds the read budget',
     });
     expect(socket.sent.map((call) => call.method)).toEqual(['initialize', 'model/list']);
     client.disconnect();
@@ -222,7 +222,8 @@ describe('RPC connection boundaries', () => {
     const old = await connect(client);
     const request = client.call('session/send', {
       branch_id: 'branch',
-      message_id: 'fixed-input',
+      input_item_id: 'fixed-input',
+      mode: 'followup',
       input: { content: [{ kind: 'text', text: 'hello' }] },
     });
     const rejected = expect(request).rejects.toMatchObject({ kind: 'OutcomeUnknown' });

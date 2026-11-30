@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::{future::Future, sync::Arc};
 pub use tokio_util::sync::CancellationToken;
 
-use crate::{error::ToolError, Content, MessageId, PartId, SessionId};
+use crate::{error::ToolError, Content, PartId, SessionId, TurnId};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ToolTimeout {
@@ -23,7 +23,7 @@ pub struct ToolDefinition {
 #[derive(Clone)]
 pub struct ToolContext {
     pub session_id: SessionId,
-    pub message_id: MessageId,
+    pub turn_id: TurnId,
     pub part_id: PartId,
     pub cancellation: CancellationToken,
     pub deadline: Option<std::time::Instant>,
@@ -357,7 +357,7 @@ mod tests {
         cancellation.cancel();
         let context = ToolContext {
             session_id: crate::SessionId::new(),
-            message_id: crate::MessageId::new(),
+            turn_id: crate::TurnId::new(),
             part_id: crate::PartId::new(),
             cancellation,
             deadline: Some(std::time::Instant::now()),
@@ -503,7 +503,7 @@ mod tests {
         assert_eq!(schema["required"], serde_json::json!(["path"]));
         let context = ToolContext {
             session_id: crate::SessionId::new(),
-            message_id: crate::MessageId::new(),
+            turn_id: crate::TurnId::new(),
             part_id: crate::PartId::new(),
             cancellation: CancellationToken::new(),
             deadline: None,

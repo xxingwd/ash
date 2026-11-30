@@ -56,13 +56,14 @@ export function createDebugReader(props: { sessionId: string | null; active: boo
     if (!props.active || !id || !exists()) return;
     const observation = subscriptions.retain({ kind: 'session', session_id: id });
     let released = false;
-    const ensure = () => {
+    const ensure = (retry = false) => {
       setRequest({ kind: 'loading', position: 'latest' });
+      if (retry) subscriptions.retrySession(id);
       void observation.ready.catch((error) => {
         if (!released) setRequest({ kind: 'failed', position: 'latest', error: String(error) });
       });
     };
-    observe = ensure;
+    observe = () => ensure(true);
     ensure();
     onCleanup(() => {
       released = true;

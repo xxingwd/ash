@@ -2,10 +2,10 @@ import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright';
 import { createServer } from 'vite-plus';
-import { botRestView, makeSession, waitForApp } from './test-helpers.js';
+import { botRestView, makeTurnSession, waitForApp } from './test-helpers.js';
 
 const project = { id: 'bot-project', directory: '/fixture/bot', name: 'Fixture', archived: false };
-const session = makeSession('bot', project.id, {
+const session = makeTurnSession('bot', project.id, {
   title: 'REST projection fixture',
   model: 'fixture/rest',
   revision: '42',
@@ -73,7 +73,7 @@ try {
       }
       const result =
         method === 'initialize'
-          ? { instance_id: 'bot-rest-projection', protocol_version: 16 }
+          ? { instance_id: 'bot-rest-projection', protocol_version: 19 }
           : method === 'terminal/list'
             ? []
             : null;

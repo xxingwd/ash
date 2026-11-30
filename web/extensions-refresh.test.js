@@ -1,6 +1,6 @@
 import { chromium } from 'playwright';
 import assert from 'node:assert/strict';
-import { mockConversation, setTheme, waitForApp } from './test-helpers.js';
+import { mockTextConversation, setTheme, waitForApp } from './test-helpers.js';
 // Run against ASH_WEB_TEST_URL (for example http://127.0.0.1:5173); all settings IO is mocked.
 const browser = await chromium.launch({
   executablePath: process.env.ASH_WEB_BROWSER_PATH,
@@ -60,7 +60,9 @@ const idle = () =>
   );
 const connected = async (node) => assert.ok(await node.evaluate((element) => element.isConnected));
 try {
-  await mockConversation(page, 'Extension refresh regression', { directory: '/fixture/extensions-refresh' });
+  await mockTextConversation(page, 'Extension refresh regression', {
+    directory: '/fixture/extensions-refresh',
+  });
   await page.goto(process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:8092');
   await waitForApp(page);
   for (const theme of ['light', 'dark']) {

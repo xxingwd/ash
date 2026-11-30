@@ -109,16 +109,18 @@ export function SettingsDialog() {
             value={settingsTab()}
             onChange={(value) => setSettingsTab(value as SettingsTab)}
           >
-            <Tabs.List class="settings-nav" aria-label="设置分类">
-              <For each={sections}>
-                {(section) => (
-                  <Tabs.Trigger value={section.id}>
-                    <Icon name={section.icon} />
-                    {section.label}
-                  </Tabs.Trigger>
-                )}
-              </For>
-            </Tabs.List>
+            <ScrollArea class="settings-nav-scroll">
+              <Tabs.List class="settings-nav" aria-label="设置分类">
+                <For each={sections}>
+                  {(section) => (
+                    <Tabs.Trigger value={section.id}>
+                      <Icon name={section.icon} />
+                      {section.label}
+                    </Tabs.Trigger>
+                  )}
+                </For>
+              </Tabs.List>
+            </ScrollArea>
             <div class="settings-body">
               <ScrollArea ref={panels} class="settings-panels" tabIndex={0} aria-label="设置内容">
                 <For each={sections}>

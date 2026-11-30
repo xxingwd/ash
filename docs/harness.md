@@ -84,7 +84,7 @@ Session 不保证运行能力一致；严格资源选择只会拒绝缺失项，
 
 ## 兼容与范围
 
-- Harness 装配不改变 AgentConfig 持久形状或 builtin 默认路径，也不新增 RPC 参数。当前 schema 和 RPC 版本见 [DESIGN.md](../DESIGN.md)，旧数据库须按[迁移指南](../MIGRATING.md)离线升级。
+- Harness 装配不改变 AgentConfig 持久形状或 builtin 默认路径，也不新增 RPC 参数。当前 schema、RPC 版本和旧库升级方式见[迁移指南](../MIGRATING.md)。
 - Profile 始终使用严格工具选择。快照仍写 `strict_tools: true`；缺省也使用严格规则，显式 `false` 不再接受。
 - 只开放完整配置和宿主提供的资源，不扩大模型可选子 Profile、协作关系或文件路径权限。
 - 后续[工作区引用](workspaces.md)独立提供已有 Project 执行位置，不引入通用来源工厂、第二执行后端、可插拔压缩策略或持久 Workflow。

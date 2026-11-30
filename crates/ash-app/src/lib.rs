@@ -17,6 +17,7 @@ mod progression;
 mod project;
 mod read_model;
 mod runtime;
+mod schedules;
 mod settings;
 mod skills;
 mod storage;
@@ -50,6 +51,10 @@ pub use operations::{
 pub use preview::{StepPhase, StepPreview, StepPreviewBody};
 pub use project::canonical_working_dir;
 pub use read_model::*;
+pub use schedules::{
+    BotSchedule, ScheduleAction, ScheduleConfig, ScheduleNotification, ScheduleRun,
+    ScheduleRunStatus,
+};
 pub use settings::{ExtensionConfiguration, McpExtension};
 pub use skills::SkillInstallation;
 pub use terminal::{Terminal, TerminalAttachment};

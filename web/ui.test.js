@@ -1,13 +1,10 @@
 import { chromium } from 'playwright';
 import assert from 'node:assert/strict';
 import {
-  makeMessage,
-  makeBranch,
-  makeSession,
-  mockRpc,
-  textPart,
-  zeroUsage,
-  mockConversation,
+  conversationTurn,
+  messageItem,
+  mockTextConversation,
+  mockTurnConversation,
   waitForApp,
   setTheme,
 } from './test-helpers.js';
@@ -19,7 +16,7 @@ const page = await browser.newPage({ viewport: { width: 1440, height: 960 } }),
   errors = [];
 page.on('pageerror', (e) => errors.push(e.message));
 try {
-  await mockConversation(page, 'Responsive conversation\n\n```rust\nfn main() {}\n```');
+  await mockTextConversation(page, 'Responsive conversation\n\n```rust\nfn main() {}\n```');
   await page.goto(process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:8092');
   await waitForApp(page);
   await page.locator('.conversation-step[data-step="text"]').waitFor();
@@ -91,7 +88,8 @@ try {
     await page.getByRole('tab', { name: '快捷键', exact: true }).getAttribute('aria-selected'),
     'true',
   );
-  await page.keyboard.press('Escape');
+  await page.locator('#close-settings').click();
+  await tabs.waitFor({ state: 'hidden' });
   assert.equal(
     await page.locator('#toggle-agents').getAttribute('aria-expanded'),
     'false',
@@ -100,6 +98,10 @@ try {
 
   for (const width of [1440, 812, 375, 320]) {
     await page.setViewportSize({ width, height: 812 });
+    // ScrollArea measures the resized viewport in its ResizeObserver and next animation frame.
+    await page.evaluate(
+      () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
+    );
     assert.equal(
       await page.evaluate(() => document.documentElement.scrollWidth > innerWidth),
       false,
@@ -130,31 +132,41 @@ try {
   await page.keyboard.press('Escape');
   await page.locator('#command-palette').waitFor({ state: 'hidden' });
   const streamPage = await browser.newPage({ viewport: { width: 1440, height: 960 } });
-  const fixture = await mockConversation(
-    streamPage,
-    Array(100).fill('Long conversation history.').join('\n\n'),
-  );
+  const earlier = conversationTurn('earlier');
+  const liveTurn = conversationTurn('live-turn', {
+    parent: { kind: 'end_of_turn', turn_id: earlier.id },
+    running: true,
+  });
+  const live = messageItem(liveTurn.id, 'live-text', 0, 'Initial stream', {}, 'temporary');
+  const fixture = await mockTurnConversation(streamPage, {
+    turns: [earlier, liveTurn],
+    items: [
+      messageItem(earlier.id, 'history-text', 0, Array(100).fill('Long conversation history.').join('\n\n')),
+      live,
+    ],
+  });
   await streamPage.goto(process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:8092');
   await waitForApp(streamPage);
   const atBottom = () => {
     const node = document.querySelector('#conversation');
     return node.scrollHeight - node.clientHeight - node.scrollTop <= 1;
   };
+  await streamPage.getByText('Initial stream', { exact: true }).waitFor();
+  await streamPage.locator('#conversation').evaluate((node) => {
+    node.scrollTop = node.scrollHeight;
+  });
   await streamPage.waitForFunction(atBottom);
   const history = streamPage.locator('#conversation');
   await history.evaluate((node) => {
     node.scrollTop = 100;
   });
   await streamPage.locator('#scroll-bottom').waitFor({ state: 'visible' });
-  const preview = makeMessage(
-    'live-entry',
-    'render-session',
-    [textPart('live-text', 'New streaming output')],
-    { parent_id: 'output-entry', execution: { kind: 'running', started_at: '', usage: zeroUsage } },
-  );
-  const emit = (message) => fixture.emit(message);
-  emit(preview);
-  await streamPage.locator('#message-live-entry .conversation-step').waitFor();
+  live.body.content[0].text = 'New streaming output';
+  fixture.event({
+    kind: 'item_update',
+    update: { session_id: 'render-session', turn_id: liveTurn.id, item: live },
+  });
+  await streamPage.getByText('New streaming output', { exact: true }).waitFor();
   assert.equal(
     await history.evaluate((node) => node.scrollTop),
     100,
@@ -164,125 +176,92 @@ try {
     node.scrollTop = node.scrollHeight;
   });
   await streamPage.locator('#scroll-bottom').waitFor({ state: 'hidden' });
-  emit({
-    ...preview,
-    parts: [textPart('live-text', Array(30).fill('Continuing the response.').join('\n\n'))],
+  live.body.content[0].text = Array(30).fill('Continuing the response.').join('\n\n');
+  fixture.event({
+    kind: 'item_update',
+    update: { session_id: 'render-session', turn_id: liveTurn.id, item: live },
   });
-  await streamPage.locator('#message-live-entry .markdown p').nth(29).waitFor();
+  await streamPage.getByText('Continuing the response.', { exact: true }).nth(29).waitFor();
   await streamPage.waitForFunction(atBottom);
   await history.focus();
   await history.press('Home');
+  await streamPage.waitForFunction(() => document.querySelector('#conversation').scrollTop === 0);
+  await streamPage.evaluate(
+    () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
+  );
   await streamPage.locator('#scroll-bottom').waitFor({ state: 'visible' });
   await streamPage.locator('#scroll-bottom').click();
   await streamPage.waitForFunction(atBottom);
   await streamPage.close();
   const sendPage = await browser.newPage({ viewport: { width: 1440, height: 960 } });
   sendPage.on('pageerror', (error) => errors.push(error.message));
-  const sendProject = {
-    id: 'render-project',
-    directory: '/fixture/render',
-    name: 'Render fixture',
-    archived: false,
-  };
-  const sendSession = makeSession('render-session', sendProject.id, {
-    last_result: { kind: 'stopped', reason: 'end_turn' },
-  });
   const sendHistory = Array.from({ length: 40 }, (_, index) => `History line ${index}`).join('\n\n');
-  const sendMessages = [
-    makeMessage('input-entry', 'render-session', [textPart('input-text', '检查渲染效果')], {
-      role: 'user',
-      queue_order: '1',
-      queue: { kind: 'claimed', by: 'output-entry' },
-      execution: null,
-    }),
-    makeMessage('output-entry', 'render-session', [textPart('output-text', sendHistory)], {
-      parent_id: 'input-entry',
-    }),
-  ];
-  await sendPage.addInitScript(
-    ({ project, id }) => {
-      localStorage.setItem('ash.last-session', JSON.stringify({ project: project.id, id }));
-    },
-    { project: sendProject, id: 'render-session' },
-  );
-  const sendSubs = new Map();
+  const historyTurn = conversationTurn('send-history');
+  const turns = [historyTurn];
+  const items = [messageItem(historyTurn.id, 'send-history-text', 0, sendHistory)];
   let releaseSend = () => {};
+  let sendStarted;
+  const sendPending = new Promise((resolve) => {
+    sendStarted = resolve;
+  });
   let extendReply = () => {};
-  await mockRpc(sendPage, async (call, socket) => {
-    switch (call.method) {
-      case 'initialize':
-        return { protocol_version: 16, instance_id: 'fixture-instance' };
-      case 'model/list':
-        return {
-          current: 'fixture/coding',
-          choices: [
-            { id: 'fixture/coding', name: 'Fixture', provider: 'fixture', current: true, recent: true },
-          ],
-        };
-      case 'subscription/unsubscribe':
-        sendSubs.delete(call.params.subscription_id);
-        return null;
-      case 'subscription/subscribe': {
-        const scope = call.params.scope;
-        const subscription_id = String(sendSubs.size + 1);
-        sendSubs.set(subscription_id, { socket, scope });
-        return {
-          subscription_id,
-          snapshot: {
-            scope,
-            projects: scope.kind === 'projects' ? [sendProject] : [],
-            sessions: scope.kind === 'projects' ? [] : [sendSession],
-            messages: scope.kind === 'session' ? sendMessages : [],
-            branches: scope.kind === 'session' ? [makeBranch('render-session', 'output-entry')] : [],
-          },
-        };
-      }
-      case 'session/send': {
-        const messageId = call.params.message_id;
-        const text = call.params.input.content[0].text;
-        await new Promise((resolve) => {
-          releaseSend = resolve;
+  let sendFixture;
+  sendFixture = await mockTurnConversation(sendPage, {
+    turns,
+    items,
+    handle: async (call) => {
+      if (call.method !== 'session/send') return undefined;
+      const messageId = call.params.input_item_id;
+      const text = call.params.input.content[0].text;
+      await new Promise((resolve) => {
+        releaseSend = resolve;
+        sendStarted();
+      });
+      const turn = conversationTurn(`${messageId}-turn`, {
+        parent: { kind: 'end_of_turn', turn_id: historyTurn.id },
+        running: true,
+      });
+      const sent = messageItem(turn.id, messageId, 0, text, {
+        source: { kind: 'user' },
+        submission: {
+          original_branch_id: turn.branch_id,
+          original_mode: 'followup',
+          queue_order: '1',
+          created_at: turn.created_at,
+        },
+      });
+      const reply = messageItem(
+        turn.id,
+        `${messageId}-reply`,
+        1,
+        `Reply ${text}\n\n`.repeat(12),
+        {},
+        'temporary',
+      );
+      turns.push(turn);
+      items.push(sent, reply);
+      const range_id = 'send-live';
+      sendFixture.event({ kind: 'turn_baseline', range_id, turn });
+      sendFixture.event({ kind: 'item_baseline', range_id, item: sent });
+      sendFixture.event({ kind: 'item_baseline', range_id, item: reply });
+      sendFixture.event({
+        kind: 'branch',
+        branch: {
+          id: turn.branch_id,
+          session_id: turn.session_id,
+          fork: null,
+          head: { kind: 'running', turn_id: turn.id },
+        },
+      });
+      extendReply = () => {
+        reply.body.content[0].text += '\n\nLater stream';
+        sendFixture.event({
+          kind: 'item_update',
+          update: { session_id: turn.session_id, turn_id: turn.id, item: reply },
         });
-        const sent = makeMessage(messageId, 'render-session', [textPart(`${messageId}-text`, text)], {
-          role: 'user',
-          parent_id: 'output-entry',
-          queue_order: '2',
-          queue: { kind: 'claimed', by: `${messageId}-reply` },
-          execution: null,
-        });
-        const reply = makeMessage(
-          `${messageId}-reply`,
-          'render-session',
-          [textPart(`${messageId}-reply-text`, `Reply ${text}\n\n`.repeat(12))],
-          {
-            parent_id: messageId,
-            execution: { kind: 'running', started_at: '', usage: zeroUsage },
-          },
-        );
-        const publish = (message) => {
-          for (const [subscription_id, item] of sendSubs) {
-            if (item.scope.kind !== 'session') continue;
-            for (const event of [
-              { kind: 'message_baseline', range_id: 'fixture-live', message },
-              { kind: 'branch', branch: makeBranch('render-session', message.id) },
-            ])
-              item.socket.send(
-                JSON.stringify({ jsonrpc: '2.0', method: 'event', params: { subscription_id, event } }),
-              );
-          }
-        };
-        publish(sent);
-        publish(reply);
-        extendReply = () =>
-          publish({
-            ...reply,
-            parts: [textPart(`${messageId}-reply-text`, `${reply.parts[0].body.text}\n\nLater stream`)],
-          });
-        return null;
-      }
-      default:
-        throw new Error(`Unexpected fixture RPC: ${call.method}`);
-    }
+      };
+      return null;
+    },
   });
   await sendPage.goto(process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:8092');
   await waitForApp(sendPage);
@@ -293,7 +272,7 @@ try {
   });
   await sendPage.locator('#scroll-bottom').waitFor({ state: 'visible' });
   await sendPage.locator('#send').click();
-  await sendPage.waitForTimeout(50);
+  await sendPending;
   assert.equal(
     await sendPage.locator('#conversation').evaluate((node) => node.scrollTop),
     80,

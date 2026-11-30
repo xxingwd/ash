@@ -54,7 +54,6 @@ let registration = 0,
   navigations = 0,
   projectSubscription;
 const sockets = await mockTurnRpc(page, (call) => {
-  if (call.method === 'initialize') return { protocol_version: 16, instance_id: 'fixture-instance' };
   if (call.method === 'model/defaults') return { model: 'fixture/coding', child_model: null };
   if (call.method === 'model/list')
     return {
@@ -89,11 +88,11 @@ const sockets = await mockTurnRpc(page, (call) => {
   }
   throw new Error(`Unexpected sidebar RPC: ${call.method}`);
 });
-await page.addInitScript((project) => {
+await page.addInitScript(() => {
   if (window.top !== window) return;
   if (!localStorage.getItem('ash.last-session'))
-    localStorage.setItem('ash.last-session', JSON.stringify({ project: project.id, id: 'root' }));
-}, project);
+    localStorage.setItem('ash.last-session', JSON.stringify({ id: 'root' }));
+});
 const row = (id) => page.locator(`[data-sidebar-projects] .project-group .session-row[data-session="${id}"]`);
 const toggle = (id) => row(id).locator('..').locator('.agent-expand');
 const children = (id) => page.locator(`#session-agents-${id}`);
@@ -217,8 +216,35 @@ async function checkLongCommandList() {
     activated.id,
   );
   assert.deepEqual(await recentOrder(), [activated.id, ...initialRecent.slice(0, -1)]);
+  assert.ok(
+    await oldNode.evaluate((node) => node.isConnected && node === document.activeElement),
+    'Activity preserves the focused project row while Recent is reordered',
+  );
+  const recentActivated = page.locator(
+    `#project-list .recent-sessions .session-row[data-session="${activated.id}"]`,
+  );
+  await recentActivated.focus();
+  const recentNode = await recentActivated.elementHandle();
+  activated.updated_at = '2026-01-01T00:00:00.000000000Z';
+  emit(activated);
+  await page.waitForFunction((id) => {
+    const rows = document.querySelectorAll('#project-list .recent-sessions .session-row');
+    return rows.length === 7 && rows[0].dataset.session === id;
+  }, activated.id);
+  assert.ok(
+    await recentNode.evaluate((node) => node.isConnected && node === document.activeElement),
+    'A Recent row that leaves the activity window keeps its focus and identity',
+  );
   await row('root').click();
   await selected('root');
+  activated.updated_at = '2026-01-02T00:00:00.000000000Z';
+  emit(activated);
+  await recentActivated.waitFor({ state: 'detached' });
+  assert.deepEqual(
+    await recentOrder(),
+    initialRecent,
+    'The next update restores the unfocused activity window',
+  );
   await page.reload({ waitUntil: 'commit' });
 
   await selected('root');

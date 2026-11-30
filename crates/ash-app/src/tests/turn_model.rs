@@ -168,7 +168,7 @@ async fn preserved_receipt_prefix_locates_its_real_execution_without_inventing_a
         &execution,
         &[
             Part::text("confirmed before the input batch"),
-            Part::new(PartBody::Reasoning {
+            Part::new(ash_core::ItemBody::Reasoning {
                 text: "recorded reasoning".into(),
                 elapsed_seconds: 1,
             }),
@@ -182,9 +182,7 @@ async fn preserved_receipt_prefix_locates_its_real_execution_without_inventing_a
         session_id: session,
         turn_id: execution.id,
         position: 5,
-        body: crate::turn_parts::body(&Part::text("after batch"), |_, _| unreachable!())
-            .unwrap()
-            .unwrap(),
+        body: Part::text("after batch").body.output().unwrap().clone(),
         provider: None,
     };
     store

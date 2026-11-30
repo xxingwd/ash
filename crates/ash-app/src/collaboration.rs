@@ -377,17 +377,21 @@ impl Runtime {
         }
     }
 
-    async fn visible_workspaces(&self, caller: &Session) -> Result<Vec<crate::Project>> {
-        let current = self.store.workspace(caller.id).await?;
-        let mut projects = vec![current.clone()];
+    async fn visible_workspaces(
+        &self,
+        caller: &Session,
+    ) -> Result<(ProjectId, Vec<crate::Project>)> {
+        let workspace = self.store.workspace(caller.id).await?;
+        let current = workspace.id;
+        let mut projects = vec![workspace];
         if caller.parent_id.is_none() && self.store.bot_enabled(caller.id).await?.is_some() {
             for id in self.store.bot_allowed_projects(caller.id).await? {
-                if id != current.id {
+                if id != current {
                     projects.push(self.store.project(id).await?);
                 }
             }
         }
-        Ok(projects)
+        Ok((current, projects))
     }
 
     async fn list_workspaces(&self, context: &ToolContext, value: Value) -> Result<ToolOutput> {
@@ -395,8 +399,7 @@ impl Runtime {
         let caller = self
             .validate_invocation(&Invocation::Tool(context.clone()))
             .await?;
-        let current = self.store.workspace_id(caller.id).await?;
-        let projects = self.visible_workspaces(&caller).await?;
+        let (current, projects) = self.visible_workspaces(&caller).await?;
         let mut listings = Vec::new();
         for project in projects {
             let is_current = project.id == current;
@@ -420,24 +423,32 @@ impl Runtime {
         let caller = self
             .validate_invocation(&Invocation::Tool(context.clone()))
             .await?;
-        if !self
-            .visible_workspaces(&caller)
-            .await?
-            .iter()
-            .any(|project| project.id == args.workspace)
-        {
+        let (_, projects) = self.visible_workspaces(&caller).await?;
+        if !projects.iter().any(|project| project.id == args.workspace) {
             return Err(AppError::Forbidden.into());
         }
+
         let mut agents = Vec::new();
+        let mut workspace_allowed = None;
         for session in self.store.workspace_sessions(args.workspace).await? {
             let view = self.session_view(session).await?;
             let session = &view.session;
             let controllable = session.parent_id == Some(caller.id);
-            let can_start_work = controllable
-                && self
-                    .store
-                    .bot_workspace_allowed(caller.root_id, args.workspace)
-                    .await?;
+            let can_start_work = if controllable {
+                match workspace_allowed {
+                    Some(allowed) => allowed,
+                    None => {
+                        let allowed = self
+                            .store
+                            .bot_workspace_allowed(caller.root_id, args.workspace)
+                            .await?;
+                        workspace_allowed = Some(allowed);
+                        allowed
+                    }
+                }
+            } else {
+                false
+            };
             agents.push(json!({"id":session.id,"name":session.name,"title":session.title,"root_id":session.root_id,"parent_id":session.parent_id,"workspace_id":args.workspace,"active_turn_id":view.active_turn_id,"queued":view.queued,"last_result":view.last_result,"controllable":controllable,"can_start_work":can_start_work}));
         }
         Ok(serde_json::to_string(&agents)
@@ -742,16 +753,16 @@ impl Runtime {
             } = &input.body
             {
                 let mode = submission.original_mode;
-                let cause = if matches!(
-                    &input.body,
+                let cause = match &input.body {
                     ItemBody::Message {
                         source: MessageSource::AgentFinished { .. },
                         ..
-                    }
-                ) {
-                    crate::progression::InputCause::CompletionReport(mode)
-                } else {
-                    crate::progression::InputCause::Agent(mode)
+                    } => crate::progression::InputCause::CompletionReport(mode),
+                    ItemBody::Message {
+                        source: MessageSource::ScheduledTask { .. },
+                        ..
+                    } => crate::progression::InputCause::Scheduled(mode),
+                    _ => crate::progression::InputCause::Agent(mode),
                 };
                 self.request_progression(session, cause).await?;
             }
@@ -801,11 +812,7 @@ impl Runtime {
     ) -> Result<Option<ItemId>> {
         if self.store.bot_enabled(owner).await?.is_some() {
             let Some(id) = request else {
-                #[cfg(test)]
-                let legacy_fixture = !self.store.channels(Some(owner)).await?.is_empty();
-                #[cfg(not(test))]
-                let legacy_fixture = false;
-                if self.store.bot_thread_owner(owner).await?.is_some() || legacy_fixture {
+                if self.store.bot_thread_owner(owner).await?.is_some() {
                     return Err(AshError::Config(
                         "Channel delegation requires the original request_id".into(),
                     ));
@@ -930,7 +937,7 @@ mod tests {
             let output = collaboration
                 .prepare(&ash_core::PrepareContext {
                     session_id: SessionId::new(),
-                    message_id: ash_core::MessageId::new(),
+                    turn_id: ash_core::TurnId::new(),
                     working_directory: directory.path(),
                     cancellation: &cancellation,
                     boundary,

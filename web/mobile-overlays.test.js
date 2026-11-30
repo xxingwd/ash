@@ -1,6 +1,6 @@
 import { chromium } from 'playwright';
 import assert from 'node:assert/strict';
-import { mockConversation, setTheme, waitForApp } from './test-helpers.js';
+import { mockTextConversation, setTheme, waitForApp } from './test-helpers.js';
 
 // Layout-only regression: all settings reads/writes are intercepted; no fixture data is changed.
 const browser = await chromium.launch({
@@ -51,7 +51,7 @@ async function closeWithEscape(overlay) {
 }
 
 try {
-  await mockConversation(page, 'Mobile overlay regression');
+  await mockTextConversation(page, 'Mobile overlay regression');
   await page.goto(process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:8092');
   await waitForApp(page);
   const settings = page.locator('#settings-dialog');
@@ -77,6 +77,8 @@ try {
         phone ? 'horizontal' : 'vertical',
       );
       const box = await settings.boundingBox();
+      const initialHeading = await page.locator('.settings-heading').boundingBox();
+      within(await page.locator('#close-settings').boundingBox(), box, 'Initial settings close action');
       if (phone) {
         assert.deepEqual(box, { x: 0, y: 0, ...viewport }, `Settings fills ${viewport.width}px ${theme}`);
         assert.equal(await settings.evaluate((node) => getComputedStyle(node).borderRadius), '0px');
@@ -117,6 +119,12 @@ try {
       );
       const heading = page.locator('.settings-heading');
       const headingBox = await heading.boundingBox();
+      assert.deepEqual(headingBox, initialHeading, 'Navigating settings never scrolls the dialog header');
+      assert.equal(
+        await settings.evaluate((node) => node.scrollTop),
+        0,
+        'Settings navigation owns its scrolling',
+      );
       await panels.evaluate((node) => {
         node.scrollTop = node.scrollHeight;
       });

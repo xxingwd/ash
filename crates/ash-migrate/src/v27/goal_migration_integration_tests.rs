@@ -1,8 +1,9 @@
 //! Real Store -> public inspector -> isolated target SQLite Goal roundtrips.
 use super::{fixture::SourceFixture, inspect, tests::facts};
 use crate::legacy::MessageRef;
+use crate::legacy::MessageResult;
 use crate::GoalState;
-use ash_core::{BranchId, MessageId, MessageResult, PartId, SessionId, StopReason};
+use ash_core::{BranchId, MessageId, PartId, SessionId, StopReason};
 
 #[tokio::test]
 async fn goal_cas_and_clear_roundtrip_without_messages_or_source_changes() {

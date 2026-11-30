@@ -121,6 +121,7 @@ export type MessageSource =
   | { kind: 'assistant' }
   | { kind: 'user' }
   | { kind: 'goal'; revision: string }
+  | { kind: 'scheduled_task'; schedule_id: string; scheduled_at: string }
   | { kind: 'channel'; channel_id: string; sender: string }
   | { kind: 'agent'; source: Reference }
   | { kind: 'agent_finished'; execution: TurnRef; result: TurnResult }
@@ -129,6 +130,7 @@ export type MessageSourcePreview =
   | { kind: 'assistant' }
   | { kind: 'user' }
   | { kind: 'goal'; revision: string }
+  | { kind: 'scheduled_task'; schedule_id: string; scheduled_at: string }
   | { kind: 'channel'; channel_id: string; sender: string }
   | { kind: 'agent'; source: ReferencePreview }
   | { kind: 'agent_finished'; execution: TurnRef; result: TurnResultPreview }

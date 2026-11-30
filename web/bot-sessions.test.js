@@ -2,12 +2,12 @@ import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright';
 import { createServer } from 'vite-plus';
-import { botRestView, makeSession, selectField } from './test-helpers.js';
+import { botRestView, makeTurnSession, selectField } from './test-helpers.js';
 
 const workspace = { id: 'hidden', directory: '/fixture/bot', name: 'Bot workspace', archived: false };
-const web = makeSession('web', workspace.id, { title: 'Web chat', bot_enabled: true });
-const external = makeSession('external', workspace.id, { title: '林小雨', bot_enabled: true });
-const automatic = makeSession('private', workspace.id, { title: '陈明', bot_enabled: true });
+const web = makeTurnSession('web', workspace.id, { title: 'Web chat', bot_enabled: true });
+const external = makeTurnSession('external', workspace.id, { title: '林小雨', bot_enabled: true });
+const automatic = makeTurnSession('private', workspace.id, { title: '陈明', bot_enabled: true });
 const automaticThread = { session_id: automatic.id, channel_id: 'private-channel', name: automatic.title };
 const configuration = {
   name: 'Multi-session Bot',
@@ -146,14 +146,12 @@ try {
       }
       const result =
         method === 'initialize'
-          ? { instance_id: 'bot-sessions', protocol_version: 16 }
-          : method === 'session/read'
-            ? snapshot({ kind: 'session', session_id: params.session_id })
-            : method === 'terminal/list'
-              ? []
-              : method === 'model/list'
-                ? { current: 'fixture/coding', choices: [] }
-                : null;
+          ? { instance_id: 'bot-sessions', protocol_version: 19 }
+          : method === 'terminal/list'
+            ? []
+            : method === 'model/list'
+              ? { current: 'fixture/coding', choices: [] }
+              : null;
       send({ id, result });
     });
   });

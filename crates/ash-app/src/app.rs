@@ -204,6 +204,28 @@ impl App {
         })
         .await
     }
+    /// Atomically create an ordinary root Session and its first follow-up input.
+    pub async fn start_session(
+        &self,
+        id: SessionId,
+        project_id: ProjectId,
+        model: String,
+        item_id: ItemId,
+        input: Input,
+    ) -> Result<BranchId> {
+        input.validate()?;
+        let bytes = input.byte_len().saturating_add(model.len());
+        self.call(false, bytes, |reply| Command::StartSession {
+            id,
+            project_id,
+            model,
+            item_id,
+            input,
+            reply,
+        })
+        .await
+    }
+
     /// Create a root Session with a complete, fixed definition and resolved model.
     /// This trusted Rust API never deserializes Tool/Extension executors from configuration.
     /// Exact retries reuse the ID; a different definition under that ID conflicts.

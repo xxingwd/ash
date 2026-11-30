@@ -13,7 +13,7 @@ python3 scripts/cleanup-bot-workspace.py --data-dir /path/to/data --project-id <
 python3 scripts/cleanup-bot-workspace.py --data-dir /path/to/data --project-id <UUID> --apply
 ```
 
-工具适用于 Unix、schema35 及旧版 schema25／26／27／28，需 Python3 和 tmux。它只检查既有
+工具适用于 Unix、schema 25／26／27／28／35／40／41／42，需 Python3 和 tmux。它只检查既有
 Project／Session／工作区引用，不恢复旧消息表或增加扫描。它不是数据库版本升级，不新增RPC或工具
 能力，不会在启动、页面关闭或删除 Bot 时自动运行，也没有递归删除／`delete_contents` 开关。
 预览可以只读打开运行中的库，但不承诺预览事实在之后仍有效；apply 要求独占 `ash.lock`，在写

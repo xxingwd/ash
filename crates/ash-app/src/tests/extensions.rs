@@ -1,6 +1,6 @@
 use super::*;
 use ash_core::{
-    ContextRecord, ContextUpdate, InstructionFile, ModelContext, ModelItem, SummaryProgress,
+    ContextRecord, ContextUpdate, InstructionFile, ItemSummary, ModelContext, ModelItem,
 };
 use std::path::PathBuf;
 
@@ -31,18 +31,7 @@ async fn confirm_parts(store: &Store, turn: &Turn, parts: Vec<Part>) {
         .into_iter()
         .enumerate()
         .map(|(index, part)| {
-            let body = crate::turn_parts::body(&part, |message, part| {
-                let turn_id = ash_core::TurnId::from(uuid::Uuid::from(message));
-                Ok(match part {
-                    Some(part) => ash_core::TurnCursor::ThroughItem {
-                        turn_id,
-                        item_id: ItemId::from(uuid::Uuid::from(part)),
-                    },
-                    None => ash_core::TurnCursor::EndOfTurn { turn_id },
-                })
-            })
-            .unwrap()
-            .unwrap();
+            let body = part.body.output().unwrap().clone();
             Item {
                 id: ItemId::from(uuid::Uuid::from(part.id)),
                 session_id: turn.session_id,
@@ -198,9 +187,7 @@ async fn historical_agent_snapshots_are_plain_text_not_effective_context() {
             .await
             .unwrap()
             .body,
-        crate::turn_parts::body(&part, |_, _| unreachable!())
-            .unwrap()
-            .unwrap()
+        part.body.output().unwrap().clone()
     );
     send(&app, session, ItemId::new(), "next task".into(), None)
         .await
@@ -244,7 +231,7 @@ async fn summary_covering_a_migrated_baseline_covers_its_historical_text_but_not
         }],
     });
     let historical = Part::text("Historical Agent context snapshot (not live)");
-    let baseline = Part::new(PartBody::ContextBaseline {
+    let baseline = Part::new(ash_core::ItemBody::ContextBaseline {
         values: vec![rule.clone()],
         system: ash_core::render_system(std::slice::from_ref(&rule)),
     });
@@ -262,11 +249,13 @@ async fn summary_covering_a_migrated_baseline_covers_its_historical_text_but_not
     confirm_parts(
         &store,
         &execution,
-        vec![Part::new(PartBody::Summary {
-            progress: SummaryProgress::Finished {
+        vec![Part::new(ash_core::ItemBody::Summary {
+            progress: ItemSummary::Finished {
                 text: "summary".into(),
-                covered_through: MessageId::from(uuid::Uuid::from(execution.id)),
-                covered_part: Some(baseline.id),
+                covered: ash_core::TurnCursor::ThroughItem {
+                    turn_id: execution.id,
+                    item_id: ItemId::from(uuid::Uuid::from(baseline.id)),
+                },
                 elapsed_seconds: 0,
             },
         })],
@@ -300,9 +289,7 @@ async fn summary_covering_a_migrated_baseline_covers_its_historical_text_but_not
             .await
             .unwrap()
             .body,
-        crate::turn_parts::body(&historical, |_, _| unreachable!())
-            .unwrap()
-            .unwrap()
+        historical.body.output().unwrap().clone()
     );
     store.close().await.unwrap();
 }
@@ -565,7 +552,7 @@ async fn compaction_reload_fork_and_copy_preserve_context_facts_and_revocation()
             store,
             &execution,
             vec![
-                Part::new(PartBody::Context { update }),
+                Part::new(ash_core::ItemBody::Context { update }),
                 Part::text("answer"),
             ],
         )
@@ -586,15 +573,14 @@ async fn compaction_reload_fork_and_copy_preserve_context_facts_and_revocation()
         &store,
         &compact,
         vec![
-            Part::new(PartBody::Summary {
-                progress: SummaryProgress::Finished {
+            Part::new(ash_core::ItemBody::Summary {
+                progress: ItemSummary::Finished {
                     text: "summary".into(),
-                    covered_part: None,
-                    covered_through: MessageId::from(uuid::Uuid::from(first.id)),
+                    covered: ash_core::TurnCursor::EndOfTurn { turn_id: first.id },
                     elapsed_seconds: 0,
                 },
             }),
-            Part::new(PartBody::ContextBaseline {
+            Part::new(ash_core::ItemBody::ContextBaseline {
                 values: vec![rule.clone()],
                 system: ash_core::render_system(std::slice::from_ref(&rule)),
             }),

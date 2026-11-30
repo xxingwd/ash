@@ -108,7 +108,7 @@ pub(crate) async fn test_context(agent: &crate::Agent) -> Result<String, AshErro
         &Default::default(),
         &PrepareContext {
             session_id: ash_core::SessionId::new(),
-            message_id: ash_core::MessageId::new(),
+            turn_id: ash_core::TurnId::new(),
             working_directory: &directory,
             cancellation: &cancellation,
             boundary: PrepareBoundary::Start,
@@ -151,7 +151,7 @@ mod tests {
         let cancellation = ash_core::CancellationToken::new();
         let context = PrepareContext {
             session_id: ash_core::SessionId::new(),
-            message_id: ash_core::MessageId::new(),
+            turn_id: ash_core::TurnId::new(),
             working_directory: std::path::Path::new("."),
             cancellation: &cancellation,
             boundary: PrepareBoundary::ModelRequest,
@@ -215,7 +215,7 @@ mod tests {
         let cancellation = ash_core::CancellationToken::new();
         let context = PrepareContext {
             session_id: ash_core::SessionId::new(),
-            message_id: ash_core::MessageId::new(),
+            turn_id: ash_core::TurnId::new(),
             working_directory: std::path::Path::new("."),
             cancellation: &cancellation,
             boundary: PrepareBoundary::Start,
@@ -253,7 +253,7 @@ mod tests {
             &Default::default(),
             &PrepareContext {
                 session_id: ash_core::SessionId::new(),
-                message_id: ash_core::MessageId::new(),
+                turn_id: ash_core::TurnId::new(),
                 working_directory: std::path::Path::new("."),
                 cancellation: &cancellation,
                 boundary: PrepareBoundary::Start,
@@ -291,7 +291,7 @@ mod tests {
         let cancellation = ash_core::CancellationToken::new();
         let mut context = PrepareContext {
             session_id: ash_core::SessionId::new(),
-            message_id: ash_core::MessageId::new(),
+            turn_id: ash_core::TurnId::new(),
             working_directory: std::path::Path::new("."),
             cancellation: &cancellation,
             boundary: PrepareBoundary::ModelRequest,
@@ -343,7 +343,7 @@ mod tests {
                 &confirmed,
                 &PrepareContext {
                     session_id: ash_core::SessionId::new(),
-                    message_id: ash_core::MessageId::new(),
+                    turn_id: ash_core::TurnId::new(),
                     working_directory: std::path::Path::new("."),
                     cancellation: &cancellation,
                     boundary,

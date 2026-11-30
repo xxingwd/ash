@@ -1,7 +1,7 @@
 //! Isolated profile of the real Turn/Item transactions and bounded RPC reads.
 //! Run `[turns=400] [tools_per_turn=1] [argument_bytes=512]`; set
 //! ASH_PROFILE_BYTES_PER_SECOND to throttle server-to-client TCP bytes.
-//! `--copy <migrated-temporary-directory> [--serve]` never accepts a user data path.
+//! `--copy <current-schema-temporary-directory> [--serve]` never accepts a user data path.
 use ash_app::{turns, App, AppConfig, Models, DETAIL_BYTES, HISTORY_LIMIT, ITEM_LIMIT};
 use ash_core::{
     BranchId, InputMode, Item, ItemBody, ItemId, MessageSource, ModelClient, ModelEvent,
@@ -116,7 +116,7 @@ impl Drop for Server {
 type Socket = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>;
 async fn connect(server: &Server) -> anyhow::Result<Socket> {
     let (mut socket, _) = connect_async(format!("ws://{}/rpc", server.socket_address)).await?;
-    send(&mut socket, 1, "initialize", json!({"protocol_version":16})).await?;
+    send(&mut socket, 1, "initialize", json!({"protocol_version":19})).await?;
     let (reply, _) = receive(&mut socket).await?;
     anyhow::ensure!(
         reply["id"] == 1 && reply.get("error").is_none(),
@@ -387,11 +387,23 @@ async fn read_profile(
         .last()
         .ok_or_else(|| anyhow::anyhow!("profile requires confirmed history"))?["id"]
         .clone();
-    let items = page(
+    let timeline = page(
         socket,
         4,
-        "session/items",
+        "session/timeline",
         json!({"session_id":session,"turn_id":turn,"position":{"kind":"latest"}}),
+        &subscription,
+    )
+    .await?;
+    let group = timeline.value["page"]["rows"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|row| row["kind"] == "group"))
+        .ok_or_else(|| anyhow::anyhow!("profile requires a visible process group"))?;
+    let items = page(
+        socket,
+        5,
+        "session/groupItems",
+        json!({"session_id":session,"turn_id":turn,"group":{"start":group["start"],"end":group["end"]},"position":{"kind":"latest"}}),
         &subscription,
     )
     .await?;
@@ -411,7 +423,7 @@ async fn read_profile(
         .ok_or_else(|| anyhow::anyhow!("profile requires a visible Tool Item"))?;
     let detail = page(
         socket,
-        5,
+        6,
         "session/itemDetail",
         json!({"session_id":session,"item_id":tool["id"]}),
         &subscription,
@@ -444,7 +456,7 @@ async fn read_profile(
         _ => anyhow::bail!("unexpected detail page: {}", detail.value),
     };
     Ok(
-        json!({"snapshot":snapshot.metrics(),"history":history.metrics(),"loaded_turns":turns.len(),"items":items.metrics(),"loaded_items":overviews.len(),"detail":detail.metrics(),"detail_result":detail_value}),
+        json!({"snapshot":snapshot.metrics(),"history":history.metrics(),"loaded_turns":turns.len(),"timeline":timeline.metrics(),"items":items.metrics(),"loaded_items":overviews.len(),"detail":detail.metrics(),"detail_result":detail_value}),
     )
 }
 
@@ -459,7 +471,7 @@ async fn main() -> anyhow::Result<()> {
     if args.first().map(String::as_str) == Some("--copy") {
         let path = args
             .get(1)
-            .ok_or_else(|| anyhow::anyhow!("expected a migrated temporary data copy"))?;
+            .ok_or_else(|| anyhow::anyhow!("expected a current-schema temporary data copy"))?;
         return profile_copy(
             Path::new(path),
             args.get(2).map(String::as_str) == Some("--serve"),
@@ -532,10 +544,7 @@ async fn profile_copy(path: &Path, serve: bool, bandwidth: u64) -> anyhow::Resul
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
     )?;
     let schema: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    anyhow::ensure!(
-        schema == 28,
-        "--copy requires an already migrated schema-28 temporary copy"
-    );
+    require_current_schema(schema)?;
     let (session, project, branch): (String, String, String) = connection.query_row("SELECT s.id,s.project_id,s.selected_branch_id FROM sessions s JOIN items i ON i.session_id=s.id WHERE i.kind='tool' GROUP BY s.id ORDER BY sum(length(i.body)) DESC LIMIT 1", [], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)))?;
     drop(connection);
     let started = Instant::now();
@@ -560,4 +569,60 @@ async fn profile_copy(path: &Path, serve: bool, bandwidth: u64) -> anyhow::Resul
     app.shutdown().await?;
     drop(server);
     Ok(())
+}
+
+fn require_current_schema(schema: i64) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        schema == ash_migrate::CURRENT_SCHEMA_VERSION,
+        "--copy requires a temporary copy already at schema {}; found {schema}; migrate the copy separately before profiling",
+        ash_migrate::CURRENT_SCHEMA_VERSION
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn current_copy_profiles_without_migration() {
+        let dir = tempfile::tempdir().unwrap();
+        seed(dir.path(), 1, 1, 16).await.unwrap();
+        profile_copy(dir.path(), false, 0).await.unwrap();
+        assert!(!std::fs::read_dir(dir.path()).unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .contains(".backup")
+        }));
+    }
+
+    #[tokio::test]
+    async fn old_copy_is_rejected_without_migration_or_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ash.sqlite3");
+        let db = rusqlite::Connection::open(&path).unwrap();
+        let old = ash_migrate::CURRENT_SCHEMA_VERSION - 1;
+        db.pragma_update(None, "user_version", old).unwrap();
+        drop(db);
+        let error = profile_copy(dir.path(), false, 0).await.unwrap_err();
+        assert!(error.to_string().contains(&format!("found {old}")));
+        let db = rusqlite::Connection::open(&path).unwrap();
+        let version: i64 = db
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, old);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn copy_requires_current_schema_without_migration() {
+        let current = ash_migrate::CURRENT_SCHEMA_VERSION;
+        assert!(require_current_schema(current).is_ok());
+        for version in [0, current - 1, current + 1] {
+            let error = require_current_schema(version).unwrap_err().to_string();
+            assert!(error.contains(&format!("found {version}")));
+        }
+    }
 }

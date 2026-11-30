@@ -1,6 +1,15 @@
 import { chromium } from 'playwright';
 import assert from 'node:assert/strict';
-import { waitForApp, mockConversation, openSettings, expandProcesses, toolPreview } from './test-helpers.js';
+import {
+  waitForApp,
+  mockTextConversation,
+  openSettings,
+  expandProcesses,
+  conversationTurn,
+  messageItem,
+  mockTurnConversation,
+  toolItem,
+} from './test-helpers.js';
 const browser = await chromium.launch({
   executablePath: process.env.ASH_WEB_BROWSER_PATH,
   args: ['--no-sandbox'],
@@ -24,7 +33,8 @@ async function addFont(page, name) {
 }
 async function openTypographySample() {
   await expandProcesses(page);
-  await page.locator('.tool-block').click();
+  await page.getByRole('button', { name: '展开过程分组', exact: true }).click();
+  await page.locator('[data-item=font-tool] button.tool-name').click();
   await page.locator('.tool-output pre').waitFor();
 }
 async function assertTypography() {
@@ -42,21 +52,20 @@ async function assertTypography() {
   assert.notEqual(prose[0], code[0]);
 }
 try {
-  await mockConversation(
-    page,
+  const turn = conversationTurn('font-turn');
+  const tool = toolItem(turn.id, 'font-tool', 0, {
+    name: 'bash',
+    description: 'pwd',
+    input: { command: 'pwd' },
+    result: { Ok: { text: 'done', attachments: [] } },
+  });
+  const answer = messageItem(
+    turn.id,
+    'font-answer',
+    1,
     '# 标题\n\nAsh 中文与 English `inline`。\n\n- 列表\n\n| Table |\n| --- |\n| Value |\n\n```rust\nfn main() {}\n```',
-    {
-      tools: [
-        {
-          id: 'font-tool',
-          name: 'bash',
-          preview: toolPreview('pwd'),
-          input: { command: 'pwd' },
-          result: { kind: 'ok', text: 'done', attachments: [] },
-        },
-      ],
-    },
   );
+  await mockTurnConversation(page, { turns: [turn], items: [tool.item, answer], details: [tool.detail] });
   const origin = process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:5178';
   await page.goto(origin);
   await waitForApp(page);
@@ -85,7 +94,7 @@ try {
   await openSettings(page);
   assert.deepEqual(await preferences(), { english: ['inter', 'cascadia'], chinese: ['pingfang', 'yahei'] });
   const sibling = await context.newPage();
-  await mockConversation(sibling, 'Other tab');
+  await mockTextConversation(sibling, 'Other tab');
   await sibling.goto(origin);
   await waitForApp(sibling);
   await openSettings(sibling);
@@ -113,6 +122,10 @@ try {
   await addFont(page, 'Inter');
   for (const width of [1440, 375, 320]) {
     await page.setViewportSize({ width, height: 960 });
+    // Let responsive styles and the overlay scrollbar measure the new viewport.
+    await page.evaluate(
+      () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
+    );
     assert.equal(
       await page.locator('#settings-dialog').evaluate((n) => n.scrollWidth > n.clientWidth),
       false,

@@ -24,19 +24,22 @@ import { SelectField } from '/src/components/select-field';
 import { FormField } from '/src/components/form-field';
 import { CheckField } from '/src/components/check-field';
 import { SwitchField } from '/src/components/switch-field';
-import { PartStep } from '/src/components/step';
+import { ItemStep } from '/src/components/step';
+import { SessionPaneContext } from '/src/session-context';
+import { conversationItem, conversationTurn, toolItem } from '/test-fixtures/conversation.js';
 import { MessageStatus } from '/src/components/message-status';
 import '/src/theme';
 import '/src/form-controls.css';
 import '/src/styles.css';
 import '/src/settings.css';
-const usage = {input_tokens:0,output_tokens:0,generation_ms:0};
+const pane = {paneId:'primary', domId: id => id, itemDomId: id => id, target: () => ({kind:'empty'}), reading: () => ({}), readOnly: () => false, refs:{}};
+const expanded = new Set();
 function Fixture() {
   const [live,setLive] = createSignal(true);
   const [disabled,setDisabled] = createSignal(false);
   window.disableControls = setDisabled;
   window.finishControls = () => setLive(false);
-  return <>
+  return <SessionPaneContext.Provider value={pane}>
     <For each={['plain','settings']} >{context => <section id={context} class={context === 'settings' ? 'settings-dialog' : ''}>
       <IconButton aria-label={context + ' action'}><Icon name="refresh" /></IconButton>
       <IconButton class="layout-hook" aria-label={context + ' layout action'}><Icon name="refresh" /></IconButton>
@@ -49,10 +52,10 @@ function Fixture() {
     <input id="explicit-field" class="text-input" disabled={disabled()} aria-label="explicit field" />
     <div class="composer" id="composer-fixture"><textarea disabled={disabled()} aria-label="composer field" /></div>
     <div id="raw"><input disabled aria-label="raw field" /><input disabled type="file" /><input disabled type="checkbox" /></div>
-    <div id="status"><MessageStatus label="Working" running={live()} failed={false} elapsed="" tools={0} toggle={false} open={false} onToggle={() => {}} execution={{kind:'running',started_at:'2026-11-12T00:00:00Z',usage}} /></div>
-    <PartStep sessionId="s" messageId="m" live={live()} part={{id:'tool',position:0,durability:'temporary',body:{kind:'tool',name:'bash',call_id:'call',progress:{kind:'running',preview:{description:'sleep 100',resource:null,changes:null}}}}} />
-    <PartStep sessionId="s" messageId="m" live={live()} part={{id:'summary',position:1,durability:'temporary',body:{kind:'summary',progress:{kind:'running',started_at:'2026-11-12T00:00:00Z'}}}} />
-  </>;
+    <div id="status"><MessageStatus turn={conversationTurn('turn', {sessionId:'s', running:live()})} toggle={false} open={false} onToggle={() => {}} /></div>
+    <ItemStep observed="s" sessionId="s" running={live()} expanded={expanded} item={toolItem('turn', 'tool', 0, {name:'bash', description:'sleep 100', phase:live() ? 'running' : 'finished'}).item} />
+    <ItemStep observed="s" sessionId="s" running={live()} expanded={expanded} item={conversationItem('turn', 'summary', 1, {kind:'summary', phase:live() ? 'running' : 'finished', text:live() ? '' : 'summary'}, live() ? 'temporary' : 'confirmed')} />
+  </SessionPaneContext.Provider>;
 }
 render(() => <Router><Route path="*all" component={Fixture} /></Router>,document.getElementById('root'));
 `
@@ -193,7 +196,11 @@ try {
         }
         for (const reducedMotion of ['no-preference', 'reduce']) {
           await page.emulateMedia({ reducedMotion });
-          for (const selector of ['#status .message-result', '.tool-name', '.summary-card .process-label']) {
+          for (const selector of [
+            '#status .message-result',
+            '.tool-name',
+            '[data-item="summary"] > :first-child',
+          ]) {
             const css = await page.locator(selector).evaluate((node) => {
               const css = getComputedStyle(node);
               return {
@@ -216,7 +223,11 @@ try {
           'solid',
           'Forced colors restores a system field focus ring',
         );
-        for (const selector of ['#status .message-result', '.tool-name', '.summary-card .process-label']) {
+        for (const selector of [
+          '#status .message-result',
+          '.tool-name',
+          '[data-item="summary"] > :first-child',
+        ]) {
           assert.equal(
             await page.locator(selector).evaluate((node) => getComputedStyle(node).animationName),
             'none',
@@ -228,7 +239,7 @@ try {
         }
         await page.emulateMedia({ forcedColors: 'none' });
         await page.evaluate(() => window.finishControls());
-        for (const selector of ['.tool-name', '.summary-card .process-label'])
+        for (const selector of ['.tool-name', '[data-item="summary"] > :first-child'])
           assert.equal(
             await page.locator(selector).evaluate((node) => getComputedStyle(node).animationName),
             'none',

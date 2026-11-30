@@ -28,7 +28,7 @@ use std::{
 use tokio::sync::{mpsc, Mutex, OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 use ts_rs::TS;
-const PROTOCOL_VERSION: u64 = 16;
+const PROTOCOL_VERSION: u64 = 19;
 const MAX_BATCH_CALLS: usize = 32;
 const MAX_IN_FLIGHT_REQUESTS: usize = 16;
 type RpcResult = Result<Value, Error>;
@@ -352,8 +352,16 @@ async fn serve(socket: WebSocket, state: WebState) {
     let _ = state.app.release_observer(observer_id).await;
 }
 
-fn admit_request(request: Request, in_flight: usize) -> Result<(Vec<Call>, bool), RpcResponse> {
-    let overloaded = || RpcResponse::from(business(AppError::Overloaded.into()), Some(Version::V2));
+fn admit_request(
+    request: Request,
+    in_flight: usize,
+) -> Result<(Vec<Call>, bool), Box<RpcResponse>> {
+    let overloaded = || {
+        Box::new(RpcResponse::from(
+            business(AppError::Overloaded.into()),
+            Some(Version::V2),
+        ))
+    };
     let (calls, batch) = match request {
         Request::Single(call) => (vec![call], false),
         Request::Batch(calls) => (calls, true),
@@ -362,17 +370,17 @@ fn admit_request(request: Request, in_flight: usize) -> Result<(Vec<Call>, bool)
         return Err(overloaded());
     }
     if calls.is_empty() {
-        return Err(RpcResponse::from(
+        return Err(Box::new(RpcResponse::from(
             Error::invalid_request(),
             Some(Version::V2),
-        ));
+        )));
     }
     // A mixed batch cannot order its response before a baseline without
     // holding up the observation FIFO. Reject without taking an in-flight slot.
     if batch && mixed_batch(&calls) {
-        return Err(RpcResponse::Batch(
+        return Err(Box::new(RpcResponse::Batch(
             calls.into_iter().filter_map(reject_mixed_call).collect(),
-        ));
+        )));
     }
     if in_flight >= MAX_IN_FLIGHT_REQUESTS {
         return Err(overloaded());
@@ -392,10 +400,17 @@ mod admission_tests {
     }
 
     #[test]
+    fn submission_storage_failures_preserve_unknown_outcome() {
+        let error = submission_error(AppError::StorageUnavailable.into());
+        assert_eq!(error.data.unwrap()["kind"], "OutcomeUnknown");
+        let conflict = submission_error(AppError::Conflict.into());
+        assert_eq!(conflict.data.unwrap()["kind"], "Conflict");
+    }
+    #[test]
     fn mixed_batch_keeps_member_ids_at_in_flight_limit() {
         let request = Request::Batch(mixed_calls());
-        let Err(RpcResponse::Batch(outputs)) = admit_request(request, MAX_IN_FLIGHT_REQUESTS)
-        else {
+        let response = admit_request(request, MAX_IN_FLIGHT_REQUESTS).unwrap_err();
+        let RpcResponse::Batch(outputs) = *response else {
             panic!("expected individual mixed-batch errors at capacity");
         };
         assert_eq!(outputs.len(), 2);
@@ -413,32 +428,45 @@ mod admission_tests {
         let mut calls = mixed_calls();
         calls.resize(MAX_BATCH_CALLS + 1, calls[1].clone());
         assert_eq!(
-            admit_request(Request::Batch(calls), 0).unwrap_err(),
+            *admit_request(Request::Batch(calls), 0).unwrap_err(),
             RpcResponse::from(business(AppError::Overloaded.into()), Some(Version::V2))
         );
     }
 }
 
-fn produces_observations(method: &str) -> bool {
-    matches!(
-        method,
-        "subscription/subscribe"
-            | "session/debugTurns"
-            | "session/debugItems"
-            | "session/debugItemDetail"
-            | "session/history"
-            | "session/queue"
-            | "session/timeline"
-            | "session/groupItems"
-            | "session/items"
-            | "session/itemDetail"
-    )
+enum ObservationMethod {
+    Subscribe,
+    DebugTurns,
+    DebugItems,
+    DebugItemDetail,
+    History,
+    Queue,
+    Timeline,
+    GroupItems,
+    ItemDetail,
+}
+
+impl ObservationMethod {
+    fn parse(method: &str) -> Option<Self> {
+        Some(match method {
+            "subscription/subscribe" => Self::Subscribe,
+            "session/debugTurns" => Self::DebugTurns,
+            "session/debugItems" => Self::DebugItems,
+            "session/debugItemDetail" => Self::DebugItemDetail,
+            "session/history" => Self::History,
+            "session/queue" => Self::Queue,
+            "session/timeline" => Self::Timeline,
+            "session/groupItems" => Self::GroupItems,
+            "session/itemDetail" => Self::ItemDetail,
+            _ => return None,
+        })
+    }
 }
 
 fn mixed_batch(calls: &[Call]) -> bool {
     let mut observation_calls = calls.iter().filter_map(|call| match call {
         Call::MethodCall(call) if call.jsonrpc == Some(Version::V2) => {
-            Some(produces_observations(&call.method))
+            Some(ObservationMethod::parse(&call.method).is_some())
         }
         _ => None,
     });
@@ -493,6 +521,14 @@ fn business(error: AshError) -> Error {
         data: Some(json!({"kind": kind})),
     }
 }
+fn submission_error(error: AshError) -> Error {
+    match error {
+        AshError::App(AppError::StorageUnavailable) | AshError::Storage(_) | AshError::Io(_) => {
+            business(AppError::OutcomeUnknown.into())
+        }
+        other => business(other),
+    }
+}
 pub(crate) const fn app_error_kind(kind: ash_core::AppError) -> &'static str {
     match kind {
         ash_core::AppError::Busy => "Busy",
@@ -540,6 +576,7 @@ parameters! {
     ProjectRename {project_id:ProjectId,name:Option<String>}
     ProjectReorder {project_id:ProjectId,before_project_id:Option<ProjectId>}
     Create {session_id:SessionId,project_id:ProjectId,profile:Option<String>,model:Option<String>}
+    Start {session_id:SessionId,project_id:ProjectId,model:String,input_item_id:ItemId,input:dto::Input}
     SessionParam {session_id:SessionId}
     GoalUpdate {session_id:SessionId,expected_revision:String,action:ash_app::GoalAction}
     GoalArm {session_id:SessionId,expected_revision:String,policy:ash_app::GoalPolicy}
@@ -684,6 +721,9 @@ async fn dispatch(
     if !c.initialized.load(Ordering::Acquire) {
         return Err(Error::invalid_request());
     }
+    if let Some(read) = ObservationMethod::parse(method) {
+        return dispatch_observation(c, read, params, ack).await;
+    }
     let app = &c.app;
     match method {
         "terminal/list" => {
@@ -797,6 +837,17 @@ async fn dispatch(
             app.set_default_model(p.model).await.map_err(business)?;
             Ok(Value::Null)
         }
+        "session/start" => {
+            let p: Start = parse(params)?;
+            let input = p.input.try_into().map_err(business)?;
+            let branch = app
+                .start_session(p.session_id, p.project_id, p.model, p.input_item_id, input)
+                .await
+                .map_err(submission_error)?;
+            Ok(
+                json!({"session_id":p.session_id,"branch_id":branch,"input_item_id":p.input_item_id}),
+            )
+        }
         "session/create" => {
             let p: Create = parse(params)?;
             app.create_session(p.session_id, p.project_id, p.profile, p.model)
@@ -869,7 +920,7 @@ async fn dispatch(
                         .await
                 }
             }
-            .map_err(business)?;
+            .map_err(submission_error)?;
             Ok(Value::Null)
         }
         "session/promote" => {
@@ -1017,147 +1068,6 @@ async fn dispatch(
                 .map_err(business)?;
             Ok(Value::Null)
         }
-        "subscription/subscribe" => {
-            let p: Subscribe = parse(params)?;
-            let history_limit = p.history_limit.unwrap_or_default();
-            let scope = p.scope.try_into().map_err(business)?;
-            let registration = c.registrations.fetch_add(1, Ordering::Relaxed) + 1;
-            c.register_ack(ObservationKey::Snapshot(registration), ack)
-                .await?;
-            app.subscribe_with_limit(c.observer, registration, scope, history_limit)
-                .await
-                .map_err(business)?;
-            Ok(json!({ "subscription_id":registration.to_string()}))
-        }
-        "session/debugTurns" => {
-            let p: DebugTurnsParams = parse(params)?;
-            c.read(
-                &p.subscription_id,
-                p.request_id,
-                ash_app::ReadRequest::DebugTurns {
-                    session_id: p.session_id,
-                    branch_id: p.branch_id,
-                    before: p.before,
-                },
-                ack,
-            )
-            .await
-        }
-        "session/debugItems" => {
-            let p: DebugItemsParams = parse(params)?;
-            c.read(
-                &p.subscription_id,
-                p.request_id,
-                ash_app::ReadRequest::DebugItems {
-                    session_id: p.session_id,
-                    branch_id: p.branch_id,
-                    turn_id: p.turn_id,
-                    position: p.position,
-                },
-                ack,
-            )
-            .await
-        }
-        "session/debugItemDetail" => {
-            let p: DebugItemDetailParams = parse(params)?;
-            c.read(
-                &p.subscription_id,
-                p.request_id,
-                ash_app::ReadRequest::DebugItemDetail {
-                    session_id: p.session_id,
-                    branch_id: p.branch_id,
-                    item_id: p.item_id,
-                },
-                ack,
-            )
-            .await
-        }
-        "session/history" => {
-            let p: HistoryParams = parse(params)?;
-            c.read(
-                &p.subscription_id,
-                p.request_id,
-                ash_app::ReadRequest::History {
-                    branch_id: p.branch_id,
-                    position: p.position,
-                    limit: p.limit.unwrap_or_default(),
-                },
-                ack,
-            )
-            .await
-        }
-        "session/queue" => {
-            let p: QueueParams = parse(params)?;
-            c.read(
-                &p.subscription_id,
-                p.request_id,
-                ash_app::ReadRequest::Queue {
-                    branch_id: p.branch_id,
-                    after: p
-                        .after
-                        .map(|order| revision(&order).map(ash_core::QueueOrder))
-                        .transpose()?,
-                },
-                ack,
-            )
-            .await
-        }
-        "session/timeline" => {
-            let p: TimelineParams = parse(params)?;
-            c.read(
-                &p.subscription_id,
-                p.request_id,
-                ash_app::ReadRequest::Timeline {
-                    session_id: p.session_id,
-                    turn_id: p.turn_id,
-                    position: p.position,
-                },
-                ack,
-            )
-            .await
-        }
-        "session/groupItems" => {
-            let p: GroupItemsParams = parse(params)?;
-            c.read(
-                &p.subscription_id,
-                p.request_id,
-                ash_app::ReadRequest::GroupItems {
-                    session_id: p.session_id,
-                    turn_id: p.turn_id,
-                    group: p.group,
-                    position: p.position,
-                },
-                ack,
-            )
-            .await
-        }
-        "session/items" => {
-            let p: TimelineParams = parse(params)?;
-            c.read(
-                &p.subscription_id,
-                p.request_id,
-                ash_app::ReadRequest::Items {
-                    session_id: p.session_id,
-                    turn_id: p.turn_id,
-                    position: p.position,
-                },
-                ack,
-            )
-            .await
-        }
-        "session/itemDetail" => {
-            let p: ItemDetailParams = parse(params)?;
-            c.read(
-                &p.subscription_id,
-                p.request_id,
-                ash_app::ReadRequest::ItemDetail {
-                    session_id: p.session_id,
-                    item_id: p.item_id,
-                },
-                ack,
-            )
-            .await
-        }
         "subscription/cancelRead" => {
             let p: CancelRead = parse(params)?;
             app.cancel_read(c.observer, revision(&p.subscription_id)?, p.request_id)
@@ -1179,5 +1089,143 @@ async fn dispatch(
             Ok(Value::Null)
         }
         _ => Err(Error::method_not_found()),
+    }
+}
+
+async fn dispatch_observation(
+    c: &Connection,
+    method: ObservationMethod,
+    params: Params,
+    ack: &CancellationToken,
+) -> RpcResult {
+    let app = &c.app;
+    match method {
+        ObservationMethod::Subscribe => {
+            let p: Subscribe = parse(params)?;
+            let history_limit = p.history_limit.unwrap_or_default();
+            let scope = p.scope.try_into().map_err(business)?;
+            let registration = c.registrations.fetch_add(1, Ordering::Relaxed) + 1;
+            c.register_ack(ObservationKey::Snapshot(registration), ack)
+                .await?;
+            app.subscribe_with_limit(c.observer, registration, scope, history_limit)
+                .await
+                .map_err(business)?;
+            Ok(json!({ "subscription_id":registration.to_string()}))
+        }
+        ObservationMethod::DebugTurns => {
+            let p: DebugTurnsParams = parse(params)?;
+            c.read(
+                &p.subscription_id,
+                p.request_id,
+                ash_app::ReadRequest::DebugTurns {
+                    session_id: p.session_id,
+                    branch_id: p.branch_id,
+                    before: p.before,
+                },
+                ack,
+            )
+            .await
+        }
+        ObservationMethod::DebugItems => {
+            let p: DebugItemsParams = parse(params)?;
+            c.read(
+                &p.subscription_id,
+                p.request_id,
+                ash_app::ReadRequest::DebugItems {
+                    session_id: p.session_id,
+                    branch_id: p.branch_id,
+                    turn_id: p.turn_id,
+                    position: p.position,
+                },
+                ack,
+            )
+            .await
+        }
+        ObservationMethod::DebugItemDetail => {
+            let p: DebugItemDetailParams = parse(params)?;
+            c.read(
+                &p.subscription_id,
+                p.request_id,
+                ash_app::ReadRequest::DebugItemDetail {
+                    session_id: p.session_id,
+                    branch_id: p.branch_id,
+                    item_id: p.item_id,
+                },
+                ack,
+            )
+            .await
+        }
+        ObservationMethod::History => {
+            let p: HistoryParams = parse(params)?;
+            c.read(
+                &p.subscription_id,
+                p.request_id,
+                ash_app::ReadRequest::History {
+                    branch_id: p.branch_id,
+                    position: p.position,
+                    limit: p.limit.unwrap_or_default(),
+                },
+                ack,
+            )
+            .await
+        }
+        ObservationMethod::Queue => {
+            let p: QueueParams = parse(params)?;
+            c.read(
+                &p.subscription_id,
+                p.request_id,
+                ash_app::ReadRequest::Queue {
+                    branch_id: p.branch_id,
+                    after: p
+                        .after
+                        .map(|order| revision(&order).map(ash_core::QueueOrder))
+                        .transpose()?,
+                },
+                ack,
+            )
+            .await
+        }
+        ObservationMethod::Timeline => {
+            let p: TimelineParams = parse(params)?;
+            c.read(
+                &p.subscription_id,
+                p.request_id,
+                ash_app::ReadRequest::Timeline {
+                    session_id: p.session_id,
+                    turn_id: p.turn_id,
+                    position: p.position,
+                },
+                ack,
+            )
+            .await
+        }
+        ObservationMethod::GroupItems => {
+            let p: GroupItemsParams = parse(params)?;
+            c.read(
+                &p.subscription_id,
+                p.request_id,
+                ash_app::ReadRequest::GroupItems {
+                    session_id: p.session_id,
+                    turn_id: p.turn_id,
+                    group: p.group,
+                    position: p.position,
+                },
+                ack,
+            )
+            .await
+        }
+        ObservationMethod::ItemDetail => {
+            let p: ItemDetailParams = parse(params)?;
+            c.read(
+                &p.subscription_id,
+                p.request_id,
+                ash_app::ReadRequest::ItemDetail {
+                    session_id: p.session_id,
+                    item_id: p.item_id,
+                },
+                ack,
+            )
+            .await
+        }
     }
 }

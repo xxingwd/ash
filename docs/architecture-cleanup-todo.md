@@ -34,7 +34,7 @@
 - [x] **C5 Harness 装配**：传递已准入 workspace/Bot 事实，保留磁盘复验；从完整 `AgentConfig` 构造新 Agent。
 - [x] **C6 Profile/MCP**：共享严格规范化及已选择 MCP 快照；保留空与继承、执行身份、来源更新和旧快照边界。
 - [x] **C7 请求体/CLI**：内部请求构造直接返回对象；异步 CLI 入口接收已解析的 Command。各自独立验证。
-- [x] **C8 公开入口决策**：保留 `session/items` 作为公开的平铺 Item 分页入口，不启动退役；与浏览器的目录／组成员分页语义不同。
+- [x] **C8 公开入口决策**：此前保留 `session/items`；RPC 19 已退役该入口，替代读法与行为差异见[迁移说明](../MIGRATING.md)。
 
 ## 验证记录
 

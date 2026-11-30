@@ -9,8 +9,8 @@
 
 use crate::{engine, parts, Agent};
 use ash_core::{
-    AppError, AshError, CancellationToken, MessageId, MessageKind, MessageResult, ModelClient,
-    ModelContext, Part, PartBody, PartId, SessionId, ToolProgress, Usage,
+    AppError, AshError, CancellationToken, ItemId, MessageKind, ModelClient, ModelContext, Part,
+    PartBody, PartId, SessionId, ToolProgress, TurnId, TurnResult, Usage,
 };
 use std::{collections::HashSet, sync::Arc};
 use tokio::{sync::watch, task::JoinHandle};
@@ -20,7 +20,7 @@ const MAX_TEMPORARY_BYTES: usize = 8 * 1024 * 1024;
 /// Inputs owned by one execution. IDs need not refer to database rows.
 pub struct RunRequest {
     pub session_id: SessionId,
-    pub message_id: MessageId,
+    pub turn_id: TurnId,
     /// Must include the initial input as a current exchange (`with_current`).
     pub context: ModelContext,
     /// Parent cancellation; cancelling the handle does not cancel this parent.
@@ -38,7 +38,7 @@ impl RunRequest {
     ) -> Self {
         Self {
             session_id: SessionId::new(),
-            message_id: MessageId::new(),
+            turn_id: TurnId::new(),
             context,
             cancellation,
             limits,
@@ -95,10 +95,10 @@ impl Observer {
 }
 
 /// Final confirmed facts and the original typed execution error.
-/// `outcome.result` retains the existing persisted/display format; use `error`
+/// Use `error`
 /// (for example `AshError::Protocol` or `AshError::App`) for programmatic decisions.
 /// Normal stop, Yield, cancellation, interruption and truncation remain distinct
-/// in `outcome.result`. This host never emits history-only `Preserved`.
+/// in `outcome.result`.
 pub struct RunResult {
     pub session_id: SessionId,
     pub outcome: engine::ExecutionOutcome,
@@ -173,11 +173,12 @@ pub fn run(
     let host_closed = CancellationToken::new();
     let (sender, receiver) = engine::channel(32);
     let (observations, observer) = watch::channel(Observation::default());
+    let turn_id = request.turn_id;
     let execution = engine::Execution {
         session_id: request.session_id,
         kind: MessageKind::Normal,
-        committer: engine::Committer::new(request.message_id, sender.clone()),
-        events: engine::Events::new(request.message_id, "memory".into(), sender).with_inbox(),
+        committer: engine::Committer::new(turn_id, sender.clone()),
+        events: engine::Events::new(turn_id, "memory".into(), sender).with_inbox(),
         cancellation: cancellation.clone(),
         limits: request.limits,
     };
@@ -189,7 +190,7 @@ pub fn run(
     let host_cancellation = cancellation.clone();
     let task = tokio::spawn(async move {
         let final_observations = observations.clone();
-        let host = Host::new(request.message_id, observations);
+        let host = Host::new(turn_id, observations);
         let (mut report, (parts, host_error)) = tokio::join!(
             engine::run_with_failure(model, agent, context, execution),
             host.serve(receiver, &host_shutdown, &host_cancellation),
@@ -201,7 +202,7 @@ pub fn run(
         });
         if let Some(error) = host_error {
             let error = AshError::App(error);
-            report.outcome.result = MessageResult::Failed(error.to_string());
+            report.outcome.result = TurnResult::Failed(error.to_string());
             report.error = Some(error);
         }
         final_observations.send_replace(Observation {
@@ -228,7 +229,7 @@ pub fn run(
 }
 
 struct Host {
-    message_id: MessageId,
+    turn_id: TurnId,
     temporary: Temporary,
     confirmed: Vec<Part>,
     staged: Option<Arc<[Part]>>,
@@ -239,9 +240,9 @@ struct Host {
 }
 
 impl Host {
-    fn new(message_id: MessageId, observations: watch::Sender<Observation>) -> Self {
+    fn new(turn_id: TurnId, observations: watch::Sender<Observation>) -> Self {
         Self {
-            message_id,
+            turn_id,
             temporary: Temporary::default(),
             confirmed: Vec::new(),
             staged: None,
@@ -290,8 +291,8 @@ impl Host {
         });
     }
 
-    fn check(&self, message_id: MessageId) -> Result<(), AppError> {
-        if message_id != self.message_id {
+    fn check(&self, turn_id: TurnId) -> Result<(), AppError> {
+        if turn_id != self.turn_id {
             return Err(AppError::Conflict);
         }
         self.fault.map_or(Ok(()), Err)
@@ -304,29 +305,29 @@ impl Host {
     ) -> Result<(), AppError> {
         use engine::EngineEvent;
         match event {
-            EngineEvent::AcceptInput { message_id, reply } => {
+            EngineEvent::AcceptInput { turn_id, reply } => {
                 let result = if cancellation.is_cancelled() {
                     Err(AshError::Cancelled)
                 } else {
-                    self.check(message_id).map_err(Into::into)
+                    self.check(turn_id).map_err(Into::into)
                 };
                 let _ = reply.send(result);
             }
-            EngineEvent::Inbox { message_id, reply } => {
-                let _ = reply.send(self.check(message_id).map(|()| None).map_err(Into::into));
+            EngineEvent::Inbox { turn_id, reply } => {
+                let _ = reply.send(self.check(turn_id).map(|()| None).map_err(Into::into));
             }
-            EngineEvent::CloseInbox { message_id, reply } => {
-                let _ = reply.send(self.check(message_id).map_err(Into::into));
+            EngineEvent::CloseInbox { turn_id, reply } => {
+                let _ = reply.send(self.check(turn_id).map_err(Into::into));
             }
-            EngineEvent::Inspect { message_id, reply } => {
+            EngineEvent::Inspect { turn_id, reply } => {
                 let _ = reply.send(
-                    self.check(message_id)
+                    self.check(turn_id)
                         .map(|()| self.temporary.parts.clone())
                         .map_err(Into::into),
                 );
             }
-            EngineEvent::Stage { message_id, parts } => {
-                self.check(message_id)?;
+            EngineEvent::Stage { turn_id, parts } => {
+                self.check(turn_id)?;
                 if self.staged.is_some()
                     || parts
                         .iter()
@@ -338,23 +339,23 @@ impl Host {
                 self.staged = Some(parts);
             }
             EngineEvent::Commit(request) => {
-                let result = self.commit(request.message_id, &request.part_ids, request.usage);
+                let result = self.commit(request.turn_id, &request.part_ids, request.usage);
                 let _ = request.reply.send(result.map_err(Into::into));
             }
             EngineEvent::Change {
-                message_id,
+                turn_id,
                 changes,
                 usage,
             } => {
-                self.check(message_id)?;
+                self.check(turn_id)?;
                 for change in changes {
                     self.temporary.apply(change)?;
                 }
                 self.usage = usage;
                 self.publish();
             }
-            EngineEvent::Tool { message_id, part } => {
-                self.check(message_id)?;
+            EngineEvent::Tool { turn_id, part } => {
+                self.check(turn_id)?;
                 self.temporary.put(*part)?;
                 self.publish();
             }
@@ -364,11 +365,11 @@ impl Host {
 
     fn commit(
         &mut self,
-        message_id: MessageId,
+        turn_id: TurnId,
         ids: &[PartId],
         usage: Usage,
     ) -> Result<Arc<[Part]>, AppError> {
-        self.check(message_id)?;
+        self.check(turn_id)?;
         let parts = self.staged.take().ok_or(AppError::Conflict)?;
         if !parts.iter().map(|part| part.id).eq(ids.iter().copied())
             || !usage.covers(self.usage)
@@ -381,16 +382,11 @@ impl Host {
         for part in parts.iter() {
             match &part.body {
                 PartBody::Received { .. } => return Err(AppError::Conflict),
-                PartBody::Summary {
-                    progress:
-                        ash_core::SummaryProgress::Finished {
-                            covered_through,
-                            covered_part,
-                            ..
-                        },
-                } if *covered_through != self.message_id
-                    || !covered_part
-                        .is_some_and(|id| self.confirmed.iter().any(|old| old.id == id)) =>
+                PartBody::Output(ash_core::ItemBody::Summary {
+                    progress: ash_core::ItemSummary::Finished { covered, .. },
+                }) if !matches!(covered, ash_core::TurnCursor::ThroughItem { turn_id, item_id }
+                    if *turn_id == self.turn_id && self.confirmed.iter().any(|old|
+                        ItemId::from(uuid::Uuid::from(old.id)) == *item_id)) =>
                 {
                     return Err(AppError::Conflict)
                 }
@@ -437,22 +433,26 @@ impl Temporary {
             .take(128)
             .filter_map(|part| {
                 let body = match &part.body {
-                    PartBody::Text { text } => {
+                    PartBody::Output(ash_core::ItemBody::Message { .. }) => {
+                        let Some(text) = part.body.text() else {
+                            truncated = true;
+                            return None;
+                        };
                         TemporaryBody::Text(preview_tail(text, &mut budget, &mut truncated))
                     }
-                    PartBody::Reasoning { text, .. } => {
+                    PartBody::Output(ash_core::ItemBody::Reasoning { text, .. }) => {
                         TemporaryBody::Reasoning(preview_tail(text, &mut budget, &mut truncated))
                     }
-                    PartBody::Tool { name, progress, .. } => TemporaryBody::Tool {
-                        name: preview_tail(name, &mut budget, &mut truncated),
-                        finished: matches!(progress, ToolProgress::Finished { .. }),
-                    },
-                    PartBody::Summary { progress } => TemporaryBody::Summary {
-                        finished: !matches!(progress, ash_core::SummaryProgress::Running { .. }),
-                    },
-                    PartBody::Image { .. } => {
-                        truncated = true;
-                        return None;
+                    PartBody::Output(ash_core::ItemBody::Tool { name, progress, .. }) => {
+                        TemporaryBody::Tool {
+                            name: preview_tail(name, &mut budget, &mut truncated),
+                            finished: matches!(progress, ToolProgress::Finished { .. }),
+                        }
+                    }
+                    PartBody::Output(ash_core::ItemBody::Summary { progress }) => {
+                        TemporaryBody::Summary {
+                            finished: !matches!(progress, ash_core::ItemSummary::Running { .. }),
+                        }
                     }
                     _ => return None,
                 };
@@ -497,6 +497,9 @@ impl Temporary {
     }
 
     fn put(&mut self, part: Part) -> Result<(), AppError> {
+        if !part.is_valid() {
+            return Err(AppError::Conflict);
+        }
         self.validate(&part)?;
         let index = self.parts.iter().position(|old| old.id == part.id);
         let bytes = self
@@ -508,10 +511,10 @@ impl Temporary {
         }
         if matches!(
             part.body,
-            PartBody::Tool {
+            PartBody::Output(ash_core::ItemBody::Tool {
                 progress: ToolProgress::Finished { .. },
                 ..
-            }
+            })
         ) {
             self.ended.insert(part.id);
         }
@@ -540,12 +543,10 @@ impl Temporary {
                     .find(|part| part.id == part_id)
                     .ok_or(AppError::Conflict)?;
                 self.bytes += text.len();
-                match &mut part.body {
-                    PartBody::Text { text: body } | PartBody::Reasoning { text: body, .. } => {
-                        body.push_str(&text)
-                    }
-                    _ => return Err(AppError::Conflict),
-                }
+                part.body
+                    .stream_text_mut()
+                    .ok_or(AppError::Conflict)?
+                    .push_str(&text);
             }
             engine::PartChange::FinishReasoning {
                 part_id,
@@ -559,10 +560,10 @@ impl Temporary {
                     .iter_mut()
                     .find(|part| part.id == part_id)
                     .ok_or(AppError::Conflict)?;
-                let PartBody::Reasoning {
+                let PartBody::Output(ash_core::ItemBody::Reasoning {
                     elapsed_seconds: elapsed,
                     ..
-                } = &mut part.body
+                }) = &mut part.body
                 else {
                     return Err(AppError::Conflict);
                 };
@@ -581,13 +582,13 @@ mod tests {
     use tokio::sync::oneshot;
 
     fn host() -> Host {
-        Host::new(MessageId::new(), watch::channel(Observation::default()).0)
+        Host::new(TurnId::new(), watch::channel(Observation::default()).0)
     }
     fn text(value: &str) -> Part {
-        Part::new(PartBody::Text { text: value.into() })
+        Part::text(value)
     }
     fn tool() -> Part {
-        Part::new(PartBody::Tool {
+        Part::new(ash_core::ItemBody::Tool {
             name: "test".into(),
             call_id: ash_core::ToolCallId::new(),
             preview: Default::default(),
@@ -599,7 +600,7 @@ mod tests {
     fn stage(host: &mut Host, parts: Vec<Part>) -> Result<(), AppError> {
         host.handle(
             EngineEvent::Stage {
-                message_id: host.message_id,
+                turn_id: host.turn_id,
                 parts: parts.into(),
             },
             &CancellationToken::new(),
@@ -613,7 +614,7 @@ mod tests {
         let (reply, received) = oneshot::channel();
         host.handle(
             EngineEvent::AcceptInput {
-                message_id: host.message_id,
+                turn_id: host.turn_id,
                 reply,
             },
             &cancellation,
@@ -624,7 +625,7 @@ mod tests {
         let (reply, received) = oneshot::channel();
         host.handle(
             EngineEvent::AcceptInput {
-                message_id: MessageId::new(),
+                turn_id: TurnId::new(),
                 reply,
             },
             &cancellation,
@@ -639,7 +640,7 @@ mod tests {
         let (reply, received) = oneshot::channel();
         host.handle(
             EngineEvent::AcceptInput {
-                message_id: host.message_id,
+                turn_id: host.turn_id,
                 reply,
             },
             &cancellation,
@@ -670,7 +671,7 @@ mod tests {
     fn completed_parts_cannot_change_kind_body_or_tool_identity() {
         let mut temporary = Temporary::default();
         let mut value = tool();
-        if let PartBody::Tool { progress, .. } = &mut value.body {
+        if let PartBody::Output(ash_core::ItemBody::Tool { progress, .. }) = &mut value.body {
             *progress = ToolProgress::Finished {
                 input: serde_json::json!({}),
                 result: Ok("result".into()),
@@ -678,11 +679,9 @@ mod tests {
         }
         temporary.put(value.clone()).unwrap();
         let mut changed = value.clone();
-        changed.body = PartBody::Text {
-            text: "replacement".into(),
-        };
+        changed.body = Part::text("replacement").body;
         assert!(temporary.validate_stage(&[changed]).is_err());
-        if let PartBody::Tool { name, .. } = &mut value.body {
+        if let PartBody::Output(ash_core::ItemBody::Tool { name, .. }) = &mut value.body {
             *name = "other".into();
         }
         assert!(temporary.validate_stage(&[value]).is_err());
@@ -691,7 +690,7 @@ mod tests {
     #[test]
     fn reasoning_end_prevents_append_or_later_replacement() {
         let mut temporary = Temporary::default();
-        let value = Part::new(PartBody::Reasoning {
+        let value = Part::new(ash_core::ItemBody::Reasoning {
             text: "thought".into(),
             elapsed_seconds: 0,
         });
@@ -717,18 +716,17 @@ mod tests {
         let part = text("one");
         host.temporary.put(part.clone()).unwrap();
         stage(&mut host, vec![part.clone()]).unwrap();
-        assert!(host.commit(host.message_id, &[], Usage::default()).is_err());
+        assert!(host.commit(host.turn_id, &[], Usage::default()).is_err());
         assert!(host.confirmed.is_empty());
         assert_eq!(host.temporary.parts, vec![part.clone()]);
         host.usage.input_tokens = 3;
         stage(&mut host, vec![part.clone()]).unwrap();
         assert!(host
-            .commit(host.message_id, &[part.id], Usage::default())
+            .commit(host.turn_id, &[part.id], Usage::default())
             .is_err());
         assert!(host.confirmed.is_empty());
         stage(&mut host, vec![part.clone()]).unwrap();
-        host.commit(host.message_id, &[part.id], host.usage)
-            .unwrap();
+        host.commit(host.turn_id, &[part.id], host.usage).unwrap();
         assert_eq!(host.confirmed, vec![part.clone()]);
         assert!(stage(&mut host, vec![part]).is_err());
     }
@@ -736,20 +734,20 @@ mod tests {
     #[tokio::test]
     async fn stage_failure_is_sticky_and_returns_typed_error_to_pending_commit() {
         let host = host();
-        let id = host.message_id;
+        let id = host.turn_id;
         let (sender, receiver) = engine::channel(4);
         let cancellation = CancellationToken::new();
         let (reply, result) = oneshot::channel();
         sender
             .send(EngineEvent::Stage {
-                message_id: id,
+                turn_id: id,
                 parts: vec![tool()].into(),
             })
             .await
             .unwrap();
         sender
             .send(EngineEvent::Commit(CommitRequest {
-                message_id: id,
+                turn_id: id,
                 part_ids: vec![],
                 usage: Usage::default(),
                 reply,
@@ -776,7 +774,7 @@ mod tests {
         let (reply, result) = oneshot::channel();
         sender
             .send(EngineEvent::Inspect {
-                message_id: host.message_id,
+                turn_id: host.turn_id,
                 reply,
             })
             .await
@@ -792,7 +790,7 @@ mod tests {
     fn preview_omits_tool_bodies_and_image_data() {
         let mut temporary = Temporary::default();
         let mut value = tool();
-        if let PartBody::Tool { progress, .. } = &mut value.body {
+        if let PartBody::Output(ash_core::ItemBody::Tool { progress, .. }) = &mut value.body {
             *progress = ToolProgress::Finished {
                 input: serde_json::json!({"secret":"private"}),
                 result: Ok("private output".repeat(100_000).into()),
@@ -800,11 +798,13 @@ mod tests {
         }
         temporary.put(value).unwrap();
         temporary
-            .put(Part::new(PartBody::Image {
-                media_type: "image/png".into(),
-                data: vec![0; 1024].into(),
-                alt: None,
-            }))
+            .put(Part::new(Part::assistant_message(
+                ash_core::MessageContent::Image {
+                    media_type: "image/png".into(),
+                    data: vec![0; 1024].into(),
+                    alt: None,
+                },
+            )))
             .unwrap();
         let (parts, _) = temporary.preview();
         assert_eq!(parts.len(), 1);

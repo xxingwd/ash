@@ -34,7 +34,15 @@ export function openSettings(tab: SettingsTab = 'appearance') {
   setSettingsTab(tab);
   setSettingsOpen(true);
 }
-export function openCommandPalette() {
+let commandOrigin: HTMLElement | null = null;
+export function takeCommandOrigin() {
+  const origin = commandOrigin;
+  commandOrigin = null;
+  return origin;
+}
+export function openCommandPalette(origin?: HTMLElement | null) {
+  const active = document.activeElement;
+  commandOrigin = origin ?? (active instanceof HTMLElement && active !== document.body ? active : null);
   closeDrawer(false);
   setCommandPaletteOpen(true);
 }

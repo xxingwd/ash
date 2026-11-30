@@ -38,8 +38,6 @@ try {
     let serial = 0;
     await mockTurnRpc(page, (call) => {
       switch (call.method) {
-        case 'initialize':
-          return { protocol_version: 16, instance_id: 'hover-fixture' };
         case 'model/list':
           return { current: null, choices: [] };
         case 'subscription/subscribe':

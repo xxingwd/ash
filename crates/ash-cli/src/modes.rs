@@ -49,17 +49,12 @@ async fn run_print(app: Arc<App>, prompt: Option<String>) -> Result<()> {
     input.validate()?;
     let project = app.create_project(std::env::current_dir()?, None).await?;
     let id = SessionId::new();
-    app.create_session(id, project.id, None, None).await?;
+    let model = app.models(None).await?.current;
+    app.start_session(id, project.id, model, ItemId::new(), input)
+        .await?;
     let mut observer = app.observer().await?;
     app.subscribe(observer.id(), 1, Scope::Session { session_id: id })
         .await?;
-    app.followup(
-        app.session(id).await?.session.selected_branch_id,
-        ItemId::new(),
-        input,
-        None,
-    )
-    .await?;
     let completion = app.drain(id);
     tokio::pin!(completion);
     let mut printer = Printer::new(std::io::stdout());

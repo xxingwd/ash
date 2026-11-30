@@ -1,4 +1,4 @@
-//! One integrated schema16 → 27 → 35 fixture reaches the current public App.
+//! One integrated schema16 → 27 → 35 → 40 → 41 fixture reaches the current public App.
 //!
 //! The fixture uses the frozen schema16 message tables plus the app tables that
 //! migrations 17–18 do not touch. Historical migrations run one version at a
@@ -369,7 +369,7 @@ async fn historical_input_states_reach_current_app_through_every_migration() {
         .unwrap()
         .is_some());
     drop(backup_db);
-    assert_schema_step(&data, 35);
+    assert_schema_step(&data, ash_migrate::CURRENT_SCHEMA_VERSION);
 
     let model = Arc::new(HeldModel::default());
     let models = Models::from_config(

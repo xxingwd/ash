@@ -89,7 +89,7 @@ pub(crate) fn validate(facts: &Foundation, branches: &[TurnBranch]) -> Result<()
         let raw = json
             .get(&value.id)
             .ok_or_else(|| db("missing original session JSON"))?;
-        let config: ash_agent::AgentConfig = serde_json::from_str(&raw.config).map_err(db)?;
+        let config: ash_agent::AgentConfig = super::legacy_agent_config(&raw.config).map_err(db)?;
         let origin: Option<crate::Origin> = raw
             .origin
             .as_deref()

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright';
 import { createServer } from 'vite-plus';
-import { mockConversation, waitForApp } from './test-helpers.js';
+import { mockTextConversation, waitForApp } from './test-helpers.js';
 
 // Exercise the real App and resize handles without a backend or user configuration.
 const server = await createServer({
@@ -22,7 +22,7 @@ try {
     page.setDefaultTimeout(10000);
     const errors = [];
     page.on('pageerror', (error) => errors.push(error.message));
-    await mockConversation(page, 'Resize panels without replacing this conversation.');
+    await mockTextConversation(page, 'Resize panels without replacing this conversation.');
     await page.goto(`${base}/sessions/render-session`);
     await waitForApp(page);
     const input = page.locator('#message-input');

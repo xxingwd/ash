@@ -29,6 +29,15 @@ The transcript has three independent read levels, without changing Turn/Item sto
   retain their identity. The process viewport owns
   vertical scrolling; tool input/output wraps at natural height without its own vertical cap.
 
+Transcript inputs use the same bubble as user messages, with a muted source label for non-user
+inputs. Only input from a verified direct child delivered into an existing Turn uses the compact
+source link and one-line excerpt. Expanding it shows original text and attachments and leases long
+detail only when needed. Turn starters, queue rows, and process grouping keep their existing placement.
+Context compaction shows one
+compact row: status text while running or cancelled, a collapsed `上下文摘要` with a trailing chevron
+when complete, and `上下文压缩失败` with expandable error details on failure. Expanding the row leases
+its detail without changing the Turn or group disclosure.
+
 The completed Turn's copy action uses the selected history range's last assistant Text identity, even
 when a tool or image follows it. Blank final Text has no copy action. Clicking loads the target through
 the existing detail lease; a delayed result after a branch switch does not write to the clipboard.
@@ -410,42 +419,51 @@ Never point write-capable browser tests at a user data directory or running user
 `session-view.ts` creates in-memory state for visited project inputs and server sessions.
 Each project has one new-session input; its SessionId is null until creation succeeds.
 Inputs are stored by `project/sessionId`, with an empty session segment for the project's
-new-session input. Only the first send allocates a destination SessionId and persists the complete
-creation request; uncertain retries reuse its parameters even if the default model changes.
-Creation moves the same view, workspace and current input to the
-server session, then clears the creation request and frees the project's new-session slot.
+new-session input. Only the first send allocates a SessionId and an Input ItemId. The Web client
+persists the draft and exact `session/start` request together, then sends once; the server atomically
+creates the session, initial branch and queued first input. The receipt does not require a snapshot.
+Unknown outcomes can only retry the saved request, even if model defaults change. An older `ash.create`
+record without a first input is retained for manual reconciliation and never replayed. It blocks the
+affected project input recovery, but does not prevent unrelated existing sessions from opening. Acknowledgement moves
+the same view and workspace to the server session, clears the submitted draft if unchanged, and frees
+the project's new-session slot. If the destination was already opened, its separate draft remains intact.
 Each view owns its input and pending operations; reading position belongs to its pane, and
-server facts remain solely in `state.ts`. Returning to a cached session displays its transcript immediately; sending
+server facts remain solely in `state.ts`. Returning to a cached session displays confirmed history from
+the same branch while a fresh subscription revalidates it. This cache shares the bounded history budget
+and does not hold an idle subscription; session and branch changes invalidate stale content. Sending
 waits for its current subscription, while drafting remains available offline. Model catalogs load
-on connection, after local model changes, and when opening the model selector. Default-model and
+on connection and when opening the model selector; changing a session's selected model does not reload the catalog. Default-model and
 model-configuration changes do not broadcast to other clients; they read on their next load or selector open.
 Submissions keep their originating session when the user navigates away; navigation only controls
 which pane receives route and feedback updates.
-The first visit asynchronously restores its local draft and pending request identities before publishing
-a pane target; concurrent preparation of the same target shares the same view/workspace. Obsolete
+When the session target is known, its history subscription starts concurrently with local draft and
+pending-request restoration. The view is published after its local preparation; concurrent preparation
+of the same target shares the same view/workspace. Session mutations lock only their affected session IDs. Obsolete
 navigation cannot publish an older target, and deleted views reject pending restores and saves.
 Drafts use `ash.input.<project>/<session>` keys in the IndexedDB `ash-recovery` database (version 1,
 `recovery` object store). Legacy `ash.draft.*` keys are neither restored nor deleted. The other record
 kinds are `ash.uncertain.*`, `ash.create.*`, `ash.copy.*`, and `ash.branch.*`; they keep the exact original
 operation identities and parameters. `recovery.ts` owns these typed records through `idb`.
 Branch recovery validates the per-action parameters and checks that their target matches the saved
-intent before the request can be retried. Valid records keep their existing shape and parameters.
+intent before the request can be retried. Draft and creation records accept only their current fields.
+Records carrying unknown fields (including the removed ACP `engine_id`) are retained for manual
+recovery and are never retried as native requests. Valid native records keep their shape and parameters.
 `preferences.ts` only handles optional lightweight localStorage preferences such as theme and layout.
+The last-session preference only needs a session ID; extra fields in older preferences are ignored,
+and malformed preferences fall back to project selection.
 
-On first access, a legacy localStorage recovery record is migrated only when no IndexedDB record
-exists. Its transaction must commit before removing the unchanged source. Existing values and null
-tombstones take precedence; malformed legacy sources are retained and reported, not used to replace
-valid current state. The only submission-mode compatibility is a pre-v10 uncertain record without
-mode, which restores as `steer`. This is not a server wire fallback. Close old-version tabs before
-upgrading: a localStorage-only page cannot receive IndexedDB version-change notifications and its
-in-memory operations cannot be coordinated by the new storage layer. Downgrading does not copy new
-IndexedDB records back to localStorage.
+Recovery reads only IndexedDB; the app neither imports nor deletes old localStorage recovery records.
+Submission recovery requires an explicit original mode and never guesses a mode for an old request.
+If upgrading from a localStorage-only version, copy unsaved drafts and reconcile uncertain operations
+before switching. See [MIGRATING.md](../MIGRATING.md) for upgrade details.
 
 Every update compares an opaque persisted revision in its write transaction. Another tab's newer
 save or cleanup produces a visible conflict instead of overwriting it; copy the unsaved text before
 refreshing to reconcile. Tombstones prevent a stale writer from resurrecting a cleared record.
 Operations are persisted before their RPC is sent, and transaction failure prevents that new RPC.
-Creation transfers the draft and clears its source/request in one transaction. Successful send
+For a new ordinary submission, the current draft and exact request are saved in one CAS transaction;
+retrying an uncertain submission preserves its original identity and parameters.
+First-send acknowledgement transfers any newer draft and clears its source/request in one transaction. Successful send
 confirmation clears uncertain identity and its unchanged draft together; an edit/fork result draft
 is persisted with the branch acknowledgement before changing the composer. New text or attachments
 are not cleared by an older confirmation. Unknown outcomes retain their original records; reconnect
@@ -459,7 +477,7 @@ backup. Run `npm run test:recovery` for real-browser IndexedDB failure, multi-ta
 and local-model regressions. With an isolated `browser_fixture` backend and a Vite server proxying to
 it, run `npm run test:recovery-real` to verify lost-acknowledgement identity reuse and cross-tab
 conflicts against production RPC/SQLite. Run `node branch-recovery.test.js` with `ASH_WEB_TEST_URL`
-pointing to an isolated Vite server for real IndexedDB branch retries with mocked RPC v16: explicit
+pointing to an isolated Vite server for real IndexedDB branch retries with mocked RPC v19: explicit
 confirmation reuses the stored parameters, unknown outcomes retain them, and known conflicts unlock
 the composer without clearing the draft. `src/recovery.test.ts` and `src/session-recovery.test.ts`
 test the real request/transaction boundaries with fake-indexeddb.
@@ -507,7 +525,8 @@ restored individually in Settings. Run `npm run test:archive-batch` against an i
 with `ASH_WEB_TEST_PROJECT` set to verify the batch behavior.
 Each group resets its displayed range to six when collapsed. The sidebar's “最近” follows
 activity, not selection: opening an older session in a project neither adds it here nor expands
-its Agent tree here. Project lists and board groups still keep the selected session in range.
+its Agent tree here. If activity pushes a focused Recent row out of range, it keeps its slot during updates
+while focused. Project lists and board groups still keep the selected session in range.
 Extra rows are not restored after remount. The
 sidebar (including project groups and child-Agent subtrees) and the board use the same ordering:
 running or stopping sessions first, then descending `updated_at` with stable ID ties. The board
@@ -1043,29 +1062,19 @@ clients with independent Sessions, waits for terminal events and checks that idl
 On Linux, `ASH_WEB_FIXTURE_PID` additionally reports host RSS and idle CPU ticks. These local
 measurements include the fixture model's deliberate delay and are not a production latency SLA.
 
-`test:history`, `test:composer`, `test:controller`, `test:scroll`, `test:board-navigation`,
-`test:promotion`, `test:receipt`,
-`test:receipt-stream` and `test:scroll-area` use Vite source-module imports for internal state checks.
+`test:composer`, `test:controller`, `test:board-navigation`, `test:promotion`, `test:receipt` (the
+stream case) and `test:scroll-area` use Vite source-module imports for internal state checks.
 Run these against a Vite development URL; an embedded production server does not serve `/src/*.ts`.
 For suites that require real backend IO, point `ASH_WEB_API_URL` at the isolated fixture before
 starting Vite. Mock-only suites need no backend. Other browser suites can use the embedded fixture
 URL directly. Run `test:settings` after suites that depend on the fixture model catalog, because it
 intentionally edits that isolated catalog.
 
-The Web handshake is protocol v12 with a service instance UUID. Subscribe returns only its ID;
-initial snapshots, read pages and updates share the observation stream. Session history and queue
-pages contain at most 20 messages; the UI initially requests five history messages, fills a short viewport
-with additional five-message pages, and prefetches near the top while preserving the reading anchor.
-Loaded text remains complete. Tool parameters and results are fetched
-only for expanded near-visible disclosures and shared across panes. Images use owned attachment URLs.
-Runtime sends typed message operations, not cumulative transcript replacements. Overview cards render
-bounded plain-text StepPreview without Markdown, images, full parameters or tool results.
-
-The shared projection retains recent pages within 48 MiB / 240 messages / 96 ranges, protecting mounted
-content, selections, pane anchors and active execution. Tool results use four concurrent reads and a
-32 MiB cache; closing disclosures allows eviction. Reconnect validates fresh baselines and restores
-anchors without fetching the complete transcript. Missing segments have an explicit fill action.
-See [PROTOCOL.md](../PROTOCOL.md) for budgets and read/cancellation/range ownership.
+New browser tests use `mockTurnRpc` from `test-fixtures/rpc.js` with Turn/Item data from
+`test-fixtures/turn.js`. Subscribe acknowledgements precede their snapshots; provide history, queue,
+process and detail pages in the current wire shape described by [PROTOCOL.md](../PROTOCOL.md).
+For static transcript rendering, use `mockTextConversation` or pass native Turns, Items and details to
+`mockTurnConversation`. Stream and race scenarios send explicit events rather than diff fixture messages.
 
 DTO export can run without embedding the frontend, avoiding a generated-types/build cycle:
 `cargo run -p ash-web --no-default-features --example export_protocol`. Normal binaries embed production
@@ -1080,8 +1089,12 @@ Browser fixture tests support `ASH_WEB_BROWSER_PATH` for an installed Chromium. 
 suite list above for source-module checks; pagination, progressive-history and large-message suites
 can use production assets.
 
-当前在线 JSON-RPC 协议为 v16，SQLite schema 为 35；旧协议版本不兼容，旧数据库须按
-[MIGRATING.md](../MIGRATING.md) 的说明离线迁移。以下 v12 / schema 23 内容保留为历史记录。
+客户端与服务端须同步升级。当前协议和数据库版本、启动迁移范围、预检及备份见
+[MIGRATING.md](../MIGRATING.md)。
+
+### 历史记录：v12 / schema 23
+
+以下描述当时的协议与迁移方式，不代表当前行为。
 
 工具详情使用协议 v12：历史和流式消息只含 ToolPreview；点击工具名展开完整参数与输出，点击旁边资源打开文件、历史 Edit、网页或 Agent。无独立详情箭头。
 输入/输出分别由 session/toolInput、session/toolResult 获取，共享并发、容量与 Part 生命周期校验；折叠不请求，合并 Read 按行可见性加载。

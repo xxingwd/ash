@@ -1,3 +1,5 @@
+mod observation;
+
 #[cfg(test)]
 use crate::AppConfig;
 use crate::{
@@ -16,9 +18,9 @@ use ash_agent::{
     AgentConfig, Profile, BASE_INSTRUCTIONS,
 };
 use ash_core::{
-    AppError, AshError, BranchId, CancellationToken, Input, Item, ItemId, MessageId, MessageResult,
-    Part, PartBody, PartId, ProjectId, SessionId, ToolContext, ToolOutput, Turn, TurnCursor,
-    TurnId, TurnKind, TurnState, Usage,
+    AppError, AshError, BranchId, CancellationToken, Input, Item, ItemId, Part, PartBody, PartId,
+    ProjectId, SessionId, ToolContext, ToolOutput, Turn, TurnId, TurnKind, TurnResult, TurnState,
+    Usage,
 };
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
@@ -39,6 +41,7 @@ pub(crate) struct Queued {
 }
 pub(crate) enum Command {
     Bot(Box<crate::bots::BotCommand>),
+    Schedule(Box<crate::schedules::ScheduleCommand>),
     Goal(Box<crate::goals::GoalCommand>),
     GoalContinuation(Box<crate::goal_driver::GoalContinuationCommand>),
     Projects {
@@ -75,6 +78,14 @@ pub(crate) enum Command {
         profile: Option<String>,
         model: Option<String>,
         reply: Reply<()>,
+    },
+    StartSession {
+        id: SessionId,
+        project_id: ProjectId,
+        model: String,
+        item_id: ItemId,
+        input: Input,
+        reply: Reply<BranchId>,
     },
     CreateConfiguredSession {
         id: SessionId,
@@ -363,7 +374,7 @@ pub(crate) struct ActiveExecution {
     pub compact_reply: Option<Reply<()>>,
     pub reservations: HashMap<ItemId, Reservation>,
     pub(crate) promoted: HashSet<ItemId>,
-    receipt_endpoints: HashMap<PartId, ItemId>,
+    receipt_ids: HashSet<PartId>,
     receiving: Receiving,
     staged: Option<Arc<[Part]>>,
 }
@@ -415,20 +426,20 @@ fn confirmation_batch(
     usage: Usage,
     reservations: &HashMap<ItemId, Reservation>,
     promoted: &HashSet<ItemId>,
-    receipt_endpoints: &HashMap<PartId, ItemId>,
+    receipt_ids: &HashSet<PartId>,
 ) -> Result<(
     storage::transactions::Confirmation,
     HashSet<ItemId>,
-    HashMap<PartId, ItemId>,
+    HashSet<PartId>,
 )> {
     let expected_next_position = confirmed.last().map_or(0, |item| item.position + 1);
     let mut consume = Vec::new();
     let mut seen = HashSet::new();
-    let mut endpoints = receipt_endpoints.clone();
+    let mut receipt_ids = receipt_ids.clone();
     for part in parts {
         if let PartBody::Received { input_ids } = &part.body {
             for id in input_ids {
-                let id = ItemId::from(uuid::Uuid::from(*id));
+                let id = *id;
                 let reservation = reservations.get(&id).ok_or(AppError::Conflict)?;
                 if reservation.part_id != part.id || reservation.input.id != id || !seen.insert(id)
                 {
@@ -436,12 +447,7 @@ fn confirmation_batch(
                 }
                 consume.push(id);
             }
-            let last = consume
-                .last()
-                .copied()
-                .filter(|_| !input_ids.is_empty())
-                .ok_or(AppError::Conflict)?;
-            if endpoints.insert(part.id, last).is_some() {
+            if input_ids.is_empty() || !receipt_ids.insert(part.id) {
                 return Err(AppError::Conflict.into());
             }
         }
@@ -454,24 +460,7 @@ fn confirmation_batch(
         .ok_or(AppError::Conflict)?;
     let mut items = Vec::new();
     for part in parts {
-        let body = crate::turn_parts::body(part, |owner, endpoint| {
-            let turn_id = TurnId::from(uuid::Uuid::from(owner));
-            Ok(match endpoint {
-                Some(id) => TurnCursor::ThroughItem {
-                    turn_id,
-                    item_id: if turn_id == turn.id {
-                        endpoints
-                            .get(&id)
-                            .copied()
-                            .unwrap_or_else(|| ItemId::from(uuid::Uuid::from(id)))
-                    } else {
-                        ItemId::from(uuid::Uuid::from(id))
-                    },
-                },
-                None => TurnCursor::EndOfTurn { turn_id },
-            })
-        })?;
-        if let Some(body) = body {
+        if let PartBody::Output(body) = &part.body {
             let position = output_start
                 .checked_add(items.len() as u64)
                 .ok_or(AppError::Conflict)?;
@@ -480,7 +469,7 @@ fn confirmation_batch(
                 session_id: turn.session_id,
                 turn_id: turn.id,
                 position,
-                body,
+                body: body.clone(),
                 provider: part.provider.clone(),
             });
         }
@@ -499,7 +488,7 @@ fn confirmation_batch(
             usage,
         },
         pinned,
-        endpoints,
+        receipt_ids,
     ))
 }
 
@@ -632,6 +621,7 @@ pub(crate) struct Runtime {
     pub active: HashMap<SessionId, ActiveExecution>,
     pub(crate) scheduler: Scheduler,
     pub(crate) goal_drivers: crate::goal_driver::GoalDrivers,
+    pub(crate) bot_schedules: crate::schedules::ScheduleRuns,
     pub stopping: HashMap<SessionId, Vec<Reply<()>>>,
     pub host_waits: Vec<crate::waiting::HostWait>,
     pub agent_waits: Vec<crate::waiting::AgentWait>,
@@ -666,6 +656,7 @@ impl Runtime {
             active: HashMap::new(),
             scheduler: Scheduler::default(),
             goal_drivers: crate::goal_driver::GoalDrivers::default(),
+            bot_schedules: crate::schedules::ScheduleRuns::default(),
             stopping: HashMap::new(),
             host_waits: Vec::new(),
             agent_waits: Vec::new(),
@@ -695,6 +686,7 @@ impl Runtime {
     ) -> Result<()> {
         let result = async {
             if !self.shutting_down {
+                self.store.recover_bot_schedules().await?;
                 for id in self.store.startable_bots().await? {
                     self.scheduler.enable(id);
                 }
@@ -718,6 +710,7 @@ impl Runtime {
                 },
             }
         }
+        while self.bot_schedules.join().await.is_some() {}
         self.watchers.clear();
         self.resources.close().await;
         let closed = self.store.close().await;
@@ -736,6 +729,8 @@ impl Runtime {
         commands: &mut mpsc::Receiver<Queued>,
         controls: &mut mpsc::Receiver<Queued>,
     ) -> Result<()> {
+        let mut schedule_tick = tokio::time::interval(Duration::from_secs(1));
+        schedule_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             // Expiration never waits for a quiet input channel. Only new automatic
             // admission yields to already buffered user/control commands below.
@@ -760,7 +755,7 @@ impl Runtime {
                 self.settle_pending = false;
                 self.settle().await?;
             }
-            if self.shutting_down && self.tasks.is_empty() {
+            if self.shutting_down && self.tasks.is_empty() && self.bot_schedules.is_empty() {
                 return Ok(());
             }
             let deadline = self
@@ -778,6 +773,14 @@ impl Runtime {
                 event = self.event_receiver.recv() => {
                     if let Some(event) = event {
                         self.engine_event(event).await?;
+                    }
+                },
+                _ = schedule_tick.tick(), if !self.shutting_down => {
+                    self.tick_schedules().await?;
+                },
+                completed = self.bot_schedules.join(), if !self.bot_schedules.is_empty() => {
+                    if let Some(completed) = completed {
+                        self.finish_schedule(completed).await?;
                     }
                 },
                 completed = self.tasks.join_next_with_id(), if !self.tasks.is_empty() => {
@@ -836,6 +839,7 @@ impl Runtime {
         match command {
             Command::Collaboration(command) => command.handle(self).await,
             Command::Bot(command) => command.handle(self).await?,
+            Command::Schedule(command) => command.handle(self).await,
             Command::Goal(command) => command.process(self).await,
             Command::GoalContinuation(command) => command.process(self).await,
             Command::Projects { reply } => {
@@ -904,6 +908,35 @@ impl Runtime {
             } => {
                 let result = self.create_session(id, project_id, profile, model).await;
                 let _ = reply.send(result);
+            }
+            Command::StartSession {
+                id,
+                project_id,
+                model,
+                item_id,
+                input,
+                reply,
+            } => {
+                match self
+                    .start_session(id, project_id, model, item_id, input)
+                    .await
+                {
+                    Ok((branch, fresh)) => {
+                        // The durable receipt is definitive even if later publication fails.
+                        let _ = reply.send(Ok(branch));
+                        if let Some(session) = fresh {
+                            self.request_progression(
+                                &session,
+                                InputCause::User(ash_core::InputMode::Followup),
+                            )
+                            .await?;
+                            self.publish_session(id).await?;
+                        }
+                    }
+                    Err(error) => {
+                        let _ = reply.send(Err(error));
+                    }
+                }
             }
             Command::CreateConfiguredSession {
                 id,
@@ -1066,10 +1099,31 @@ impl Runtime {
                 mode,
                 reply,
             } => {
-                let result = self
-                    .send_user_input(branch_id, item_id, input, in_reply_to, mode)
-                    .await;
-                let _ = reply.send(result);
+                match self
+                    .queue_user_input(branch_id, item_id, input, in_reply_to, mode)
+                    .await
+                {
+                    Ok(fresh) => {
+                        // The write has committed, even if a later publication fails.
+                        let _ = reply.send(Ok(()));
+                        if let Some(session) = fresh {
+                            self.request_progression(&session, InputCause::User(mode))
+                                .await?;
+                            self.publish(
+                                Change::QueueChanged {
+                                    session_id: session.id,
+                                },
+                                Some(&session),
+                            );
+                            if let Err(error) = self.publish_session(session.id).await {
+                                tracing::error!(%error, session_id = %session.id, %item_id, "cannot publish accepted input");
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        let _ = reply.send(Err(error));
+                    }
+                }
             }
             Command::PromoteInput {
                 branch_id,
@@ -1476,6 +1530,31 @@ impl Runtime {
         self.store.create_session(session).await?;
         self.publish_session(id).await
     }
+    async fn start_session(
+        &mut self,
+        id: SessionId,
+        project_id: ProjectId,
+        model: String,
+        item_id: ItemId,
+        input: Input,
+    ) -> Result<(BranchId, Option<Session>)> {
+        if let Some(branch) = self
+            .store
+            .replay_session_start(id, project_id, model.clone(), item_id, input.clone())
+            .await?
+        {
+            return Ok((branch, None));
+        }
+        let session = self
+            .new_session(id, project_id, None, "root".into(), None, Some(model))
+            .await?;
+        let (branch, fresh) = self
+            .store
+            .start_session(session.clone(), item_id, input)
+            .await?;
+        Ok((branch, fresh.then_some(session)))
+    }
+
     async fn create_configured_session(
         &mut self,
         id: SessionId,
@@ -1557,26 +1636,16 @@ impl Runtime {
             created_at,
         })
     }
-    async fn send_user_input(
-        &mut self,
+    async fn queue_user_input(
+        &self,
         branch_id: BranchId,
         item_id: ItemId,
         input: Input,
         in_reply_to: Option<ItemId>,
         mode: ash_core::InputMode,
-    ) -> Result<()> {
+    ) -> Result<Option<Session>> {
         input.validate()?;
-        let branch = self.store.branch(branch_id).await?;
-        let session = self.store.session(branch.session_id).await?;
-        if self
-            .store
-            .bot_thread_owner(session.root_id)
-            .await?
-            .is_some()
-        {
-            return Err(AppError::Forbidden.into());
-        }
-        let existing = self.store.item_exists(item_id).await?;
+        let (session, existing) = self.store.user_input_target(branch_id, item_id).await?;
         if self.is_stopping(&session) && !existing {
             return Err(AppError::Busy.into());
         }
@@ -1607,17 +1676,8 @@ impl Runtime {
             .await?;
         if fresh {
             tracing::debug!(target: "ash_app::execution", phase = "queued", session_id = %session.id, %branch_id, turn_id = %item.turn_id, %item_id);
-            self.request_progression(&session, InputCause::User(mode))
-                .await?;
-            self.publish(
-                Change::QueueChanged {
-                    session_id: session.id,
-                },
-                Some(&session),
-            );
-            self.publish_session(session.id).await?;
         }
-        Ok(())
+        Ok(fresh.then_some(session))
     }
     async fn promote_input(
         &mut self,
@@ -1835,7 +1895,7 @@ impl Runtime {
             current,
         };
         let session_id = turn.session_id;
-        let message_id = MessageId::from(uuid::Uuid::from(turn.id));
+        let turn_id = turn.id;
         let resources = self.resources.clone();
         let models = self.models.clone();
         let store = self.store.clone();
@@ -1850,7 +1910,7 @@ impl Runtime {
             &environment.workspace.directory,
         );
         let handle = self.tasks.spawn(async move {
-            let committer = Committer::new(message_id, events.clone());
+            let committer = Committer::new(turn_id, events.clone());
             let setup = resources.prepare_execution(&store, saved, environment, &models, history);
             let setup = tokio::select! {
                 result = setup => result,
@@ -1871,7 +1931,7 @@ impl Runtime {
                             session_id,
                             kind,
                             committer,
-                            events: Events::new(message_id, route, events).with_inbox(),
+                            events: Events::new(turn_id, route, events).with_inbox(),
                             cancellation: cancel,
                             limits,
                         },
@@ -1879,10 +1939,10 @@ impl Runtime {
                     .await
                 }
                 Ok(_) | Err(AshError::Cancelled) => {
-                    committer.finish(MessageResult::Cancelled, durable_usage)
+                    committer.finish(TurnResult::Cancelled, durable_usage)
                 }
                 Err(error) => {
-                    committer.finish(MessageResult::Failed(error.to_string()), durable_usage)
+                    committer.finish(TurnResult::Failed(error.to_string()), durable_usage)
                 }
             }
         });
@@ -1911,29 +1971,26 @@ impl Runtime {
                 compact_reply,
                 reservations: HashMap::new(),
                 promoted: HashSet::new(),
-                receipt_endpoints: HashMap::new(),
+                receipt_ids: HashSet::new(),
                 receiving: Receiving::Open,
                 staged: None,
             },
         );
     }
-    fn close_inbox(&mut self, message_id: MessageId) -> Result<()> {
+    fn close_inbox(&mut self, turn_id: TurnId) -> Result<()> {
         let active = self
             .active
             .values_mut()
-            .find(|active| active.turn.id == TurnId::from(uuid::Uuid::from(message_id)))
+            .find(|active| active.turn.id == turn_id)
             .ok_or(AppError::Conflict)?;
         active.receiving = Receiving::Closing;
         Ok(())
     }
-    async fn receive_inputs(
-        &mut self,
-        message_id: MessageId,
-    ) -> Result<Option<engine::InputBatch>> {
+    async fn receive_inputs(&mut self, turn_id: TurnId) -> Result<Option<engine::InputBatch>> {
         let active = self
             .active
             .values()
-            .find(|a| a.turn.id == TurnId::from(uuid::Uuid::from(message_id)))
+            .find(|a| a.turn.id == turn_id)
             .ok_or(AppError::Conflict)?;
         if active.receiving != Receiving::Open
             || active.cancellation.is_cancelled()
@@ -1982,7 +2039,7 @@ impl Runtime {
         let mut inputs = Vec::with_capacity(ordered.len());
         for (_, item, input) in ordered {
             inputs.push(engine::InboxInput {
-                id: MessageId::from(uuid::Uuid::from(item.id)),
+                id: item.id,
                 content: Arc::new(input),
             });
             if active
@@ -2021,8 +2078,7 @@ impl Runtime {
             )
             .await
     }
-    async fn accept_initial(&mut self, message_id: MessageId) -> Result<()> {
-        let turn_id = TurnId::from(uuid::Uuid::from(message_id));
+    async fn accept_initial(&mut self, turn_id: TurnId) -> Result<()> {
         let active = self
             .active
             .values()
@@ -2051,105 +2107,99 @@ impl Runtime {
         Ok(())
     }
     async fn engine_event(&mut self, event: EngineEvent) -> Result<()> {
-        let observed = |id: MessageId| {
+        let observed = |id: TurnId| {
             self.watchers
                 .values()
-                .any(|watcher| watcher.active.contains(&TurnId::from(uuid::Uuid::from(id))))
+                .any(|watcher| watcher.active.contains(&id))
         };
-        let message_id = match &event {
-            EngineEvent::Commit(request) => request.message_id,
-            EngineEvent::AcceptInput { message_id, .. }
-            | EngineEvent::Inbox { message_id, .. }
-            | EngineEvent::CloseInbox { message_id, .. }
-            | EngineEvent::Stage { message_id, .. }
-            | EngineEvent::Inspect { message_id, .. }
-            | EngineEvent::Change { message_id, .. }
-            | EngineEvent::Tool { message_id, .. } => *message_id,
+        let turn_id = match &event {
+            EngineEvent::Commit(request) => request.turn_id,
+            EngineEvent::AcceptInput { turn_id, .. }
+            | EngineEvent::Inbox { turn_id, .. }
+            | EngineEvent::CloseInbox { turn_id, .. }
+            | EngineEvent::Stage { turn_id, .. }
+            | EngineEvent::Inspect { turn_id, .. }
+            | EngineEvent::Change { turn_id, .. }
+            | EngineEvent::Tool { turn_id, .. } => *turn_id,
         };
-        let observed = observed(message_id);
-        let changed_session =
-            match event {
-                EngineEvent::AcceptInput { message_id, reply } => {
-                    let result = self.accept_initial(message_id).await;
-                    let _ = reply.send(result);
+        let observed = observed(turn_id);
+        let changed_session = match event {
+            EngineEvent::AcceptInput { turn_id, reply } => {
+                let result = self.accept_initial(turn_id).await;
+                let _ = reply.send(result);
+                return Ok(());
+            }
+            EngineEvent::Inbox { turn_id, reply } => {
+                let result = self.receive_inputs(turn_id).await;
+                let _ = reply.send(result);
+                return Ok(());
+            }
+            EngineEvent::CloseInbox { turn_id, reply } => {
+                let _ = reply.send(self.close_inbox(turn_id));
+                return Ok(());
+            }
+            EngineEvent::Commit(request) => return self.commit(request).await,
+            EngineEvent::Stage { turn_id, parts } => {
+                let Some(active) = self
+                    .active
+                    .values_mut()
+                    .find(|active| active.turn.id == turn_id)
+                else {
                     return Ok(());
+                };
+                if parts.iter().any(|part| {
+                    active
+                        .confirmed
+                        .iter()
+                        .any(|confirmed| confirmed.id == ItemId::from(uuid::Uuid::from(part.id)))
+                }) {
+                    return Err(AppError::Conflict.into());
                 }
-                EngineEvent::Inbox { message_id, reply } => {
-                    let result = self.receive_inputs(message_id).await;
-                    let _ = reply.send(result);
+                active.temporary_parts.stage(&parts, observed)?;
+                active.staged = Some(parts);
+                active.update_pending = true;
+                None
+            }
+            EngineEvent::Inspect { turn_id, reply } => {
+                let result = self
+                    .active
+                    .values()
+                    .find(|active| active.turn.id == turn_id)
+                    .map(|active| active.temporary_parts.parts.clone())
+                    .ok_or_else(|| AppError::NotFound.into());
+                let _ = reply.send(result);
+                return Ok(());
+            }
+            EngineEvent::Change {
+                turn_id,
+                changes,
+                usage,
+            } => {
+                let Some(active) = self.active.values_mut().find(|a| a.turn.id == turn_id) else {
                     return Ok(());
+                };
+                let old = active.current_step();
+                for change in changes {
+                    active.temporary_parts.apply(change, observed)?;
                 }
-                EngineEvent::CloseInbox { message_id, reply } => {
-                    let _ = reply.send(self.close_inbox(message_id));
+                active.live_usage = usage;
+                let current = active.current_step();
+                let changed = activity_changed(old.as_ref(), current.as_ref());
+                active.update_pending = true;
+                changed.then_some(active.session.id)
+            }
+            EngineEvent::Tool { turn_id, part } => {
+                let Some(active) = self.active.values_mut().find(|a| a.turn.id == turn_id) else {
                     return Ok(());
-                }
-                EngineEvent::Commit(request) => return self.commit(request).await,
-                EngineEvent::Stage { message_id, parts } => {
-                    let Some(active) = self.active.values_mut().find(|active| {
-                        active.turn.id == TurnId::from(uuid::Uuid::from(message_id))
-                    }) else {
-                        return Ok(());
-                    };
-                    if parts.iter().any(|part| {
-                        active.confirmed.iter().any(|confirmed| {
-                            confirmed.id == ItemId::from(uuid::Uuid::from(part.id))
-                        })
-                    }) {
-                        return Err(AppError::Conflict.into());
-                    }
-                    active.temporary_parts.stage(&parts, observed)?;
-                    active.staged = Some(parts);
-                    active.update_pending = true;
-                    None
-                }
-                EngineEvent::Inspect { message_id, reply } => {
-                    let result = self
-                        .active
-                        .values()
-                        .find(|active| active.turn.id == TurnId::from(uuid::Uuid::from(message_id)))
-                        .map(|active| active.temporary_parts.parts.clone())
-                        .ok_or_else(|| AppError::NotFound.into());
-                    let _ = reply.send(result);
-                    return Ok(());
-                }
-                EngineEvent::Change {
-                    message_id,
-                    changes,
-                    usage,
-                } => {
-                    let Some(active) = self
-                        .active
-                        .values_mut()
-                        .find(|a| a.turn.id == TurnId::from(uuid::Uuid::from(message_id)))
-                    else {
-                        return Ok(());
-                    };
-                    let old = active.current_step();
-                    for change in changes {
-                        active.temporary_parts.apply(change, observed)?;
-                    }
-                    active.live_usage = usage;
-                    let current = active.current_step();
-                    let changed = activity_changed(old.as_ref(), current.as_ref());
-                    active.update_pending = true;
-                    changed.then_some(active.session.id)
-                }
-                EngineEvent::Tool { message_id, part } => {
-                    let Some(active) = self
-                        .active
-                        .values_mut()
-                        .find(|a| a.turn.id == TurnId::from(uuid::Uuid::from(message_id)))
-                    else {
-                        return Ok(());
-                    };
-                    let old = active.current_step();
-                    active.temporary_parts.put(*part, observed)?;
-                    let current = active.current_step();
-                    let changed = activity_changed(old.as_ref(), current.as_ref());
-                    active.update_pending = true;
-                    changed.then_some(active.session.id)
-                }
-            };
+                };
+                let old = active.current_step();
+                active.temporary_parts.put(*part, observed)?;
+                let current = active.current_step();
+                let changed = activity_changed(old.as_ref(), current.as_ref());
+                active.update_pending = true;
+                changed.then_some(active.session.id)
+            }
+        };
         if self
             .active
             .values()
@@ -2166,7 +2216,7 @@ impl Runtime {
     }
     async fn commit(&mut self, request: CommitRequest) -> Result<()> {
         self.settle_pending = true;
-        let turn_id = TurnId::from(uuid::Uuid::from(request.message_id));
+        let turn_id = request.turn_id;
         let Some(session) = self
             .active
             .values()
@@ -2192,14 +2242,14 @@ impl Runtime {
             let _ = request.reply.send(Err(AppError::Conflict.into()));
             return Ok(());
         }
-        let (batch, promoted, endpoints) = match confirmation_batch(
+        let (batch, promoted, receipt_ids) = match confirmation_batch(
             &active.turn,
             &active.confirmed,
             &parts,
             request.usage,
             &active.reservations,
             &active.promoted,
-            &active.receipt_endpoints,
+            &active.receipt_ids,
         ) {
             Ok(batch) => batch,
             Err(error) => {
@@ -2257,7 +2307,7 @@ impl Runtime {
                         active.promoted.remove(id);
                     }
                     active.turn = turn.clone();
-                    active.receipt_endpoints = endpoints;
+                    active.receipt_ids = receipt_ids;
                     let previous_stats = active.stats();
                     // Confirmation appends immutable Items; temporary parts never enter this tally.
                     for item in confirmed.iter().skip(active.confirmed.len()) {
@@ -2388,8 +2438,8 @@ impl Runtime {
                 (
                     error.id(),
                     engine::ExecutionOutcome {
-                        message_id: MessageId::from(uuid::Uuid::from(active.turn.id)),
-                        result: MessageResult::Failed(format!("execution task failed: {error}")),
+                        turn_id: active.turn.id,
+                        result: TurnResult::Failed(format!("execution task failed: {error}")),
                         usage: active.live_usage,
                     },
                 )
@@ -2402,7 +2452,7 @@ impl Runtime {
             }
         }
         self.flush_messages();
-        let turn_id = TurnId::from(uuid::Uuid::from(outcome.message_id));
+        let turn_id = outcome.turn_id;
         let id = self
             .active
             .iter()
@@ -2415,17 +2465,7 @@ impl Runtime {
             output_tokens: outcome.usage.output_tokens.max(live.output_tokens),
             generation_ms: outcome.usage.generation_ms.max(live.generation_ms),
         };
-        let result = match outcome.result {
-            MessageResult::Yielded => ash_core::TurnResult::Yielded,
-            MessageResult::Stopped(reason) => ash_core::TurnResult::Stopped(reason),
-            MessageResult::Cancelled => ash_core::TurnResult::Cancelled,
-            MessageResult::Interrupted => ash_core::TurnResult::Interrupted,
-            MessageResult::Truncated => ash_core::TurnResult::Truncated,
-            MessageResult::Failed(error) => ash_core::TurnResult::Failed(error),
-            MessageResult::Preserved => {
-                ash_core::TurnResult::Failed("engine returned a non-execution result".into())
-            }
-        };
+        let result = outcome.result;
         let (turn, notification) = self
             .store
             .finish_execution(turn_id, result.clone(), usage)
@@ -2619,7 +2659,7 @@ impl Runtime {
                             }
                         ))
             });
-            if matches!(part.body, PartBody::Text { .. } | PartBody::Image { .. }) {
+            if matches!(part.body.output(), Some(ash_core::ItemBody::Message { .. })) {
                 if let Some(item) = active.temporary_parts.view(part, turn.id) {
                     page.items.push(item);
                 }
@@ -2831,67 +2871,6 @@ impl Runtime {
         );
         Ok(())
     }
-    async fn subscribe(
-        &mut self,
-        observer: u64,
-        registration: u64,
-        scope: Scope,
-        history_limit: crate::HistoryLimit,
-    ) -> Result<()> {
-        let watcher = self.watchers.get(&observer).ok_or(AppError::NotFound)?;
-        if watcher.scopes.contains_key(&registration) {
-            return Err(AppError::Overloaded.into());
-        }
-        self.flush_messages();
-        let snapshot = self
-            .snapshot_with_limit(scope.clone(), history_limit)
-            .await?;
-        let watcher = self.watchers.get_mut(&observer).ok_or(AppError::NotFound)?;
-        let root = snapshot
-            .sessions
-            .iter()
-            .find(|v| matches!(&scope, Scope::Session {session_id} if *session_id==v.session.id))
-            .map(|v| v.session.root_id);
-        watcher
-            .scopes
-            .insert(registration, (scope, root, history_limit));
-        if let Err(error) = watcher.install_snapshot(registration, snapshot) {
-            self.watchers.remove(&observer);
-            return Err(error);
-        }
-        Ok(())
-    }
-    fn prune_observer(&mut self, observer: u64) {
-        if let Some(watcher) = self.watchers.get_mut(&observer) {
-            watcher.active.retain(|id| watcher.ranges.values().any(|ranges| ranges.values().any(|range| range.contains(id)))
-                || self.active.values().any(|active| active.turn.id == *id && watcher.scopes.values().any(|(scope, _, _)| matches!(scope, Scope::Session { session_id } if *session_id == active.session.id))));
-        }
-    }
-    fn queue_read(&mut self, read: PendingRead) -> Result<()> {
-        if read.request_id.is_empty() || read.request_id.len() > 128 {
-            return Err(AppError::Conflict.into());
-        }
-        let scope = self
-            .watchers
-            .get(&read.observer)
-            .and_then(|watcher| watcher.scopes.get(&read.registration))
-            .ok_or(AppError::NotFound)?;
-        if !matches!(scope.0, Scope::Session { .. }) {
-            return Err(AppError::Forbidden.into());
-        }
-        if self.reads.len() >= 64 {
-            return Err(AppError::Overloaded.into());
-        }
-        if self.reads.iter().any(|old| {
-            old.observer == read.observer
-                && old.registration == read.registration
-                && old.request_id == read.request_id
-        }) {
-            return Err(AppError::Conflict.into());
-        }
-        self.reads.push_back(read);
-        Ok(())
-    }
     fn active_detail(
         active: &ActiveExecution,
         item_id: ItemId,
@@ -2905,57 +2884,6 @@ impl Runtime {
             return Ok(None);
         };
         if let Some(detail) = active.temporary_parts.detail(part, active.turn.id)? {
-            return Ok(Some(detail));
-        }
-        if let PartBody::Summary {
-            progress:
-                ash_core::SummaryProgress::Finished {
-                    covered_through,
-                    covered_part: Some(endpoint),
-                    ..
-                },
-        } = &part.body
-        {
-            if TurnId::from(uuid::Uuid::from(*covered_through)) == active.turn.id
-                && !active.receipt_endpoints.contains_key(endpoint)
-                && active.temporary_parts.parts.iter().any(|part| {
-                    part.id == *endpoint && matches!(part.body, PartBody::Received { .. })
-                })
-            {
-                return Ok(None);
-            }
-        }
-        let body = crate::turn_parts::body(part, |owner, endpoint| {
-            let turn_id = TurnId::from(uuid::Uuid::from(owner));
-            Ok(match endpoint {
-                None => TurnCursor::EndOfTurn { turn_id },
-                Some(id) => TurnCursor::ThroughItem {
-                    turn_id,
-                    item_id: if turn_id == active.turn.id {
-                        active
-                            .receipt_endpoints
-                            .get(&id)
-                            .copied()
-                            .unwrap_or_else(|| ItemId::from(uuid::Uuid::from(id)))
-                    } else {
-                        ItemId::from(uuid::Uuid::from(id))
-                    },
-                },
-            })
-        })?;
-        if let Some(ash_core::ItemBody::Summary { progress }) = body {
-            let overview = active
-                .temporary_parts
-                .view(part, active.turn.id)
-                .ok_or(AppError::NotFound)?;
-            let detail = crate::ItemDetail {
-                id: item_id,
-                turn_id: active.turn.id,
-                position: overview.position,
-                durability: crate::ItemDurability::Temporary,
-                body: crate::ItemDetailBody::Summary { progress },
-            };
-            crate::storage::check_detail_size(&detail)?;
             return Ok(Some(detail));
         }
         Ok(None)
@@ -2985,17 +2913,22 @@ impl Runtime {
                 .iter()
                 .find(|part| ItemId::from(uuid::Uuid::from(part.id)) == item_id)
             {
-                let image = match &part.body {
-                    PartBody::Image {
-                        media_type, data, ..
-                    } if content_index == 0 => Some((media_type, data)),
-                    PartBody::Tool {
+                let image = match part.body.output() {
+                    Some(ash_core::ItemBody::Message { content, .. }) if content_index == 0 => {
+                        match content.as_slice() {
+                            [ash_core::MessageContent::Image {
+                                media_type, data, ..
+                            }] => Some((media_type, data)),
+                            _ => None,
+                        }
+                    }
+                    Some(ash_core::ItemBody::Tool {
                         progress:
                             ash_core::ToolProgress::Finished {
                                 result: Ok(output), ..
                             },
                         ..
-                    } => {
+                    }) => {
                         match usize::try_from(content_index)
                             .ok()
                             .and_then(|index| output.attachments.get(index))
@@ -3018,274 +2951,6 @@ impl Runtime {
         self.store
             .attachment(session_id, item_id, content_index)
             .await
-    }
-    async fn read(
-        &mut self,
-        observer: u64,
-        registration: u64,
-        request_id: String,
-        request: crate::ReadRequest,
-    ) -> Result<()> {
-        if request_id.is_empty() || request_id.len() > 128 {
-            return Err(AppError::Conflict.into());
-        }
-        let watcher = self.watchers.get(&observer).ok_or(AppError::NotFound)?;
-        let (scope, root, _) = watcher
-            .scopes
-            .get(&registration)
-            .ok_or(AppError::NotFound)?;
-        let Scope::Session { session_id } = scope else {
-            return Err(AppError::Forbidden.into());
-        };
-        let session = *session_id;
-        let root = root.ok_or(AppError::NotFound)?;
-        if watcher
-            .ranges
-            .get(&registration)
-            .is_some_and(|ranges| ranges.len() >= 128)
-        {
-            return Err(AppError::Overloaded.into());
-        }
-        self.flush_messages();
-        if let crate::ReadRequest::Timeline {
-            session_id,
-            turn_id,
-            ..
-        } = &request
-        {
-            if let Some(active) = self
-                .active
-                .get_mut(session_id)
-                .filter(|active| active.turn.id == *turn_id)
-            {
-                active.temporary_parts.timeline_changed(*turn_id);
-            }
-        }
-        let mut item_lease = None;
-        let result = match request {
-            crate::ReadRequest::DebugTurns {
-                session_id,
-                branch_id,
-                before,
-            } => match self.store.session(session_id).await {
-                Ok(target) if target.root_id == root => self
-                    .store
-                    .debug_turns(session_id, branch_id, before)
-                    .await
-                    .map(|page| crate::ReadPage::DebugTurns { page }),
-                Ok(_) => Err(AppError::Forbidden.into()),
-                Err(error) => Err(error),
-            },
-            crate::ReadRequest::DebugItems {
-                session_id,
-                branch_id,
-                turn_id,
-                position,
-            } => match self.store.session(session_id).await {
-                Ok(target) if target.root_id == root => self
-                    .store
-                    .debug_items(session_id, branch_id, turn_id, position)
-                    .await
-                    .map(|page| crate::ReadPage::DebugItems { page }),
-                Ok(_) => Err(AppError::Forbidden.into()),
-                Err(error) => Err(error),
-            },
-            crate::ReadRequest::DebugItemDetail {
-                session_id,
-                branch_id,
-                item_id,
-            } => match self.store.session(session_id).await {
-                Ok(target) if target.root_id == root => self
-                    .store
-                    .debug_item_detail(session_id, branch_id, item_id)
-                    .await
-                    .map(|detail| crate::ReadPage::DebugItemDetail { detail }),
-                Ok(_) => Err(AppError::Forbidden.into()),
-                Err(error) => Err(error),
-            },
-            crate::ReadRequest::History {
-                branch_id,
-                position,
-                limit,
-            } => self
-                .store
-                .history_page(session, branch_id, position, limit)
-                .await
-                .map(|mut page| {
-                    if let Some(active) = self.active.get(&session) {
-                        Self::overlay_history(&mut page, active);
-                    }
-                    crate::ReadPage::History { page }
-                }),
-            crate::ReadRequest::Items {
-                session_id,
-                turn_id,
-                position,
-            } => match self.store.session(session_id).await {
-                Ok(target) if target.root_id == root => {
-                    let temporary = self
-                        .active
-                        .get(&session_id)
-                        .filter(|active| active.turn.id == turn_id)
-                        .map(|active| active.temporary_parts.item_cursors(turn_id))
-                        .unwrap_or_default();
-                    self.store
-                        .item_page(session_id, turn_id, position, temporary)
-                        .await
-                        .and_then(|page| self.materialize_item_page(session_id, page))
-                        .map(|page| {
-                            item_lease = Some(ReadRange::Items(page.range.clone()));
-                            crate::ReadPage::Items { page }
-                        })
-                }
-                Ok(_) => Err(AppError::Forbidden.into()),
-                Err(error) => Err(error),
-            },
-            crate::ReadRequest::Timeline {
-                session_id,
-                turn_id,
-                position,
-            } => match self.store.session(session_id).await {
-                Ok(target) if target.root_id == root => {
-                    let live_facts = self
-                        .active
-                        .get(&session_id)
-                        .filter(|a| a.turn.id == turn_id)
-                        .map(|a| a.temporary_parts.timeline_facts(turn_id))
-                        .unwrap_or_default();
-                    self.store
-                        .timeline_page(session_id, turn_id, position, live_facts)
-                        .await
-                        .and_then(|page| {
-                            Self::materialize_timeline(self.active.get(&session_id), turn_id, page)
-                        })
-                }
-                Ok(_) => Err(AppError::Forbidden.into()),
-                Err(error) => Err(error),
-            },
-            crate::ReadRequest::GroupItems {
-                session_id,
-                turn_id,
-                group,
-                position,
-            } => match self.store.session(session_id).await {
-                Ok(target) if target.root_id == root => {
-                    let live_facts = self
-                        .active
-                        .get(&session_id)
-                        .filter(|a| a.turn.id == turn_id)
-                        .map(|a| a.temporary_parts.timeline_facts(turn_id))
-                        .unwrap_or_default();
-                    self.store
-                        .group_items_page(session_id, turn_id, group, position, live_facts)
-                        .await
-                        .and_then(|page| self.materialize_item_page(session_id, page))
-                        .map(|page| {
-                            item_lease = Some(ReadRange::GroupItems(page.range.clone()));
-                            crate::ReadPage::Items { page }
-                        })
-                }
-                Ok(_) => Err(AppError::Forbidden.into()),
-                Err(error) => Err(error),
-            },
-            crate::ReadRequest::ItemDetail {
-                session_id,
-                item_id,
-            } => match self.store.session(session_id).await {
-                Ok(target) if target.root_id == root => self
-                    .item_detail(session_id, item_id)
-                    .await
-                    .map(|detail| crate::ReadPage::ItemDetail {
-                        range_id: uuid::Uuid::new_v4().to_string(),
-                        detail,
-                    }),
-                Ok(_) => Err(AppError::Forbidden.into()),
-                Err(error) => Err(error),
-            },
-            crate::ReadRequest::Queue { branch_id, after } => self
-                .store
-                .queue_page(session, branch_id, after)
-                .await
-                .map(|page| crate::ReadPage::Queue {
-                    range_id: uuid::Uuid::new_v4().to_string(),
-                    page,
-                }),
-        };
-        let page = result.unwrap_or_else(|error| crate::ReadPage::Error {
-            error: crate::ReadError {
-                kind: match &error {
-                    AshError::App(kind) => *kind,
-                    _ => AppError::StorageUnavailable,
-                },
-                message: error.to_string(),
-            },
-        });
-        let range = match &page {
-            crate::ReadPage::History { page } => Some((
-                page.range.range_id.clone(),
-                ReadRange::Turns(page.range.turn_ids.iter().copied().collect()),
-            )),
-            crate::ReadPage::Timeline { page } => Some((
-                page.range.range_id.clone(),
-                ReadRange::Timeline {
-                    turn_id: page.range.turn_id,
-                    direct: page
-                        .rows
-                        .iter()
-                        .filter_map(|row| match row {
-                            crate::TimelineRow::Item { item } => Some(item.id),
-                            _ => None,
-                        })
-                        .collect(),
-                },
-            )),
-            crate::ReadPage::Items { page } => {
-                item_lease.map(|lease| (page.range.range_id.clone(), lease))
-            }
-            crate::ReadPage::ItemDetail { range_id, detail } => Some((
-                range_id.clone(),
-                ReadRange::Detail {
-                    turn_id: detail.turn_id,
-                    item_id: detail.id,
-                },
-            )),
-            crate::ReadPage::Queue { range_id, page } => Some((
-                range_id.clone(),
-                ReadRange::Turns(page.turns.iter().map(|turn| turn.id).collect()),
-            )),
-            // Debug reads are durable snapshots, not live leases; a branch prefix
-            // must not acquire updates from the active tail beyond that prefix.
-            crate::ReadPage::DebugTurns { .. }
-            | crate::ReadPage::DebugItems { .. }
-            | crate::ReadPage::DebugItemDetail { .. }
-            | crate::ReadPage::Error { .. } => None,
-        };
-        let active_ids = range
-            .as_ref()
-            .map(|(_, range)| {
-                self.active
-                    .values()
-                    .map(|active| active.turn.id)
-                    .filter(|id| range.contains(id))
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        let watcher = self.watchers.get_mut(&observer).ok_or(AppError::NotFound)?;
-        watcher.send(Observed::Page {
-            registration,
-            request_id,
-            page,
-            budget: None,
-        })?;
-        watcher.active.extend(active_ids);
-        if let Some((range_id, range)) = range {
-            watcher
-                .ranges
-                .entry(registration)
-                .or_default()
-                .insert(range_id, range);
-        }
-        Ok(())
     }
     async fn snapshot(&self, scope: Scope) -> Result<Snapshot> {
         self.snapshot_with_limit(scope, crate::HistoryLimit::default())
@@ -3628,6 +3293,7 @@ impl Runtime {
             self.store.set_bot_enabled(id, false).await?;
         }
         self.scheduler.pause(id);
+        self.bot_schedules.cancel_bot(id);
         Ok(())
     }
 
@@ -3653,6 +3319,7 @@ impl Runtime {
     }
     pub(crate) fn stop_scope(&mut self, id: SessionId, reply: Option<Reply<()>>) {
         self.goal_drivers.disarm(id, crate::GoalDisarmReason::Stop);
+        self.bot_schedules.cancel_bot(id);
         self.stopping.entry(id).or_default().extend(reply);
         let affected = self
             .active
@@ -4043,6 +3710,7 @@ impl Runtime {
         }
         self.scheduler.clear();
         self.goal_drivers.clear();
+        self.bot_schedules.cancel_all();
         for active in self.active.values() {
             active.cancellation.cancel();
         }

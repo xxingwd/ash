@@ -1,3 +1,5 @@
+@import './motion.css';
+
 :root {
   color-scheme: light dark;
   --font-family:
@@ -1249,7 +1251,7 @@ html[data-keyboard] .app-shell {
   min-width: 0;
   max-width: 100%;
   overflow: hidden;
-  text-overflow: ellipsis;
+  mask-image: linear-gradient(to right, #000 calc(100% - 0.55em), transparent);
   white-space: nowrap;
   font-family: var(--font-code);
 }

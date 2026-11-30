@@ -31,6 +31,57 @@ pub(super) fn decode<T: DeserializeOwned>(value: String) -> rusqlite::Result<T> 
         rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))
     })
 }
+
+// Schema 27 stored the former strict_tools marker. Validate the original shape
+// before converting it to the runtime profile; raw JSON is preserved separately.
+pub(super) fn legacy_agent_config(
+    raw: &str,
+) -> std::result::Result<ash_agent::AgentConfig, serde_json::Error> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct OldAgent {
+        #[serde(rename = "profile")]
+        _profile: Option<OldProfile>,
+        #[serde(rename = "model")]
+        _model: ash_core::ModelId,
+        #[serde(rename = "system_prompt")]
+        _system_prompt: Option<String>,
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct OldProfile {
+        #[serde(rename = "name")]
+        _name: String,
+        #[serde(rename = "description")]
+        _description: String,
+        #[serde(rename = "instructions")]
+        _instructions: String,
+        #[serde(rename = "tools")]
+        _tools: Option<Vec<String>>,
+        #[serde(rename = "skills")]
+        _skills: Option<Vec<String>>,
+        #[serde(rename = "mcp_servers")]
+        _mcp_servers: Option<Vec<String>>,
+        #[serde(default, deserialize_with = "strict_marker", rename = "strict_tools")]
+        _strict_tools: (),
+    }
+    fn strict_marker<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<(), D::Error> {
+        if <bool as serde::Deserialize>::deserialize(d)? {
+            Ok(())
+        } else {
+            Err(serde::de::Error::custom("non-strict profile"))
+        }
+    }
+    let _: OldAgent = serde_json::from_str(raw)?;
+    let mut value: serde_json::Value = serde_json::from_str(raw)?;
+    if let Some(profile) = value
+        .get_mut("profile")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        profile.remove("strict_tools");
+    }
+    serde_json::from_value(value)
+}
 pub(super) fn id<T: std::str::FromStr>(row: &Row<'_>, column: &str) -> rusqlite::Result<T>
 where
     T::Err: std::error::Error + Send + Sync + 'static,
@@ -81,7 +132,9 @@ fn session(row: &Row<'_>) -> rusqlite::Result<Session> {
         selected_branch_id: id(row, "selected_branch_id")?,
         name: row.get("name")?,
         title: row.get("title")?,
-        config: decode(row.get("config")?)?,
+        config: legacy_agent_config(&row.get::<_, String>("config")?).map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))
+        })?,
         archived: row.get("archived")?,
         revision: natural(row, "revision")?,
         origin: row
@@ -101,4 +154,45 @@ pub(super) fn query<T, P: rusqlite::Params>(
     let mut statement = c.prepare(sql).map_err(db)?;
     let rows = statement.query_map(params, read).map_err(db)?;
     rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db)
+}
+
+#[cfg(test)]
+mod legacy_profile_tests {
+    use super::legacy_agent_config;
+    use serde_json::json;
+
+    #[test]
+    fn frozen_schema25_profiles_project_without_the_retired_marker() {
+        let frozen: serde_json::Value =
+            serde_json::from_str(crate::bot_specs::SCHEMA25_PROFILES).unwrap();
+        assert_eq!(
+            ash_agent::BASE_INSTRUCTIONS,
+            frozen["base_system_prompt"].as_str().unwrap()
+        );
+        for name in ["legacy", "generic"] {
+            let raw = json!({"model":"p/m", "profile": frozen[name], "system_prompt": null});
+            let projected = legacy_agent_config(&raw.to_string()).unwrap();
+            let mut expected = frozen[name].clone();
+            assert_eq!(
+                expected.as_object_mut().unwrap().remove("strict_tools"),
+                Some(json!(true))
+            );
+            assert_eq!(
+                serde_json::to_value(projected.profile.unwrap()).unwrap(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn historical_profile_marker_is_checked_before_projection() {
+        let mut value = json!({"model":"p/m","profile":{"name":"r","description":"d","instructions":"i","tools":[]},"system_prompt":null});
+        assert!(legacy_agent_config(&value.to_string()).is_ok());
+        value["profile"]["strict_tools"] = json!(true);
+        assert!(legacy_agent_config(&value.to_string()).is_ok());
+        for invalid in [json!(false), json!(null), json!("true")] {
+            value["profile"]["strict_tools"] = invalid;
+            assert!(legacy_agent_config(&value.to_string()).is_err());
+        }
+    }
 }
