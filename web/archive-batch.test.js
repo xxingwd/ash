@@ -17,8 +17,7 @@ const createSession = async (project) => {
   await call('session/create', { project_id: project.id, session_id: id });
   return id;
 };
-const read = async (id) =>
-  (await call('session/read', { session_id: id })).sessions.find((session) => session.id === id);
+const read = (id) => call('session/read', { session_id: id });
 const project = await createProject('批量归档测试');
 const other = await createSession(await createProject('其他项目'));
 const ids = [];

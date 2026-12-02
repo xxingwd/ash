@@ -1,8 +1,8 @@
 //! Root-owned Goal facts. Reading or changing a Goal never grants execution permission.
 use crate::{
-    app::request,
-    runtime::{Command, Queued, Reply, Runtime},
-    storage::Result,
+    app::write_budget,
+    runtime::Queued,
+    storage::{Result, Store},
     App, Session,
 };
 use ash_core::{
@@ -140,83 +140,13 @@ impl GoalAction {
     }
 }
 
-pub(crate) enum GoalCommand {
-    Read(SessionId, Reply<GoalRecord>),
-    Update(SessionId, u64, GoalAction, Reply<GoalRecord>),
-    Tool {
-        context: ToolContext,
-        update: bool,
-        value: Value,
-        reply: Reply<ToolOutput>,
-    },
-}
-
-impl GoalCommand {
-    pub(crate) async fn process(self, rt: &mut Runtime) {
-        match self {
-            Self::Read(session, reply) => {
-                let _ = reply.send(rt.store.goal(session).await);
-            }
-            Self::Update(session, revision, action, reply) => {
-                let result = rt.store.update_goal(session, revision, action, None).await;
-                if let Ok(record) = &result {
-                    rt.goal_updated(record, None, false);
-                }
-                let _ = reply.send(result);
-            }
-            Self::Tool {
-                context,
-                update,
-                value,
-                reply,
-            } => {
-                let result = async {
-                    rt.validate_context(&context)?;
-                    let record = if update {
-                        let args: UpdateArgs = serde_json::from_value(value)
-                            .map_err(|error| AshError::Config(error.into()))?;
-                        let progress = matches!(args.action, GoalAction::Progress { .. });
-                        let record = rt
-                            .store
-                            .update_goal(
-                                context.session_id,
-                                args.expected_revision,
-                                args.action,
-                                Some(Reference::Invocation {
-                                    target: crate::operations::invocation_ref(&context),
-                                }),
-                            )
-                            .await?;
-                        rt.goal_updated(
-                            &record,
-                            Some(crate::operations::invocation_ref(&context).turn_id),
-                            progress,
-                        );
-                        record
-                    } else {
-                        let _: ReadArgs = serde_json::from_value(value)
-                            .map_err(|error| AshError::Config(error.into()))?;
-                        rt.store.goal(context.session_id).await?
-                    };
-                    serde_json::to_string(&record)
-                        .map(ToolOutput::from)
-                        .map_err(|error| AshError::Config(error.into()))
-                }
-                .await;
-                let _ = reply.send(result);
-            }
-        }
-    }
+fn goal_output(record: &GoalRecord) -> Result<ToolOutput> {
+    serde_json::to_string(record)
+        .map(ToolOutput::from)
+        .map_err(|error| AshError::Config(error.into()))
 }
 
 impl App {
-    pub async fn goal(&self, session: SessionId) -> Result<GoalRecord> {
-        self.call(false, 0, |reply| {
-            Command::Goal(Box::new(GoalCommand::Read(session, reply)))
-        })
-        .await
-    }
-
     /// Compare-and-set Goal facts only. Active never resumes or queues an Agent.
     pub async fn update_goal(
         &self,
@@ -228,15 +158,11 @@ impl App {
         let weight = serde_json::to_vec(&action)
             .map_err(|error| AshError::Config(error.into()))?
             .len();
-        self.call(false, weight, |reply| {
-            Command::Goal(Box::new(GoalCommand::Update(
-                session,
-                expected_revision,
-                action,
-                reply,
-            )))
-        })
-        .await
+        self.ensure_open()?;
+        let permit = self.write_budget(weight)?;
+        self.store
+            .write_goal(session, expected_revision, action, None, permit)
+            .await
     }
 }
 
@@ -251,6 +177,7 @@ struct UpdateArgs {
 }
 
 pub(crate) struct Goals {
+    store: Store,
     sender: mpsc::WeakSender<Queued>,
     bytes: Arc<Semaphore>,
     session: SessionId,
@@ -258,11 +185,13 @@ pub(crate) struct Goals {
 }
 impl Goals {
     pub(crate) fn new(
+        store: Store,
         sender: mpsc::WeakSender<Queued>,
         bytes: Arc<Semaphore>,
         session: &Session,
     ) -> Self {
         Self {
+            store,
             sender,
             bytes,
             session: session.id,
@@ -280,12 +209,11 @@ impl Extension for Goals {
     }
 
     async fn prepare(&self, context: &PrepareContext<'_>) -> Result<PrepareOutput> {
-        let sender = self.sender.upgrade().ok_or(AppError::StorageUnavailable)?;
         let text = if self.root {
             let record = tokio::select! {
                 biased;
                 () = context.cancellation.cancelled() => return Err(AshError::Cancelled),
-                record = request(&sender, &self.bytes, 0, |reply| Command::Goal(Box::new(GoalCommand::Read(self.session, reply)))) => record?,
+                record = self.store.read_goal(self.session) => record?,
             };
             if record.goal.is_some() {
                 Some(format!("Goal facts only; Active is not scheduling authority. Completed is an attributed, unverified claim, not a verified result.\n{}", serde_json::to_string(&record).map_err(|error| AshError::Config(error.into()))?))
@@ -300,6 +228,7 @@ impl Extension for Goals {
                 .into_iter()
                 .map(|update| {
                     Arc::new(GoalTool {
+                        store: self.store.clone(),
                         sender: self.sender.clone(),
                         bytes: self.bytes.clone(),
                         update,
@@ -328,6 +257,7 @@ impl Extension for Goals {
 }
 
 struct GoalTool {
+    store: Store,
     sender: mpsc::WeakSender<Queued>,
     bytes: Arc<Semaphore>,
     update: bool,
@@ -372,23 +302,33 @@ impl Tool for GoalTool {
         context: ToolContext,
         value: Value,
     ) -> std::result::Result<ToolOutput, ToolError> {
-        let sender = self
+        if !self.update {
+            let _: ReadArgs = serde_json::from_value(value)
+                .map_err(|error| ToolError::Execution(error.to_string()))?;
+            let record = self
+                .store
+                .read_tool_goal(context)
+                .await
+                .map_err(|error| ToolError::Execution(error.to_string()))?;
+            return goal_output(&record).map_err(|error| ToolError::Execution(error.to_string()));
+        }
+        let _sender = self
             .sender
             .upgrade()
             .ok_or_else(|| ToolError::Execution("host is closed".into()))?;
         let weight = serde_json::to_vec(&value)
             .map_err(|error| ToolError::Execution(error.to_string()))?
             .len();
-        request(&sender, &self.bytes, weight, |reply| {
-            Command::Goal(Box::new(GoalCommand::Tool {
-                context,
-                update: self.update,
-                value,
-                reply,
-            }))
-        })
-        .await
-        .map_err(|error| ToolError::Execution(error.to_string()))
+        let args: UpdateArgs = serde_json::from_value(value)
+            .map_err(|error| ToolError::Execution(error.to_string()))?;
+        let permit = write_budget(&self.bytes, weight)
+            .map_err(|error| ToolError::Execution(error.to_string()))?;
+        let record = self
+            .store
+            .write_tool_goal(context, args.expected_revision, args.action, permit)
+            .await
+            .map_err(|error| ToolError::Execution(error.to_string()))?;
+        goal_output(&record).map_err(|error| ToolError::Execution(error.to_string()))
     }
 }
 
@@ -421,10 +361,13 @@ mod tests {
         .is_ok());
     }
 
-    #[test]
-    fn tool_schemas_come_from_the_typed_actions_and_have_no_target_or_caller_properties() {
+    #[tokio::test]
+    async fn tool_schemas_come_from_the_typed_actions_and_have_no_target_or_caller_properties() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path()).await.unwrap();
         let (sender, _) = mpsc::channel(1);
         let tool = |update| GoalTool {
+            store: store.clone(),
             sender: sender.downgrade(),
             bytes: Arc::new(Semaphore::new(1)),
             update,

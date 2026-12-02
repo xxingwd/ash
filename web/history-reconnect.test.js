@@ -1,11 +1,11 @@
-// Real Solid transcript and socket lifecycle, with a controllable v15 server fixture.
+// Real Solid transcript and socket lifecycle, with a controllable RPC20 server fixture.
 import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright';
 import { createServer } from 'vite-plus';
 import { makeTurnSession, waitForApp } from './test-helpers.js';
 
-const failBridge = process.env.ASH_WEB_TEST_PHASE === 'bridge-error';
+const failForward = process.env.ASH_WEB_TEST_PHASE === 'forward-error';
 const project = { id: 'project', name: 'Test', directory: '/fixture', archived: false };
 const session = makeTurnSession('session', project.id, { active_turn_id: null });
 const branch = session.selected_branch_id;
@@ -27,11 +27,10 @@ const rows = Array.from({ length: 7 }, (_, i) => ({
   },
   has_output: true,
 }));
-const history = (id, start, stop, before = null, after = null) => {
+const history = (_id, start, stop, before = null, after = null) => {
   const turns = rows.slice(start, stop);
   return {
     range: {
-      range_id: id,
       branch_id: branch,
       turn_ids: turns.map((turn) => turn.id),
       visible_ends: turns.map((turn) => end(turn.id)),
@@ -72,73 +71,81 @@ try {
   const errors = [];
   page.on('pageerror', (error) => errors.push(error.message));
   const sockets = [];
-  const releases = [];
   const writes = [];
-  let deliverBridge;
+  let deliverAnchor;
+  const positions = [];
+  let failedForward = false;
   await page.routeWebSocket('**/rpc', (socket) => {
     sockets.push(socket);
     const reconnect = sockets.length > 1;
     const initial = reconnect ? history('new-tail', 6, 7, 'turn-6') : history('old-tail', 0, 2);
     const send = (value) => socket.send(JSON.stringify({ jsonrpc: '2.0', ...value }));
-    let serial = 0;
     socket.onMessage((raw) => {
       const { id, method, params } = JSON.parse(String(raw));
       switch (method) {
         case 'initialize':
-          send({ id, result: { protocol_version: 19, instance_id: 'same-runtime' } });
+          send({ id, result: { protocol_version: 20, instance_id: 'same-runtime' } });
           break;
-        case 'subscription/subscribe': {
-          const scope = params.scope;
-          const subscription_id = String(++serial);
-          const reading = scope.kind === 'session';
-          const snapshot = {
-            scope,
-            projects: [project],
-            sessions: scope.kind === 'projects' ? [] : [session],
-            branches: reading
-              ? [
-                  {
-                    id: branch,
-                    session_id: session.id,
-                    fork: null,
-                    head: { kind: 'fixed', cursor: initial.range.visible_cursor },
-                  },
-                ]
-              : [],
-            turns: reading ? initial.turns : [],
-            items: reading ? initial.items : [],
-            history: reading ? initial.range : null,
-            queue_range_id: null,
-            queue_next: null,
-          };
-          send({ id, result: { subscription_id } });
-          send({ method: 'snapshot', params: { subscription_id, snapshot } });
-          break;
-        }
-        case 'session/history': {
-          assert.ok(reconnect);
-          assert.deepEqual(params.position, { kind: 'before', turn_id: 'turn-6' });
-          const { subscription_id, request_id } = params;
+        case 'subscription/subscribe':
+        case 'subscription/unsubscribe':
           send({ id, result: null });
-          deliverBridge = () =>
-            send({
-              method: 'page',
-              params: {
-                subscription_id,
-                request_id,
-                page: failBridge
-                  ? {
-                      kind: 'error',
-                      error: { kind: 'Conflict', message: 'Fixture bridge failed', item_id: null },
-                    }
-                  : { kind: 'history', page: history('new-bridge', 0, 6, null, 'turn-5') },
+          break;
+        case 'project/list':
+          send({ id, result: [project] });
+          break;
+        case 'project/read':
+          send({ id, result: project });
+          break;
+        case 'project/sessions':
+        case 'session/collaboration':
+          send({ id, result: [session] });
+          break;
+        case 'session/read':
+          send({ id, result: session });
+          break;
+        case 'session/branches':
+          send({
+            id,
+            result: [
+              {
+                id: branch,
+                session_id: session.id,
+                fork: null,
+                head: { kind: 'fixed', cursor: initial.range.visible_cursor },
               },
-            });
+            ],
+          });
+          break;
+        case 'session/history': {
+          if (params.position.kind === 'latest') {
+            send({ id, result: initial });
+            break;
+          }
+          assert.ok(reconnect);
+          positions.push(params.position);
+          if (params.position.kind === 'anchor') {
+            assert.equal(params.position.turn_id, 'turn-1');
+            deliverAnchor = () => send({ id, result: history('old-anchor', 0, 2, null, 'turn-1') });
+            break;
+          }
+          assert.deepEqual(params.position, { kind: 'after', turn_id: 'turn-1' });
+          if (failForward && !failedForward) {
+            failedForward = true;
+            send({ id, error: { code: -32000, message: 'Forward page failed', data: { kind: 'Conflict' } } });
+          } else send({ id, result: history('next-page', 2, 6, 'turn-2', 'turn-5') });
           break;
         }
-        case 'subscription/releaseRange':
-          releases.push(params.range_id);
-          send({ id, result: null });
+        case 'session/queue':
+          send({
+            id,
+            result: {
+              branch_id: params.branch_id,
+              after: params.after ?? null,
+              turns: [],
+              items: [],
+              next: null,
+            },
+          });
           break;
         case 'terminal/list':
           send({ id, result: [] });
@@ -176,41 +183,50 @@ try {
     );
   await sockets[0].close({ code: 1012, reason: 'exercise reconnect history' });
   const deadline = Date.now() + 5000;
-  while (!deliverBridge && Date.now() < deadline) {
+  while (!deliverAnchor && Date.now() < deadline)
     await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(resolve)));
+  assert.ok(deliverAnchor, 'reconnect revalidates the reading anchor');
+  assert.equal(await stillReading(), true, 'cached reading stays selected while anchor is held');
+  deliverAnchor();
+  await page.waitForTimeout(200);
+  assert.equal(await stillReading(), true, 'revalidated reading keeps the same selected node');
+  assert.equal(
+    await page.getByText('Body of turn-6', { exact: true }).count(),
+    0,
+    'unconnected tail is not adjacent',
+  );
+  assert.deepEqual(positions, [{ kind: 'anchor', turn_id: 'turn-1' }], 'reconnect does not traverse the gap');
+  const newOffset = await node.evaluate(
+    (element) =>
+      element.getBoundingClientRect().top - element.closest('.scroll-viewport').getBoundingClientRect().top,
+  );
+  assert.ok(Math.abs(newOffset - offset) <= 2, `reading position stays within 2px: ${offset} → ${newOffset}`);
+  await page.evaluate(() => getSelection().removeAllRanges());
+  await node.evaluate((element) => {
+    const viewport = element.closest('.scroll-viewport');
+    viewport.scrollTop = viewport.scrollHeight;
+    viewport.dispatchEvent(new Event('scroll'));
+  });
+  if (failForward) {
+    await page.getByRole('alert').filter({ hasText: 'Forward page failed' }).waitFor();
+    assert.equal(await node.evaluate((element) => element.isConnected), true);
+    await page.getByRole('button', { name: '重试' }).click();
   }
-  assert.ok(deliverBridge, 'new observation reads the gap back to the old history');
-  assert.equal(await stillReading(), true, 'old reader stays mounted and selected before the bridge');
-  assert.equal(await page.getByText('Body of turn-6', { exact: true }).count(), 0, 'no discontinuous tail');
-  deliverBridge();
-  await page.getByText('Body of turn-6', { exact: true }).waitFor();
-  if (failBridge) {
-    await page.getByText('Fixture bridge failed', { exact: true }).waitFor();
-    assert.equal(
-      await node.evaluate((element) => element.isConnected),
-      false,
-      'unproven old history is removed',
-    );
-    assert.equal(await page.locator('[data-turn]').count(), 1);
-  } else {
-    assert.equal(await stillReading(), true, 'replacement keeps the selected node mounted');
-    const newOffset = await node.evaluate(
-      (element) =>
-        element.getBoundingClientRect().top - element.closest('.scroll-viewport').getBoundingClientRect().top,
-    );
-    assert.ok(
-      Math.abs(newOffset - offset) <= 2,
-      `original reading position stays within 2px: ${offset} → ${newOffset}`,
-    );
-    assert.equal(await page.locator('[data-turn]').count(), 7);
+  try {
+    await page.getByText('Body of turn-6', { exact: true }).waitFor({ timeout: 5000 });
+  } catch (error) {
+    console.error('positions', positions);
+    throw error;
   }
+  assert.deepEqual(positions, [
+    { kind: 'anchor', turn_id: 'turn-1' },
+    ...Array.from({ length: failForward ? 2 : 1 }, () => ({ kind: 'after', turn_id: 'turn-1' })),
+  ]);
+  assert.equal(await page.locator('[data-turn]').count(), 7);
   assert.deepEqual(writes, [], 'history reconnect does not replay writes');
-  assert.ok(!releases.includes('old-tail'), 'old leases are not sent to the new observation');
   assert.deepEqual(errors, []);
   console.log(
-    failBridge
-      ? 'failed gap read kept old history until failure, then showed only verified history'
-      : 'same-instance history reconnect preserved node, selection and position across a delayed gap read',
+    'reconnect preserves reading without gap traversal; ordinary after paging joins verified windows',
   );
 } finally {
   await browser?.close();

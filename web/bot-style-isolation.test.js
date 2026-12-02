@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdir } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright';
-import { botRestView, makeTurnSession, mockTurnRpc, turnSnapshot, waitForApp } from './test-helpers.js';
+import { botRestView, makeTurnSession, mockTurnRpc, turnFixture, waitForApp } from './test-helpers.js';
 
 // Layout-only fixture: every API request is intercepted, and configuration writes are forbidden.
 const base = process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:5301';
@@ -395,8 +395,7 @@ try {
         localStorage.setItem('ash.color-scheme', theme);
         localStorage.setItem('ash:width:left', '200');
       }, theme);
-      let subscription = 0;
-      await mockTurnRpc(page, (call) => {
+      await mockTurnRpc(page, (call, _socket, rpcState) => {
         switch (call.method) {
           case 'model/list':
             return { current: botSession.model, choices: [] };
@@ -405,10 +404,8 @@ try {
           case 'subscription/unsubscribe':
             return null;
           case 'subscription/subscribe':
-            return {
-              subscription_id: String(++subscription),
-              snapshot: turnSnapshot(call.params.scope, [bot.workspace], [ordinary, botSession]),
-            };
+            rpcState.seed(turnFixture(call.params.scope, [bot.workspace], [ordinary, botSession]));
+            return null;
           default:
             throw new Error(`Unexpected Bot styles RPC: ${call.method}`);
         }

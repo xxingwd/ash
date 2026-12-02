@@ -8,7 +8,7 @@ import {
   mockTurnRpc,
   readRecoveryValue,
   readRecoveryRecord,
-  turnSnapshot,
+  turnFixture,
   waitForApp,
   waitForRecoveryValue,
 } from './test-helpers.js';
@@ -32,9 +32,8 @@ const conflicts = '其他页面已更新此恢复记录；当前内容仍保留�
 async function fixture(context, onWrite = async () => {}) {
   const page = await context.newPage();
   const sessions = [makeTurnSession('data-session', project.id)];
-  const snapshot = (scope) => turnSnapshot(scope, [project, otherProject], sessions);
-  let serial = 0;
-  const sockets = await mockTurnRpc(page, async (call) => {
+  const snapshot = (scope) => turnFixture(scope, [project, otherProject], sessions);
+  const sockets = await mockTurnRpc(page, async (call, _socket, rpcState) => {
     switch (call.method) {
       case 'model/list':
         return {
@@ -49,9 +48,12 @@ async function fixture(context, onWrite = async () => {}) {
       case 'subscription/unsubscribe':
         return null;
       case 'subscription/subscribe':
-        return { subscription_id: String(++serial), snapshot: snapshot(call.params.scope) };
+        rpcState.seed(snapshot(call.params.scope));
+        return null;
       case 'session/read':
-        return snapshot({ kind: 'session', session_id: call.params.session_id });
+        return snapshot({ kind: 'session', session_id: call.params.session_id }).sessions.find(
+          (session) => session.id === call.params.session_id,
+        );
       case 'session/setModel':
         await onWrite(call, page);
         return null;

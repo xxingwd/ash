@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { mockTurnRpc } from './test-helpers.js';
+import { FixtureMetadata } from './test-fixtures/rpc.js';
 
 void test('mock RPC supplies a default handshake and permits explicit overrides', async () => {
   async function fixture(handler, options) {
@@ -15,7 +16,7 @@ void test('mock RPC supplies a default handshake and permits explicit overrides'
     const call = (method) =>
       new Promise((resolve) => {
         resolveReply = resolve;
-        receive(JSON.stringify({ jsonrpc: '2.0', id: 1, method, params: { protocol_version: 19 } }));
+        receive(JSON.stringify({ jsonrpc: '2.0', id: 1, method, params: { protocol_version: 20 } }));
       });
     return { call, sockets };
   }
@@ -25,7 +26,7 @@ void test('mock RPC supplies a default handshake and permits explicit overrides'
     return 'handled';
   });
   assert.deepEqual((await ordinary.call('initialize')).result, {
-    protocol_version: 19,
+    protocol_version: 20,
     instance_id: 'fixture-instance',
   });
   assert.equal((await ordinary.call('example')).result, 'handled');
@@ -43,7 +44,41 @@ void test('mock RPC supplies a default handshake and permits explicit overrides'
   assert.equal((await custom.call('initialize')).error.message, 'rejected');
 });
 
-void test('a concurrent request cannot flush a snapshot before its batch acknowledgement', async () => {
+void test('branch results update metadata without overwriting a newer change', async () => {
+  const metadata = new FixtureMetadata();
+  const original = { id: 's', project_id: 'p', root_id: 's', selected_branch_id: 'old', revision: '1' };
+  const first = { ...original, selected_branch_id: 'new', revision: '2' };
+  const newer = { ...first, selected_branch_id: 'other', revision: '3' };
+  const branches = [{ id: 'new', session_id: 's', fork: null, head: null }];
+  metadata.sessions.set(original.id, original);
+  const gate = Promise.withResolvers();
+  let connect, receive, sent;
+  await mockTurnRpc(
+    { routeWebSocket: async (_pattern, callback) => (connect = callback) },
+    async ({ method }) => {
+      if (method === 'session/fork') await gate.promise;
+      return { session: first, branches, draft: null };
+    },
+    { metadata },
+  );
+  connect({
+    send: (data) => (sent = JSON.parse(data)),
+    onClose: () => {},
+    onMessage: (callback) => (receive = callback),
+  });
+  const call = (method) => receive(JSON.stringify({ id: 1, method, params: { session_id: 's' } }));
+  await call('branch/select');
+  assert.deepEqual(metadata.read('session/read', { session_id: 's' }), first);
+  assert.deepEqual(metadata.read('session/branches', { session_id: 's' }), branches);
+  const pending = call('session/fork');
+  metadata.sessions.set(newer.id, newer);
+  gate.resolve();
+  await pending;
+  assert.deepEqual(sent.result, { session: first, branches, draft: null });
+  assert.deepEqual(metadata.read('session/read', { session_id: 's' }), newer);
+});
+
+void test('a concurrent request cannot flush a subscription ACK before its batch completes', async () => {
   const blocked = Promise.withResolvers();
   const subscribed = Promise.withResolvers();
   const sent = [];
@@ -51,7 +86,7 @@ void test('a concurrent request cannot flush a snapshot before its batch acknowl
   await mockTurnRpc({ routeWebSocket: async (_pattern, callback) => (connect = callback) }, ({ method }) => {
     if (method === 'subscription/subscribe') {
       subscribed.resolve();
-      return { subscription_id: 'sub', snapshot: { scope: { kind: 'projects' } } };
+      return null;
     }
     return method === 'wait' ? blocked.promise : null;
   });
@@ -60,8 +95,13 @@ void test('a concurrent request cannot flush a snapshot before its batch acknowl
     onClose: () => {},
     onMessage: (callback) => (receive = callback),
   });
-  const request = (id, method) => ({ jsonrpc: '2.0', id, method });
-  const batch = receive(JSON.stringify([request(1, 'subscription/subscribe'), request(2, 'wait')]));
+  const request = (id, method, params = {}) => ({ jsonrpc: '2.0', id, method, params });
+  const batch = receive(
+    JSON.stringify([
+      request(1, 'subscription/subscribe', { scope: { kind: 'projects' } }),
+      request(2, 'wait'),
+    ]),
+  );
   await subscribed.promise;
   await receive(JSON.stringify(request(3, 'ping')));
   assert.deepEqual(
@@ -74,6 +114,6 @@ void test('a concurrent request cannot flush a snapshot before its batch acknowl
     sent[1].map(({ id }) => id),
     [1, 2],
   );
-  assert.equal(sent[2].method, 'snapshot');
-  assert.equal(sent[2].params.subscription_id, 'sub');
+  assert.equal(sent[1][0].result, null);
+  assert.equal(sent.length, 2);
 });

@@ -298,7 +298,7 @@ async fn an_empty_failed_compaction_is_a_durable_finished_execution_at_the_branc
     let store = Store::open(dir.path()).await.unwrap();
     let session = store_root(&store, dir.path()).await;
     let branch = store.session(session).await.unwrap().selected_branch_id;
-    let execution = store.compact(branch).await.unwrap();
+    let execution = store.compact(branch, None).await.unwrap();
     assert!(matches!(
         execution.state,
         TurnState::Running {

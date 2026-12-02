@@ -1,6 +1,7 @@
+import { notifyChange, fixtureMetadata } from './test-fixtures/rpc.js';
 import assert from 'node:assert/strict';
 import { chromium } from 'playwright';
-import { makeTurnSession, turnSnapshot, mockTurnRpc } from './test-helpers.js';
+import { makeTurnSession, turnFixture, mockTurnRpc } from './test-helpers.js';
 const textStep = (id, text) => ({ id, body: { kind: 'text', text } });
 const browser = await chromium.launch({
   executablePath: process.env.ASH_WEB_BROWSER_PATH,
@@ -17,32 +18,28 @@ const sessions = Array.from({ length: 12 }, (_, n) =>
     current_step: textStep(`step${n}`, '短预览'),
   }),
 );
-let serial = 0,
-  projectSubscription;
-const sockets = await mockTurnRpc(page, (call) => {
+let projectSubscription;
+const sockets = await mockTurnRpc(page, (call, _socket, rpcState) => {
   if (call.method === 'model/list') return { current: '', choices: [] };
   if (call.method === 'subscription/unsubscribe') return null;
   if (call.method === 'subscription/subscribe') {
     const scope = call.params.scope,
-      id = String(++serial);
+      id = JSON.stringify(scope);
     if (scope.kind === 'project') projectSubscription = id;
-    return {
-      subscription_id: id,
-      snapshot: turnSnapshot(scope, [project], sessions, '保留正文'),
-    };
+    rpcState.seed(turnFixture(scope, [project], sessions, '保留正文'));
+    return null;
   }
   throw new Error(`Unexpected RPC ${call.method}`);
 });
 async function update(index, patch) {
   sessions[index] = { ...sessions[index], ...patch, revision: String(Number(sessions[index].revision) + 1) };
-  for (const socket of sockets)
-    socket.send(
-      JSON.stringify({
-        jsonrpc: '2.0',
-        method: 'event',
-        params: { subscription_id: projectSubscription, event: { kind: 'session', view: sessions[index] } },
-      }),
-    );
+  for (const socket of sockets) {
+    fixtureMetadata(socket).sessions.set(sessions[index].id, sessions[index]);
+    notifyChange(socket, projectSubscription, {
+      kind: 'session_changed',
+      session_id: sessions[index].id,
+    });
+  }
 }
 const projectCards = page.locator('[data-board-project="p"]');
 const card = (id) => projectCards.locator(`.agent-card[data-session="${id}"]`);
@@ -203,6 +200,7 @@ try {
   await page.evaluate(() => window.getSelection().removeAllRanges());
   await page.getByRole('tab', { name: '信息', exact: true }).click();
   await update(11, { active_turn_id: 'again' });
+  await card('s11').getByText('运行中', { exact: true }).waitFor();
   await update(11, {
     active_turn_id: null,
     last_result: { kind: 'failed', error: 'fixture' },

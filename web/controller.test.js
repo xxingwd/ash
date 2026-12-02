@@ -1,14 +1,14 @@
+import { notifyChange, fixtureMetadata } from './test-fixtures/rpc.js';
 import { chromium } from 'playwright';
 import assert from 'node:assert/strict';
 import {
   makeTurnSession,
   mockTurnRpc,
-  turnSnapshot,
+  turnFixture,
   waitForApp,
   clickNewSession,
   readRecoveryValue,
   seedRecovery,
-  seedRecoveryAt,
   waitForRecoveryValue,
 } from './test-helpers.js';
 
@@ -36,8 +36,7 @@ const sessions = [
   makeTurnSession('session-b', project.id, { model: 'fixture/b', title: 'Session B' }),
 ];
 const subscriptions = new Map();
-let registration = 0,
-  delayModels = false,
+let delayModels = false,
   finishModels,
   finishBranch,
   finishCopy,
@@ -49,39 +48,28 @@ let defaultModel = 'fixture/default';
 let modelRequests = 0;
 let reorderRequests = 0;
 function emit(event) {
-  for (const [subscription_id, { socket, scope }] of subscriptions)
-    if (scope.kind === 'projects' || scope.kind === 'session')
-      socket.send(JSON.stringify({ jsonrpc: '2.0', method: 'event', params: { subscription_id, event } }));
+  for (const [scopeKey, { socket, scope }] of subscriptions)
+    if (scope.kind === 'project' || scope.kind === 'session') notifyChange(socket, scopeKey, event);
+}
+function emitSession(view) {
+  for (const { socket } of subscriptions.values()) fixtureMetadata(socket).sessions.set(view.id, view);
+  emit({ kind: 'session_changed', session_id: view.id });
 }
 await page.addInitScript(
   ({ sessions }) => localStorage.setItem('ash.last-session', JSON.stringify({ id: sessions[0].id })),
   { sessions },
 );
-await seedRecoveryAt(
-  page,
-  process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:8092',
-  sessions.map((session) => [
-    `ash.branch.${session.id}`,
-    {
-      action: 'select',
-      target: session.selected_branch_id,
-      params: { session_id: session.id, branch_id: session.selected_branch_id, expected_revision: '1' },
-    },
-  ]),
-);
-await mockTurnRpc(page, async (call, socket) => {
+await mockTurnRpc(page, async (call, socket, rpcState) => {
   switch (call.method) {
     case 'subscription/subscribe': {
       const scope = call.params.scope,
-        subscription_id = String(++registration);
-      subscriptions.set(subscription_id, { socket, scope });
-      return {
-        subscription_id,
-        snapshot: turnSnapshot(scope, [project, otherProject], sessions),
-      };
+        scopeKey = JSON.stringify(scope);
+      subscriptions.set(scopeKey, { socket, scope });
+      rpcState.seed(turnFixture(scope, [project, otherProject], sessions));
+      return null;
     }
     case 'subscription/unsubscribe':
-      subscriptions.delete(call.params.subscription_id);
+      subscriptions.delete(JSON.stringify(call.params.scope));
       return null;
     case 'model/list': {
       modelRequests++;
@@ -113,7 +101,8 @@ await mockTurnRpc(page, async (call, socket) => {
         branchStarted.resolve();
       });
       return {
-        snapshot: turnSnapshot({ kind: 'session', session_id: 'session-a' }, [project], sessions),
+        session: sessions[0],
+        branches: turnFixture({ kind: 'session', session_id: 'session-a' }, [project], sessions).branches,
         draft: null,
       };
     case 'session/copy':
@@ -139,41 +128,47 @@ async function checkLateConfirmationFeedback() {
     const observed = new Map();
     const started = Promise.withResolvers();
     const reply = Promise.withResolvers();
-    let serial = 0;
     let attempts = 0;
     const requests = [];
+    let queued = null;
     try {
-      await mockTurnRpc(recovery, async (call, socket) => {
-        switch (call.method) {
-          case 'model/list':
-            return { current: 'fixture/a', choices: [] };
-          case 'subscription/subscribe': {
-            const scope = call.params.scope;
-            const subscription_id = String(++serial);
-            observed.set(subscription_id, { socket, scope });
-            return {
-              subscription_id,
-              snapshot: (() => {
-                const snapshot = turnSnapshot(scope, [project], sessions);
-                if (scope.kind === 'session') snapshot.queue_range_id = 'confirmation-range';
-                return snapshot;
-              })(),
-            };
+      await mockTurnRpc(
+        recovery,
+        async (call, socket, rpcState) => {
+          switch (call.method) {
+            case 'model/list':
+              return { current: 'fixture/a', choices: [] };
+            case 'subscription/subscribe': {
+              const scope = call.params.scope;
+              const scopeKey = JSON.stringify(scope);
+              observed.set(scopeKey, { socket, scope });
+              rpcState.seed(turnFixture(scope, [project], sessions));
+              return null;
+            }
+            case 'subscription/unsubscribe':
+              observed.delete(JSON.stringify(call.params.scope));
+              return null;
+            case 'session/queue':
+              return {
+                branch_id: call.params.branch_id,
+                after: call.params.after ?? null,
+                turns: queued ? [queued.turn] : [],
+                items: queued ? [queued.item] : [],
+                next: null,
+              };
+            case 'session/send':
+              requests.push(structuredClone(call.params));
+              if (++attempts === 1)
+                throw Object.assign(new Error('Send outcome unknown'), { kind: 'OutcomeUnknown' });
+              started.resolve();
+              await reply.promise;
+              throw Object.assign(new Error('Confirmation identity conflict'), { kind: 'Conflict' });
+            default:
+              throw new Error(`Unexpected confirmation RPC: ${call.method}`);
           }
-          case 'subscription/unsubscribe':
-            observed.delete(call.params.subscription_id);
-            return null;
-          case 'session/send':
-            requests.push(structuredClone(call.params));
-            if (++attempts === 1)
-              throw Object.assign(new Error('Send outcome unknown'), { kind: 'OutcomeUnknown' });
-            started.resolve();
-            await reply.promise;
-            throw Object.assign(new Error('Confirmation identity conflict'), { kind: 'Conflict' });
-          default:
-            throw new Error(`Unexpected confirmation RPC: ${call.method}`);
-        }
-      });
+        },
+        { queue: true },
+      );
       await recovery.goto(`${process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:8092'}/sessions/session-a`);
       await waitForApp(recovery);
       await recovery.locator('#message-input').fill('Keep uncertain draft A');
@@ -212,15 +207,10 @@ async function checkLateConfirmationFeedback() {
         state: { kind: 'pending', first_item: accepted.id },
         has_output: false,
       };
-      for (const [subscription_id, { socket, scope }] of observed)
+      queued = { item: accepted, turn };
+      for (const [scopeKey, { socket, scope }] of observed)
         if (scope.kind === 'session' && scope.session_id === 'session-a')
-          for (const event of [
-            { kind: 'item_baseline', range_id: 'confirmation-range', item: accepted },
-            { kind: 'turn_baseline', range_id: 'confirmation-range', turn },
-          ])
-            socket.send(
-              JSON.stringify({ jsonrpc: '2.0', method: 'event', params: { subscription_id, event } }),
-            );
+          notifyChange(socket, scopeKey, { kind: 'queue_changed', session_id: 'session-a' });
       await started.promise;
       assert.deepEqual(requests[1], requests[0], 'Recovery checks the exact uncertain request identity');
       await recovery.evaluate((path) => {
@@ -339,7 +329,7 @@ try {
   });
   const initialModelRequests = modelRequests;
   defaultModel = 'fixture/remote';
-  emit({ kind: 'session', view: { ...sessions[0], title: 'Remote default changed' } });
+  emitSession({ ...sessions[0], title: 'Remote default changed' });
   await page.locator('#session-title').getByText('Remote default changed', { exact: true }).waitFor();
   assert.equal(
     modelRequests,
@@ -357,8 +347,6 @@ try {
   await page.keyboard.press('Escape');
   await page.getByRole('listbox', { name: '可用模型', exact: true }).waitFor({ state: 'hidden' });
   assert.equal(modelRequests, initialModelRequests + 1, 'Closing the model selector does not refresh it');
-  await page.getByRole('button', { name: '确认上次分支结果', exact: true }).click();
-  await branchStarted.promise;
   delayModels = true;
   await page.evaluate(async () => {
     const { actions } = await import('/src/actions.ts');
@@ -374,10 +362,22 @@ try {
     (await model.textContent()).includes('fixture/remote:fixture/b'),
     'A global model catalog update preserves the current session model selection',
   );
-  emit({ kind: 'session', view: { ...sessions[1], model: 'fixture/a', revision: '2' } });
+  emitSession({ ...sessions[1], model: 'fixture/a', revision: '2' });
   await model.filter({ hasText: 'fixture/remote:fixture/a' }).waitFor();
-  emit({ kind: 'session', view: { ...sessions[1], revision: '3' } });
+  emitSession({ ...sessions[1], revision: '3' });
   await model.filter({ hasText: 'fixture/remote:fixture/b' }).waitFor();
+
+  for (const session of sessions)
+    await seedRecovery(page, `ash.branch.${session.id}`, {
+      action: 'select',
+      target: session.selected_branch_id,
+      params: { session_id: session.id, branch_id: session.selected_branch_id, expected_revision: '1' },
+    });
+  await page.goto(`${process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:8092'}/sessions/session-a`);
+  await page.getByRole('button', { name: '确认上次分支结果', exact: true }).click();
+  await branchStarted.promise;
+  await page.locator('[data-sidebar-projects] .session-row[data-session="session-b"]').click();
+  await page.getByRole('button', { name: '确认上次分支结果', exact: true }).waitFor();
   finishBranch();
   await waitForRecoveryValue(page, 'ash.branch.session-a', (value) => value === null);
   assert.equal(
@@ -397,7 +397,7 @@ try {
       .click({ button: 'right' });
     await page.locator('[data-menu-action="copy-session"]').click();
     await copyStarted.promise;
-    emit({ kind: 'session', view: sessions[1] });
+    emitSession(sessions[1]);
     await page.evaluate(
       () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
     );
@@ -527,6 +527,7 @@ try {
     ),
   });
   await page.locator('.composer-image').waitFor();
+  for (const { socket } of subscriptions.values()) fixtureMetadata(socket).sessions.delete('session-b');
   emit({ kind: 'session_deleted', session_id: 'session-b' });
   await page.locator('#composer').waitFor({ state: 'hidden' });
   await page.waitForTimeout(250);
@@ -555,12 +556,13 @@ try {
     'Direct board entry restores the same persisted draft as formal session navigation',
   );
   const unvisited = makeTurnSession('unvisited-session', project.id);
-  emit({ kind: 'session', view: unvisited });
+  emitSession(unvisited);
   await page.locator('[data-sidebar-projects] .session-row[data-session="unvisited-session"]').waitFor();
   await seedRecovery(page, 'ash.input.controller-project/unvisited-session', {
     text: 'Saved in a previous visit',
     attachments: [],
   });
+  for (const { socket } of subscriptions.values()) fixtureMetadata(socket).sessions.delete(unvisited.id);
   emit({ kind: 'session_deleted', session_id: unvisited.id });
   await waitForRecoveryValue(
     page,
@@ -573,17 +575,21 @@ try {
     'Deleting an unvisited session clears its saved input without changing the visible session',
   );
   const pendingCreation = makeTurnSession('pending-creation', project.id);
-  emit({ kind: 'session', view: pendingCreation });
+  emitSession(pendingCreation);
   await page.locator('[data-sidebar-projects] .session-row[data-session="pending-creation"]').waitFor();
   await seedRecovery(page, 'ash.create.controller-project', {
     session_id: 'pending-creation',
     project_id: 'controller-project',
     model: 'fixture/default',
+    input_item_id: 'pending-input',
+    input: { content: [{ kind: 'text', text: 'Pending creation' }] },
   });
   await seedRecovery(page, 'ash.input.controller-project/', {
     text: 'Pending creation',
     attachments: [],
   });
+  for (const { socket } of subscriptions.values())
+    fixtureMetadata(socket).sessions.delete(pendingCreation.id);
   emit({ kind: 'session_deleted', session_id: pendingCreation.id });
   await waitForRecoveryValue(page, 'ash.create.controller-project', (value) => value === null);
   assert.deepEqual(await readRecoveryValue(page, 'ash.input.controller-project/'), {

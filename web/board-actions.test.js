@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdir, mkdtemp } from 'node:fs/promises';
 import { join } from 'node:path';
 import { chromium } from 'playwright';
-import { rpcCall, waitForApp, waitForRecoveryValue } from './test-helpers.js';
+import { rpcCall, readSessionHistory, waitForApp, waitForRecoveryValue } from './test-helpers.js';
 
 const base = process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:8092';
 const api = process.env.ASH_WEB_API_URL || base;
@@ -170,7 +170,7 @@ try {
   await rename.getByRole('button', { name: '保存', exact: true }).click();
   await rename.waitFor({ state: 'hidden' });
   await card(second).getByText('看板重命名', { exact: true }).waitFor();
-  assert.equal((await read(second)).sessions.find((session) => session.id === second).title, '看板重命名');
+  assert.equal((await read(second)).title, '看板重命名');
 
   await openMenu(card(second));
   await page.getByRole('menuitem', { name: '删除会话', exact: true }).click();
@@ -202,9 +202,10 @@ try {
   await page.getByRole('menuitem', { name: '复制会话', exact: true }).click();
   await page.waitForURL((url) => url.pathname.startsWith('/sessions/') && !url.pathname.endsWith(first));
   const copy = await page.locator('.session-row.selected').first().getAttribute('data-session');
-  const copied = await read(copy);
-  assert.equal(copied.sessions.find((session) => session.id === copy).origin.session_id, first);
-  const source = await read(first);
+  const copiedView = await read(copy);
+  assert.equal(copiedView.origin.session_id, first);
+  const copied = await readSessionHistory(api, copy, copiedView.selected_branch_id);
+  const source = await readSessionHistory(api, first);
   const visibleText = (snapshot) =>
     snapshot.items
       .filter((item) => item.body.kind === 'message')
@@ -219,7 +220,7 @@ try {
   await openMenu(card(copy));
   await page.getByRole('menuitem', { name: '归档会话', exact: true }).click();
   await card(copy).waitFor({ state: 'detached' });
-  assert.equal((await read(copy)).sessions.find((session) => session.id === copy).archived, true);
+  assert.equal((await read(copy)).archived, true);
   assert.ok(await card(first).isVisible());
   console.log('PASS recent cards copy real sessions and project cards archive only the target');
 

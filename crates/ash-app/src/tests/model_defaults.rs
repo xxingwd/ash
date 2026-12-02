@@ -83,10 +83,7 @@ async fn defaults_reopen_clear_and_validate_without_project_broadcasts() {
     let models = catalog(Arc::new(Capture::default()));
     let app = App::open(config(dir.path()), models.clone()).await.unwrap();
     let mut observer = app.observer().await.unwrap();
-    app.subscribe(observer.id(), 1, Scope::Projects)
-        .await
-        .unwrap();
-    observer.recv().await.unwrap();
+    app.subscribe(observer.id(), Scope::Projects).await.unwrap();
     app.set_default_model("p/b".into()).await.unwrap();
     app.set_child_default_model(Some("p/child".into()))
         .await
@@ -531,7 +528,7 @@ async fn bot_manual_compaction_resolves_the_current_default_without_pinning_it()
         .await
         .unwrap();
     let id = bot(&app, dir.path(), None).await;
-    send(&app, id, ItemId::new(), "input ".repeat(2000).into(), None)
+    send(&app, id, ItemId::new(), "input ".repeat(6000).into(), None)
         .await
         .unwrap();
     app.drain(id).await.unwrap();
@@ -591,4 +588,58 @@ async fn removed_bot_override_falls_back_without_becoming_follow_mode() {
         })
     );
     app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn model_publication_resolves_the_latest_committed_preference() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = App::open(config(dir.path()), catalog(Arc::new(Capture::default())))
+        .await
+        .unwrap();
+    let replacement = Models::from_config(
+        serde_json::from_value(json!({
+            "providers": {"p": {"api_key": "fixture", "models": {
+                "a": {"protocol": "openai"}, "b": {"protocol": "openai"}
+            }}}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    app.set_default_model("p/b".into()).await.unwrap();
+    let shared = Arc::new(parking_lot::RwLock::new(crate::models::Catalog {
+        models: catalog(Arc::new(Capture::default())),
+        selected: "p/a".into(),
+    }));
+    app.store
+        .publish_models(shared.clone(), replacement)
+        .await
+        .unwrap();
+    assert_eq!(shared.read().selected, "p/b");
+    assert!(shared.read().models.context_window("p/child").is_err());
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn shutdown_cancels_runtime_before_waiting_for_model_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = Arc::new(
+        App::open(config(dir.path()), catalog(Arc::new(Capture::default())))
+            .await
+            .unwrap(),
+    );
+    let gate = app.store.model_save.lock().await;
+    let task = {
+        let app = app.clone();
+        tokio::spawn(async move { app.shutdown().await })
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !app.store.control.read().shutdown {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!task.is_finished());
+    drop(gate);
+    task.await.unwrap().unwrap();
 }

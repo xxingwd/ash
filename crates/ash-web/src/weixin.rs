@@ -1244,7 +1244,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let (app, auto, version) = fixture_app(directory.path()).await;
         let owner = auto.bot_id;
-        app.set_bot_enabled(owner, false).await.unwrap();
+        app.stop(owner).await.unwrap();
         let account = auto.transport.account_id().unwrap();
         assert!(app.channels().await.unwrap().is_empty());
         let update = text_message("first automatic message");
@@ -1283,7 +1283,7 @@ mod tests {
     async fn an_incomplete_auto_batch_does_not_advance_the_durable_cursor() {
         let directory = tempfile::tempdir().unwrap();
         let (app, owner, version) = fixture_app(directory.path()).await;
-        app.set_bot_enabled(owner.bot_id, false).await.unwrap();
+        app.stop(owner.bot_id).await.unwrap();
         let account = owner.transport.account_id().unwrap();
         let database =
             rusqlite::Connection::open(directory.path().join("data/ash.sqlite3")).unwrap();

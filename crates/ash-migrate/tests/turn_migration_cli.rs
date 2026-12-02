@@ -77,8 +77,11 @@ async fn binary_rejects_live_hosts_and_requires_explicit_backup() {
     let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
     assert_eq!(report["scope"], "turn_item_conversion_only");
     assert_eq!(report["source_schema"], 27);
-    assert_eq!(report["target_schema"], 43);
-    assert_eq!(report["steps"], serde_json::json!([28, 35, 40, 41, 42, 43]));
+    assert_eq!(report["target_schema"], ash_migrate::CURRENT_SCHEMA_VERSION);
+    assert_eq!(
+        report["steps"],
+        serde_json::json!([28, 35, 40, 41, 42, 43, 44, 45])
+    );
     assert_eq!(report["source_messages"], 0);
     assert_eq!(report["target_turns"], 0);
     assert_eq!(report["target_items"], 0);
@@ -504,10 +507,27 @@ async fn current_database_is_a_noop_and_a_spoofed_version_is_rejected() {
 }
 
 #[tokio::test]
-async fn app_startup_migrates_once_and_keeps_an_openable_source_backup() {
+async fn app_refuses_old_schema_then_reopens_after_explicit_offline_migration() {
     let directory = tempfile::tempdir().unwrap();
     let data = directory.path();
     source_fixture(data);
+    let database = data.join("ash.sqlite3");
+    let before = std::fs::read(&database).unwrap();
+    let error = open_fixture(data).await.err().unwrap();
+    assert!(matches!(
+        error,
+        ash_core::AshError::Storage(source)
+            if matches!(source.downcast_ref::<ash_migrate::InspectionError>(), Some(ash_migrate::InspectionError::UnsupportedVersion(27)))
+    ));
+    assert_eq!(std::fs::read(&database).unwrap(), before);
+    assert_eq!(std::fs::read_dir(data).unwrap().count(), 2);
+    let backup = data.join("source-backup.sqlite3");
+    let migrated = invoke(data, &["--apply", "--backup", backup.to_str().unwrap()]).await;
+    assert!(
+        migrated.status.success(),
+        "{}",
+        String::from_utf8_lossy(&migrated.stderr)
+    );
     let app = open_fixture(data).await.unwrap();
     let open = |path| rusqlite::Connection::open(path).unwrap();
     let version = |c: &rusqlite::Connection| {
@@ -526,30 +546,19 @@ async fn app_startup_migrates_once_and_keeps_an_openable_source_backup() {
     assert_eq!(version(&target), ash_migrate::CURRENT_SCHEMA_VERSION);
     assert_eq!(preference(&target), "DO_NOT_EXPORT_PRIVATE");
     target.close().unwrap();
-    let backups = || {
-        std::fs::read_dir(data)
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .filter(|path| {
-                let name = path.file_name().unwrap().to_string_lossy();
-                name.starts_with("ash.sqlite3.pre-v27-") && name.ends_with(".backup")
-            })
-            .collect::<Vec<_>>()
-    };
-    let saved = backups();
-    assert_eq!(saved.len(), 1);
-    let backup = open(saved[0].clone());
-    assert_eq!(version(&backup), 27);
-    assert_eq!(preference(&backup), "DO_NOT_EXPORT_PRIVATE");
-    backup.close().unwrap();
+    let saved = std::fs::read(&backup).unwrap();
+    let backup_db = open(backup.clone());
+    assert_eq!(version(&backup_db), 27);
+    assert_eq!(preference(&backup_db), "DO_NOT_EXPORT_PRIVATE");
+    backup_db.close().unwrap();
     assert!(!invoke(data, &[]).await.status.success());
     app.shutdown().await.unwrap();
     open_fixture(data).await.unwrap().shutdown().await.unwrap();
-    assert_eq!(backups(), saved);
+    assert_eq!(std::fs::read(&backup).unwrap(), saved);
 }
 
 #[tokio::test]
-async fn app_startup_refuses_invalid_migration_source_without_replacing_it() {
+async fn offline_migration_refuses_an_invalid_source_without_replacing_it() {
     let directory = tempfile::tempdir().unwrap();
     source_fixture(directory.path());
     let path = directory.path().join("ash.sqlite3");
@@ -558,8 +567,14 @@ async fn app_startup_refuses_invalid_migration_source_without_replacing_it() {
         .unwrap();
     c.close().unwrap();
     let before = std::fs::read(&path).unwrap();
-    let error = open_fixture(directory.path()).await.err().unwrap();
-    assert!(error.to_string().contains("schema27 structure"), "{error}");
+    let backup = directory.path().join("must-not-exist.sqlite3");
+    let rejected = invoke(
+        directory.path(),
+        &["--apply", "--backup", backup.to_str().unwrap()],
+    )
+    .await;
+    assert!(!rejected.status.success());
+    assert!(!backup.exists());
     assert_eq!(std::fs::read(&path).unwrap(), before);
     assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 2);
 }

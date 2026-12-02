@@ -1,10 +1,12 @@
 //! Estimates the final provider JSON after adapter projection and configuration.
-use ash_core::{estimate_image_tokens, image_dimensions};
+use ash_core::{estimate_image_tokens, image_dimensions, PromptPrefix};
 use base64::Engine;
 use serde_json::{Map, Value};
+use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
 
 /// Sampling options, model ids, cache keys and output caps are not prompt text.
 /// Schemas and compatible opaque continuations are included.
+#[cfg(test)]
 pub(super) fn estimate_request_shape(body: &Map<String, Value>) -> usize {
     let model = body.get("model").and_then(Value::as_str).unwrap_or("");
     let bytes = [
@@ -27,6 +29,45 @@ pub(super) fn estimate_request_shape(body: &Map<String, Value>) -> usize {
             .fold(0usize, usize::saturating_add),
     );
     bytes.div_ceil(4)
+}
+
+/// Builds identities in provider prompt order, never matching partial wire blocks.
+pub(super) fn prompt_prefix(body: &Map<String, Value>, scope: String) -> PromptPrefix {
+    let model = body.get("model").and_then(Value::as_str).unwrap_or("");
+    let fingerprint = BuildHasherDefault::<DefaultHasher>::default();
+    let mut blocks = Vec::new();
+    for key in [
+        "tools",
+        "system",
+        "instructions",
+        "response_format",
+        "text",
+        "output_config",
+        "messages",
+        "input",
+    ] {
+        let value = match key {
+            "text" | "output_config" => body.get(key).and_then(|config| config.get("format")),
+            _ => body.get(key),
+        };
+        let Some(value) = value else { continue };
+        let images = !matches!(key, "tools" | "response_format" | "text" | "output_config");
+        if let Value::Array(values) = value {
+            blocks.push((fingerprint.hash_one((key, 0u8)), 2));
+            blocks.extend(values.iter().map(|value| {
+                (
+                    fingerprint.hash_one((key, value)),
+                    value_bytes(value, model, images).saturating_add(1),
+                )
+            }));
+        } else {
+            blocks.push((
+                fingerprint.hash_one((key, value)),
+                value_bytes(value, model, images),
+            ));
+        }
+    }
+    PromptPrefix::new(scope, blocks)
 }
 
 fn value_bytes(value: &Value, model: &str, images: bool) -> usize {
@@ -97,6 +138,49 @@ mod tests {
             .write_to(&mut bytes, format)
             .unwrap();
         bytes.into_inner()
+    }
+
+    #[test]
+    fn prefix_tracks_whole_blocks_and_estimator_weights() {
+        let body = json!({"model": "gpt-4o", "tools": [{"name": "read"}],
+        "instructions": "system", "input": [
+            {"role": "user", "content": "early"},
+            {"role": "assistant", "content": "late"}
+        ]});
+        let prefix =
+            |body: &Value, scope: &str| prompt_prefix(body.as_object().unwrap(), scope.into());
+        let original = prefix(&body, "scope");
+        assert_eq!(original.input_tokens(), estimate_request_shape(&body));
+        assert_eq!(original.shared_tokens(&original), original.input_tokens());
+        let mut appended = body.clone();
+        appended["input"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"role": "user", "content": "new"}));
+        assert_eq!(
+            original.shared_tokens(&prefix(&appended, "scope")),
+            original.input_tokens()
+        );
+        let mut early = body.clone();
+        early["input"][0]["content"] = json!("changed");
+        let mut late = body.clone();
+        late["input"][1]["content"] = json!("changed");
+        let early_shared = original.shared_tokens(&prefix(&early, "scope"));
+        let late_shared = original.shared_tokens(&prefix(&late, "scope"));
+        assert!(early_shared < late_shared && late_shared < original.input_tokens());
+        assert_eq!(original.shared_tokens(&prefix(&body, "other scope")), 0);
+    }
+
+    #[test]
+    fn prefix_counts_empty_arrays_and_saturates_total_weight() {
+        let body = json!({"input": [], "tools": []});
+        let prefix = prompt_prefix(body.as_object().unwrap(), "scope".into());
+        assert_eq!(prefix.input_tokens(), estimate_request_shape(&body));
+        assert_eq!(prefix.input_tokens(), 1);
+        assert_eq!(
+            PromptPrefix::new("scope".into(), vec![(1, usize::MAX), (2, 2)]).input_tokens(),
+            usize::MAX.div_ceil(4)
+        );
     }
 
     #[test]

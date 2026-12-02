@@ -3,7 +3,7 @@ use std::{collections::BTreeSet, path::Path};
 use crate::storage::Result;
 use anyhow::Context;
 use ash_agent::McpServerConfig;
-use ash_core::AshError;
+use ash_core::{AppError, AshError};
 use secrecy::ExposeSecret;
 use serde::{Deserialize, Serialize};
 
@@ -87,14 +87,37 @@ impl App {
     }
 
     pub async fn save_extension_configuration(&self, config: ExtensionConfiguration) -> Result<()> {
+        self.ensure_open()?;
         let weight = serde_json::to_vec(&config)
             .map_err(|error| AshError::Config(error.into()))?
             .len();
-        self.call(false, weight, |reply| {
-            crate::runtime::Command::SaveExtensions { config, reply }
-        })
-        .await?;
-        Ok(())
+        let permit = self.write_budget(weight)?;
+        let resources = self.resources.clone();
+        let save = resources.extension_settings.clone().lock_owned().await;
+        self.ensure_open()?;
+        if *save {
+            return Err(AppError::StorageUnavailable.into());
+        }
+        self.executor
+            .spawn(async move {
+                let _save = save;
+                let _permit = permit;
+                let path = resources.config.data_dir.join("extensions.json");
+                let replacement =
+                    tokio::task::spawn_blocking(move || write_extensions(&path, config))
+                        .await
+                        .map_err(|error| AshError::Config(error.into()))??;
+                let (skills, mcp) = replacement.value;
+                if skills {
+                    resources.refresh_skills();
+                }
+                if mcp {
+                    resources.refresh_mcp();
+                }
+                replacement.durability.map_err(Into::into)
+            })
+            .await
+            .map_err(|error| AshError::Config(error.into()))?
     }
 }
 
@@ -114,8 +137,7 @@ pub(crate) fn write_extensions(
 pub(crate) fn write_models(
     path: &Path,
     mut config: ModelConfiguration,
-    preferred: Option<&str>,
-) -> anyhow::Result<Replaced<(Models, String)>> {
+) -> anyhow::Result<Replaced<Models>> {
     let previous = models::read_config(path)?;
     for (id, provider) in &mut config.providers {
         if provider.api_key.is_none() {
@@ -124,8 +146,8 @@ pub(crate) fn write_models(
     }
     let bytes = serde_yaml::to_string(&config)?;
     let models = Models::from_config(config)?;
-    let selected = models.select(None, preferred)?;
-    replace_file(path, bytes.as_bytes(), (models, selected))
+    models.select(None, None)?;
+    replace_file(path, bytes.as_bytes(), models)
 }
 
 pub(crate) fn read_extensions(path: &Path) -> Result<ExtensionConfiguration> {

@@ -1,4 +1,4 @@
-use std::pin::Pin;
+use std::{pin::Pin, sync::Arc};
 
 use derive_more::{Display, From, Into};
 use futures::Stream;
@@ -58,11 +58,58 @@ impl ModelRequest {
     }
 }
 
+/// Weighted, whole-wire-block prompt identity for conservative cache comparisons.
+#[derive(Debug, Clone)]
+pub struct PromptPrefix(Arc<PromptPrefixData>);
+
+#[derive(Debug)]
+struct PromptPrefixData {
+    scope: String,
+    blocks: Vec<(u64, usize)>,
+    input_tokens: usize,
+}
+
+impl PromptPrefix {
+    /// Blocks are (fingerprint, weighted bytes); four weighted bytes represent one token.
+    pub fn new(scope: String, blocks: Vec<(u64, usize)>) -> Self {
+        let bytes = blocks
+            .iter()
+            .map(|(_, bytes)| *bytes)
+            .fold(0usize, usize::saturating_add);
+        Self(Arc::new(PromptPrefixData {
+            scope,
+            blocks,
+            input_tokens: bytes.div_ceil(4),
+        }))
+    }
+
+    #[must_use]
+    pub fn input_tokens(&self) -> usize {
+        self.0.input_tokens
+    }
+
+    #[must_use]
+    pub fn shared_tokens(&self, other: &Self) -> usize {
+        if self.0.scope != other.0.scope {
+            return 0;
+        }
+        self.0
+            .blocks
+            .iter()
+            .zip(&other.0.blocks)
+            .take_while(|(left, right)| left == right)
+            .map(|(block, _)| block.1)
+            .fold(0usize, usize::saturating_add)
+            .div_ceil(4)
+    }
+}
+
 /// A translated request that can start a fresh stream for each retry.
 /// The implementation owns any wire payload; core never interprets it.
 pub struct PreparedModelRequest<'a> {
     estimate: Option<RequestEstimate>,
     budget_key: Option<String>,
+    prompt_prefix: Option<PromptPrefix>,
     start: Box<dyn Fn() -> Result<ModelStream, ProtocolError> + Send + 'a>,
 }
 
@@ -79,6 +126,7 @@ impl<'a> PreparedModelRequest<'a> {
                 version: crate::REQUEST_ESTIMATE_VERSION,
             }),
             budget_key: None,
+            prompt_prefix: None,
             start: Box::new(start),
         }
     }
@@ -90,6 +138,7 @@ impl<'a> PreparedModelRequest<'a> {
         Self {
             estimate: Some(estimate),
             budget_key: None,
+            prompt_prefix: None,
             start: Box::new(start),
         }
     }
@@ -98,6 +147,16 @@ impl<'a> PreparedModelRequest<'a> {
     pub fn with_budget_key(mut self, key: String) -> Self {
         self.budget_key = Some(key);
         self
+    }
+
+    pub fn with_prompt_prefix(mut self, prefix: PromptPrefix) -> Self {
+        self.prompt_prefix = Some(prefix);
+        self
+    }
+
+    #[must_use]
+    pub fn prompt_prefix(&self) -> Option<&PromptPrefix> {
+        self.prompt_prefix.as_ref()
     }
 
     pub fn budget_key(&self) -> Option<&str> {

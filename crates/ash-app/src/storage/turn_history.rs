@@ -220,7 +220,7 @@ pub fn fork_in(
     tx.execute("INSERT INTO branches(id,session_id,fork,head,request,provider_floor,next_queue) VALUES(?1,?2,?3,?4,?5,NULL,1)", params![new_id.to_string(),session.to_string(),after.as_ref().map(encode).transpose()?,head.as_ref().map(encode).transpose()?,encode(&request)?]).map_err(db)?;
     super::super::branch_order::refresh_in(tx, new_id)?;
     tx.execute(
-        "UPDATE sessions SET selected_branch_id=?2,revision=revision+1 WHERE id=?1",
+        "UPDATE sessions SET selected_branch_id=?2,dispatch_state='paused',revision=revision+1 WHERE id=?1",
         params![session.to_string(), new_id.to_string()],
     )
     .map_err(db)?;
@@ -289,12 +289,12 @@ pub fn recover_in(tx: &Transaction<'_>, at: &str) -> Result<usize> {
 
 /// Identity mapping for an independent session copy. No execution grants are copied.
 #[derive(Debug)]
-pub struct CopyMap {
-    pub source: SessionId,
-    pub destination: SessionId,
-    pub branches: std::collections::HashMap<BranchId, BranchId>,
-    pub turns: std::collections::HashMap<TurnId, TurnId>,
-    pub items: std::collections::HashMap<ItemId, ItemId>,
+struct CopyMap {
+    source: SessionId,
+    destination: SessionId,
+    branches: std::collections::HashMap<BranchId, BranchId>,
+    turns: std::collections::HashMap<TurnId, TurnId>,
+    items: std::collections::HashMap<ItemId, ItemId>,
 }
 
 impl CopyMap {
@@ -362,7 +362,12 @@ impl CopyMap {
 
 /// Copy canonical history into a caller-created destination in the same transaction.
 /// The destination's session row must already exist; all foreign keys are deferred by caller.
-pub fn copy_in(tx: &Transaction<'_>, source: SessionId, destination: &Session) -> Result<CopyMap> {
+pub fn copy_in(
+    tx: &Transaction<'_>,
+    source: SessionId,
+    source_selected: BranchId,
+    destination: &Session,
+) -> Result<BranchId> {
     if source == destination.id
         || destination.parent_id.is_some()
         || destination.root_id != destination.id
@@ -379,15 +384,6 @@ pub fn copy_in(tx: &Transaction<'_>, source: SessionId, destination: &Session) -
     if active {
         return Err(AppError::Busy.into());
     }
-    let source_selected: BranchId = tx
-        .query_row(
-            "SELECT selected_branch_id FROM sessions WHERE id=?1",
-            [source.to_string()],
-            |r| id(r, "selected_branch_id"),
-        )
-        .optional()
-        .map_err(db)?
-        .ok_or(AppError::NotFound)?;
     let branches: Vec<BranchId> = query(
         tx,
         "SELECT id FROM branches WHERE session_id=?1 ORDER BY id",
@@ -525,7 +521,7 @@ pub fn copy_in(tx: &Transaction<'_>, source: SessionId, destination: &Session) -
     for branch_id in map.branches.values() {
         super::super::branch_order::refresh_in(tx, *branch_id)?;
     }
-    Ok(map)
+    Ok(selected)
 }
 
 fn input_prefix(c: &Connection, item_id: ItemId) -> Result<(Item, Input, Option<TurnCursor>)> {

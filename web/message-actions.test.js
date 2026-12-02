@@ -7,10 +7,10 @@ import {
   mockTextConversation,
   mockTurnConversation,
   toolItem,
-  turnSnapshot,
+  turnFixture,
   waitForApp,
 } from './test-helpers.js';
-import { notify } from './test-fixtures/rpc.js';
+import { notifyChange, seedFixture } from './test-fixtures/rpc.js';
 
 const browser = await chromium.launch({
   executablePath: process.env.ASH_WEB_BROWSER_PATH,
@@ -54,78 +54,77 @@ try {
   const fixture = await mockTurnConversation(page, {
     turns,
     items,
-    handle(call, socket) {
+    handle(call, socket, rpcState) {
+      if (call.method === 'session/history' && call.params.branch_id === 'fork')
+        return {
+          range: {
+            branch_id: 'fork',
+            visible_cursor: null,
+            visible_ends: [],
+            messages_complete: true,
+            turn_ids: [],
+            before: null,
+            after: null,
+          },
+          turns: [],
+          items: [],
+        };
       if (call.method === 'session/itemDetail' && call.params.item_id === 'late-text') {
-        deliverLate = () =>
-          notify(socket, 'page', {
-            subscription_id: call.params.subscription_id,
-            request_id: call.params.request_id,
-            page: {
-              kind: 'item_detail',
-              range_id: 'late-detail',
-              detail: {
-                ...items.find((item) => item.id === 'late-text'),
-                body: {
-                  kind: 'message',
-                  source: { kind: 'assistant' },
-                  content: [{ kind: 'text', text: 'Stale clipboard text', truncated: false }],
-                  submission: null,
-                  reply_to: null,
-                },
+        return new Promise((resolve) => {
+          deliverLate = () =>
+            resolve({
+              ...items.find((item) => item.id === 'late-text'),
+              body: {
+                kind: 'message',
+                source: { kind: 'assistant' },
+                content: [{ kind: 'text', text: 'Stale clipboard text', truncated: false }],
+                submission: null,
+                reply_to: null,
               },
-            },
-          });
-        return null;
+            });
+        });
       }
       if (call.method === 'subscription/subscribe' && call.params.scope.kind === 'session') {
         detailSocket = socket;
-        subscription = 'actions-detail';
-        const snapshot = turnSnapshot(
+        subscription = call.params.scope;
+        const snapshot = turnFixture(
           call.params.scope,
           [{ id: 'render-project', directory: '/fixture/render', name: 'Render fixture', archived: false }],
           [fixture.session],
         );
         const cursor = (turn_id) => ({ kind: 'end_of_turn', turn_id });
         snapshot.branches[0].head = { kind: 'fixed', cursor: cursor(latest.id) };
-        snapshot.turns = turns;
-        snapshot.items = items.filter((item) => item.body.kind === 'message');
         snapshot.history = {
-          range_id: 'actions-history',
-          branch_id: fixture.session.selected_branch_id,
-          visible_cursor: cursor(latest.id),
-          visible_ends: turns.map((turn) => cursor(turn.id)),
-          messages_complete: true,
-          turn_ids: turns.map((turn) => turn.id),
-          before: null,
-          after: null,
-          copy_items: { earlier: 'earlier-text', latest: 'final-text' },
+          range: {
+            branch_id: fixture.session.selected_branch_id,
+            visible_cursor: cursor(latest.id),
+            visible_ends: turns.map((turn) => cursor(turn.id)),
+            messages_complete: true,
+            turn_ids: turns.map((turn) => turn.id),
+            before: null,
+            after: null,
+            copy_items: { earlier: 'earlier-text', latest: 'final-text' },
+          },
+          turns: turns,
+          items: items.filter((item) => item.body.kind === 'message'),
         };
-        return { subscription_id: subscription, snapshot };
+        rpcState.seed(snapshot);
+        return null;
       }
     },
   });
-  const event = (change) => notify(detailSocket, 'event', { subscription_id: subscription, event: change });
-  const add = async (id, bodies, { running = false, copy = null } = {}) => {
+  const event = (change) => notifyChange(detailSocket, subscription, change);
+  const add = async (id, bodies, { running = false } = {}) => {
     const parent = turns.at(-1);
     const turn = conversationTurn(id, { parent: { kind: 'end_of_turn', turn_id: parent.id }, running: true });
     const values = [input(id, `${id}-input`), ...bodies];
     turns.push(turn);
     items.push(...values);
-    event({ kind: 'turn_baseline', range_id: 'actions-history', turn });
-    for (const item of values) event({ kind: 'item_baseline', range_id: 'actions-history', item });
+    event({ kind: 'history_changed', session_id: sessionId });
     if (!running) {
       const finished = conversationTurn(id, { parent: turn.state.parent });
       Object.assign(turn, finished);
-      event({
-        kind: 'turn_update',
-        update: {
-          session_id: sessionId,
-          turn_id: id,
-          state: turn.state,
-          has_output: true,
-          ...(copy ? { copy_item_id: copy } : {}),
-        },
-      });
+      event({ kind: 'turn_changed', session_id: sessionId, turn_id: id });
     }
     await page.locator(`[data-turn="${id}"]`).waitFor();
     await frames();
@@ -212,10 +211,10 @@ try {
   });
   const extended = messageItem('live', 'live-text', 1, 'Streaming prefix extended', {}, 'temporary');
   items[items.indexOf(prefix)] = extended;
-  event({ kind: 'item_update', update: { session_id: sessionId, turn_id: live.id, item: extended } });
+  event({ kind: 'items_changed', session_id: sessionId, turn_id: live.id, item_ids: [extended.id] });
   const tail = messageItem('live', 'next-text', 2, 'Newest streaming text', {}, 'temporary');
   items.push(tail);
-  event({ kind: 'item_baseline', range_id: 'actions-history', item: tail });
+  event({ kind: 'history_changed', session_id: sessionId });
   event({ kind: 'timeline_changed', session_id: sessionId, turn_id: live.id });
   await liveEntry.getByText('Newest streaming text', { exact: true }).waitFor();
   assert.ok(await stable.evaluate((node) => node.isConnected));
@@ -229,19 +228,10 @@ try {
   assert.ok(await stable.evaluate((node) => node.isConnected));
   const confirmed = { ...extended, durability: 'confirmed' };
   items[items.indexOf(extended)] = confirmed;
-  event({ kind: 'item_update', update: { session_id: sessionId, turn_id: live.id, item: confirmed } });
+  event({ kind: 'items_changed', session_id: sessionId, turn_id: live.id, item_ids: [confirmed.id] });
   const completed = conversationTurn(live.id, { parent: live.state.parent });
   Object.assign(live, completed);
-  event({
-    kind: 'turn_update',
-    update: {
-      session_id: sessionId,
-      turn_id: live.id,
-      state: live.state,
-      has_output: true,
-      copy_item_id: confirmed.id,
-    },
-  });
+  event({ kind: 'turn_changed', session_id: sessionId, turn_id: live.id });
   await liveEntry.getByText('Worked', { exact: true }).waitFor();
   assert.equal(await copyButtons().count(), 3);
   assert.ok(await stable.evaluate((node) => node.isConnected));
@@ -254,10 +244,7 @@ try {
     result: { kind: 'cancelled' },
   };
   Object.assign(cancelled, { state: cancelledState, has_output: false });
-  event({
-    kind: 'turn_update',
-    update: { session_id: sessionId, turn_id: cancelled.id, state: cancelledState, has_output: false },
-  });
+  event({ kind: 'turn_changed', session_id: sessionId, turn_id: cancelled.id });
   const cancelledEntry = page.locator('[data-turn="cancelled"]');
   await cancelledEntry.getByText('Cancelled', { exact: true }).waitFor();
   assert.equal(
@@ -291,11 +278,10 @@ try {
     0,
     'Historical tool-only replies do not retain empty action bars',
   );
-  await add(
-    'visual-check',
-    [tool('visual-check', 'visual-tool', 1), messageItem('visual-check', 'visual-text', 2, 'Review reply')],
-    { copy: 'visual-text' },
-  );
+  await add('visual-check', [
+    tool('visual-check', 'visual-tool', 1),
+    messageItem('visual-check', 'visual-text', 2, 'Review reply'),
+  ]);
   const artifacts = new URL('../tmp/ui-review/', import.meta.url);
   await mkdir(artifacts, { recursive: true });
   for (const width of [1440, 375, 320]) {
@@ -319,34 +305,23 @@ try {
       await page.screenshot({ path: new URL(`message-actions-${width}-${scheme}.png`, artifacts).pathname });
     }
   }
-  await add('late', [messageItem('late', 'late-text', 1, 'Late copy')], { copy: 'late-text' });
+  await add('late', [messageItem('late', 'late-text', 1, 'Late copy')]);
   await page.locator('[data-turn="late"] .assistant-message').hover();
   await copyButtons('late').click();
   for (let frame = 0; !deliverLate && frame < 120; frame++) await frames();
   assert.ok(deliverLate, 'Copy starts a detail read');
   const beforeLate = await page.evaluate(() => window.copiedMessage);
-  const forkSnapshot = turnSnapshot(
+  const forkSnapshot = turnFixture(
     { kind: 'session', session_id: sessionId },
     [{ id: 'render-project', directory: '/fixture/render', name: 'Render fixture', archived: false }],
     [{ ...fixture.session, selected_branch_id: 'fork' }],
   );
-  notify(detailSocket, 'snapshot', { subscription_id: subscription, snapshot: forkSnapshot });
+  seedFixture(detailSocket, forkSnapshot);
+  notifyChange(detailSocket, subscription, { kind: 'session_changed', session_id: sessionId });
   await copyButtons('late').waitFor({ state: 'detached' });
   deliverLate();
-  for (
-    let frame = 0;
-    frame < 120 &&
-    !fixture.sockets.calls.some(
-      (call) => call.method === 'subscription/releaseRange' && call.params.range_id === 'late-detail',
-    );
-    frame++
-  )
-    await frames();
-  assert.ok(
-    fixture.sockets.calls.some(
-      (call) => call.method === 'subscription/releaseRange' && call.params.range_id === 'late-detail',
-    ),
-  );
+  await frames();
+  await frames();
   assert.equal(
     await page.evaluate(() => window.copiedMessage),
     beforeLate,

@@ -1,7 +1,16 @@
-import { describe, expect, it, vi } from 'vite-plus/test';
-import { Projection } from './state';
+import type { ScopeFacts } from './state';
+import { describe, expect, it } from 'vite-plus/test';
+import { SessionDirectory as Projection } from './state';
 import { reconcileTimeline, sameTimeline, timelineId } from './timeline';
-import type { ItemCursor, ItemOverview, ReadPage, Snapshot, TimelineRow } from './protocol';
+import type { ItemCursor, ItemOverview, TimelineRow } from './protocol';
+type TestPage =
+  | { kind: 'timeline'; page: import('./protocol').TimelinePage }
+  | { kind: 'items'; page: import('./protocol').ItemPage };
+function installPage(facts: Projection, session: string, page: TestPage, branch = 'b') {
+  if (page.kind === 'timeline')
+    facts.content(session).installTimeline(branch, page.page, facts.content(session).processStamp());
+  else facts.content(session).installGroup(branch, page.page, facts.content(session).processStamp());
+}
 
 const cursor = (id: string, position: number): ItemCursor => ({ turn_id: 'turn', item_id: id, position });
 const group = (start: number, end: number): Extract<TimelineRow, { kind: 'group' }> => ({
@@ -30,7 +39,7 @@ const answer = (text: string): ItemOverview => ({
 
 function projection() {
   const facts = new Projection();
-  facts.install({
+  facts.installMetadata({
     scope: { kind: 'session', session_id: 'session' },
     projects: [],
     branches: [],
@@ -38,24 +47,22 @@ function projection() {
     turns: [{ id: 'turn', session_id: 'session', state: { kind: 'finished' } }],
     items: [],
     history: null,
-    queue_range_id: null,
-    queue_next: null,
-  } as unknown as Snapshot);
+  } as unknown as ScopeFacts);
+  facts.content('session').observe();
   return facts;
 }
 function page(
-  id: string,
+  _id: string,
   rows: TimelineRow[],
   before: ItemCursor | null = null,
   after: ItemCursor | null = null,
-): ReadPage {
+): TestPage {
   const first = rows[0];
   const last = rows.at(-1);
   return {
     kind: 'timeline',
     page: {
       range: {
-        range_id: id,
         session_id: 'session',
         turn_id: 'turn',
         start: first?.kind === 'group' ? first.start.position : (first?.item.position ?? 0),
@@ -78,53 +85,50 @@ describe('server-owned timeline directory', () => {
   it('keeps directory topology independent of streamed text', () => {
     const facts = projection();
     const first = answer('first');
-    facts.page('session', page('directory', [{ kind: 'item', item: first }]), 'branch');
-    const rows = facts.timelineRows('session', 'turn');
+    installPage(facts, 'session', page('directory', [{ kind: 'item', item: first }]), 'branch');
+    const rows = facts.content('session').timelineRows('turn');
     expect(rows).toEqual([{ kind: 'item', cursor: cursor('answer', 11) }]);
     const next = answer('first second');
-    facts.apply({ kind: 'item_update', update: { session_id: 'session', turn_id: 'turn', item: next } });
-    expect(facts.items.get('answer')).toBe(next);
-    expect(sameTimeline(rows, facts.timelineRows('session', 'turn'))).toBe(true);
+    facts.content('session').installItemOverviews([next]);
+    expect(facts.content('session').items.get('answer')).toBe(next);
+    expect(sameTimeline(rows, facts.content('session').timelineRows('turn'))).toBe(true);
     expect(sameTimeline([group(1, 2)], [group(1, 3)])).toBe(false);
   });
   it('drops a revoked direct row without waiting for its directory to refresh', () => {
     const facts = projection();
-    facts.page(
+    installPage(
+      facts,
       'session',
       page('directory', [group(1, 10), { kind: 'item', item: answer('temporary output') }]),
       'branch',
     );
     facts.apply({ kind: 'items_removed', session_id: 'session', turn_id: 'turn', item_ids: ['answer'] });
-    expect(facts.timelineRows('session', 'turn')).toEqual([group(1, 10)]);
+    expect(facts.content('session').timelineRows('turn')).toEqual([group(1, 10)]);
   });
   it('keeps complete group summaries without inventing loaded members or detail demand', () => {
     const facts = projection();
-    facts.page('session', page('directory', [group(1, 10000)]), 'branch');
-    expect(facts.timelineRows('session', 'turn')).toEqual([group(1, 10000)]);
-    expect(facts.items.size).toBe(0);
-    expect(facts.itemRanges.size).toBe(0);
-    expect(facts.detailRanges.size).toBe(0);
+    installPage(facts, 'session', page('directory', [group(1, 10000)]), 'branch');
+    expect(facts.content('session').timelineRows('turn')).toEqual([group(1, 10000)]);
+    expect(facts.content('session').items.size).toBe(0);
+    expect(facts.content('session').itemRanges.size).toBe(0);
   });
   it('replaces a changed group by stable first-Item identity and releases its old directory lease', () => {
     const facts = projection();
-    facts.releaseRange = vi.fn();
-    facts.page('session', page('old', [group(1, 50)]), 'branch');
-    facts.page('session', page('new', [group(1, 60)]), 'branch');
-    expect(facts.timelineRows('session', 'turn').map(timelineId)).toEqual(['group:i1']);
-    expect(facts.timelineRows('session', 'turn')).toEqual([group(1, 60)]);
-    expect(facts.releaseRange).toHaveBeenCalledWith('session', 'old');
+    installPage(facts, 'session', page('old', [group(1, 50)]), 'branch');
+    installPage(facts, 'session', page('new', [group(1, 60)]), 'branch');
+    expect(facts.content('session').timelineRows('turn').map(timelineId)).toEqual(['group:i1']);
+    expect(facts.content('session').timelineRows('turn')).toEqual([group(1, 60)]);
   });
   it('closes an empty earlier boundary without discarding the directory group at that boundary', () => {
     const facts = projection();
-    facts.releaseRange = vi.fn();
-    facts.page('session', page('directory', [group(1, 10)], cursor('i1', 1)), 'branch');
-    facts.page(
+    installPage(facts, 'session', page('directory', [group(1, 10)], cursor('i1', 1)), 'branch');
+    installPage(
+      facts,
       'session',
       {
         kind: 'timeline',
         page: {
           range: {
-            range_id: 'empty-before',
             session_id: 'session',
             turn_id: 'turn',
             start: 1,
@@ -137,22 +141,20 @@ describe('server-owned timeline directory', () => {
       },
       'branch',
     );
-    expect(facts.timelineRows('session', 'turn')).toEqual([group(1, 10)]);
-    expect(facts.timelinePages('session', 'turn')[0].range.before).toBeNull();
-    expect(facts.releaseRange).toHaveBeenCalledWith('session', 'empty-before');
+    expect(facts.content('session').timelineRows('turn')).toEqual([group(1, 10)]);
+    expect(facts.content('session').timelinePages('turn')[0].range.before).toBeNull();
   });
   it('retains independently paged directory rows when the tail refreshes', () => {
     const facts = projection();
-    facts.page('session', page('early', [group(1, 10)], null, cursor('i10', 10)), 'branch');
-    facts.page('session', page('tail', [group(20, 30)], cursor('i20', 20)), 'branch');
-    facts.page('session', page('new-tail', [group(20, 40)], cursor('i20', 20)), 'branch');
-    expect(facts.timelineRows('session', 'turn')).toEqual([group(1, 10), group(20, 40)]);
+    installPage(facts, 'session', page('early', [group(1, 10)], null, cursor('i10', 10)), 'branch');
+    installPage(facts, 'session', page('tail', [group(20, 30)], cursor('i20', 20)), 'branch');
+    installPage(facts, 'session', page('new-tail', [group(20, 40)], cursor('i20', 20)), 'branch');
+    expect(facts.content('session').timelineRows('turn')).toEqual([group(1, 10), group(20, 40)]);
   });
   it('does not turn a directory invalidation into a private detail or member query', () => {
     const facts = projection();
     facts.apply({ kind: 'timeline_changed', session_id: 'session', turn_id: 'turn' });
-    expect(facts.timelineVersions.get('turn')).toBe(1);
-    expect(facts.itemRanges.size).toBe(0);
-    expect(facts.details.size).toBe(0);
+    expect(facts.content('session').timelineVersions.get('turn')).toBe(1);
+    expect(facts.content('session').itemRanges.size).toBe(0);
   });
 });

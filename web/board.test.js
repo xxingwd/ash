@@ -1,7 +1,8 @@
+import { notifyChange, fixtureMetadata } from './test-fixtures/rpc.js';
 import { mkdir } from 'node:fs/promises';
 import { chromium } from 'playwright';
 import assert from 'node:assert/strict';
-import { makeTurnSession, mockTurnRpc, turnSnapshot, setChecked } from './test-helpers.js';
+import { makeTurnSession, mockTurnRpc, turnFixture, setChecked } from './test-helpers.js';
 
 const textStep = (id, text) => ({ id, body: { kind: 'text', text } });
 const browser = await chromium.launch({
@@ -30,13 +31,12 @@ const sessions = [
     }),
   ),
 ];
-let serial = 0,
-  projectSubscription;
+let projectSubscription, projectsSubscription;
 await page.addInitScript(() => {
   if (window !== window.top) return;
   localStorage.setItem('ash.last-session', JSON.stringify({ id: 'root' }));
 });
-const sockets = await mockTurnRpc(page, (call) => {
+const sockets = await mockTurnRpc(page, (call, _socket, rpcState) => {
   calls.push(call);
   switch (call.method) {
     case 'model/list':
@@ -45,17 +45,13 @@ const sockets = await mockTurnRpc(page, (call) => {
       return null;
     case 'subscription/subscribe': {
       const scope = call.params.scope,
-        id = String(++serial);
+        id = JSON.stringify(scope);
+      if (scope.kind === 'projects') projectsSubscription = id;
       if (scope.kind === 'project') projectSubscription = id;
-      return {
-        subscription_id: id,
-        snapshot: turnSnapshot(
-          scope,
-          [project],
-          sessions,
-          `保留 ${scope.session_id} 正文，文件：\`board-note.txt\``,
-        ),
-      };
+      rpcState.seed(
+        turnFixture(scope, [project], sessions, `保留 ${scope.session_id} 正文，文件：\`board-note.txt\``),
+      );
+      return null;
     }
     default:
       throw new Error(`Unexpected board RPC: ${call.method}`);
@@ -63,14 +59,13 @@ const sockets = await mockTurnRpc(page, (call) => {
 });
 async function update(index, changes) {
   sessions[index] = { ...sessions[index], ...changes };
-  for (const socket of sockets)
-    socket.send(
-      JSON.stringify({
-        jsonrpc: '2.0',
-        method: 'event',
-        params: { subscription_id: projectSubscription, event: { kind: 'session', view: sessions[index] } },
-      }),
-    );
+  for (const socket of sockets) {
+    fixtureMetadata(socket).sessions.set(sessions[index].id, sessions[index]);
+    notifyChange(socket, projectSubscription, {
+      kind: 'session_changed',
+      session_id: sessions[index].id,
+    });
+  }
 }
 const retains = () => calls.filter((call) => call.method === 'subscription/subscribe').length;
 try {
@@ -186,17 +181,10 @@ try {
   await card.getByText('更新后的根任务', { exact: true }).waitFor();
   assert.ok(await original.evaluate((node) => node.isConnected && node === document.activeElement));
   assert.ok(await grid.evaluate((node) => node.isConnected));
-  for (const socket of sockets)
-    socket.send(
-      JSON.stringify({
-        jsonrpc: '2.0',
-        method: 'event',
-        params: {
-          subscription_id: projectSubscription,
-          event: { kind: 'project', project: { ...project, name: '新项目名称' } },
-        },
-      }),
-    );
+  for (const socket of sockets) {
+    fixtureMetadata(socket).projects.set(project.id, { ...project, name: '新项目名称' });
+    notifyChange(socket, projectsSubscription, { kind: 'project_changed', project_id: project.id });
+  }
   await page.getByRole('button', { name: '折叠新项目名称', exact: true }).waitFor();
   assert.equal(await card.locator('.agent-card-context').count(), 0, 'Cards do not repeat project names');
   assert.ok(await grid.evaluate((node) => node.isConnected));

@@ -26,9 +26,14 @@ export function createDebugReader(props: { sessionId: string | null; active: boo
   const target = createMemo(
     () => {
       const id = props.sessionId;
-      const observation = id ? subscriptions.identity(id) : undefined;
-      return props.active && exists() && id && observation
-        ? { sessionId: id, branchId: branchId(), observation, instance: rpc.instanceId }
+      const connection = rpc.identity();
+      const branch = branchId();
+      return props.active &&
+        exists() &&
+        id &&
+        connection !== undefined &&
+        (props.state.scope[0]() !== 'branch' || branch !== null)
+        ? { sessionId: id, branchId: branch, connection, instance: rpc.instanceId }
         : undefined;
     },
     undefined,
@@ -36,7 +41,7 @@ export function createDebugReader(props: { sessionId: string | null; active: boo
       equals: (a, b) =>
         a?.sessionId === b?.sessionId &&
         a?.branchId === b?.branchId &&
-        a?.observation === b?.observation &&
+        a?.connection === b?.connection &&
         a?.instance === b?.instance,
     },
   );
@@ -50,34 +55,10 @@ export function createDebugReader(props: { sessionId: string | null; active: boo
     disposed = true;
     demand.release();
   });
-  let observe: (() => void) | undefined;
-  createEffect(() => {
-    const id = props.sessionId;
-    if (!props.active || !id || !exists()) return;
-    const observation = subscriptions.retain({ kind: 'session', session_id: id });
-    let released = false;
-    const ensure = (retry = false) => {
-      setRequest({ kind: 'loading', position: 'latest' });
-      if (retry) subscriptions.retrySession(id);
-      void observation.ready.catch((error) => {
-        if (!released) setRequest({ kind: 'failed', position: 'latest', error: String(error) });
-      });
-    };
-    observe = () => ensure(true);
-    ensure();
-    onCleanup(() => {
-      released = true;
-      observe = undefined;
-      observation.release();
-    });
-  });
   const load = async (position: Position) => {
     const current = target();
     if (request().kind === 'loading') return;
-    if (!current) {
-      observe?.();
-      return;
-    }
+    if (!current) return;
     const previous = index();
     if (position === 'older' && !previous?.before) return;
     const pending: Request = { kind: 'loading', position };
@@ -94,9 +75,8 @@ export function createDebugReader(props: { sessionId: string | null; active: boo
       let before = position === 'older' ? previous!.before : null;
       let connected = false;
       do {
-        const response = await subscriptions.debugTurns(current.sessionId, current.branchId, before);
+        const page = await subscriptions.debugTurns(current.sessionId, current.branchId, before);
         if (!valid()) return;
-        const page = response.page;
         for (const entry of page.turns) {
           if (old.has(entry.turn.id)) connected = true;
           entries.set(entry.turn.id, entry);
@@ -109,7 +89,7 @@ export function createDebugReader(props: { sessionId: string | null; active: boo
       }
       setIndex({
         ...current,
-        observation: position === 'older' ? previous!.observation : current.observation,
+        connection: position === 'older' ? previous!.connection : current.connection,
         revision: position === 'older' ? previous!.revision : version,
         entries,
         before,
@@ -144,9 +124,7 @@ export function createDebugReader(props: { sessionId: string | null; active: boo
       const cached = index(),
         current = target();
       return (
-        !!cached &&
-        !!current &&
-        (cached.revision !== revision() || cached.observation !== current.observation)
+        !!cached && !!current && (cached.revision !== revision() || cached.connection !== current.connection)
       );
     },
     retry: () => {

@@ -42,14 +42,14 @@ await page.routeWebSocket(/.*/, (client) => {
     sent.push(packet);
     if (delayNext && packet.method === 'session/debugTurns') {
       delayNext = false;
-      delayedId = packet.params.request_id;
+      delayedId = packet.id;
     }
     server.send(message);
   });
   server.onMessage((message) => {
     const packet = JSON.parse(String(message));
     received.push(packet);
-    if (packet.method === 'page' && packet.params.request_id === delayedId) {
+    if (delayedId !== undefined && packet.id === delayedId) {
       heldPage = packet;
       deliverHeld = () => {
         delayedId = undefined;
@@ -63,8 +63,15 @@ page.on('console', (message) => {
   if (message.type() === 'error') errors.push(message.text());
 });
 const calls = (method) => sent.filter((packet) => packet.method === method);
-const pages = (kind) =>
-  received.filter((packet) => packet.method === 'page' && packet.params.page.kind === kind);
+const pages = (kind) => {
+  const method = {
+    debug_turns: 'session/debugTurns',
+    debug_items: 'session/debugItems',
+    debug_item_detail: 'session/debugItemDetail',
+  }[kind];
+  const ids = new Set(calls(method).map((packet) => packet.id));
+  return received.filter((packet) => ids.has(packet.id) && packet.result);
+};
 const waitFor = async (fn, label) => {
   const end = Date.now() + 30000;
   while (Date.now() < end) {
@@ -77,13 +84,11 @@ const waitFor = async (fn, label) => {
 try {
   await page.goto(`${base}/sessions/${encodeURIComponent(session)}`);
   await waitForApp(page);
-  const initial = await waitFor(
-    () =>
-      received.find((p) => p.method === 'snapshot' && p.params.snapshot.scope.kind === 'session')?.params
-        .snapshot,
-    'session snapshot',
-  );
-  const branch = initial.sessions.find((s) => s.id === session).selected_branch_id;
+  const initial = await waitFor(() => {
+    const request = calls('session/read').find((packet) => packet.params.session_id === session);
+    return request && received.find((packet) => packet.id === request.id)?.result;
+  }, 'session metadata');
+  const branch = initial.selected_branch_id;
   const conversation = page.locator('.conversation:visible').first();
   await conversation.locator('[data-turn]').first().waitFor();
   const conversationTurn = await conversation.locator('[data-turn]').first().elementHandle();
@@ -98,7 +103,7 @@ try {
   });
   await page.getByRole('tab', { name: '调试', exact: true }).click();
   const panel = page.getByRole('region', { name: '会话调试', exact: true });
-  const index = (await waitFor(() => pages('debug_turns')[0], 'all branch index')).params.page.page;
+  const index = (await waitFor(() => pages('debug_turns')[0], 'all branch index')).result;
   assert.equal(index.branch_id, null);
   assert.equal(index.turns.length, 20);
   assert.equal(calls('session/debugItemDetail').length, 0, 'collapsed records do not request detail');
@@ -112,14 +117,14 @@ try {
     foreign.stats,
     'debug statistics follow the requested range, not the selected-branch cache',
   );
-  const itemPage = (await waitFor(() => pages('debug_items')[0], 'first item page')).params.page.page;
+  const itemPage = (await waitFor(() => pages('debug_items')[0], 'first item page')).result;
   assert.equal(itemPage.items.length, 50);
   assert.ok(Buffer.byteLength(JSON.stringify(itemPage)) < 8 * 1024 * 1024);
   await row.getByText('50 条已加载', { exact: false }).waitFor();
   assert.equal(calls('session/debugItemDetail').length, 0, 'expanding turn does not request item details');
   const item = row.locator('.debug-part').first();
   await item.locator('.debug-part-heading').click();
-  const detail = (await waitFor(() => pages('debug_item_detail')[0], 'item detail')).params.page.detail;
+  const detail = (await waitFor(() => pages('debug_item_detail')[0], 'item detail')).result;
   assert.equal(detail.durability, 'confirmed');
   assert.ok(Buffer.byteLength(JSON.stringify(detail)) < 8 * 1024 * 1024);
   await item.getByRole('button', { name: '复制Item 详情' }).waitFor();
@@ -181,23 +186,19 @@ try {
       () =>
         pages('debug_turns').find(
           (packet) =>
-            packet.params.page.page.branch_id === null &&
-            packet.params.page.page.turns[0]?.turn.id !== index.turns[0].turn.id,
+            packet.result.branch_id === null && packet.result.turns[0]?.turn.id !== index.turns[0].turn.id,
         ),
       'older debug index',
     )
-  ).params.page.page;
+  ).result;
   assert.ok(older.turns.length > 0 && older.turns.length <= 20);
   await page.waitForFunction(() => document.querySelectorAll('.debug-panel [data-turn-id]').length > 20);
   assert.equal(await row.count(), 1, 'older index paging keeps the existing row');
   const oldCount = calls('session/debugTurns').length;
   await selectField(page, '调试分支范围', 'branch');
   const branchPage = (
-    await waitFor(
-      () => pages('debug_turns').find((p) => p.params.page.page.branch_id === branch),
-      'branch index',
-    )
-  ).params.page.page;
+    await waitFor(() => pages('debug_turns').find((p) => p.result.branch_id === branch), 'branch index')
+  ).result;
   assert.ok(
     branchPage.turns.every((entry) => entry.turn.id !== foreign.turn.id) ||
       branchPage.turns.find((entry) => entry.turn.id === foreign.turn.id)?.item_count < foreign.item_count,
@@ -227,15 +228,12 @@ try {
   delayNext = true;
   await selectField(page, '调试分支范围', 'all');
   await waitFor(() => heldPage, 'held real all-branches page');
-  const branchResponses = pages('debug_turns').filter(
-    (packet) => packet.params.page.page.branch_id === branch,
-  ).length;
+  const branchResponses = pages('debug_turns').filter((packet) => packet.result.branch_id === branch).length;
   await selectField(page, '调试分支范围', 'branch');
   await panel.getByRole('button', { name: '调试分支范围' }).getByText('当前分支').waitFor();
   await waitFor(
     () =>
-      pages('debug_turns').filter((packet) => packet.params.page.page.branch_id === branch).length >
-      branchResponses,
+      pages('debug_turns').filter((packet) => packet.result.branch_id === branch).length > branchResponses,
     'reloaded selected-branch index',
   );
   await panel.locator('[data-turn-id]').first().waitFor();

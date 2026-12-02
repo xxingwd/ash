@@ -1,9 +1,5 @@
 //! Bot-owned automation; the existing Runtime is the sole admission authority.
-use crate::{
-    runtime::{Command, Reply, Runtime},
-    storage::Result,
-    App, Session,
-};
+use crate::{runtime::Runtime, storage::Result, App, Session};
 use ash_core::{AppError, AshError, CancellationToken, InputMode, Item, SessionId};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, path::PathBuf, sync::Arc};
@@ -137,49 +133,10 @@ pub(crate) fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
-pub(crate) enum ScheduleCommand {
-    List(SessionId, Reply<Vec<BotSchedule>>),
-    Create(SessionId, ScheduleConfig, Reply<BotSchedule>),
-    Update(SessionId, Uuid, ScheduleConfig, u64, Reply<BotSchedule>),
-    Delete(SessionId, Uuid, u64, Reply<()>),
-}
-
-impl ScheduleCommand {
-    pub(crate) async fn handle(self, rt: &mut Runtime) {
-        match self {
-            Self::List(bot, reply) => {
-                let _ = reply.send(rt.store.bot_schedules(bot).await);
-            }
-            Self::Create(bot, config, reply) => {
-                let _ = reply.send(rt.store.create_bot_schedule(bot, config).await);
-            }
-            Self::Update(bot, id, config, revision, reply) => {
-                let result = rt
-                    .store
-                    .update_bot_schedule(bot, id, config, revision)
-                    .await;
-                if result.is_ok() {
-                    rt.bot_schedules.cancel(id);
-                }
-                let _ = reply.send(result);
-            }
-            Self::Delete(bot, id, revision, reply) => {
-                let result = rt.store.delete_bot_schedule(bot, id, revision).await;
-                if result.is_ok() {
-                    rt.bot_schedules.cancel(id);
-                }
-                let _ = reply.send(result);
-            }
-        }
-    }
-}
-
 impl App {
     pub async fn bot_schedules(&self, bot: SessionId) -> Result<Vec<BotSchedule>> {
-        self.call(false, 0, |r| {
-            Command::Schedule(Box::new(ScheduleCommand::List(bot, r)))
-        })
-        .await
+        self.ensure_open()?;
+        self.store.bot_schedules(bot).await
     }
 
     pub async fn create_bot_schedule(
@@ -187,11 +144,9 @@ impl App {
         bot: SessionId,
         mut config: ScheduleConfig,
     ) -> Result<BotSchedule> {
-        let weight = config.validate()?;
-        self.call(false, weight, |r| {
-            Command::Schedule(Box::new(ScheduleCommand::Create(bot, config, r)))
-        })
-        .await
+        self.ensure_open()?;
+        let permit = self.write_budget(config.validate()?)?;
+        self.store.create_bot_schedule(bot, config, permit).await
     }
 
     pub async fn update_bot_schedule(
@@ -201,20 +156,16 @@ impl App {
         mut config: ScheduleConfig,
         revision: u64,
     ) -> Result<BotSchedule> {
-        let weight = config.validate()?;
-        self.call(false, weight, |r| {
-            Command::Schedule(Box::new(ScheduleCommand::Update(
-                bot, id, config, revision, r,
-            )))
-        })
-        .await
+        self.ensure_open()?;
+        let permit = self.write_budget(config.validate()?)?;
+        self.store
+            .update_bot_schedule(bot, id, config, revision, permit)
+            .await
     }
 
     pub async fn delete_bot_schedule(&self, bot: SessionId, id: Uuid, revision: u64) -> Result<()> {
-        self.call(false, 0, |r| {
-            Command::Schedule(Box::new(ScheduleCommand::Delete(bot, id, revision, r)))
-        })
-        .await
+        self.ensure_open()?;
+        self.store.delete_bot_schedule(bot, id, revision).await
     }
 }
 
@@ -241,8 +192,8 @@ impl ScheduleRuns {
         scheduled_at: i64,
         command: String,
         directory: PathBuf,
+        cancel: CancellationToken,
     ) {
-        let cancel = CancellationToken::new();
         let job = self.jobs.spawn(script::run(
             scheduled_at,
             command,
@@ -257,12 +208,6 @@ impl ScheduleRuns {
                 cancel,
             },
         );
-    }
-
-    fn cancel(&self, id: Uuid) {
-        for job in self.running.values().filter(|job| job.schedule.id == id) {
-            job.cancel.cancel();
-        }
     }
 
     pub(crate) fn cancel_bot(&self, bot_id: SessionId) {
@@ -301,7 +246,9 @@ impl Runtime {
             .await?
         {
             let session = self.store.session(schedule.bot_id).await?;
-            if self.is_stopping(&session) || self.scheduler.is_paused(&session.id) {
+            if self.is_stopping(&session)
+                || self.store.dispatch_state(session.id).await?.is_paused()
+            {
                 continue;
             }
             match &schedule.config.action {
@@ -317,13 +264,18 @@ impl Runtime {
                 ScheduleAction::Script { script, .. } if self.bot_schedules.has_capacity() => {
                     let command = script.clone();
                     let directory = self.store.workspace(session.id).await?.directory;
-                    if let Some(scheduled_at) = self
+                    if let Some((scheduled_at, cancel)) = self
                         .store
                         .claim_scheduled_script(schedule.clone(), now)
                         .await?
                     {
-                        self.bot_schedules
-                            .start(schedule, scheduled_at, command, directory);
+                        self.bot_schedules.start(
+                            schedule,
+                            scheduled_at,
+                            command,
+                            directory,
+                            cancel,
+                        );
                     }
                 }
                 ScheduleAction::Script { .. } => {}
@@ -343,6 +295,7 @@ impl Runtime {
         let Some(job) = self.bot_schedules.running.remove(&id) else {
             return Ok(());
         };
+        self.store.schedule_tokens.lock().remove(&job.schedule.id);
         let run = match result {
             Ok((_, run)) if !job.cancel.is_cancelled() => run,
             _ => ScheduleRun::new(job.scheduled_at, ScheduleRunStatus::Interrupted),
@@ -352,9 +305,15 @@ impl Runtime {
             Err(AshError::App(AppError::NotFound)) => None,
             Err(error) => return Err(error),
         };
-        let target = session
-            .as_ref()
-            .filter(|session| !self.is_stopping(session) && !self.scheduler.is_paused(&session.id));
+        let target = match session.as_ref() {
+            Some(session)
+                if !self.is_stopping(session)
+                    && !self.store.dispatch_state(session.id).await?.is_paused() =>
+            {
+                Some(session)
+            }
+            _ => None,
+        };
         if let (Some(session), Some(item)) = (
             target,
             self.store

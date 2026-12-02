@@ -1,6 +1,8 @@
 mod anthropic;
 #[cfg(test)]
 mod budget_tests;
+#[cfg(test)]
+mod compaction_cache_tests;
 mod completions;
 mod error;
 mod estimate;
@@ -201,8 +203,15 @@ impl HttpAdapter {
     fn request(
         &self,
         req: ModelRequestRef<'_>,
-    ) -> Result<(reqwest::RequestBuilder, ash_core::RequestEstimate, String), ash_core::ProtocolError>
-    {
+    ) -> Result<
+        (
+            reqwest::RequestBuilder,
+            ash_core::RequestEstimate,
+            String,
+            ash_core::PromptPrefix,
+        ),
+        ash_core::ProtocolError,
+    > {
         let shape = self.body(req);
         let output_reserve = self
             .config
@@ -218,15 +227,8 @@ impl HttpAdapter {
             })
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect();
-        let input_tokens = estimate::estimate_request_shape(&shape);
         let body = serde_json::to_vec(&shape)
             .map_err(|error| ash_core::ProtocolError::InvalidRequest(error.to_string()))?;
-        let estimate = ash_core::RequestEstimate {
-            input_tokens,
-            output_reserve,
-            payload_bytes: Some(body.len()),
-            version: ash_core::REQUEST_ESTIMATE_VERSION,
-        };
         let path = match self.config.protocol {
             Protocol::AnthropicMessages => "/v1/messages",
             Protocol::Completions => "/v1/chat/completions",
@@ -245,6 +247,13 @@ impl HttpAdapter {
                 )
             });
         let budget_key = format!("{}:{url}:{}", self.config.protocol, Value::Object(options));
+        let prefix = estimate::prompt_prefix(&shape, budget_key.clone());
+        let estimate = ash_core::RequestEstimate {
+            input_tokens: prefix.input_tokens(),
+            output_reserve,
+            payload_bytes: Some(body.len()),
+            version: ash_core::REQUEST_ESTIMATE_VERSION,
+        };
         let request = self
             .config
             .protocol
@@ -255,6 +264,7 @@ impl HttpAdapter {
                 .body(body),
             estimate,
             budget_key,
+            prefix,
         ))
     }
 }
@@ -270,7 +280,7 @@ impl ModelClient for HttpAdapter {
         &self,
         req: ModelRequest,
     ) -> Result<PreparedModelRequest<'_>, ash_core::ProtocolError> {
-        let (request, estimate, budget_key) =
+        let (request, estimate, budget_key, prefix) =
             self.request(req.view()).map_err(error::normalize_error)?;
         let protocol = self.config.protocol;
         let model = req.model;
@@ -294,7 +304,8 @@ impl ModelClient for HttpAdapter {
                 ),
             })
         })
-        .with_budget_key(budget_key))
+        .with_budget_key(budget_key)
+        .with_prompt_prefix(prefix))
     }
 
     fn stream(&self, req: ModelRequest) -> Result<ModelStream, ash_core::ProtocolError> {

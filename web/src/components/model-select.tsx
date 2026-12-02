@@ -1,9 +1,9 @@
 import { Select } from '@kobalte/core/select';
 import { createMemo, Show } from 'solid-js';
 import { actions } from '../actions';
-import { header, interactionLocked, ui } from '../store';
+import { header, ui } from '../store';
 import { usePane } from '../session-context';
-import { sessionOf, viewOf } from '../pane-target';
+import { modelReady, sessionOf, viewOf } from '../pane-target';
 import type { ModelOption } from '../protocol';
 import { Icon } from './icon';
 import { ScrollArea } from './scroll-area';
@@ -21,10 +21,7 @@ export function ModelSelect() {
       models: ui.models,
       current: view?.model ?? (creating ? pending.request.model : (local?.draftModel ?? ui.models?.current)),
       creating,
-      disabled:
-        creating ||
-        interactionLocked(local) ||
-        (target.kind !== 'project' && (!view || !!view.active_turn_id || !!view.queued)),
+      disabled: !modelReady(local, view),
     };
   });
   const choices = () => {

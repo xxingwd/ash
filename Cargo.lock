@@ -120,6 +120,7 @@ dependencies = [
  "chrono",
  "futures",
  "insta",
+ "parking_lot",
  "rusqlite",
  "rustix",
  "same-file",

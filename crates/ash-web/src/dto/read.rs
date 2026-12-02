@@ -1,8 +1,8 @@
 //! Public Turn and Item wire projections.
 use super::{InputMode, ToolResource, TurnCursor, TurnResult};
 pub use ash_app::{
-    ItemDurability, ItemPhase, MessageContentView, StatsCoverage, StopReasonPreview,
-    TurnResultPreview, TurnStats,
+    ItemDurability, ItemPhase, ItemRange, MessageContentView, StatsCoverage, StopReasonPreview,
+    TimelineRange, TurnResultPreview, TurnStats,
 };
 use ash_core as core;
 use serde::Serialize;
@@ -495,8 +495,7 @@ impl From<&ash_app::TurnView> for TurnView {
 }
 
 #[derive(Clone, Serialize, TS)]
-pub struct TurnHistoryRange {
-    pub range_id: String,
+pub struct HistoryWindow {
     pub branch_id: String,
     pub visible_cursor: Option<TurnCursor>,
     pub visible_ends: Vec<Option<TurnCursor>>,
@@ -508,10 +507,9 @@ pub struct TurnHistoryRange {
     pub before: Option<String>,
     pub after: Option<String>,
 }
-impl From<&ash_app::TurnHistoryRange> for TurnHistoryRange {
-    fn from(value: &ash_app::TurnHistoryRange) -> Self {
+impl From<&ash_app::HistoryWindow> for HistoryWindow {
+    fn from(value: &ash_app::HistoryWindow) -> Self {
         Self {
-            range_id: value.range_id.clone(),
             branch_id: value.branch_id.to_string(),
             visible_cursor: value.visible_cursor.map(Into::into),
             visible_ends: value
@@ -533,7 +531,6 @@ impl From<&ash_app::TurnHistoryRange> for TurnHistoryRange {
         }
     }
 }
-pub type TimelineRange = ItemRange;
 #[derive(Clone, Serialize, TS)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TimelineRow {
@@ -583,90 +580,11 @@ pub struct TimelinePage {
 impl From<&ash_app::TimelinePage> for TimelinePage {
     fn from(value: &ash_app::TimelinePage) -> Self {
         Self {
-            range: (&value.range).into(),
+            range: value.range,
             rows: value.rows.iter().map(Into::into).collect(),
         }
     }
 }
-#[derive(Clone, Serialize, TS)]
-pub struct ItemRange {
-    pub range_id: String,
-    pub session_id: String,
-    pub turn_id: String,
-    #[ts(type = "number")]
-    pub start: u64,
-    #[ts(type = "number")]
-    pub end: u64,
-    pub before: Option<ash_app::ItemCursor>,
-    pub after: Option<ash_app::ItemCursor>,
-}
-impl From<&ash_app::ItemRange> for ItemRange {
-    fn from(value: &ash_app::ItemRange) -> Self {
-        Self {
-            range_id: value.range_id.clone(),
-            session_id: value.session_id.to_string(),
-            turn_id: value.turn_id.to_string(),
-            start: value.start,
-            end: value.end,
-            before: value.before,
-            after: value.after,
-        }
-    }
-}
-impl From<&ash_app::TimelineRange> for ItemRange {
-    fn from(value: &ash_app::TimelineRange) -> Self {
-        Self {
-            range_id: value.range_id.clone(),
-            session_id: value.session_id.to_string(),
-            turn_id: value.turn_id.to_string(),
-            start: value.start,
-            end: value.end,
-            before: value.before,
-            after: value.after,
-        }
-    }
-}
-#[derive(Clone, Serialize, TS)]
-pub struct TurnUpdate {
-    pub session_id: String,
-    pub turn_id: String,
-    pub state: Option<TurnState>,
-    pub has_output: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub stats: Option<TurnStats>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub copy_item_id: Option<String>,
-}
-impl From<&ash_app::TurnUpdate> for TurnUpdate {
-    fn from(value: &ash_app::TurnUpdate) -> Self {
-        Self {
-            session_id: value.session_id.to_string(),
-            turn_id: value.turn_id.to_string(),
-            state: value.state.as_ref().map(Into::into),
-            has_output: value.has_output,
-            stats: value.stats.clone(),
-            copy_item_id: value.copy_item_id.map(|id| id.to_string()),
-        }
-    }
-}
-#[derive(Clone, Serialize, TS)]
-pub struct ItemUpdate {
-    pub session_id: String,
-    pub turn_id: String,
-    pub item: ItemOverview,
-}
-impl From<&ash_app::ItemUpdate> for ItemUpdate {
-    fn from(value: &ash_app::ItemUpdate) -> Self {
-        Self {
-            session_id: value.session_id.to_string(),
-            turn_id: value.turn_id.to_string(),
-            item: (&value.item).into(),
-        }
-    }
-}
-
 #[derive(Clone, Serialize, TS)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ItemSummary {
@@ -808,49 +726,6 @@ impl From<&ash_app::ItemDetail> for ItemDetail {
     }
 }
 #[derive(Clone, Serialize, TS)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum ItemDetailOperation {
-    TextAppend {
-        #[ts(type = "number")]
-        content_index: u64,
-        #[ts(type = "number")]
-        utf16_offset: u64,
-        text: String,
-    },
-    ReasoningAppend {
-        #[ts(type = "number")]
-        utf16_offset: u64,
-        text: String,
-    },
-    Replace {
-        detail: Box<ItemDetail>,
-    },
-}
-impl From<&ash_app::ItemDetailOperation> for ItemDetailOperation {
-    fn from(value: &ash_app::ItemDetailOperation) -> Self {
-        match value {
-            ash_app::ItemDetailOperation::TextAppend {
-                content_index,
-                utf16_offset,
-                text,
-            } => Self::TextAppend {
-                content_index: *content_index,
-                utf16_offset: *utf16_offset,
-                text: text.clone(),
-            },
-            ash_app::ItemDetailOperation::ReasoningAppend { utf16_offset, text } => {
-                Self::ReasoningAppend {
-                    utf16_offset: *utf16_offset,
-                    text: text.clone(),
-                }
-            }
-            ash_app::ItemDetailOperation::Replace { detail } => Self::Replace {
-                detail: Box::new(detail.as_ref().into()),
-            },
-        }
-    }
-}
-#[derive(Clone, Serialize, TS)]
 pub struct DebugTurn {
     pub turn: TurnView,
     pub stats: TurnStats,
@@ -886,12 +761,12 @@ impl From<&ash_app::DebugTurnPage> for DebugTurnPage {
     }
 }
 #[derive(Clone, Serialize, TS)]
-pub struct TurnHistoryPage {
-    pub range: TurnHistoryRange,
+pub struct HistoryPage {
+    pub range: HistoryWindow,
     pub turns: Vec<TurnView>,
     pub items: Vec<ItemOverview>,
 }
-impl From<&ash_app::TurnHistoryPage> for TurnHistoryPage {
+impl From<&ash_app::TurnHistoryPage> for HistoryPage {
     fn from(value: &ash_app::TurnHistoryPage) -> Self {
         Self {
             range: (&value.range).into(),
@@ -912,7 +787,7 @@ pub struct ItemPage {
 impl From<&ash_app::ItemPage> for ItemPage {
     fn from(value: &ash_app::ItemPage) -> Self {
         Self {
-            range: (&value.range).into(),
+            range: value.range,
             items: value.items.iter().map(Into::into).collect(),
         }
     }
@@ -1031,7 +906,7 @@ mod tests {
     }
 
     #[test]
-    fn item_and_timeline_ranges_share_the_same_wire_shape() {
+    fn page_range_serializes_ids_and_nullable_cursors() {
         let session_id = "00000000-0000-0000-0000-000000000001".parse().unwrap();
         let turn_id = "00000000-0000-0000-0000-000000000002".parse().unwrap();
         let cursor = ash_app::ItemCursor {
@@ -1039,31 +914,16 @@ mod tests {
             item_id: "00000000-0000-0000-0000-000000000003".parse().unwrap(),
             position: 7,
         };
-        let item = ItemRange::from(&ash_app::ItemRange {
-            range_id: "lease".into(),
+        let range = ItemRange {
             session_id,
             turn_id,
             start: 7,
             end: 9,
             before: Some(cursor),
             after: None,
-        });
-        let timeline = TimelineRange::from(&ash_app::TimelineRange {
-            range_id: "lease".into(),
-            session_id,
-            turn_id,
-            start: 7,
-            end: 9,
-            before: Some(cursor),
-            after: None,
-        });
-        assert_eq!(
-            serde_json::to_value(&item).unwrap(),
-            serde_json::to_value(&timeline).unwrap()
-        );
-        insta::assert_json_snapshot!(timeline, @r#"
+        };
+        insta::assert_json_snapshot!(range, @r#"
         {
-          "range_id": "lease",
           "session_id": "00000000-0000-0000-0000-000000000001",
           "turn_id": "00000000-0000-0000-0000-000000000002",
           "start": 7,
@@ -1087,36 +947,32 @@ mod tests {
             item_id: core::ItemId::new(),
             position: 7,
         };
-        let page = ash_app::ReadPage::Timeline {
-            page: ash_app::TimelinePage {
-                range: ash_app::TimelineRange {
-                    range_id: "range".into(),
-                    session_id: session,
-                    turn_id: turn,
-                    start: 7,
-                    end: 8,
-                    before: None,
-                    after: None,
-                },
-                rows: vec![ash_app::TimelineRow::Group {
-                    start: cursor,
-                    end: cursor,
-                    item_count: 1,
-                    stats: ash_app::TurnStats {
-                        tool_calls: 0,
-                        edited_files: Some(0),
-                        coverage: ash_app::StatsCoverage::Complete,
-                    },
-                    active: true,
-                    failed: false,
-                }],
+        let page = ash_app::TimelinePage {
+            range: ash_app::TimelineRange {
+                session_id: session,
+                turn_id: turn,
+                start: 7,
+                end: 8,
+                before: None,
+                after: None,
             },
+            rows: vec![ash_app::TimelineRow::Group {
+                start: cursor,
+                end: cursor,
+                item_count: 1,
+                stats: ash_app::TurnStats {
+                    tool_calls: 0,
+                    edited_files: Some(0),
+                    coverage: ash_app::StatsCoverage::Complete,
+                },
+                active: true,
+                failed: false,
+            }],
         };
-        let json = serde_json::to_value(super::super::ReadPage::from(&page)).unwrap();
-        assert_eq!(json["kind"], "timeline");
-        assert_eq!(json["page"]["range"]["start"], 7);
-        assert_eq!(json["page"]["rows"][0]["kind"], "group");
-        assert_eq!(json["page"]["rows"][0]["active"], true);
+        let json = serde_json::to_value(TimelinePage::from(&page)).unwrap();
+        assert_eq!(json["range"]["start"], 7);
+        assert_eq!(json["rows"][0]["kind"], "group");
+        assert_eq!(json["rows"][0]["active"], true);
         let change = ash_app::Change::TimelineChanged {
             session_id: session,
             turn_id: turn,
@@ -1124,24 +980,26 @@ mod tests {
         let json = serde_json::to_value(super::super::Change::from(&change)).unwrap();
         assert_eq!(json["kind"], "timeline_changed");
         assert_eq!(json["turn_id"], turn.to_string());
+        let hint = ash_app::Change::TurnChanged {
+            session_id: session,
+            turn_id: turn,
+        };
+        let json = serde_json::to_value(super::super::Change::from(&hint)).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"kind": "turn_changed", "session_id": session.to_string(), "turn_id": turn.to_string()})
+        );
     }
 
     #[test]
     fn unknown_edited_file_count_stays_unknown() {
-        let update = ash_app::TurnUpdate {
-            session_id: core::SessionId::new(),
-            turn_id: core::TurnId::new(),
-            state: None,
-            has_output: None,
-            stats: Some(ash_app::TurnStats {
-                tool_calls: 2,
-                edited_files: None,
-                coverage: ash_app::StatsCoverage::Loaded,
-            }),
-            copy_item_id: None,
+        let stats = ash_app::TurnStats {
+            tool_calls: 2,
+            edited_files: None,
+            coverage: ash_app::StatsCoverage::Loaded,
         };
-        let value = serde_json::to_value(TurnUpdate::from(&update)).unwrap();
-        insta::assert_json_snapshot!(value["stats"], @r#"
+        let value = serde_json::to_value(stats).unwrap();
+        insta::assert_json_snapshot!(value, @r#"
         {
           "coverage": "loaded",
           "edited_files": null,

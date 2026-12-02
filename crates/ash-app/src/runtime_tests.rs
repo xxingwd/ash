@@ -1,5 +1,6 @@
 use super::*;
-use ash_core::{ItemSummary, ToolCallId, ToolProgress, TurnCursor};
+use crate::observation::Watcher;
+use ash_core::{Input, ItemSummary, ToolCallId, ToolProgress, TurnCursor};
 
 impl Runtime {
     async fn send_user_input(
@@ -10,17 +11,13 @@ impl Runtime {
         in_reply_to: Option<ItemId>,
         mode: ash_core::InputMode,
     ) -> Result<()> {
-        let (reply, received) = oneshot::channel();
-        self.handle(Command::Send {
-            branch_id,
-            item_id,
-            input,
-            in_reply_to,
-            mode,
-            reply,
-        })
-        .await?;
-        received.await.unwrap()
+        self.store
+            .submit_user_input(branch_id, item_id, input, in_reply_to, mode, None)
+            .await?;
+        for (id, history_changed) in self.store.input_changes.take() {
+            self.publish_committed_input(id, history_changed).await?;
+        }
+        Ok(())
     }
 }
 
@@ -30,22 +27,17 @@ async fn committed_input_is_acknowledged_even_when_session_publication_fails() {
     let session = context.session_id;
     let branch = runtime.active[&session].turn.branch_id;
     let (watcher, mut events, _) = Watcher::new();
-    runtime.watchers.insert(1, watcher);
+    runtime.store.observers.lock().watchers.insert(1, watcher);
     runtime
+        .store
         .subscribe(
-            1,
             1,
             Scope::Session {
                 session_id: session,
             },
-            crate::HistoryLimit::default(),
         )
         .await
         .unwrap();
-    assert!(matches!(
-        events.recv().await,
-        Some(Observed::Snapshot { .. })
-    ));
 
     // Inject skips workspace admission. The subsequent projection still needs it.
     runtime
@@ -60,7 +52,10 @@ async fn committed_input_is_acknowledged_even_when_session_publication_fails() {
         })
         .await
         .unwrap();
-    assert!(runtime.publish_session(session).await.is_err());
+    runtime.publish_session(session).await.unwrap();
+    assert!(
+        matches!(events.try_recv(), Ok(Observed::Change { change, .. }) if matches!(change.as_ref(), Change::SessionChanged { session_id } if *session_id == session))
+    );
 
     let id = ItemId::new();
     for _ in 0..2 {
@@ -81,9 +76,62 @@ async fn committed_input_is_acknowledged_even_when_session_publication_fails() {
         matches!(events.try_recv(), Ok(Observed::Change { change, .. })
         if matches!(change.as_ref(), Change::QueueChanged { session_id } if *session_id == session))
     );
+    let changes = std::iter::from_fn(|| events.try_recv().ok()).collect::<Vec<_>>();
+    assert_eq!(changes.iter().filter(|event| matches!(event, Observed::Change { change, .. } if matches!(change.as_ref(), Change::QueueChanged { .. }))).count(), 0, "replay must not publish a second queue change");
+}
+
+#[tokio::test]
+async fn failed_copy_publication_disconnects_watchers_without_changing_commit() {
+    let (dir, mut runtime, _, _) = inbox_fixture().await;
+    let source_id = crate::tests::store_root(&runtime.store, dir.path()).await;
+    let source = runtime.store.session(source_id).await.unwrap();
+    let destination = SessionId::new();
+    let (watcher, mut events, closed) = Watcher::new();
+    runtime.store.observers.lock().watchers.insert(1, watcher);
+    runtime
+        .store
+        .subscribe(
+            1,
+            Scope::Project {
+                project_id: source.project_id,
+            },
+        )
+        .await
+        .unwrap();
+
+    // The copy transaction needs the source binding. Publication needs the new binding.
+    runtime
+        .store
+        .call(move |db| {
+            db.execute_batch(&format!(
+                "CREATE TRIGGER fail_copy_projection AFTER INSERT ON session_workspaces
+                WHEN NEW.session_id='{destination}' BEGIN
+                DELETE FROM session_workspaces WHERE session_id=NEW.session_id;
+                END;"
+            ))
+            .unwrap();
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert!(runtime
+        .store
+        .copy_session(source.id, destination)
+        .await
+        .unwrap()
+        .is_some());
+    runtime.publish_committed_metadata().await.unwrap();
+    assert!(runtime
+        .store
+        .copy_session(source.id, destination)
+        .await
+        .unwrap()
+        .is_none());
+    let saved = runtime.store.session(destination).await.unwrap();
+    assert_eq!(saved.origin.unwrap().session_id, source.id);
+    assert_eq!(*closed.borrow(), None);
     assert!(
-        events.try_recv().is_err(),
-        "replay must not publish a second change"
+        matches!(events.try_recv(), Ok(Observed::Change { change, .. }) if matches!(change.as_ref(), Change::SessionChanged { session_id } if *session_id == destination))
     );
 }
 
@@ -113,8 +161,10 @@ async fn shutdown_rejects_undispatched_commands_before_confirming_store_close() 
     let mut runtime = Runtime::new(
         store.clone(),
         resources,
-        "fixture/m".into(),
-        Arc::new(models),
+        Arc::new(parking_lot::RwLock::new(Catalog {
+            selected: "fixture/m".into(),
+            models: Arc::new(models),
+        })),
     );
 
     // Block the SQLite worker so the accepted Shutdown cannot be acknowledged yet.
@@ -136,10 +186,10 @@ async fn shutdown_rejects_undispatched_commands_before_confirming_store_close() 
     let (reply, mut shutdown) = oneshot::channel();
     runtime.handle(Command::Shutdown { reply }).await.unwrap();
     let mut command = Box::pin(crate::app::request(&commands, &bytes, 1, |reply| {
-        Command::Projects { reply }
+        Command::TestFence { reply }
     }));
     let mut control = Box::pin(crate::app::request(&controls, &bytes, 1, |reply| {
-        Command::Observer { reply }
+        Command::TestFence { reply }
     }));
     assert!(futures::poll!(command.as_mut()).is_pending());
     assert!(futures::poll!(control.as_mut()).is_pending());
@@ -177,19 +227,44 @@ async fn shutdown_rejects_undispatched_commands_before_confirming_store_close() 
         .unwrap();
 }
 
-#[test]
-fn scheduler_wake_does_not_authorize_a_paused_queue() {
-    let mut scheduler = Scheduler::default();
-    let id = SessionId::new();
-    scheduler.enable(id);
-    scheduler.pause(id);
-
-    scheduler.wake();
-
-    assert!(scheduler.take_pending());
-    assert!(scheduler.is_paused(&id));
-    assert!(scheduler.permission(id).is_none());
-    assert_eq!(scheduler.len(), 0);
+#[tokio::test]
+async fn dispatch_wake_does_not_authorize_a_paused_queue() {
+    let (dir, mut runtime, _, _) = inbox_fixture().await;
+    let id = crate::tests::store_root(&runtime.store, dir.path()).await;
+    let branch = runtime.store.session(id).await.unwrap().selected_branch_id;
+    runtime
+        .store
+        .send_mode(
+            branch,
+            ItemId::new(),
+            "paused input".into(),
+            None,
+            None,
+            ash_core::InputMode::Followup,
+        )
+        .await
+        .unwrap();
+    runtime
+        .store
+        .set_dispatch_state(id, storage::DispatchState::Paused)
+        .await
+        .unwrap();
+    runtime.wake_dispatch(id);
+    runtime.scan_dispatch = false;
+    runtime.dispatch().await.unwrap();
+    assert!(!runtime.active.contains_key(&id));
+    assert!(!runtime
+        .store
+        .dispatch_candidates()
+        .await
+        .unwrap()
+        .contains(&id));
+    assert_eq!(
+        runtime.store.dispatch_state(id).await.unwrap(),
+        storage::DispatchState::Paused
+    );
+    runtime.tasks.abort_all();
+    runtime.store.close().await.unwrap();
 }
 
 #[tokio::test]
@@ -197,22 +272,17 @@ async fn process_baseline_and_later_operations_share_the_runtime_order() {
     use ash_agent::engine::PartChange;
     let (_dir, mut runtime, context, _) = inbox_fixture().await;
     let (watcher, mut receiver, _) = Watcher::new();
-    runtime.watchers.insert(1, watcher);
+    runtime.store.observers.lock().watchers.insert(1, watcher);
     runtime
+        .store
         .subscribe(
-            1,
             1,
             Scope::Session {
                 session_id: context.session_id,
             },
-            crate::HistoryLimit::default(),
         )
         .await
         .unwrap();
-    assert!(matches!(
-        receiver.recv().await,
-        Some(Observed::Snapshot { .. })
-    ));
     let turn_id = context.turn_id;
     let mut text = Part::text("first");
     let call_id = ToolCallId::new();
@@ -239,19 +309,7 @@ async fn process_baseline_and_later_operations_share_the_runtime_order() {
         .unwrap();
     runtime.flush_messages();
     while receiver.try_recv().is_ok() {}
-    runtime
-        .queue_read(PendingRead {
-            observer: 1,
-            registration: 1,
-            request_id: "process".into(),
-            request: crate::ReadRequest::Timeline {
-                session_id: context.session_id,
-                turn_id,
-                position: crate::ItemPosition::Latest,
-            },
-        })
-        .unwrap();
-    // Events accepted while the request is queued belong in its baseline.
+    // The direct timeline read includes changes accepted before sampling.
     runtime
         .engine_event(EngineEvent::Change {
             turn_id,
@@ -279,17 +337,29 @@ async fn process_baseline_and_later_operations_share_the_runtime_order() {
         })
         .await
         .unwrap();
-    let read = runtime.reads.pop_front().unwrap();
-    runtime
-        .read(
-            read.observer,
-            read.registration,
-            read.request_id,
-            read.request,
+    let branch = runtime.active[&context.session_id].turn.branch_id;
+    let page = runtime
+        .store
+        .timeline_page(
+            context.session_id,
+            context.session_id,
+            branch,
+            turn_id,
+            crate::ItemPosition::Latest,
         )
         .await
         .unwrap();
-    // Do not consume the baseline yet: subsequent events must remain behind it.
+    let text_id = ash_core::ItemId::from(uuid::Uuid::from(text.id));
+    let tool_id = ash_core::ItemId::from(uuid::Uuid::from(tool.id));
+    assert!(matches!(
+        &page.rows.iter().find_map(|row| match row { crate::TimelineRow::Item { item } if item.id == text_id => Some(&item.body), _ => None }).unwrap(),
+        crate::ItemPreview::Message { content, .. }
+            if matches!(content.as_slice(), [crate::MessageContentView::Text { text, .. }] if text == "first before baseline")
+    ));
+    assert!(page.rows.iter().any(
+        |row| matches!(row, crate::TimelineRow::Group { start, .. } if start.item_id == tool_id)
+    ));
+    while receiver.try_recv().is_ok() {}
     runtime
         .engine_event(EngineEvent::Change {
             turn_id,
@@ -350,72 +420,70 @@ async fn process_baseline_and_later_operations_share_the_runtime_order() {
         .await
         .unwrap();
     let text_id = ash_core::ItemId::from(uuid::Uuid::from(text.id));
-    let tool_id = ash_core::ItemId::from(uuid::Uuid::from(tool.id));
     let revoked_id = ash_core::ItemId::from(uuid::Uuid::from(revoked.id));
     #[derive(Debug, PartialEq, Eq)]
     enum ProcessEvent {
-        Baseline,
         Append,
         Confirmed,
         Removed,
+        TerminalInvalidation,
         Finished,
     }
     let mut events = Vec::new();
     while let Ok(event) = receiver.try_recv() {
-        match event {
-            Observed::Page {
-                page: crate::ReadPage::Timeline { page },
-                ..
-            } => {
-                assert!(matches!(
-                    &page.rows.iter().find_map(|row| match row { crate::TimelineRow::Item { item } if item.id == text_id => Some(&item.body), _ => None }).unwrap(),
-                    crate::ItemPreview::Message { content, .. }
-                        if matches!(content.as_slice(), [crate::MessageContentView::Text { text, .. }] if text == "first before baseline")
-                ));
-                assert!(page.rows.iter().any(|row| matches!(row, crate::TimelineRow::Group { start, .. } if start.item_id == tool_id)));
-                events.push(ProcessEvent::Baseline);
-            }
-            Observed::Change { change, .. } => match change.as_ref() {
-                Change::ItemUpdate { update } if update.item.id == text_id => {
-                    match (&update.item.durability, &update.item.body) {
-                        (
-                            crate::ItemDurability::Temporary,
-                            crate::ItemPreview::Message { content, .. },
-                        ) if matches!(content.as_slice(), [crate::MessageContentView::Text { text, .. }] if text == "first before baseline after baseline") => {
-                            events.push(ProcessEvent::Append)
-                        }
-                        (crate::ItemDurability::Confirmed, _) => {
-                            events.push(ProcessEvent::Confirmed)
-                        }
-                        _ => {}
+        if let Observed::Change { change, .. } = event {
+            match change.as_ref() {
+                Change::ItemsChanged { item_ids, .. } if item_ids.contains(&text_id) => {
+                    if !events.contains(&ProcessEvent::Append) {
+                        events.push(ProcessEvent::Append);
+                    } else {
+                        events.push(ProcessEvent::Confirmed);
                     }
                 }
                 Change::ItemsRemoved { item_ids, .. } if item_ids.contains(&revoked_id) => {
                     events.push(ProcessEvent::Removed)
                 }
-                Change::TurnUpdate { update }
-                    if matches!(
-                        &update.state,
-                        Some(ash_core::TurnState::Finished {
-                            result: ash_core::TurnResult::Cancelled,
-                            ..
-                        })
-                    ) =>
+                Change::TimelineChanged { .. } if events.last() == Some(&ProcessEvent::Removed) => {
+                    events.push(ProcessEvent::TerminalInvalidation)
+                }
+                Change::TurnChanged { .. }
+                    if events.last() == Some(&ProcessEvent::TerminalInvalidation) =>
                 {
                     events.push(ProcessEvent::Finished)
                 }
                 _ => {}
-            },
-            _ => {}
+            }
         }
     }
+    let confirmed = runtime
+        .store
+        .item_overviews(
+            context.session_id,
+            context.session_id,
+            branch,
+            turn_id,
+            vec![text_id],
+        )
+        .await
+        .unwrap();
+    assert_eq!(confirmed[0].durability, crate::ItemDurability::Confirmed);
+    assert!(
+        matches!(&confirmed[0].body, crate::ItemPreview::Message { content, .. } if matches!(content.as_slice(), [crate::MessageContentView::Text { text, .. }] if text == "first before baseline after baseline"))
+    );
+    assert!(matches!(
+        runtime.store.turn(turn_id).await.unwrap().state,
+        ash_core::TurnState::Finished {
+            result: TurnResult::Cancelled,
+            ..
+        }
+    ));
     assert_eq!(
         events,
         [
-            ProcessEvent::Baseline,
             ProcessEvent::Append,
             ProcessEvent::Confirmed,
             ProcessEvent::Removed,
+            ProcessEvent::TerminalInvalidation,
             ProcessEvent::Finished
         ]
     );
@@ -451,10 +519,26 @@ async fn resume_authorizes_one_injected_execution_and_preserves_future_followups
         .await
         .unwrap();
     runtime
-        .scheduler
-        .authorize(context.session_id, storage::StartPermission::Resume);
-    runtime.scheduler.enable(context.session_id);
+        .store
+        .resume_dispatch_scope(context.session_id)
+        .await
+        .unwrap();
+    for (id, _) in runtime.store.input_changes.take() {
+        runtime.wake_dispatch(id);
+    }
+    assert_eq!(
+        runtime
+            .store
+            .dispatch_state(context.session_id)
+            .await
+            .unwrap(),
+        storage::DispatchState::Resume
+    );
     runtime.dispatch().await.unwrap();
+    while !runtime.active.contains_key(&context.session_id) {
+        let (id, claim) = runtime.claims.join_next().await.unwrap().unwrap();
+        runtime.finish_claim(id, claim).await.unwrap();
+    }
     let execution = runtime.active[&context.session_id].turn.id;
     assert!(matches!(
         runtime.store.turn(execution).await.unwrap().state,
@@ -488,10 +572,7 @@ async fn resume_authorizes_one_injected_execution_and_preserves_future_followups
         .unwrap();
     assert!(runtime
         .store
-        .claim_authorized(
-            branch,
-            runtime.scheduler.permission(context.session_id).unwrap()
-        )
+        .claim_dispatch(branch, None)
         .await
         .unwrap()
         .is_none());
@@ -512,10 +593,7 @@ async fn resume_authorizes_one_injected_execution_and_preserves_future_followups
         .unwrap();
     let (claimed, _) = runtime
         .store
-        .claim_authorized(
-            branch,
-            runtime.scheduler.permission(context.session_id).unwrap(),
-        )
+        .claim_dispatch(branch, None)
         .await
         .unwrap()
         .unwrap();
@@ -589,9 +667,16 @@ pub(super) async fn inbox_fixture() -> (tempfile::TempDir, Runtime, ToolContext,
         crate::Harness::default(),
     ));
     let models = Arc::new(Models::from_config(serde_json::from_value(serde_json::json!({"providers":{"p":{"api_key":"fixture","models":{"m":{"protocol":"openai","context_window":200000}}}}})).unwrap()).unwrap());
-    let mut runtime = Runtime::new(store, resources, "p/m".into(), models);
+    let mut runtime = Runtime::new(
+        store,
+        resources,
+        Arc::new(parking_lot::RwLock::new(Catalog {
+            selected: "p/m".into(),
+            models,
+        })),
+    );
     let task = runtime.tasks.spawn(std::future::pending());
-    let cancellation = CancellationToken::new();
+    let cancellation = runtime.store.execution_cancellation(execution.id);
     let context = ToolContext {
         session_id: root,
         turn_id: execution.id,
@@ -601,17 +686,20 @@ pub(super) async fn inbox_fixture() -> (tempfile::TempDir, Runtime, ToolContext,
     };
     let mut temporary_parts = crate::active_parts::ActiveParts::default();
     temporary_parts.start_position = confirmed.last().map_or(0, |item| item.position + 1);
-    let workspace = runtime.store.workspace(root).await.unwrap();
+    let temporary_parts = Arc::new(parking_lot::Mutex::new(temporary_parts));
+    runtime
+        .store
+        .active_parts
+        .write()
+        .insert(root, (execution.id, temporary_parts.clone()));
     runtime.active.insert(
         root,
         ActiveExecution {
             turn: execution,
-            role: ExecutionRole::Ordinary,
             confirmed,
             temporary_parts,
-            live_usage: Usage::default(),
             published_usage: Usage::default(),
-            confirmed_stats: crate::StatsAccumulator::new(workspace.id, &workspace.directory),
+
             confirmed_output: false,
             published_output: false,
             update_pending: false,
@@ -626,8 +714,16 @@ pub(super) async fn inbox_fixture() -> (tempfile::TempDir, Runtime, ToolContext,
             staged: None,
         },
     );
-    runtime.scheduler.enable(root);
-    runtime.scheduler.enable(child.id);
+    runtime
+        .store
+        .set_dispatch_state(root, storage::DispatchState::Queued)
+        .await
+        .unwrap();
+    runtime
+        .store
+        .set_dispatch_state(child.id, storage::DispatchState::Queued)
+        .await
+        .unwrap();
     (dir, runtime, context, child)
 }
 async fn assert_pending(store: &Store, id: ash_core::ItemId) {
@@ -636,15 +732,15 @@ async fn assert_pending(store: &Store, id: ash_core::ItemId) {
         ash_core::TurnState::Pending { first_item } if first_item == id));
 }
 
-// cargo test -p ash-app --release --lib snapshot_scope_latency -- --ignored --nocapture
+// cargo test -p ash-app --release --lib metadata_scope_latency -- --ignored --nocapture
 #[tokio::test]
 #[ignore = "synthetic performance fixture"]
-async fn snapshot_scope_latency() {
+async fn metadata_scope_latency() {
     let (dir, runtime, context, child) = inbox_fixture().await;
     let root = context.session_id;
     let unrelated_project = runtime
         .store
-        .register_project(dir.path().join("unrelated"), None)
+        .register_project(dir.path().join("unrelated"), None, None)
         .await
         .unwrap();
     for index in 0..110 {
@@ -670,23 +766,25 @@ async fn snapshot_scope_latency() {
         (Scope::Session { session_id: root }, 64),
     ];
     for (scope, members) in scopes {
+        let read = || async {
+            match scope {
+                Scope::Project { project_id } => runtime.store.project_sessions(project_id).await,
+                Scope::Session { session_id } => {
+                    runtime.store.session_collaboration(session_id).await
+                }
+                Scope::Projects => unreachable!(),
+            }
+            .unwrap()
+        };
         for _ in 0..8 {
-            assert_eq!(
-                runtime
-                    .snapshot(scope.clone())
-                    .await
-                    .unwrap()
-                    .sessions
-                    .len(),
-                members
-            );
+            assert_eq!(read().await.len(), members);
         }
         let mut timings = Vec::new();
         for _ in 0..80 {
             let start = std::time::Instant::now();
-            let snapshot = runtime.snapshot(scope.clone()).await.unwrap();
+            let rows = read().await;
             timings.push(start.elapsed());
-            std::hint::black_box(snapshot);
+            std::hint::black_box(rows);
         }
         timings.sort_unstable();
         eprintln!(
@@ -723,7 +821,11 @@ async fn session_lists_reuse_the_session_rows_already_read() {
         })
         .await
         .unwrap();
-    let views = runtime.views(None, Some(context.session_id)).await.unwrap();
+    let views = runtime
+        .store
+        .session_headers(None, Some(context.session_id))
+        .await
+        .unwrap();
     let rereads = runtime
         .store
         .call(|c| {
@@ -750,7 +852,7 @@ async fn session_lists_reuse_the_session_rows_already_read() {
 }
 
 #[tokio::test]
-async fn project_and_session_snapshots_keep_their_full_scoped_views() {
+async fn project_and_collaboration_reads_keep_distinct_membership() {
     let (_dir, mut runtime, context, child) = inbox_fixture().await;
     let root = context.session_id;
     let live_usage = Usage {
@@ -758,7 +860,13 @@ async fn project_and_session_snapshots_keep_their_full_scoped_views() {
         output_tokens: 7,
         generation_ms: 3,
     };
-    runtime.active.get_mut(&root).unwrap().live_usage = live_usage;
+    runtime
+        .active
+        .get_mut(&root)
+        .unwrap()
+        .temporary_parts
+        .lock()
+        .usage = live_usage;
     let independent_id = SessionId::new();
     let independent = Session {
         id: independent_id,
@@ -773,22 +881,15 @@ async fn project_and_session_snapshots_keep_their_full_scoped_views() {
         .await
         .unwrap();
     let project = runtime
-        .snapshot(Scope::Project {
-            project_id: child.project_id,
-        })
+        .store
+        .project_sessions(child.project_id)
         .await
         .unwrap();
-    let session = runtime
-        .snapshot(Scope::Session {
-            session_id: child.id,
-        })
-        .await
-        .unwrap();
+    let session = runtime.store.session_collaboration(child.id).await.unwrap();
     let mut project_ids = [root, child.id, independent.id];
     project_ids.sort_unstable();
     assert_eq!(
         project
-            .sessions
             .iter()
             .map(|view| view.session.id)
             .collect::<Vec<_>>(),
@@ -798,16 +899,14 @@ async fn project_and_session_snapshots_keep_their_full_scoped_views() {
     tree_ids.sort_unstable();
     assert_eq!(
         session
-            .sessions
             .iter()
             .map(|view| view.session.id)
             .collect::<Vec<_>>(),
         tree_ids
     );
-    for view in session.sessions {
-        let single = runtime.view(view.session.id).await.unwrap();
+    for view in session {
+        let single = runtime.store.session_header(view.session.id).await.unwrap();
         let project = project
-            .sessions
             .iter()
             .find(|member| member.session.id == view.session.id)
             .unwrap();
@@ -854,7 +953,7 @@ async fn host_waits_reclaim_closed_receivers_before_checking_capacity() {
     }
     assert_eq!(runtime.host_waits.len(), 128);
     drop(receivers);
-    // A dropped future closes its reply without going through CancelWait or settle.
+    // A dropped future closes its reply before settlement.
     let (reply, mut receiver) = oneshot::channel();
     runtime
         .wait_host(
@@ -912,20 +1011,17 @@ async fn host_waits_are_bounded_release_on_cancel_and_never_discount_execution_c
             .unwrap()
             .unwrap();
         let task = runtime.tasks.spawn(std::future::pending());
-        let workspace = runtime.store.workspace(session.id).await.unwrap();
         runtime.active.insert(
             session.id,
             ActiveExecution {
                 turn,
-                role: ExecutionRole::Ordinary,
                 confirmed: vec![first.as_ref().clone()],
                 session,
                 task_id: task.id(),
                 cancellation: CancellationToken::new(),
                 temporary_parts: Default::default(),
-                live_usage: Usage::default(),
                 published_usage: Usage::default(),
-                confirmed_stats: crate::StatsAccumulator::new(workspace.id, &workspace.directory),
+
                 confirmed_output: false,
                 published_output: false,
                 update_pending: false,
@@ -998,63 +1094,6 @@ async fn host_waits_are_bounded_release_on_cancel_and_never_discount_execution_c
     runtime.store.close().await.unwrap();
 }
 
-#[tokio::test]
-async fn extension_save_invalidates_sources_even_when_the_caller_drops_its_reply() {
-    use ash_core::Extension;
-    let (dir, mut runtime, _, _) = inbox_fixture().await;
-    let skill = dir.path().join(".agents/skills/review");
-    std::fs::create_dir_all(&skill).unwrap();
-    std::fs::write(
-        skill.join("SKILL.md"),
-        "---\nname: review\ndescription: review fixture\n---\nReview carefully.",
-    )
-    .unwrap();
-    let cancellation = CancellationToken::new();
-    let preparation = ash_core::PrepareContext {
-        session_id: SessionId::new(),
-        turn_id: TurnId::new(),
-        working_directory: dir.path(),
-        cancellation: &cancellation,
-        boundary: ash_core::PrepareBoundary::ModelRequest,
-    };
-    let before = runtime
-        .resources
-        .skills()
-        .expect("fixture uses the default harness")
-        .prepare(&preparation)
-        .await
-        .unwrap();
-    assert!(before.sections.iter().any(|section| matches!(section,
-            ash_core::ContextUpdate::SkillCatalog { entries } if entries.iter().any(|skill| skill.name == "review"))));
-    let config = crate::ExtensionConfiguration {
-        disabled_skills: ["review".to_owned()].into(),
-        ..Default::default()
-    };
-    let (reply, response) = oneshot::channel();
-    drop(response);
-    runtime
-        .handle(Command::SaveExtensions { config, reply })
-        .await
-        .unwrap();
-    let after = runtime
-        .resources
-        .skills()
-        .expect("fixture uses the default harness")
-        .prepare(&preparation)
-        .await
-        .unwrap();
-    assert!(after.sections.iter().all(|section| !matches!(section,
-            ash_core::ContextUpdate::SkillCatalog { entries } if entries.iter().any(|skill| skill.name == "review"))));
-    assert!(
-        crate::settings::read_extensions(&dir.path().join("extensions.json"))
-            .unwrap()
-            .disabled_skills
-            .contains("review")
-    );
-    runtime.tasks.abort_all();
-    runtime.store.close().await.unwrap();
-}
-
 async fn register_wait(
     runtime: &mut Runtime,
     context: ToolContext,
@@ -1110,9 +1149,10 @@ async fn receipts_and_context_do_not_hide_the_latest_displayable_step() {
     };
     let text_id = ash_core::ItemId::from(uuid::Uuid::from(text.id));
     assert_eq!(active.current_step().unwrap().id, text_id);
-    active.temporary_parts.put(receipt, true).unwrap();
+    active.temporary_parts.lock().put(receipt, true).unwrap();
     active
         .temporary_parts
+        .lock()
         .put(
             Part::new(ash_core::ItemBody::ContextBaseline {
                 values: vec![],
@@ -1123,12 +1163,16 @@ async fn receipts_and_context_do_not_hide_the_latest_displayable_step() {
         .unwrap();
     assert_eq!(active.current_step().unwrap().id, text_id);
     let later = Part::text("later temporary output");
-    active.temporary_parts.put(later.clone(), true).unwrap();
+    active
+        .temporary_parts
+        .lock()
+        .put(later.clone(), true)
+        .unwrap();
     assert_eq!(
         active.current_step().unwrap().id,
         ash_core::ItemId::from(uuid::Uuid::from(later.id))
     );
-    active.temporary_parts.clear(true);
+    active.temporary_parts.lock().clear(true);
     assert_eq!(active.current_step().unwrap().id, text_id);
 }
 #[tokio::test(start_paused = true)]
@@ -1196,20 +1240,63 @@ async fn followup_waits_while_steer_and_inject_are_received_in_queue_order() {
     let active = runtime.active.get_mut(&context.session_id).unwrap();
     active
         .temporary_parts
+        .lock()
         .stage(std::slice::from_ref(&receipt), false)
         .unwrap();
     for id in [steer, inject] {
-        let reservation = &active.reservations[&id];
+        let reservations = active.reservations.lock();
+        let reservation = &reservations[&id];
         assert_eq!(reservation.part_id, receipt.id);
         assert_eq!(reservation.input.id, id);
     }
     assert!(active
         .temporary_parts
+        .lock()
         .view(&receipt, active.turn.id)
         .is_none());
     runtime.tasks.abort_all();
     runtime.store.close().await.unwrap();
 }
+#[tokio::test]
+async fn receive_queued_behind_exact_stop_cannot_reserve_input() {
+    let (_dir, mut runtime, context, _) = inbox_fixture().await;
+    let branch = runtime.active[&context.session_id].turn.branch_id;
+    let item = ItemId::new();
+    runtime
+        .send_user_input(
+            branch,
+            item,
+            "queued steer".into(),
+            None,
+            ash_core::InputMode::Steer,
+        )
+        .await
+        .unwrap();
+    let store = runtime.store.clone();
+    let gate = super::goal_tests::StoreGate::block(&store).await;
+    let stop = store.cancel_execution(context.session_id, context.turn_id);
+    tokio::pin!(stop);
+    assert!(futures::poll!(&mut stop).is_pending());
+    {
+        let receive = runtime.receive_inputs(context.turn_id);
+        tokio::pin!(receive);
+        assert!(futures::poll!(&mut receive).is_pending());
+        gate.open().await;
+        stop.await.unwrap();
+        assert!(matches!(
+            receive.await,
+            Err(AshError::App(AppError::Conflict))
+        ));
+    }
+    assert!(runtime.active[&context.session_id]
+        .reservations
+        .lock()
+        .is_empty());
+    assert_pending(&store, item).await;
+    runtime.tasks.abort_all();
+    store.close().await.unwrap();
+}
+
 #[tokio::test]
 async fn stopping_accepts_original_promoted_submission_retry_but_rejects_conflicts_and_new_inputs()
 {
@@ -1234,7 +1321,7 @@ async fn stopping_accepts_original_promoted_submission_retry_but_rejects_conflic
         .promoted
         .contains(&input));
 
-    runtime.stop_scope(context.session_id, None);
+    runtime.stop_scope(context.session_id).await.unwrap();
     assert!(runtime.is_stopping(&runtime.active[&context.session_id].session));
     runtime
         .send_user_input(
@@ -1288,7 +1375,12 @@ async fn stopping_accepts_original_promoted_submission_retry_but_rejects_conflic
         Err(AshError::App(AppError::NotFound))
     ));
     assert_pending(&runtime.store, input).await;
-    assert!(!runtime.scheduler.is_enabled(&context.session_id));
+    assert!(!runtime
+        .store
+        .dispatch_state(context.session_id)
+        .await
+        .unwrap()
+        .is_enabled());
     runtime.tasks.abort_all();
     runtime.store.close().await.unwrap();
 }
@@ -1309,22 +1401,17 @@ async fn repeated_promotion_does_not_publish_or_advance_revision() {
         .await
         .unwrap();
     let (watcher, mut receiver, _) = Watcher::new();
-    runtime.watchers.insert(1, watcher);
+    runtime.store.observers.lock().watchers.insert(1, watcher);
     runtime
+        .store
         .subscribe(
-            1,
             1,
             Scope::Session {
                 session_id: context.session_id,
             },
-            crate::HistoryLimit::default(),
         )
         .await
         .unwrap();
-    assert!(matches!(
-        receiver.recv().await,
-        Some(Observed::Snapshot { .. })
-    ));
     let before = runtime
         .store
         .session(context.session_id)
@@ -1379,7 +1466,7 @@ async fn stopping_rejects_submission_header_conflicts_without_changing_the_item(
         .await
         .unwrap();
     let original = runtime.store.item(input).await.unwrap();
-    runtime.stop_scope(context.session_id, None);
+    runtime.stop_scope(context.session_id).await.unwrap();
     assert!(matches!(
         runtime
             .send_user_input(
@@ -1458,7 +1545,6 @@ async fn one_local_input_releases_all_waits_and_late_waits_without_consuming_it(
         )
         .await
         .unwrap();
-    runtime.scheduler.enable(other.id);
     let second = register_wait(
         &mut runtime,
         ToolContext {
@@ -1528,7 +1614,12 @@ async fn wait_timeout_and_cancellation_do_not_cancel_the_target_or_keep_registra
             .len(),
         1
     );
-    assert!(runtime.scheduler.is_enabled(&child.id));
+    assert!(runtime
+        .store
+        .dispatch_state(child.id)
+        .await
+        .unwrap()
+        .is_enabled());
     runtime.store.close().await.unwrap();
 }
 #[tokio::test]
@@ -1574,9 +1665,17 @@ async fn closing_receiving_preserves_reports_and_followups_on_both_sides_of_the_
                 .await
                 .unwrap();
         }
-        assert!(runtime.scheduler.is_enabled(&context.session_id));
+        assert!(runtime
+            .store
+            .dispatch_state(context.session_id)
+            .await
+            .unwrap()
+            .is_enabled());
         assert!(runtime.receive_inputs(context.turn_id).await.is_err());
-        assert!(runtime.active[&context.session_id].reservations.is_empty());
+        assert!(runtime.active[&context.session_id]
+            .reservations
+            .lock()
+            .is_empty());
         assert_pending(&runtime.store, report.id).await;
         assert_pending(&runtime.store, task_id).await;
         runtime.store.close().await.unwrap();
@@ -1618,7 +1717,7 @@ async fn a_reserved_input_cannot_be_withdrawn_and_only_its_receipt_can_confirm_i
         .unwrap()
         .unwrap();
     assert!(matches!(
-        runtime.withdraw(context.session_id, id).await,
+        runtime.store.withdraw(context.session_id, id).await,
         Err(AshError::App(AppError::Busy))
     ));
     let receipt = batch.part();
@@ -1641,7 +1740,13 @@ async fn a_reserved_input_cannot_be_withdrawn_and_only_its_receipt_can_confirm_i
         response.await.unwrap(),
         Err(AshError::App(AppError::Conflict))
     ));
-    assert_eq!(runtime.active[&context.session_id].reservations.len(), 2);
+    assert_eq!(
+        runtime.active[&context.session_id]
+            .reservations
+            .lock()
+            .len(),
+        2
+    );
     assert_pending(&runtime.store, id).await;
     assert_pending(&runtime.store, second).await;
     runtime.active.get_mut(&context.session_id).unwrap().staged =
@@ -1657,7 +1762,10 @@ async fn a_reserved_input_cannot_be_withdrawn_and_only_its_receipt_can_confirm_i
         .await
         .unwrap();
     response.await.unwrap().unwrap();
-    assert!(runtime.active[&context.session_id].reservations.is_empty());
+    assert!(runtime.active[&context.session_id]
+        .reservations
+        .lock()
+        .is_empty());
     let turn_id = context.turn_id;
     let first = runtime.store.item(id).await.unwrap();
     let second = runtime.store.item(second).await.unwrap();
@@ -1667,77 +1775,6 @@ async fn a_reserved_input_cannot_be_withdrawn_and_only_its_receipt_can_confirm_i
         ash_core::TurnState::Running { consumed_through: Some(last), .. } if last == second.id));
     runtime.store.close().await.unwrap();
 }
-#[tokio::test]
-async fn cancelling_a_queued_read_publishes_one_error_and_never_registers_its_range() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(dir.path()).await.unwrap();
-    let config = Arc::new(AppConfig {
-        data_dir: dir.path().into(),
-        ..Default::default()
-    });
-    let (sender, _) = mpsc::channel(1);
-    let resources = Arc::new(Resources::new(
-        config,
-        sender.downgrade(),
-        Arc::new(Semaphore::new(1024)),
-        crate::Harness::default(),
-    ));
-    let models = Arc::new(Models::from_config(serde_json::from_value(serde_json::json!({"providers":{"fixture":{"api_key":"fixture","models":{"m":{"protocol":"openai","context_window":200000}}}}})).unwrap()).unwrap());
-    let mut runtime = Runtime::new(store, resources, String::new(), models);
-    let (mut watcher, mut receiver, _) = Watcher::new();
-    watcher.scopes.insert(
-        7,
-        (
-            Scope::Session {
-                session_id: SessionId::new(),
-            },
-            None,
-            crate::HistoryLimit::default(),
-        ),
-    );
-    runtime.watchers.insert(1, watcher);
-    runtime
-        .queue_read(PendingRead {
-            observer: 1,
-            registration: 7,
-            request_id: "cancelled".into(),
-            request: crate::ReadRequest::Queue {
-                branch_id: BranchId::new(),
-                after: None,
-            },
-        })
-        .unwrap();
-    for _ in 0..2 {
-        let (reply, result) = oneshot::channel();
-        runtime
-            .handle(Command::CancelRead {
-                observer: 1,
-                registration: 7,
-                request_id: "cancelled".into(),
-                reply,
-            })
-            .await
-            .unwrap();
-        result.await.unwrap().unwrap();
-    }
-    assert!(runtime.reads.is_empty());
-    assert!(runtime.watchers[&1].ranges.is_empty());
-    assert!(matches!(
-        receiver.recv().await,
-        Some(Observed::Page {
-            page: crate::ReadPage::Error {
-                error: crate::ReadError {
-                    kind: AppError::ReadCancelled,
-                    ..
-                }
-            },
-            ..
-        })
-    ));
-    assert!(receiver.try_recv().is_err());
-    runtime.store.close().await.unwrap();
-}
-
 #[test]
 fn tool_arguments_do_not_publish_steps_but_execution_phases_do() {
     let mut part = Part::new(ash_core::ItemBody::Tool {
@@ -1818,4 +1855,383 @@ fn reasoning_duration_and_text_do_not_publish_steps_but_rollback_does() {
     assert!(!step_changed(Some(&part), Some(&updated)));
     assert!(step_changed(Some(&updated), None));
     assert!(!step_changed(None, None));
+}
+
+#[tokio::test]
+async fn withdrawn_promotion_is_not_reserved_or_reintroduced() {
+    let (_dir, mut runtime, context, _) = inbox_fixture().await;
+    let branch = runtime.active[&context.session_id].turn.branch_id;
+    let id = ItemId::new();
+    runtime
+        .store
+        .send_mode(
+            branch,
+            id,
+            "promoted".into(),
+            None,
+            None,
+            ash_core::InputMode::Followup,
+        )
+        .await
+        .unwrap();
+    runtime
+        .promote_input(branch, id, context.turn_id)
+        .await
+        .unwrap();
+    runtime
+        .store
+        .withdraw(context.session_id, id)
+        .await
+        .unwrap();
+    assert!(runtime
+        .receive_inputs(context.turn_id)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(runtime.active[&context.session_id].promoted.is_empty());
+    assert!(runtime.active[&context.session_id]
+        .reservations
+        .lock()
+        .is_empty());
+    runtime.tasks.abort_all();
+    runtime.store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn tool_interrupt_replay_does_not_pause_or_cancel_the_replacement_turn() {
+    let (_dir, mut runtime, context, child) = inbox_fixture().await;
+    let branch = child.selected_branch_id;
+    let (_, original) = runtime
+        .store
+        .claim_dispatch(branch, None)
+        .await
+        .unwrap()
+        .unwrap();
+    let old = runtime.store.execution_cancellation(original.id);
+    let settled = runtime
+        .store
+        .interrupt_tool_child(context.clone(), child.id, None)
+        .await
+        .unwrap();
+    assert!(old.is_cancelled());
+    assert!(!settled.is_cancelled());
+    assert!(runtime
+        .store
+        .dispatch_state(child.id)
+        .await
+        .unwrap()
+        .is_paused());
+    runtime
+        .store
+        .finish_execution(original.id, TurnResult::Cancelled, Usage::default())
+        .await
+        .unwrap();
+    runtime.store.retire_execution(original.id);
+    runtime.track_stop(child.id);
+    runtime.settle().await.unwrap();
+    assert!(settled.is_cancelled());
+    runtime
+        .store
+        .submit_user_input(
+            branch,
+            ItemId::new(),
+            "replacement".into(),
+            None,
+            ash_core::InputMode::Followup,
+            None,
+        )
+        .await
+        .unwrap();
+    runtime
+        .store
+        .resume_dispatch_scope(context.session_id)
+        .await
+        .unwrap();
+    let (_, replacement) = runtime
+        .store
+        .claim_dispatch(branch, None)
+        .await
+        .unwrap()
+        .unwrap();
+    let token = runtime.store.execution_cancellation(replacement.id);
+    let replay = runtime
+        .store
+        .interrupt_tool_child(context, child.id, None)
+        .await
+        .unwrap();
+    assert!(replay.is_cancelled());
+    assert!(!token.is_cancelled());
+    assert!(!runtime
+        .store
+        .dispatch_state(child.id)
+        .await
+        .unwrap()
+        .is_paused());
+    runtime.tasks.abort_all();
+    runtime.store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_blocked_claim_does_not_hold_up_another_session() {
+    let (dir, mut runtime, _, _) = inbox_fixture().await;
+    let slow = crate::tests::store_root(&runtime.store, dir.path()).await;
+    let fast = crate::tests::store_root(&runtime.store, dir.path()).await;
+    let branch = runtime
+        .store
+        .session(fast)
+        .await
+        .unwrap()
+        .selected_branch_id;
+    runtime
+        .store
+        .send_mode(
+            branch,
+            ItemId::new(),
+            "fast".into(),
+            None,
+            None,
+            ash_core::InputMode::Followup,
+        )
+        .await
+        .unwrap();
+    let (release, wait) = oneshot::channel::<()>();
+    runtime.claiming.insert(slow);
+    runtime.claims.spawn(async move {
+        let _ = wait.await;
+        (slow, Ok(None))
+    });
+    runtime.scan_dispatch = false;
+    runtime.wake_dispatch(fast);
+    runtime.dispatch().await.unwrap();
+    let (id, claim) = tokio::time::timeout(Duration::from_secs(5), runtime.claims.join_next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(id, fast);
+    runtime.finish_claim(id, claim).await.unwrap();
+    assert!(runtime.active.contains_key(&fast));
+    assert!(runtime.claiming.contains(&slow));
+    let _ = release.send(());
+    runtime.claims.abort_all();
+    runtime.tasks.abort_all();
+    runtime.store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn stop_waits_for_committed_claim_and_cancels_it_before_install() {
+    let (dir, mut runtime, _, _) = inbox_fixture().await;
+    let id = crate::tests::store_root(&runtime.store, dir.path()).await;
+    let branch = runtime.store.session(id).await.unwrap().selected_branch_id;
+    runtime
+        .store
+        .send_mode(
+            branch,
+            ItemId::new(),
+            "work".into(),
+            None,
+            None,
+            ash_core::InputMode::Followup,
+        )
+        .await
+        .unwrap();
+    runtime.claiming.insert(id);
+    let claim = Runtime::claim_session(&runtime.store, runtime.catalog.clone(), id)
+        .await
+        .unwrap();
+    let turn = claim.as_ref().unwrap().turn.id;
+    runtime.stop_scope(id).await.unwrap();
+    runtime.settle().await.unwrap();
+    assert!(runtime.stopping.contains_key(&id));
+    assert!(runtime.store.drain_pending(id).await.unwrap());
+    runtime.finish_claim(id, Ok(claim)).await.unwrap();
+    assert!(runtime.active[&id].cancellation.is_cancelled());
+    assert_eq!(runtime.active[&id].turn.id, turn);
+    runtime.tasks.abort_all();
+    runtime.store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn wake_during_claim_is_rechecked_if_claim_does_not_start() {
+    let (dir, mut runtime, _, _) = inbox_fixture().await;
+    let id = crate::tests::store_root(&runtime.store, dir.path()).await;
+    runtime.claiming.insert(id);
+    runtime.scan_dispatch = false;
+    runtime.wake_dispatch(id);
+    runtime.dispatch().await.unwrap();
+    assert!(runtime.claim_dirty.contains(&id));
+    runtime.finish_claim(id, Ok(None)).await.unwrap();
+    assert!(runtime.dispatch_targets.contains(&id));
+    runtime.tasks.abort_all();
+    runtime.store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn idle_claim_does_not_resolve_or_persist_a_fallback_model() {
+    let (dir, mut runtime, _, _) = inbox_fixture().await;
+    let id = crate::tests::store_root(&runtime.store, dir.path()).await;
+    let mut session = runtime.store.session(id).await.unwrap();
+    session.config.model = ash_core::ModelId::new("missing/model");
+    let revision = session.revision;
+    runtime
+        .store
+        .update_session(session, revision)
+        .await
+        .unwrap();
+    runtime
+        .store
+        .set_dispatch_state(id, storage::DispatchState::Queued)
+        .await
+        .unwrap();
+    assert!(
+        Runtime::claim_session(&runtime.store, runtime.catalog.clone(), id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let saved = runtime.store.session(id).await.unwrap();
+    assert_eq!(saved.config.model.as_str(), "missing/model");
+    assert_eq!(
+        runtime.store.dispatch_state(id).await.unwrap(),
+        storage::DispatchState::Idle
+    );
+    runtime.tasks.abort_all();
+    runtime.store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn exact_cancel_after_commit_before_install_is_not_lost() {
+    let (dir, mut runtime, _, _) = inbox_fixture().await;
+    let id = crate::tests::store_root(&runtime.store, dir.path()).await;
+    let branch = runtime.store.session(id).await.unwrap().selected_branch_id;
+    runtime
+        .store
+        .send_mode(
+            branch,
+            ItemId::new(),
+            "work".into(),
+            None,
+            None,
+            ash_core::InputMode::Followup,
+        )
+        .await
+        .unwrap();
+    runtime.claiming.insert(id);
+    let claim = Runtime::claim_session(&runtime.store, runtime.catalog.clone(), id)
+        .await
+        .unwrap();
+    let turn = claim.as_ref().unwrap().turn.id;
+    runtime.store.cancel_execution(id, turn).await.unwrap();
+    runtime.finish_claim(id, Ok(claim)).await.unwrap();
+    assert!(runtime.active[&id].cancellation.is_cancelled());
+    runtime.tasks.abort_all();
+    runtime.store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn queued_fallback_resolves_before_admission_and_preserves_old_provider_boundary() {
+    let (dir, mut runtime, _, _) = inbox_fixture().await;
+    let id = crate::tests::store_root(&runtime.store, dir.path()).await;
+    let branch = runtime.store.session(id).await.unwrap().selected_branch_id;
+    runtime
+        .store
+        .send_mode(
+            branch,
+            ItemId::new(),
+            "first".into(),
+            None,
+            None,
+            ash_core::InputMode::Followup,
+        )
+        .await
+        .unwrap();
+    let (_, old) = runtime
+        .store
+        .claim_authorized(branch, storage::StartPermission::Queued)
+        .await
+        .unwrap()
+        .unwrap();
+    runtime
+        .store
+        .finish_execution(old.id, ash_core::TurnResult::Yielded, Usage::default())
+        .await
+        .unwrap();
+    let mut session = runtime.store.session(id).await.unwrap();
+    let revision = session.revision;
+    session.config.model = ash_core::ModelId::new("missing/model");
+    runtime
+        .store
+        .update_session(session, revision)
+        .await
+        .unwrap();
+    runtime
+        .store
+        .send_mode(
+            branch,
+            ItemId::new(),
+            "next".into(),
+            None,
+            None,
+            ash_core::InputMode::Followup,
+        )
+        .await
+        .unwrap();
+    let claim = Runtime::claim_session(&runtime.store, runtime.catalog.clone(), id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(claim.session.config.model.as_str(), "p/m");
+    assert_eq!(
+        claim.session.revision,
+        runtime.store.session(id).await.unwrap().revision
+    );
+    let floor = runtime.store.branch(branch).await.unwrap().provider_floor;
+    assert_eq!(
+        floor,
+        Some(ash_core::ProviderBoundary::ThroughTurn { turn_id: old.id })
+    );
+    runtime.tasks.abort_all();
+    runtime.store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn shutdown_cancels_a_claim_committed_before_runtime_install() {
+    let (dir, mut runtime, _, _) = inbox_fixture().await;
+    let id = crate::tests::store_root(&runtime.store, dir.path()).await;
+    let branch = runtime.store.session(id).await.unwrap().selected_branch_id;
+    runtime
+        .store
+        .send_mode(
+            branch,
+            ItemId::new(),
+            "work".into(),
+            None,
+            None,
+            ash_core::InputMode::Followup,
+        )
+        .await
+        .unwrap();
+    runtime.claiming.insert(id);
+    let claim = Runtime::claim_session(&runtime.store, runtime.catalog.clone(), id)
+        .await
+        .unwrap();
+    assert!(claim.is_some());
+    runtime.begin_shutdown(None);
+    runtime.finish_claim(id, Ok(claim)).await.unwrap();
+    assert!(runtime.active[&id].cancellation.is_cancelled());
+    runtime.tasks.abort_all();
+    runtime.store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn in_flight_claims_reserve_execution_capacity() {
+    let (_dir, mut runtime, _, _) = inbox_fixture().await;
+    for _ in 0..31 {
+        runtime.claiming.insert(SessionId::new());
+    }
+    assert!(runtime.at_capacity());
+    runtime.claiming.clear();
+    assert!(!runtime.at_capacity());
+    runtime.tasks.abort_all();
+    runtime.store.close().await.unwrap();
 }

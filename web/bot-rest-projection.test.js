@@ -39,41 +39,79 @@ try {
   page.on('pageerror', (error) => errors.push(error.message));
   let publish;
   await page.routeWebSocket('**/rpc', (socket) => {
-    let serial = 0;
+    const scopes = new Map();
+    let currentSession = session;
     const send = (value) => socket.send(JSON.stringify({ jsonrpc: '2.0', ...value }));
     socket.onMessage((message) => {
       const { id, method, params } = JSON.parse(String(message));
-      if (method === 'subscription/subscribe') {
-        const subscription_id = String(++serial);
-        send({ id, result: { subscription_id } });
+      if (method === 'session/history') {
         send({
-          method: 'snapshot',
-          params: {
-            subscription_id,
-            snapshot: {
-              scope: params.scope,
-              projects: [],
-              sessions: params.scope.kind === 'session' ? [session] : [],
-              branches:
-                params.scope.kind === 'session'
-                  ? [{ id: `${session.id}-branch`, session_id: session.id, fork: null, head: null }]
-                  : [],
-              turns: [],
-              items: [],
-              history: null,
-              queue_next: null,
-              queue_range_id: null,
+          id,
+          result: {
+            range: {
+              branch_id: params.branch_id,
+              visible_cursor: null,
+              visible_ends: [],
+              messages_complete: true,
+              turn_ids: [],
+              before: null,
+              after: null,
             },
+            turns: [],
+            items: [],
           },
         });
+        return;
+      }
+      if (method === 'session/queue') {
+        send({
+          id,
+          result: {
+            branch_id: params.branch_id,
+            after: params.after ?? null,
+            turns: [],
+            items: [],
+            next: null,
+          },
+        });
+        return;
+      }
+      if (method === 'subscription/subscribe') {
+        scopes.set(JSON.stringify(params.scope), params.scope);
         if (params.scope.kind === 'project')
-          publish = (view) =>
-            send({ method: 'event', params: { subscription_id, event: { kind: 'session', view } } });
+          publish = (view) => {
+            currentSession = view;
+            for (const scope of scopes.values())
+              if (scope.kind === 'project' || (scope.kind === 'session' && scope.session_id === session.id))
+                send({
+                  method: 'event',
+                  params: { scope, event: { kind: 'session_changed', session_id: session.id } },
+                });
+          };
+        send({ id, result: null });
+        return;
+      }
+      if (method === 'subscription/unsubscribe') scopes.delete(JSON.stringify(params.scope));
+      if (method === 'project/read') {
+        send({ id, error: { code: -32000, message: 'Project is hidden', data: { kind: 'NotFound' } } });
+        return;
+      }
+      const metadata = {
+        'project/list': [],
+        'project/sessions': [currentSession],
+        'session/read': currentSession,
+        'session/collaboration': [currentSession],
+        'session/branches': [
+          { id: session.selected_branch_id, session_id: session.id, fork: null, head: null },
+        ],
+      };
+      if (Object.hasOwn(metadata, method)) {
+        send({ id, result: metadata[method] });
         return;
       }
       const result =
         method === 'initialize'
-          ? { instance_id: 'bot-rest-projection', protocol_version: 19 }
+          ? { instance_id: 'bot-rest-projection', protocol_version: 20 }
           : method === 'terminal/list'
             ? []
             : null;

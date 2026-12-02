@@ -1,10 +1,9 @@
 import 'fake-indexeddb/auto';
-import { IDBFactory, IDBObjectStore } from 'fake-indexeddb';
+import { IDBObjectStore } from 'fake-indexeddb';
 import { openDB, type IDBPDatabase } from 'idb';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test';
 import * as recovery from './recovery';
 import {
-  closeRecovery,
   readRecovery,
   writeRecovery,
   type BranchRequest,
@@ -47,13 +46,19 @@ const merged: DraftInput = {
 let peers: IDBPDatabase[];
 
 beforeEach(() => {
-  vi.stubGlobal('indexedDB', new IDBFactory());
   peers = [];
 });
 afterEach(async () => {
   await Promise.all([...projectViews.values(), ...sessionViews.values()].map((view) => view.saving));
-  await closeRecovery();
   for (const peer of peers) peer.close();
+  vi.restoreAllMocks();
+  const db = await openDB('ash-recovery', 1, {
+    upgrade(database) {
+      database.createObjectStore('recovery');
+    },
+  });
+  await db.clear('recovery');
+  db.close();
   projectViews.clear();
   sessionViews.clear();
   vi.restoreAllMocks();

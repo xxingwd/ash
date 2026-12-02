@@ -1,3 +1,4 @@
+import { setFixtureBranch } from './test-fixtures/rpc.js';
 import { chromium } from 'playwright';
 import assert from 'node:assert/strict';
 import { conversationTurn, messageItem, mockTurnConversation, waitForApp, setTheme } from './test-helpers.js';
@@ -41,17 +42,17 @@ try {
   const append = (turn, item) => {
     turns.push(turn);
     items.push(item);
-    fixture.event({
-      kind: 'branch',
-      branch: {
+    (() => {
+      const branch = {
         id: 'render-session-branch',
         session_id: 'render-session',
         fork: null,
         head: { kind: 'running', turn_id: turn.id },
-      },
-    });
-    fixture.event({ kind: 'turn_baseline', range_id: `live-${turn.id}`, turn });
-    fixture.event({ kind: 'item_baseline', range_id: `live-${turn.id}`, item });
+      };
+      setFixtureBranch(fixture.sockets.metadata, branch);
+      return fixture.event({ kind: 'branches_changed', session_id: branch.session_id });
+    })();
+    fixture.event({ kind: 'history_changed', session_id: 'render-session' });
   };
   await page.goto(process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:5194');
   await waitForApp(page);
@@ -120,20 +121,13 @@ try {
   await page.evaluate(() => window.getSelection().removeAllRanges());
   nextItem.durability = 'confirmed';
   fixture.event({
-    kind: 'item_update',
-    update: { session_id: 'render-session', turn_id: next.id, item: nextItem },
+    kind: 'items_changed',
+    session_id: 'render-session',
+    turn_id: next.id,
+    item_ids: [nextItem.id],
   });
   next.state = conversationTurn(next.id, { parent: next.state.parent }).state;
-  fixture.event({
-    kind: 'turn_update',
-    update: {
-      session_id: 'render-session',
-      turn_id: next.id,
-      state: next.state,
-      has_output: true,
-      copy_item_id: nextItem.id,
-    },
-  });
+  fixture.event({ kind: 'turn_changed', session_id: 'render-session', turn_id: next.id });
 
   for (const theme of ['dark', 'light']) {
     const oldSource = await cards.nth(0).locator('.mermaid-diagram').getAttribute('src');
@@ -169,30 +163,38 @@ try {
   assert.equal(await streaming.locator('.mermaid-diagram').count(), 0);
   first.body.content[0].text = fence(flow);
   fixture.event({
-    kind: 'item_update',
-    update: { session_id: 'render-session', turn_id: stream.id, item: first },
+    kind: 'items_changed',
+    session_id: 'render-session',
+    turn_id: stream.id,
+    item_ids: [first.id],
   });
   const diagram = streaming.locator('.mermaid-diagram');
   await diagram.waitFor();
   const liveSvg = await diagram.elementHandle();
   first.durability = 'confirmed';
   fixture.event({
-    kind: 'item_update',
-    update: { session_id: 'render-session', turn_id: stream.id, item: first },
+    kind: 'items_changed',
+    session_id: 'render-session',
+    turn_id: stream.id,
+    item_ids: [first.id],
   });
   const later = messageItem(stream.id, 'later-text', 1, 'Streaming next block', {}, 'temporary');
   items.push(later);
   fixture.event({
-    kind: 'item_update',
-    update: { session_id: 'render-session', turn_id: stream.id, item: later },
+    kind: 'items_changed',
+    session_id: 'render-session',
+    turn_id: stream.id,
+    item_ids: [later.id],
   });
   fixture.event({ kind: 'timeline_changed', session_id: 'render-session', turn_id: stream.id });
   await diagram.waitFor();
   await page.getByText('Streaming next block', { exact: true }).waitFor();
   later.body.content[0].text += ' appended';
   fixture.event({
-    kind: 'item_update',
-    update: { session_id: 'render-session', turn_id: stream.id, item: later },
+    kind: 'items_changed',
+    session_id: 'render-session',
+    turn_id: stream.id,
+    item_ids: [later.id],
   });
   await page.getByText('Streaming next block appended', { exact: true }).waitFor();
   assert.equal(await liveSvg.evaluate((node) => node.isConnected), true);

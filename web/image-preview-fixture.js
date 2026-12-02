@@ -38,7 +38,7 @@ const textItem = (id, position, text, durability = 'confirmed') => ({
     has_detail: false,
   },
 });
-function snapshot(scope, running, items) {
+function fixtureData(running, items) {
   const view = {
     id: session,
     project_id: project.id,
@@ -66,52 +66,43 @@ function snapshot(scope, running, items) {
     current_step: null,
   };
   return {
-    scope,
-    projects: scope.kind === 'projects' || scope.kind === 'session' ? [project] : [],
-    sessions: scope.kind === 'projects' ? [] : [view],
-    branches:
-      scope.kind === 'session'
-        ? [
-            {
-              id: branch,
-              session_id: session,
-              fork: null,
-              head: running
-                ? { kind: 'running', turn_id: turnId }
-                : { kind: 'fixed', cursor: cursor(turnId) },
-            },
-          ]
-        : [],
-    turns:
-      scope.kind === 'session'
-        ? historyTurns.map((id, index) => ({
-            ...turn(id === turnId && running),
-            id,
-            state: state(id === turnId && running, index ? cursor(historyTurns[index - 1]) : null),
-          }))
-        : [],
-    items: scope.kind === 'session' ? items : [],
-    history:
-      scope.kind === 'session'
-        ? {
-            range_id: 'history',
-            branch_id: branch,
-            visible_cursor: cursor(turnId),
-            visible_ends: historyTurns.map(cursor),
-            messages_complete: true,
-            turn_ids: historyTurns,
-            before: null,
-            after: null,
-          }
-        : null,
-    queue_next: null,
-    queue_range_id: null,
+    sessions: [view],
+    branches: [
+      {
+        id: branch,
+        session_id: session,
+        fork: null,
+        head: running ? { kind: 'running', turn_id: turnId } : { kind: 'fixed', cursor: cursor(turnId) },
+      },
+    ],
+    turns: historyTurns.map((id, index) => ({
+      ...turn(id === turnId && running),
+      id,
+      state: state(id === turnId && running, index ? cursor(historyTurns[index - 1]) : null),
+    })),
+    items,
+    history: {
+      branch_id: branch,
+      visible_cursor: cursor(turnId),
+      visible_ends: historyTurns.map((id) => (id === turnId && running ? null : cursor(id))),
+      copy_items:
+        !running && items.some((item) => item.turn_id === turnId && item.body.source?.kind === 'assistant')
+          ? {
+              [turnId]: items
+                .filter((item) => item.turn_id === turnId && item.body.source?.kind === 'assistant')
+                .at(-1).id,
+            }
+          : {},
+      messages_complete: true,
+      turn_ids: historyTurns,
+      before: null,
+      after: null,
+    },
   };
 }
 
 export async function previewFixture(page, outside) {
   let running = true,
-    serial = 0,
     socket;
   const subscriptions = new Map();
   const items = [textItem('outside', 0, outside)];
@@ -142,57 +133,88 @@ export async function previewFixture(page, outside) {
   const send = (packet) => socket.send(JSON.stringify({ jsonrpc: '2.0', ...packet }));
   const notify = (method, params) => send({ method, params });
   const event = (change) => {
-    for (const [id, scope] of subscriptions)
-      if (scope.kind === 'session' && scope.session_id === session)
-        notify('event', { subscription_id: id, event: change });
+    for (const scope of subscriptions.values())
+      if (scope.kind === 'session' && scope.session_id === session) notify('event', { scope, event: change });
   };
   await page.routeWebSocket('**/rpc', (route) => {
     socket = route;
     route.onMessage((raw) => {
       const parsed = JSON.parse(String(raw));
       for (const { method, params = {}, id } of Array.isArray(parsed) ? parsed : [parsed]) {
-        let result = null,
-          post;
-        if (method === 'initialize')
-          result = { protocol_version: params.protocol_version, instance_id: 'preview-fixture' };
-        else if (method === 'subscription/subscribe') {
-          const subscription_id = String(++serial);
-          subscriptions.set(subscription_id, params.scope);
-          result = { subscription_id };
-          post = () =>
-            notify('snapshot', { subscription_id, snapshot: snapshot(params.scope, running, items) });
-        } else if (method === 'session/timeline')
-          post = () =>
-            notify('page', {
-              subscription_id: params.subscription_id,
-              request_id: params.request_id,
-              page: {
-                kind: 'timeline',
-                page: {
-                  range: {
-                    range_id: `timeline-${++serial}`,
-                    session_id: session,
-                    turn_id: params.turn_id,
-                    start: 0,
-                    end: Math.max(
-                      0,
-                      ...items
-                        .filter((item) => item.turn_id === params.turn_id)
-                        .map((item) => item.position + 1),
-                    ),
-                    before: null,
-                    after: null,
-                  },
-                  rows: items
-                    .filter((item) => item.turn_id === params.turn_id)
-                    .map((item) => ({ kind: 'item', item })),
-                },
+        let result = null;
+        if (method === 'initialize') result = { protocol_version: 20, instance_id: 'preview-fixture' };
+        else if (method === 'subscription/subscribe' || method === 'subscription/unsubscribe') {
+          if (!params.scope || Object.keys(params).length !== 1) throw new Error('Invalid subscription');
+          const key = JSON.stringify(params.scope);
+          if (method === 'subscription/subscribe') subscriptions.set(key, params.scope);
+          else subscriptions.delete(key);
+        } else if (method === 'project/list') result = [project];
+        else if (method === 'project/read') result = project;
+        else if (method === 'project/sessions' || method === 'session/collaboration')
+          result = fixtureData(running, items).sessions;
+        else if (method === 'session/read') result = fixtureData(running, items).sessions[0];
+        else if (method === 'session/branches') result = fixtureData(running, items).branches;
+        else if (method === 'session/history') {
+          const value = fixtureData(running, items);
+          const page = { range: value.history, turns: value.turns, items: value.items };
+          if (params.position.kind === 'anchor') {
+            const turnId = params.position.turn_id;
+            const index = page.range.turn_ids.indexOf(turnId);
+            if (index < 0) throw new Error(`Unknown history anchor: ${turnId}`);
+            const copy = page.range.copy_items?.[turnId];
+            result = {
+              range: {
+                ...page.range,
+                turn_ids: [turnId],
+                visible_ends: [page.range.visible_ends[index]],
+                before: index ? turnId : null,
+                after: index + 1 < page.range.turn_ids.length ? turnId : null,
+                copy_items: copy ? { [turnId]: copy } : {},
               },
-            });
+              turns: page.turns.filter((turn) => turn.id === turnId),
+              items: page.items.filter((item) => item.turn_id === turnId),
+            };
+          } else result = page;
+        } else if (method === 'session/itemOverviews') {
+          if (
+            params.observed_session_id !== session ||
+            params.session_id !== session ||
+            params.branch_id !== branch ||
+            params.item_ids.length > 32
+          )
+            throw new Error('Unexpected itemOverviews target');
+          result = items.filter(
+            (item) => item.turn_id === params.turn_id && params.item_ids.includes(item.id),
+          );
+        } else if (method === 'session/timeline')
+          result = {
+            range: {
+              session_id: session,
+              turn_id: params.turn_id,
+              start: 0,
+              end: Math.max(
+                0,
+                ...items.filter((item) => item.turn_id === params.turn_id).map((item) => item.position + 1),
+              ),
+              before: null,
+              after: null,
+            },
+            rows: items
+              .filter((item) => item.turn_id === params.turn_id)
+              .map((item) => ({ kind: 'item', item })),
+          };
+        else if (method === 'session/queue')
+          result = {
+            branch_id: params.branch_id,
+            after: params.after ?? null,
+            turns: [],
+            items: [],
+            next: null,
+          };
         else if (method === 'model/list') result = { current: 'fixture/model', choices: [] };
         else if (method === 'model/defaults') result = { model: 'fixture/model', child_model: null };
         else if (method === 'terminal/list') result = [];
-        else if (!['subscription/unsubscribe', 'subscription/releaseRange'].includes(method)) {
+        else if (method !== 'subscription/unsubscribe') {
           send({
             id,
             error: { code: -32000, message: `Unexpected fixture RPC: ${method}`, data: { kind: 'Conflict' } },
@@ -200,13 +222,12 @@ export async function previewFixture(page, outside) {
           continue;
         }
         send({ id, result });
-        post?.();
       }
     });
   });
   const add = (item) => {
     items.push(item);
-    event({ kind: 'item_update', update: { session_id: session, turn_id: turnId, item } });
+    event({ kind: 'items_changed', session_id: session, turn_id: turnId, item_ids: [item.id] });
     event({ kind: 'timeline_changed', session_id: session, turn_id: turnId });
   };
   return {
@@ -217,22 +238,13 @@ export async function previewFixture(page, outside) {
     },
     update(item, text) {
       item.body.content[0].text = text;
-      event({ kind: 'item_update', update: { session_id: session, turn_id: turnId, item } });
+      event({ kind: 'items_changed', session_id: session, turn_id: turnId, item_ids: [item.id] });
     },
     finish(item) {
       item.durability = 'confirmed';
-      event({ kind: 'item_update', update: { session_id: session, turn_id: turnId, item } });
+      event({ kind: 'items_changed', session_id: session, turn_id: turnId, item_ids: [item.id] });
       running = false;
-      event({
-        kind: 'turn_update',
-        update: {
-          session_id: session,
-          turn_id: turnId,
-          state: state(false),
-          has_output: true,
-          copy_item_id: item.id,
-        },
-      });
+      event({ kind: 'turn_changed', session_id: session, turn_id: turnId });
       event({ kind: 'timeline_changed', session_id: session, turn_id: turnId });
     },
   };

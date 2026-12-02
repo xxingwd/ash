@@ -1,13 +1,17 @@
 //! Bot roots, channel bindings, inbound deduplication and outbound delivery intents.
 //! A Bot is its existing root Session; this module adds no second Agent lifecycle.
 use super::{
-    db, decode, encode, get_session, id, now, query, session, transactions, Result, Store,
+    db, decode, encode, get_session, id, now, query, session, transactions, LiveControl, Result,
+    Store,
 };
 use crate::bots::{
-    BotAutoAccount, ChannelConfiguration, ChannelDelivery, ChannelInput, ChannelTransport,
-    CreateBot, DeliveryOutcome, DeliveryState,
+    AccountInput, BotAutoAccount, BotMutation, ChannelConfiguration, ChannelDelivery, ChannelInput,
+    ChannelTransport, CreateBot, DeliveryOutcome, DeliveryState,
 };
-use crate::Session;
+use crate::{
+    models::{Catalog, SharedCatalog},
+    Session,
+};
 use ash_core::{
     AppError, AshError, InputMode, Item, ItemBody, ItemId, MessageContent, MessageSource,
     ProjectId, Reference, SessionId, TurnId,
@@ -16,9 +20,13 @@ use ash_core::{
 use ash_core::{BranchId, Input};
 use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
 use secrecy::{ExposeSecret, SecretString};
-use std::collections::BTreeMap;
 #[cfg(test)]
 use std::sync::Arc;
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
+use tokio::sync::OwnedSemaphorePermit;
 
 const CONFIG_BYTES: usize = 64 * 1024;
 const IDENTITY_BYTES: usize = 512;
@@ -201,24 +209,28 @@ pub(super) fn allowed_projects(c: &Connection, bot: SessionId) -> Result<Vec<Pro
     )
 }
 
+fn validate_allowed_projects(c: &Connection, projects: &[ProjectId]) -> Result<()> {
+    for project in projects {
+        super::get_project(c, *project)?;
+        if c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM bot_workspaces WHERE project_id=?1)",
+            [project.to_string()],
+            |row| row.get::<_, bool>(0),
+        )
+        .map_err(db)?
+        {
+            return Err(AppError::Forbidden.into());
+        }
+    }
+    Ok(())
+}
+
 fn save_allowed_projects(
     tx: &Transaction<'_>,
     bot: SessionId,
     projects: &[ProjectId],
 ) -> Result<()> {
-    for project in projects {
-        super::get_project(tx, *project)?;
-        if tx
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM bot_workspaces WHERE project_id=?1)",
-                [project.to_string()],
-                |row| row.get::<_, bool>(0),
-            )
-            .map_err(db)?
-        {
-            return Err(AppError::Forbidden.into());
-        }
-    }
+    validate_allowed_projects(tx, projects)?;
     tx.execute(
         "DELETE FROM bot_allowed_projects WHERE bot_id=?1",
         [bot.to_string()],
@@ -232,6 +244,17 @@ fn save_allowed_projects(
         .map_err(db)?;
     }
     Ok(())
+}
+
+pub(super) fn model_override(c: &Connection, id: SessionId) -> Result<Option<String>> {
+    c.query_row(
+                "SELECT CASE WHEN t.owner_id IS NULL THEN b.model_override ELSE owner.model_override END FROM bots b
+                 LEFT JOIN bot_threads t ON t.session_id=b.session_id LEFT JOIN bots owner ON owner.session_id=t.owner_id
+                 WHERE b.session_id=?1",
+                [id.to_string()],
+                |r| r.get(0),
+            )
+            .map_err(db)
 }
 
 pub(super) fn workspace_allowed(
@@ -252,38 +275,63 @@ pub(super) fn workspace_allowed(
     c.query_row("SELECT EXISTS(SELECT 1 FROM bot_allowed_projects a WHERE a.bot_id=COALESCE((SELECT owner_id FROM bot_threads WHERE session_id=?1),?1) AND a.project_id=?2) AND NOT EXISTS(SELECT 1 FROM bot_workspaces w WHERE w.project_id=?2)", params![root.to_string(),workspace.to_string()], |row| row.get(0)).map_err(db)
 }
 
-pub(super) fn create_bot(
-    c: &mut Connection,
-    value: Session,
-    enabled: bool,
-    request: CreateBot,
-    directory: std::path::PathBuf,
+fn replay_creation(c: &Connection, request: &CreateBot) -> Result<bool> {
+    let Some(mut saved) = bot_creation(c, request.id)? else {
+        return Ok(false);
+    };
+    // Built-in profile definitions are resolved from this binary, not pinned by creation.
+    saved.config.profile.clone_from(&request.config.profile);
+    if &saved != request {
+        return Err(AppError::Conflict.into());
+    }
+    Ok(true)
+}
+
+fn prepare_creation<'a>(
+    c: &Connection,
+    request: &'a CreateBot,
+    catalog: &'a Catalog,
+) -> Result<(ProjectId, &'a str)> {
+    let project = ProjectId::from(uuid::Uuid::from(request.id));
+    let occupied: bool = c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1) OR EXISTS(SELECT 1 FROM projects WHERE id=?2)",
+        params![request.id.to_string(), project.to_string()],
+        |row| row.get(0),
+    ).map_err(db)?;
+    if occupied {
+        return Err(AppError::Conflict.into());
+    }
+    super::ensure_session_id_available(c, request.id)?;
+    let model = request.config.model.as_deref().unwrap_or(&catalog.selected);
+    catalog
+        .models
+        .context_window(model)
+        .map_err(|error| AshError::Config(error.into()))?;
+    Ok((project, model))
+}
+
+fn insert_bot_in(
+    tx: &Transaction<'_>,
+    value: &Session,
+    request: &CreateBot,
+    directory: &Path,
 ) -> Result<()> {
     // A Bot owns the root Session; child sessions are tasks, never bots.
     if value.parent_id.is_some() || value.root_id != value.id || request.id != value.id {
         return Err(AppError::Conflict.into());
     }
-    let spec = encode(&request)?;
+    let spec = encode(request)?;
     bounded(&spec, CONFIG_BYTES)?;
-    let tx = c.transaction().map_err(db)?;
-    if let Some(existing) = bot_creation(&tx, value.id)? {
-        // Runtime configuration and enablement may have changed since creation.
-        return if existing == request {
-            Ok(())
-        } else {
-            Err(AppError::Conflict.into())
-        };
-    }
-    match get_session(&tx, value.id) {
-        Ok(_) => return Err(AppError::Conflict.into()),
-        Err(AshError::App(AppError::NotFound)) => {}
-        Err(error) => return Err(error),
-    }
     tx.execute("INSERT INTO projects(id,directory,name,sort_order) VALUES(?1,?2,?3,(SELECT coalesce(max(sort_order),-1)+1 FROM projects))", params![value.project_id.to_string(),directory.to_string_lossy(),request.config.name]).map_err(db)?;
-    super::create_session_in(&tx, &value, None)?;
+    super::create_session_in(tx, value, None)?;
     tx.execute(
         "INSERT INTO bots(session_id,enabled,creation_spec,model_override) VALUES(?1,?2,?3,?4)",
-        params![value.id.to_string(), enabled, spec, request.config.model],
+        params![
+            value.id.to_string(),
+            request.config.enabled,
+            spec,
+            request.config.model
+        ],
     )
     .map_err(db)?;
     tx.execute(
@@ -291,37 +339,30 @@ pub(super) fn create_bot(
         params![value.project_id.to_string(), value.id.to_string()],
     )
     .map_err(db)?;
-    save_allowed_projects(&tx, value.id, &request.config.allowed_projects)?;
-    tx.commit().map_err(db)?;
-    Ok(())
+    save_allowed_projects(tx, value.id, &request.config.allowed_projects)
 }
 
-/// Persist bot configuration and scheduler enablement under the session revision.
-pub(super) fn update_bot(
-    c: &mut Connection,
-    value: Session,
+fn update_bot_in(
+    tx: &Transaction<'_>,
+    value: &Session,
     enabled: bool,
     expected: u64,
-    model_override: Option<String>,
-    allowed_projects: Vec<ProjectId>,
+    model_override: Option<&str>,
+    allowed_projects: &[ProjectId],
 ) -> Result<()> {
-    let tx = c.transaction().map_err(db)?;
-    let (previous, _) = bot(&tx, value.id)?;
-    if value.root_id != previous.root_id
-        || value.project_id != previous.project_id
-        || value.parent_id != previous.parent_id
-    {
-        return Err(AppError::Conflict.into());
-    }
-    super::update_session_in(&tx, &value, expected)?;
+    super::update_session_in(tx, value, expected)?;
     tx.execute(
         "UPDATE bots SET enabled=?2,model_override=?3 WHERE session_id=?1",
         params![value.id.to_string(), enabled, model_override],
     )
     .map_err(db)?;
-    save_allowed_projects(&tx, value.id, &allowed_projects)?;
-    tx.commit().map_err(db)?;
-    Ok(())
+    save_allowed_projects(tx, value.id, allowed_projects)
+}
+
+enum BotDispatch {
+    Unchanged,
+    Resume(Vec<SessionId>),
+    Stop(Vec<SessionId>),
 }
 
 fn validate_transport(transport: &ChannelTransport) -> Result<()> {
@@ -366,6 +407,14 @@ fn auto_account(c: &Connection, account: &str) -> Result<Option<BotAutoAccount>>
     )
     .optional()
     .map_err(db)
+}
+
+fn check_account_owner(c: &Connection, flags: &LiveControl, owner: SessionId) -> Result<()> {
+    let owner = get_session(c, owner)?;
+    if flags.is_stopping(&owner) {
+        return Err(AppError::Busy.into());
+    }
+    Ok(())
 }
 
 fn save_bot_auto_account(
@@ -433,16 +482,28 @@ fn save_weixin_login(
     Ok(account)
 }
 
-fn receive_from_account(
+fn accept_account_input(
     c: &mut Connection,
-    owner: BotAutoAccount,
-    credential_version: Option<String>,
-    session: Session,
-    name: String,
-    input: ChannelInput,
+    flags: &LiveControl,
+    catalog: &SharedCatalog,
+    request: AccountInput,
 ) -> Result<Option<(Item, bool)>> {
-    let account = owner.transport.account_id().ok_or(AppError::Forbidden)?;
+    let AccountInput {
+        account: owner,
+        credential_version,
+        input,
+        name,
+    } = request;
     let tx = c.transaction().map_err(db)?;
+    let (root, enabled) = match bot(&tx, owner.bot_id) {
+        Ok(bot) => bot,
+        Err(AshError::App(AppError::NotFound)) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if flags.is_stopping(&root) {
+        return Err(AppError::Busy.into());
+    }
+    let account = owner.transport.account_id().ok_or(AppError::Forbidden)?;
     let Some(current) = auto_account(&tx, &account)? else {
         return Ok(None);
     };
@@ -477,8 +538,14 @@ fn receive_from_account(
         .optional()
         .map_err(db)?;
     let channel = match existing {
-        Some(channel) => channel,
+        Some(channel) => {
+            if flags.is_stopping(&get_session(&tx, channel.bot_id)?) {
+                return Err(AppError::Busy.into());
+            }
+            channel
+        }
         None => {
+            let session = new_account_thread(&tx, &root, &name, catalog)?;
             let channel = ChannelConfiguration {
                 id: session.id.to_string(),
                 name,
@@ -487,7 +554,7 @@ fn receive_from_account(
                 conversation: input.conversation.clone(),
                 enabled: true,
             };
-            register_bot_thread(&tx, owner.bot_id, session, &channel)?;
+            register_bot_thread(&tx, &root, enabled, &session, &channel)?;
             tx.execute(
                 "INSERT INTO channels(id,bot_id,config,enabled) VALUES(?1,?2,?3,1)",
                 params![channel.id, channel.bot_id.to_string(), encode(&channel)?],
@@ -507,14 +574,42 @@ fn receive_from_account(
     Ok(Some(accepted))
 }
 
+fn new_account_thread(
+    c: &Connection,
+    root: &Session,
+    name: &str,
+    catalog: &SharedCatalog,
+) -> Result<Session> {
+    let preferred = model_override(c, root.id)?;
+    let catalog = catalog.read();
+    let model = preferred
+        .as_deref()
+        .filter(|model| catalog.models.context_window(model).is_ok())
+        .unwrap_or(&catalog.selected);
+    catalog
+        .models
+        .context_window(model)
+        .map_err(|error| AshError::Config(error.into()))?;
+    Ok(Session {
+        name: "channel".into(),
+        title: Some(name.to_owned()),
+        ..super::new_root(
+            SessionId::new(),
+            root.project_id,
+            model,
+            ash_agent::Profile::builtin("bot")?,
+        )
+    })
+}
+
 fn register_bot_thread(
     tx: &Transaction<'_>,
-    owner: SessionId,
-    session: Session,
+    root: &Session,
+    enabled: bool,
+    session: &Session,
     channel: &ChannelConfiguration,
 ) -> Result<()> {
-    let (root, enabled) = bot(tx, owner)?;
-    if bot_thread_owner(tx, owner)?.is_some()
+    if bot_thread_owner(tx, root.id)?.is_some()
         || session.project_id != root.project_id
         || session.id != session.root_id
         || session.parent_id.is_some()
@@ -524,7 +619,7 @@ fn register_bot_thread(
         return Err(AppError::Conflict.into());
     }
     required(&channel.name, SENDER_BYTES)?;
-    super::create_session_in(tx, &session, None)?;
+    super::create_session_in(tx, session, None)?;
     tx.execute(
         "INSERT INTO bots(session_id,enabled,creation_spec,model_override) VALUES(?1,?2,'{}',NULL)",
         params![session.id.to_string(), enabled],
@@ -532,7 +627,7 @@ fn register_bot_thread(
     .map_err(db)?;
     tx.execute(
         "INSERT INTO bot_threads(session_id,owner_id) VALUES(?1,?2)",
-        params![session.id.to_string(), owner.to_string()],
+        params![session.id.to_string(), root.id.to_string()],
     )
     .map_err(db)?;
     Ok(())
@@ -1075,6 +1170,7 @@ pub(super) fn delivery_page(
 }
 
 /// Persist an operator's enable or disable action independently of scheduling.
+#[cfg(test)]
 pub(super) fn set_enabled(c: &mut Connection, id: SessionId, enabled: bool) -> Result<()> {
     let tx = c.transaction().map_err(db)?;
     let (_, current) = bot(&tx, id)?;
@@ -1106,84 +1202,268 @@ pub(super) fn recover(c: &mut Connection, at: &str) -> Result<usize> {
     .map_err(db)
 }
 
+fn bot_threads(c: &Connection, owner: SessionId) -> Result<Vec<crate::BotThreadView>> {
+    query(
+        c,
+        "SELECT t.session_id,c.id AS channel_id,s.title,s.name,
+            (SELECT json_extract(i.body,'$.submission.created_at')
+             FROM channel_inputs ci JOIN items i ON i.id=ci.input_id
+             WHERE ci.channel_id=c.id ORDER BY ci.rowid DESC LIMIT 1) AS last_received_at
+     FROM bot_threads t
+     JOIN sessions s ON s.id=t.session_id LEFT JOIN channels c ON c.bot_id=t.session_id
+     WHERE t.owner_id=?1 ORDER BY s.created_at,s.id",
+        [owner.to_string()],
+        |row| {
+            Ok(crate::BotThreadView {
+                session_id: id(row, "session_id")?,
+                last_received_at: row.get("last_received_at")?,
+                channel_id: row
+                    .get::<_, Option<String>>("channel_id")?
+                    .unwrap_or_default(),
+                name: row
+                    .get::<_, Option<String>>("title")?
+                    .unwrap_or(row.get("name")?),
+            })
+        },
+    )
+}
+
+fn bot_view(
+    read: &super::read_api::MetadataRead<'_>,
+    session: Session,
+    enabled: bool,
+) -> Result<crate::BotView> {
+    let id = session.id;
+    if bot_thread_owner(read.db, id)?.is_some() {
+        return Err(AppError::NotFound.into());
+    }
+    Ok(crate::BotView {
+        configuration: crate::BotConfiguration {
+            name: session
+                .title
+                .clone()
+                .unwrap_or_else(|| session.name.clone()),
+            model: model_override(read.db, id)?,
+            profile: crate::BotProfile::builtin()?,
+            allowed_projects: allowed_projects(read.db, id)?,
+            enabled,
+        },
+        threads: bot_threads(read.db, id)?,
+        workspace: super::get_project(read.db, super::workspaces::project_in(read.db, id)?)?,
+        session: read.session(session)?,
+    })
+}
+
 impl Store {
+    pub(crate) async fn read_bot_views(&self) -> Result<Vec<crate::BotView>> {
+        self.read_metadata(None, |read| {
+            bots(read.db)?
+                .into_iter()
+                .map(|(session, enabled)| bot_view(&read, session, enabled))
+                .collect()
+        })
+        .await
+    }
+    pub(crate) async fn read_bot_view(&self, id: SessionId, owner: bool) -> Result<crate::BotView> {
+        self.read_metadata(None, move |read| {
+            let id = if owner {
+                bot_thread_owner(read.db, id)?.ok_or(AppError::NotFound)?
+            } else {
+                id
+            };
+            let (session, enabled) = bot(read.db, id)?;
+            bot_view(&read, session, enabled)
+        })
+        .await
+    }
+    #[cfg(test)]
     pub async fn bots(&self) -> Result<Vec<(Session, bool)>> {
         self.call(|c| bots(c)).await
     }
+    #[cfg(test)]
     pub async fn bot(&self, id: SessionId) -> Result<(Session, bool)> {
         self.call(move |c| bot(c, id)).await
     }
-    pub async fn bot_allowed_projects(&self, bot: SessionId) -> Result<Vec<ProjectId>> {
-        self.call(move |c| allowed_projects(c, bot)).await
-    }
-    pub async fn bot_workspace_allowed(
-        &self,
-        root: SessionId,
-        workspace: ProjectId,
-    ) -> Result<bool> {
-        self.call(move |c| workspace_allowed(c, root, workspace))
-            .await
-    }
+    #[cfg(test)]
     pub async fn bot_enabled(&self, id: SessionId) -> Result<Option<bool>> {
         self.call(move |c| bot_enabled(c, id)).await
     }
-    pub async fn bot_model_override(&self, id: SessionId) -> Result<Option<String>> {
-        self.call(move |c| {
-            c.query_row(
-                "SELECT CASE WHEN t.owner_id IS NULL THEN b.model_override ELSE owner.model_override END FROM bots b
-                 LEFT JOIN bot_threads t ON t.session_id=b.session_id LEFT JOIN bots owner ON owner.session_id=t.owner_id
-                 WHERE b.session_id=?1",
-                [id.to_string()],
-                |r| r.get(0),
-            )
-            .map_err(db)
+
+    pub(crate) async fn bot_needs_workspace(
+        &self,
+        request: CreateBot,
+        catalog: SharedCatalog,
+    ) -> Result<bool> {
+        self.read(move |c| {
+            if replay_creation(c, &request)? {
+                return Ok(false);
+            }
+            prepare_creation(c, &request, &catalog.read())?;
+            validate_allowed_projects(c, &request.config.allowed_projects)?;
+            Ok(true)
         })
         .await
     }
-    pub async fn bot_thread_owner(&self, session: SessionId) -> Result<Option<SessionId>> {
-        self.call(move |c| bot_thread_owner(c, session)).await
-    }
-    pub async fn bot_threads(&self, owner: SessionId) -> Result<Vec<crate::BotThreadView>> {
+
+    pub(crate) async fn accept_bot_creation(
+        &self,
+        request: CreateBot,
+        directory: Option<PathBuf>,
+        catalog: SharedCatalog,
+        permit: Option<OwnedSemaphorePermit>,
+    ) -> Result<crate::BotView> {
+        let store = self.clone();
         self.call(move |c| {
-            query(
-                c,
-                "SELECT t.session_id,c.id AS channel_id,s.title,s.name,
-                    (SELECT json_extract(i.body,'$.submission.created_at')
-                     FROM channel_inputs ci JOIN items i ON i.id=ci.input_id
-                     WHERE ci.channel_id=c.id ORDER BY ci.rowid DESC LIMIT 1) AS last_received_at
-             FROM bot_threads t
-             JOIN sessions s ON s.id=t.session_id LEFT JOIN channels c ON c.bot_id=t.session_id
-             WHERE t.owner_id=?1 ORDER BY s.created_at,s.id",
-                [owner.to_string()],
-                |row| {
-                    Ok(crate::BotThreadView {
-                        session_id: id(row, "session_id")?,
-                        last_received_at: row.get("last_received_at")?,
-                        channel_id: row
-                            .get::<_, Option<String>>("channel_id")?
-                            .unwrap_or_default(),
-                        name: row
-                            .get::<_, Option<String>>("title")?
-                            .unwrap_or(row.get("name")?),
-                    })
-                },
-            )
+            let _permit = permit;
+            let tx = c.transaction().map_err(db)?;
+            let id = request.id;
+            if replay_creation(&tx, &request)? {
+                let (session, enabled) = bot(&tx, id)?;
+                return bot_view(&store.sample_metadata(&tx, Some(id)), session, enabled);
+            }
+            let directory = directory.ok_or(AppError::Conflict)?;
+            let session = {
+                let catalog = catalog.read();
+                let (project, model) = prepare_creation(&tx, &request, &catalog)?;
+                Session {
+                    title: Some(request.config.name.clone()),
+                    ..super::new_root(id, project, model, ash_agent::Profile::builtin("bot")?)
+                }
+            };
+            insert_bot_in(&tx, &session, &request, &directory)?;
+            let view = bot_view(
+                &store.sample_metadata(&tx, Some(id)),
+                session,
+                request.config.enabled,
+            )?;
+            let flags = store.control.read();
+            if flags.shutdown {
+                return Err(AppError::StorageUnavailable.into());
+            }
+            tx.commit().map_err(db)?;
+            store.input_changes.notify_session(id);
+            Ok(view)
         })
         .await
     }
+
+    #[cfg(test)]
     pub async fn bot_creation(&self, id: SessionId) -> Result<Option<CreateBot>> {
         self.call(move |c| bot_creation(c, id)).await
     }
+    #[cfg(test)]
     pub async fn create_bot(
         &self,
         value: Session,
         enabled: bool,
         request: CreateBot,
-        directory: std::path::PathBuf,
+        directory: PathBuf,
     ) -> Result<()> {
-        self.call(move |c| create_bot(c, value, enabled, request, directory))
-            .await
+        assert_eq!(enabled, request.config.enabled);
+        self.call(move |c| {
+            let tx = c.transaction().map_err(db)?;
+            if replay_creation(&tx, &request)? {
+                return Ok(());
+            }
+            match get_session(&tx, value.id) {
+                Ok(_) => return Err(AppError::Conflict.into()),
+                Err(AshError::App(AppError::NotFound)) => {}
+                Err(error) => return Err(error),
+            }
+            insert_bot_in(&tx, &value, &request, &directory)?;
+            tx.commit().map_err(db)
+        })
+        .await
     }
+    pub(crate) async fn mutate_bot(
+        &self,
+        id: SessionId,
+        mutation: BotMutation,
+        catalog: SharedCatalog,
+        permit: Option<OwnedSemaphorePermit>,
+    ) -> Result<crate::BotView> {
+        use super::dispatch::{resume_root_in, stop_root_in};
+
+        let store = self.clone();
+        self.call(move |c| {
+            let _permit = permit;
+            let mut flags = store.control.write();
+            if flags.shutdown {
+                return Err(AppError::StorageUnavailable.into());
+            }
+            let tx = c.transaction().map_err(db)?;
+            let (mut owner, was_enabled) = bot(&tx, id)?;
+            if bot_thread_owner(&tx, id)?.is_some() {
+                return Err(AppError::NotFound.into());
+            }
+            let dispatch = match mutation {
+                BotMutation::Enable(true) => {
+                    BotDispatch::Resume(resume_root_in(&tx, &flags, &owner)?)
+                }
+                BotMutation::Enable(false) => BotDispatch::Stop(stop_root_in(&tx, &owner)?),
+                BotMutation::Configure { config, revision } => {
+                    if flags.is_stopping(&owner) {
+                        return Err(AppError::Busy.into());
+                    }
+                    if revision != owner.revision {
+                        return Err(AppError::Conflict.into());
+                    }
+                    let model = {
+                        let catalog = catalog.read();
+                        let model = config.model.as_deref().unwrap_or(&catalog.selected);
+                        catalog
+                            .models
+                            .context_window(model)
+                            .map_err(|error| AshError::Config(error.into()))?;
+                        ash_core::ModelId::new(model)
+                    };
+                    owner.title = Some(config.name);
+                    owner.config.profile = Some(ash_agent::Profile::builtin("bot")?);
+                    owner.config.model = model;
+                    update_bot_in(
+                        &tx,
+                        &owner,
+                        config.enabled,
+                        revision,
+                        config.model.as_deref(),
+                        &config.allowed_projects,
+                    )?;
+                    match (was_enabled, config.enabled) {
+                        (_, false) => BotDispatch::Stop(stop_root_in(&tx, &owner)?),
+                        (false, true) => BotDispatch::Resume(resume_root_in(&tx, &flags, &owner)?),
+                        (true, true) => BotDispatch::Unchanged,
+                    }
+                }
+            };
+            let (session, enabled) = bot(&tx, id)?;
+            let mut response_flags = flags.clone();
+            if let BotDispatch::Stop(scopes) = &dispatch {
+                response_flags.scopes.extend(scopes);
+            }
+            let view = bot_view(
+                &store.sample_metadata_with_control(&tx, Some(id), response_flags),
+                session,
+                enabled,
+            )?;
+            tx.commit().map_err(db)?;
+            match dispatch {
+                BotDispatch::Stop(scopes) => {
+                    store.track_committed_stop(&mut flags, id, scopes);
+                }
+                BotDispatch::Resume(sessions) => {
+                    for id in sessions {
+                        store.notify_input(id, false);
+                    }
+                }
+                BotDispatch::Unchanged => {}
+            }
+            store.input_changes.notify_session(id);
+            Ok(view)
+        })
+        .await
+    }
+
+    #[cfg(test)]
     pub async fn update_bot(
         &self,
         value: Session,
@@ -1193,25 +1473,29 @@ impl Store {
         allowed_projects: Vec<ProjectId>,
     ) -> Result<()> {
         self.call(move |c| {
-            update_bot(
-                c,
-                value,
+            let tx = c.transaction().map_err(db)?;
+            bot(&tx, value.id)?;
+            update_bot_in(
+                &tx,
+                &value,
                 enabled,
                 expected,
-                model_override,
-                allowed_projects,
-            )
+                model_override.as_deref(),
+                &allowed_projects,
+            )?;
+            tx.commit().map_err(db)
         })
         .await
     }
+    #[cfg(test)]
     pub async fn set_bot_enabled(&self, id: SessionId, enabled: bool) -> Result<()> {
         self.call(move |c| set_enabled(c, id, enabled)).await
     }
     pub async fn native_channels(&self) -> Result<Vec<ChannelConfiguration>> {
-        self.call(|c| query(c, "SELECT c.* FROM channels c JOIN bot_account_threads r ON r.session_id=c.bot_id ORDER BY c.id", [], channel_row)).await
+        self.read(|c| query(c, "SELECT c.* FROM channels c JOIN bot_account_threads r ON r.session_id=c.bot_id ORDER BY c.id", [], channel_row)).await
     }
     pub async fn bot_auto_accounts(&self) -> Result<Vec<BotAutoAccount>> {
-        self.call(|c| {
+        self.read(|c| {
             query(
                 c,
                 "SELECT bot_id,transport FROM bot_channel_accounts ORDER BY account_id",
@@ -1226,8 +1510,13 @@ impl Store {
         account: BotAutoAccount,
         credential: Option<SecretString>,
     ) -> Result<BotAutoAccount> {
-        self.call(move |c| save_bot_auto_account(c, account, credential))
-            .await
+        let control = self.control.clone();
+        self.call(move |c| {
+            let flags = control.read();
+            check_account_owner(c, &flags, account.bot_id)?;
+            save_bot_auto_account(c, account, credential)
+        })
+        .await
     }
     pub async fn save_weixin_login(
         &self,
@@ -1235,11 +1524,21 @@ impl Store {
         id: String,
         token: SecretString,
     ) -> Result<BotAutoAccount> {
-        self.call(move |c| save_weixin_login(c, bot, id, token))
-            .await
+        let control = self.control.clone();
+        self.call(move |c| {
+            let flags = control.read();
+            check_account_owner(c, &flags, bot)?;
+            save_weixin_login(c, bot, id, token)
+        })
+        .await
     }
     pub async fn delete_bot_auto_account(&self, bot: SessionId, account: String) -> Result<()> {
+        let control = self.control.clone();
         self.call(move |c| {
+            let guard = control.read();
+            if guard.shutdown {
+                return Err(AppError::StorageUnavailable.into());
+            }
             let deleted = c
                 .execute(
                     "DELETE FROM bot_channel_accounts WHERE account_id=?1 AND bot_id=?2",
@@ -1253,22 +1552,29 @@ impl Store {
         })
         .await
     }
-    pub async fn receive_from_account(
+    pub(crate) async fn accept_account_input(
         &self,
-        account: BotAutoAccount,
-        version: Option<String>,
-        session: Session,
-        name: String,
-        input: ChannelInput,
+        request: AccountInput,
+        catalog: SharedCatalog,
+        permit: Option<OwnedSemaphorePermit>,
     ) -> Result<Option<(Item, bool)>> {
-        self.call(move |c| receive_from_account(c, account, version, session, name, input))
-            .await
+        let store = self.clone();
+        self.call(move |c| {
+            let _permit = permit;
+            let flags = store.control.read();
+            let accepted = accept_account_input(c, &flags, &catalog, request)?;
+            if let Some((item, true)) = &accepted {
+                store.notify_input(item.session_id, true);
+            }
+            Ok(accepted)
+        })
+        .await
     }
     pub async fn channel_credential(&self, account: String) -> Result<Option<SecretString>> {
-        self.call(move |c| channel_credential(c, &account)).await
+        self.read(move |c| channel_credential(c, &account)).await
     }
     pub async fn channel_credential_versions(&self) -> Result<BTreeMap<String, String>> {
-        self.call(|c| {
+        self.read(|c| {
             query(
                 c,
                 "SELECT account_id,version FROM channel_credentials",
@@ -1279,6 +1585,7 @@ impl Store {
         })
         .await
     }
+    #[cfg(test)]
     pub async fn channel_input_owner(&self, input: ItemId) -> Result<SessionId> {
         self.call(move |c| input_owner(c, input)).await
     }
@@ -1304,7 +1611,6 @@ impl Store {
             },
             source,
             InputMode::Followup,
-            None,
         )
         .await
     }
@@ -1313,33 +1619,69 @@ impl Store {
         self.call(move |c| task_sources_in(c, execution)).await
     }
     pub async fn claim_delivery(&self) -> Result<Option<(ChannelDelivery, ChannelConfiguration)>> {
-        self.call(claim_delivery).await
+        let control = self.control.clone();
+        self.call(move |c| {
+            let guard = control.read();
+            if guard.shutdown {
+                return Err(AppError::StorageUnavailable.into());
+            }
+            claim_delivery(c)
+        })
+        .await
     }
     pub async fn finish_delivery(
         &self,
         id: String,
         outcome: DeliveryOutcome,
     ) -> Result<ChannelDelivery> {
-        self.call(move |c| finish_delivery(c, &id, outcome)).await
+        let control = self.control.clone();
+        self.call(move |c| {
+            let guard = control.read();
+            if guard.shutdown {
+                return Err(AppError::StorageUnavailable.into());
+            }
+            finish_delivery(c, &id, outcome)
+        })
+        .await
     }
     pub async fn retry_delivery(&self, id: String) -> Result<ChannelDelivery> {
-        self.call(move |c| retry_delivery(c, id)).await
+        let control = self.control.clone();
+        self.call(move |c| {
+            let guard = control.read();
+            if guard.shutdown {
+                return Err(AppError::StorageUnavailable.into());
+            }
+            retry_delivery(c, id)
+        })
+        .await
     }
     pub async fn retry_unknown_delivery(&self, id: String) -> Result<ChannelDelivery> {
-        self.call(move |c| retry_unknown_delivery(c, id)).await
+        let control = self.control.clone();
+        self.call(move |c| {
+            let guard = control.read();
+            if guard.shutdown {
+                return Err(AppError::StorageUnavailable.into());
+            }
+            retry_unknown_delivery(c, id)
+        })
+        .await
     }
     pub async fn delivery_page(
         &self,
         bot: SessionId,
         query: crate::DeliveryQuery,
     ) -> Result<crate::DeliveryPage> {
-        self.call(move |c| delivery_page(c, bot, query)).await
+        self.read(move |c| delivery_page(c, bot, query)).await
     }
     pub async fn list_deliveries(&self, bot: Option<SessionId>) -> Result<Vec<ChannelDelivery>> {
-        self.call(move |c| deliveries(c, bot)).await
+        self.read(move |c| deliveries(c, bot)).await
+    }
+    pub(crate) async fn bot_resource_directory(&self, id: ProjectId) -> Result<std::path::PathBuf> {
+        self.read(move |c| Ok(super::get_project(c, id)?.directory))
+            .await
     }
     pub async fn account_cursor(&self, id: String) -> Result<Option<String>> {
-        self.call(move |c| account_cursor(c, &id)).await
+        self.read(move |c| account_cursor(c, &id)).await
     }
     pub async fn set_account_cursor(
         &self,
@@ -1347,8 +1689,15 @@ impl Store {
         expected: Option<String>,
         next: String,
     ) -> Result<()> {
-        self.call(move |c| set_account_cursor(c, &id, expected, next))
-            .await
+        let control = self.control.clone();
+        self.call(move |c| {
+            let guard = control.read();
+            if guard.shutdown {
+                return Err(AppError::StorageUnavailable.into());
+            }
+            set_account_cursor(c, &id, expected, next)
+        })
+        .await
     }
 }
 
@@ -1432,6 +1781,60 @@ mod tests {
         (dir, store, session)
     }
 
+    #[tokio::test]
+    async fn dispatch_uses_the_bot_enablement_at_its_transaction_boundary() {
+        let (_dir, store, session) = fixture().await;
+        store.set_bot_enabled(session.id, false).await.unwrap();
+        assert_eq!(store.bot_enabled(session.id).await.unwrap(), Some(false));
+        store
+            .send_mode(
+                session.selected_branch_id,
+                ItemId::new(),
+                "queued".into(),
+                None,
+                None,
+                ash_core::InputMode::Followup,
+            )
+            .await
+            .unwrap();
+        // The earlier disabled observation must not override a later enablement.
+        store.set_bot_enabled(session.id, true).await.unwrap();
+        let claimed = store
+            .claim_dispatch(session.selected_branch_id, None)
+            .await
+            .unwrap();
+        assert!(claimed.is_some());
+        assert_eq!(
+            store.dispatch_state(session.id).await.unwrap(),
+            crate::storage::DispatchState::Queued
+        );
+        store.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn direct_bot_views_include_live_headers_and_reject_thread_identity() {
+        let (_dir, store, owner, thread, _, _) = private_fixture().await;
+        let listed = store.read_bot_views().await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].session.session.id, owner.id);
+        assert_eq!(listed[0].threads[0].session_id, thread.id);
+        assert_eq!(
+            store
+                .read_bot_view(thread.id, true)
+                .await
+                .unwrap()
+                .session
+                .session
+                .id,
+            owner.id
+        );
+        assert!(matches!(
+            store.read_bot_view(thread.id, false).await,
+            Err(AshError::App(AppError::NotFound))
+        ));
+        store.close().await.unwrap();
+    }
+
     async fn private_fixture() -> (
         tempfile::TempDir,
         Store,
@@ -1471,13 +1874,6 @@ mod tests {
             .await
             .unwrap()
             .remove(&account_id);
-        let id = SessionId::new();
-        let thread = Session {
-            id,
-            root_id: id,
-            selected_branch_id: BranchId::new(),
-            ..owner.clone()
-        };
         let mut input = incoming("external", "alice", "hello");
         input.conversation = match account.transport {
             ChannelTransport::Qq { .. } => "c2c:alice",
@@ -1486,18 +1882,18 @@ mod tests {
         }
         .into();
         input.reply_context = Some("context".into());
-        let (item, fresh) = store
-            .receive_from_account(account, version, thread.clone(), "Alice".into(), input)
+        let (item, fresh) = receive_account(&store, account, version, "Alice".into(), input)
             .await
             .unwrap()
             .unwrap();
         assert!(fresh);
+        let thread = store.session(item.session_id).await.unwrap();
         let channel = store
             .native_channels()
             .await
             .unwrap()
             .into_iter()
-            .find(|channel| channel.bot_id == id)
+            .find(|channel| channel.bot_id == thread.id)
             .unwrap();
         (dir, store, owner, thread, channel, item)
     }
@@ -1505,7 +1901,6 @@ mod tests {
     async fn receive_private(
         store: &Store,
         owner: &Session,
-        thread: &Session,
         channel: &ChannelConfiguration,
         input: ChannelInput,
     ) -> Result<Option<(Item, bool)>> {
@@ -1517,13 +1912,39 @@ mod tests {
             .channel_credential_versions()
             .await?
             .remove(&account.transport.account_id().unwrap());
+        receive_account(store, account, version, channel.name.clone(), input).await
+    }
+
+    async fn receive_account(
+        store: &Store,
+        account: BotAutoAccount,
+        credential_version: Option<String>,
+        name: String,
+        input: ChannelInput,
+    ) -> Result<Option<(Item, bool)>> {
+        let models = crate::Models::from_config(
+            serde_json::from_value(serde_json::json!({
+                "providers": {"p": {"api_key": "test", "models": {
+                    "m": {"protocol": "openai", "context_window": 200000}
+                }}}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let catalog = Arc::new(parking_lot::RwLock::new(Catalog {
+            selected: "p/m".into(),
+            models: Arc::new(models),
+        }));
         store
-            .receive_from_account(
-                account,
-                version,
-                thread.clone(),
-                channel.name.clone(),
-                input,
+            .accept_account_input(
+                AccountInput {
+                    account,
+                    credential_version,
+                    name,
+                    input,
+                },
+                catalog,
+                None,
             )
             .await
     }
@@ -1541,9 +1962,9 @@ mod tests {
 
     #[tokio::test]
     async fn private_channel_route_is_required_for_dispatch_and_delivery() {
-        let (_dir, store, _owner, thread, _channel, input) = private_fixture().await;
+        let (dir, store, _owner, thread, _channel, input) = private_fixture().await;
         let item_id = input.id.to_string();
-        let set_conversation = |value: &'static str| {
+        let set_conversation = |store: &Store, value: &'static str| {
             let store = store.clone();
             let item_id = item_id.clone();
             async move {
@@ -1560,12 +1981,22 @@ mod tests {
                     .unwrap();
             }
         };
-        set_conversation("c2c:someone-else").await;
+        set_conversation(&store, "c2c:someone-else").await;
+        store.close().await.unwrap();
+        let store = Store::open(dir.path()).await.unwrap();
+        assert_eq!(
+            store.dispatch_state(thread.id).await.unwrap(),
+            crate::storage::DispatchState::Idle
+        );
         assert!(!store
             .startable_input_pending(thread.selected_branch_id)
             .await
             .unwrap());
-        assert!(!store.startable_bots().await.unwrap().contains(&thread.id));
+        assert!(store
+            .claim_dispatch(thread.selected_branch_id, None)
+            .await
+            .unwrap()
+            .is_none());
         assert!(store
             .claim_authorized(
                 thread.selected_branch_id,
@@ -1574,8 +2005,20 @@ mod tests {
             .await
             .unwrap()
             .is_none());
-        set_conversation("c2c:alice").await;
-        let (_, turn) = claim(&store, thread.selected_branch_id).await;
+        set_conversation(&store, "c2c:alice").await;
+        store.close().await.unwrap();
+        let store = Store::open(dir.path()).await.unwrap();
+        assert_eq!(
+            store.dispatch_state(thread.id).await.unwrap(),
+            crate::storage::DispatchState::Queued
+        );
+        let (claimed, turn) = store
+            .claim_dispatch(thread.selected_branch_id, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(claimed.id, input.id);
+        let turn = accept_initial(&store, &turn).await;
         assistant_text(&store, &turn, &["private reply"]).await;
         store
             .finish_execution(
@@ -1586,9 +2029,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(store.list_deliveries(None).await.unwrap().len(), 1);
-        set_conversation("c2c:someone-else").await;
+        set_conversation(&store, "c2c:someone-else").await;
         assert!(store.claim_delivery().await.unwrap().is_none());
-        set_conversation("c2c:alice").await;
+        set_conversation(&store, "c2c:alice").await;
         assert_eq!(
             store.claim_delivery().await.unwrap().unwrap().0.input_id,
             input.id
@@ -1638,21 +2081,14 @@ mod tests {
             .await
             .unwrap()
             .remove(&account.transport.account_id().unwrap());
-        let bob_id = SessionId::new();
-        let bob = Session {
-            id: bob_id,
-            root_id: bob_id,
-            selected_branch_id: BranchId::new(),
-            ..owner.clone()
-        };
         let mut incoming = incoming("external", "bob", "hello");
         incoming.conversation = "c2c:bob".into();
-        let (second, fresh) = store
-            .receive_from_account(account, version, bob.clone(), "Bob".into(), incoming)
+        let (second, fresh) = receive_account(&store, account, version, "Bob".into(), incoming)
             .await
             .unwrap()
             .unwrap();
         assert!(fresh);
+        let bob = store.session(second.session_id).await.unwrap();
         assert_ne!(alice.id, bob.id);
         assert_eq!(store.channel_input_owner(first.id).await.unwrap(), alice.id);
         assert_eq!(store.channel_input_owner(second.id).await.unwrap(), bob.id);
@@ -1722,7 +2158,7 @@ mod tests {
         assert_eq!(store.task_sources(turn.id).await.unwrap(), vec![input.id]);
         let mut incoming = private_input(&channel, "external", "alice", "hello");
         incoming.reply_context = Some("context".into());
-        let (replayed, fresh) = receive_private(&store, &owner, &thread, &channel, incoming)
+        let (replayed, fresh) = receive_private(&store, &owner, &channel, incoming)
             .await
             .unwrap()
             .unwrap();
@@ -1989,7 +2425,6 @@ mod tests {
                 receive_private(
                     &store,
                     &owner,
-                    &session,
                     &channel,
                     private_input(&channel, &index.to_string(), "alice", "hello"),
                 )
@@ -2033,16 +2468,9 @@ mod tests {
             store.claim_delivery().await.unwrap().is_none(),
             "same channel must wait for its Sending row"
         );
-        let other_id = SessionId::new();
-        let other = Session {
-            id: other_id,
-            root_id: other_id,
-            selected_branch_id: BranchId::new(),
-            ..owner.clone()
-        };
         let mut input = private_input(&channel, "e2", "bob", "reply");
         input.conversation = "p2p:bob".into();
-        let (input, _) = receive_private(&store, &owner, &other, &channel, input)
+        let (input, _) = receive_private(&store, &owner, &channel, input)
             .await
             .unwrap()
             .unwrap();
@@ -2211,20 +2639,6 @@ mod tests {
             Err(AshError::App(AppError::Conflict))
         ));
         store.close().await.unwrap();
-        {
-            // Reopen a schema-41 root Bot whose original request omitted enablement.
-            let db = Connection::open(dir.path().join("ash.sqlite3")).unwrap();
-            db.execute_batch(
-                "DROP TABLE bot_schedules; CREATE INDEX items_turn ON items(turn_id,position);",
-            )
-            .unwrap();
-            db.pragma_update(None, "user_version", 41).unwrap();
-            db.execute(
-                "UPDATE bots SET creation_spec=json_remove(creation_spec,'$.config.enabled') WHERE session_id=?1",
-                [session.id.to_string()],
-            )
-            .unwrap();
-        }
         let store = Store::open(dir.path()).await.unwrap();
         assert_eq!(
             store.bot_creation(session.id).await.unwrap(),
@@ -2305,7 +2719,6 @@ mod tests {
         let (queued, fresh) = receive_private(
             &store,
             &owner,
-            &session,
             &channel,
             private_input(&channel, "e2", "alice", "queued"),
         )
@@ -2316,7 +2729,7 @@ mod tests {
         assert_eq!(queued.session_id, session.id);
         let mut replay = private_input(&channel, "external", "alice", "hello");
         replay.reply_context = Some("context".into());
-        let (message, fresh) = receive_private(&store, &owner, &session, &channel, replay)
+        let (message, fresh) = receive_private(&store, &owner, &channel, replay)
             .await
             .unwrap()
             .unwrap();
@@ -2337,7 +2750,7 @@ mod tests {
         store.call(move |c| { c.execute("UPDATE channels SET enabled=0,config=json_set(config,'$.enabled',json('false')) WHERE id=?1", [id]).map_err(db)?; Ok(()) }).await.unwrap();
         let mut original = private_input(&channel, "external", "alice", "hello");
         original.reply_context = Some("context".into());
-        let (replay, fresh) = receive_private(&store, &owner, &session, &channel, original.clone())
+        let (replay, fresh) = receive_private(&store, &owner, &channel, original.clone())
             .await
             .unwrap()
             .unwrap();
@@ -2350,13 +2763,12 @@ mod tests {
         let mut changed = original;
         changed.input = Input::user("changed");
         assert!(matches!(
-            receive_private(&store, &owner, &session, &channel, changed).await,
+            receive_private(&store, &owner, &channel, changed).await,
             Err(AshError::App(AppError::Conflict))
         ));
         assert!(receive_private(
             &store,
             &owner,
-            &session,
             &channel,
             private_input(&channel, "e2", "alice", "new")
         )
@@ -2364,7 +2776,7 @@ mod tests {
         .unwrap()
         .is_none());
         let wrong = private_input(&channel, "e4", "bob", "wrong conversation");
-        assert!(receive_private(&store, &owner, &session, &channel, wrong)
+        assert!(receive_private(&store, &owner, &channel, wrong)
             .await
             .unwrap()
             .is_none());
@@ -2399,26 +2811,18 @@ mod tests {
             .await
             .unwrap()
             .remove(&account_id);
-        let new_id = SessionId::new();
-        let new_thread = Session {
-            id: new_id,
-            root_id: new_id,
-            selected_branch_id: BranchId::new(),
-            ..owner.clone()
-        };
         let mut incoming = private_input(&old_channel, "external", "alice", "hello");
         incoming.reply_context = Some("new-reply-context".into());
-        let (new, fresh) = store
-            .receive_from_account(
-                new_account.clone(),
-                version.clone(),
-                new_thread.clone(),
-                "Alice".into(),
-                incoming.clone(),
-            )
-            .await
-            .unwrap()
-            .unwrap();
+        let (new, fresh) = receive_account(
+            &store,
+            new_account.clone(),
+            version.clone(),
+            "Alice".into(),
+            incoming.clone(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert!(fresh);
         assert_ne!(new.id, old.id);
         assert!(matches!(
@@ -2426,17 +2830,11 @@ mod tests {
             TurnState::Pending { .. }
         ));
         assert_eq!(*store.item(old.id).await.unwrap(), *saved_old);
-        let (replay, fresh) = store
-            .receive_from_account(
-                new_account,
-                version,
-                new_thread.clone(),
-                "Alice".into(),
-                incoming,
-            )
-            .await
-            .unwrap()
-            .unwrap();
+        let (replay, fresh) =
+            receive_account(&store, new_account, version, "Alice".into(), incoming)
+                .await
+                .unwrap()
+                .unwrap();
         assert!(!fresh);
         assert_eq!(replay.id, new.id);
         let reply = complete_reply(&store, &new, "new answer").await;
@@ -2463,37 +2861,40 @@ mod tests {
     #[tokio::test]
     async fn failed_channel_receipts_roll_back_and_committed_replays_survive_restart() {
         let (dir, store, owner, _, channel, _) = private_fixture().await;
-        let id = SessionId::new();
-        let thread = Session {
-            id,
-            root_id: id,
-            selected_branch_id: BranchId::new(),
-            ..owner.clone()
-        };
+        store.input_changes.take();
         let mut incoming = private_input(&channel, "new-event", "bob", "hello");
         incoming.conversation = "c2c:bob".into();
         store.call(|c| c.execute_batch("CREATE TEMP TRIGGER reject_receipt BEFORE INSERT ON channel_inputs BEGIN SELECT RAISE(ABORT, 'receipt unavailable'); END;").map_err(db)).await.unwrap();
-        assert!(
-            receive_private(&store, &owner, &thread, &channel, incoming.clone())
-                .await
-                .is_err()
+        assert!(receive_private(&store, &owner, &channel, incoming.clone())
+            .await
+            .is_err());
+        assert_eq!(
+            store.native_channels().await.unwrap(),
+            vec![channel.clone()]
         );
-        assert!(matches!(
-            store.session(id).await,
-            Err(AshError::App(AppError::NotFound))
-        ));
+        assert_eq!(
+            store
+                .read_bot_view(owner.id, false)
+                .await
+                .unwrap()
+                .threads
+                .len(),
+            1
+        );
+        assert!(store.input_changes.take().is_empty());
         store
             .call(|c| c.execute_batch("DROP TRIGGER reject_receipt;").map_err(db))
             .await
             .unwrap();
-        let (first, fresh) = receive_private(&store, &owner, &thread, &channel, incoming.clone())
+        let (first, fresh) = receive_private(&store, &owner, &channel, incoming.clone())
             .await
             .unwrap()
             .unwrap();
         assert!(fresh);
+        let thread = store.session(first.session_id).await.unwrap();
         store.close().await.unwrap();
         let store = Store::open(dir.path()).await.unwrap();
-        let (replay, fresh) = receive_private(&store, &owner, &thread, &channel, incoming)
+        let (replay, fresh) = receive_private(&store, &owner, &channel, incoming)
             .await
             .unwrap()
             .unwrap();
@@ -2700,7 +3101,6 @@ mod tests {
         let (foreign, _) = receive_private(
             &store,
             &owner,
-            &session,
             &channel,
             private_input(&channel, "e2", "alice", "other"),
         )
@@ -2822,7 +3222,7 @@ mod tests {
         ));
 
         let input = private_input(&channel, "second", "alice", "second request");
-        let (next, fresh) = receive_private(&store, &owner, &session, &channel, input)
+        let (next, fresh) = receive_private(&store, &owner, &channel, input)
             .await
             .unwrap()
             .unwrap();
@@ -2871,7 +3271,7 @@ mod tests {
 
     #[tokio::test]
     async fn delivery_outcomes_are_utf8_bounded_before_terminal_storage() {
-        let (_dir, store, owner, session, channel, origin) = private_fixture().await;
+        let (_dir, store, owner, _, channel, origin) = private_fixture().await;
         for (index, outcome) in [
             DeliveryOutcome::Sent {
                 receipt: "界".repeat(4096),
@@ -2891,7 +3291,7 @@ mod tests {
             } else {
                 let external = format!("outcome-{index}");
                 let input = private_input(&channel, &external, "alice", "request");
-                receive_private(&store, &owner, &session, &channel, input)
+                receive_private(&store, &owner, &channel, input)
                     .await
                     .unwrap()
                     .unwrap()
@@ -3129,10 +3529,10 @@ mod tests {
 
     #[tokio::test]
     async fn reply_context_is_part_of_the_immutable_input_fingerprint() {
-        let (_dir, store, owner, session, channel, origin) = private_fixture().await;
+        let (_dir, store, owner, _, channel, origin) = private_fixture().await;
         let mut input = private_input(&channel, "external", "alice", "hello");
         input.reply_context = Some("context".into());
-        let (replay, fresh) = receive_private(&store, &owner, &session, &channel, input.clone())
+        let (replay, fresh) = receive_private(&store, &owner, &channel, input.clone())
             .await
             .unwrap()
             .unwrap();
@@ -3140,7 +3540,7 @@ mod tests {
         assert_eq!(replay.id, origin.id);
         input.reply_context = Some("thread-2".into());
         assert!(matches!(
-            receive_private(&store, &owner, &session, &channel, input).await,
+            receive_private(&store, &owner, &channel, input).await,
             Err(AshError::App(AppError::Conflict))
         ));
         let delivery = complete_reply(&store, &origin, "done").await;

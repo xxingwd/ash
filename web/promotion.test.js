@@ -1,6 +1,6 @@
 import { chromium } from 'playwright';
 import assert from 'node:assert/strict';
-import { makeTurnSession, mockTurnRpc, turnSnapshot, waitForApp } from './test-helpers.js';
+import { makeTurnSession, mockTurnRpc, turnFixture, waitForApp } from './test-helpers.js';
 
 const browser = await chromium.launch({
   executablePath: process.env.ASH_WEB_BROWSER_PATH,
@@ -58,37 +58,45 @@ await page.addInitScript(
   { source },
 );
 
-await mockTurnRpc(page, async (call) => {
-  switch (call.method) {
-    case 'model/list':
-      return { current: '', choices: [] };
-    case 'subscription/unsubscribe':
-      return null;
-    case 'subscription/subscribe': {
-      const scope = call.params.scope;
-      const subscription_id = JSON.stringify(scope);
-      const snapshot = turnSnapshot(scope, [project], [source, other]);
-      if (scope.kind === 'session' && scope.session_id === source.id) {
-        snapshot.turns.push(pendingTurn);
-        snapshot.items.push(pending);
-        snapshot.queue_range_id = 'promotion-queue';
+await mockTurnRpc(
+  page,
+  async (call, _socket, rpcState) => {
+    switch (call.method) {
+      case 'model/list':
+        return { current: '', choices: [] };
+      case 'subscription/unsubscribe':
+        return null;
+      case 'subscription/subscribe': {
+        const scope = call.params.scope;
+
+        const snapshot = turnFixture(scope, [project], [source, other]);
+        rpcState.seed(snapshot);
+        return null;
       }
-      return { subscription_id, snapshot };
+      case 'session/queue':
+        return {
+          branch_id: call.params.branch_id,
+          after: call.params.after ?? null,
+          turns: call.params.session_id === source.id ? [pendingTurn] : [],
+          items: call.params.session_id === source.id ? [pending] : [],
+          next: null,
+        };
+      case 'session/promote': {
+        const request = { params: call.params };
+        request.settled = new Promise((resolve, reject) => {
+          request.resolve = resolve;
+          request.reject = reject;
+        });
+        promotions.push(request);
+        await request.settled;
+        return {};
+      }
+      default:
+        throw new Error(`Unexpected promotion RPC: ${call.method}`);
     }
-    case 'session/promote': {
-      const request = { params: call.params };
-      request.settled = new Promise((resolve, reject) => {
-        request.resolve = resolve;
-        request.reject = reject;
-      });
-      promotions.push(request);
-      await request.settled;
-      return {};
-    }
-    default:
-      throw new Error(`Unexpected promotion RPC: ${call.method}`);
-  }
-});
+  },
+  { queue: true },
+);
 
 const frame = () =>
   page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));

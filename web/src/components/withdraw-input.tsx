@@ -1,7 +1,7 @@
 import { actions } from '../actions';
-import { targetReady, viewOf } from '../pane-target';
+import { branchReady, sessionOf, viewOf } from '../pane-target';
 import { usePane } from '../session-context';
-import { header, interactionLocked } from '../store';
+import { header } from '../store';
 import { Icon } from './icon';
 import { IconButton } from './icon-button';
 
@@ -11,7 +11,7 @@ export function WithdrawInput(props: { id: string }) {
   const busy = () => {
     header.version();
     const view = viewOf(pane.target());
-    return interactionLocked(view) || !!view?.pendingBranch || !targetReady(pane.target());
+    return !!view?.pendingBranch || !branchReady(view, sessionOf(pane.target()));
   };
   return (
     <IconButton

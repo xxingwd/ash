@@ -1,9 +1,6 @@
 //! Runtime-boundary regressions: Store waits must not hide expiry or new controls.
 use super::*;
-use crate::{
-    goal_driver::GoalContinuationCommand, tests::store_root, GoalAction, GoalContinuation,
-    GoalContinuationStatus, GoalPolicy,
-};
+use crate::{tests::store_root, GoalAction, GoalContinuation, GoalContinuationStatus, GoalPolicy};
 use ash_core::{ModelClient, ModelRequest, ModelStream, ProtocolError};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -48,7 +45,14 @@ async fn fixture() -> Fixture {
         Arc::new(Semaphore::new(1024)),
         crate::Harness::default(),
     ));
-    let runtime = Runtime::new(store, resources, "p/m".into(), Arc::new(models));
+    let runtime = Runtime::new(
+        store,
+        resources,
+        Arc::new(parking_lot::RwLock::new(crate::models::Catalog {
+            selected: "p/m".into(),
+            models: Arc::new(models),
+        })),
+    );
     Fixture {
         _directory: directory,
         runtime,
@@ -78,41 +82,39 @@ async fn arm(runtime: &mut Runtime, directory: &std::path::Path) -> SessionId {
         .update_goal(root, 1, GoalAction::Activate {}, None)
         .await
         .unwrap();
-    let (reply, result) = oneshot::channel();
-    GoalContinuationCommand::Arm(
-        root,
-        2,
-        GoalPolicy {
-            max_rounds: 1,
-            max_stalled_rounds: 1,
-            max_seconds: 60,
-        },
-        reply,
-    )
-    .process(runtime)
-    .await;
-    assert_eq!(
-        result.await.unwrap().unwrap().status,
-        GoalContinuationStatus::Armed
-    );
+    let grant = runtime
+        .store
+        .arm_goal(
+            root,
+            2,
+            GoalPolicy {
+                max_rounds: 1,
+                max_stalled_rounds: 1,
+                max_seconds: 60,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(grant.status, GoalContinuationStatus::Armed);
     root
 }
-async fn view(runtime: &mut Runtime, root: SessionId) -> GoalContinuation {
-    let (reply, result) = oneshot::channel();
-    GoalContinuationCommand::Read(root, reply)
-        .process(runtime)
-        .await;
-    result.await.unwrap().unwrap().unwrap()
+async fn view(runtime: &Runtime, root: SessionId) -> GoalContinuation {
+    runtime
+        .store
+        .read_goal_continuation(root)
+        .await
+        .unwrap()
+        .unwrap()
 }
 
 /// A real Store worker boundary, with panic-safe release so a failed assertion
 /// cannot leave the SQLite thread parked on a forgotten channel.
-struct StoreGate {
+pub(super) struct StoreGate {
     release: Option<std::sync::mpsc::Sender<()>>,
     task: Option<tokio::task::JoinHandle<Result<()>>>,
 }
 impl StoreGate {
-    async fn block(store: &Store) -> Self {
+    pub(super) async fn block(store: &Store) -> Self {
         let worker = store.clone();
         let (entered, ready) = oneshot::channel();
         let (release, gate) = std::sync::mpsc::channel();
@@ -131,7 +133,7 @@ impl StoreGate {
             task: Some(task),
         }
     }
-    async fn open(mut self) {
+    pub(super) async fn open(mut self) {
         self.release.take().unwrap().send(()).unwrap();
         self.task.take().unwrap().await.unwrap().unwrap();
     }
@@ -155,6 +157,50 @@ async fn item_count(store: &Store) -> i64 {
 }
 
 #[tokio::test]
+async fn drain_sees_goal_armed_ahead_of_its_store_check() {
+    let Fixture {
+        _directory,
+        mut runtime,
+        ..
+    } = fixture().await;
+    let root = arm(&mut runtime, _directory.path()).await;
+    let store = runtime.store.clone();
+    store.disarm_goal(root).await.unwrap();
+    let drained = store.wait_for_drain(root);
+    tokio::pin!(drained);
+    assert!(futures::poll!(&mut drained).is_pending());
+
+    let gate = StoreGate::block(&store).await;
+    let grant = store.arm_goal(
+        root,
+        2,
+        GoalPolicy {
+            max_rounds: 1,
+            max_stalled_rounds: 1,
+            max_seconds: 60,
+        },
+    );
+    tokio::pin!(grant);
+    assert!(futures::poll!(&mut grant).is_pending());
+    {
+        let settle = runtime.settle_drains();
+        tokio::pin!(settle);
+        assert!(futures::poll!(&mut settle).is_pending());
+        gate.open().await;
+        assert_eq!(grant.await.unwrap().status, GoalContinuationStatus::Armed);
+        settle.await;
+    }
+    assert!(futures::poll!(&mut drained).is_pending());
+    store.disarm_goal(root).await.unwrap();
+    runtime.settle_drains().await;
+    tokio::time::timeout(Duration::from_secs(5), drained)
+        .await
+        .unwrap()
+        .unwrap();
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn expiry_inside_goal_admission_settles_an_existing_drain_before_waiting_for_more_events() {
     let Fixture {
         _directory,
@@ -168,15 +214,14 @@ async fn expiry_inside_goal_admission_settles_an_existing_drain_before_waiting_f
     let root = arm(&mut runtime, _directory.path()).await;
     let store = runtime.store.clone();
     let before = item_count(&store).await;
-    let (reply, mut drained) = oneshot::channel();
-    runtime.drains.push((root, reply));
+    let drained = store.wait_for_drain(root);
+    tokio::pin!(drained);
+    assert!(futures::poll!(&mut drained).is_pending());
     runtime.settle().await.unwrap();
-    assert_eq!(
-        runtime.drains.len(),
-        1,
+    assert!(
+        futures::poll!(&mut drained).is_pending(),
         "an armed grant initially keeps Drain pending"
     );
-    assert!(futures::poll!(&mut drained).is_pending());
     runtime.settle_pending = false;
     let gate = StoreGate::block(&store).await;
     assert!(receiver.is_empty() && control_receiver.is_empty());
@@ -194,7 +239,7 @@ async fn expiry_inside_goal_admission_settles_an_existing_drain_before_waiting_f
     gate.open().await;
     tokio::time::timeout(Duration::from_secs(5), async {
         tokio::select! {
-            result = &mut drained => result.unwrap().unwrap(),
+            result = &mut drained => result.unwrap(),
             result = &mut run => panic!("Runtime ended before settling Drain: {result:?}"),
         }
     })
@@ -241,13 +286,11 @@ async fn control_buffered_during_store_wait_yields_before_claiming_any_goal_in_a
     } = fixture().await;
     let first = arm(&mut runtime, _directory.path()).await;
     let second = arm(&mut runtime, _directory.path()).await;
-    // GoalDrivers orders roots by ID; Stop the second root in that actual batch.
-    let target = first.max(second);
     let store = runtime.store.clone();
     let before = item_count(&store).await;
     let gate = StoreGate::block(&store).await;
     assert!(receiver.is_empty() && control_receiver.is_empty());
-    let (reply, _stopped) = oneshot::channel();
+    let (reply, _fenced) = oneshot::channel();
     {
         let drive = runtime.drive_goals(&receiver, &control_receiver);
         tokio::pin!(drive);
@@ -257,10 +300,7 @@ async fn control_buffered_during_store_wait_yields_before_claiming_any_goal_in_a
         );
         controls
             .send(Queued {
-                command: Command::Stop {
-                    root_id: target,
-                    reply,
-                },
+                command: Command::TestFence { reply },
                 _bytes: None,
             })
             .await
@@ -277,7 +317,7 @@ async fn control_buffered_during_store_wait_yields_before_claiming_any_goal_in_a
     );
     assert_eq!(item_count(&store).await, before);
     for root in [first, second] {
-        let grant = view(&mut runtime, root).await;
+        let grant = view(&runtime, root).await;
         assert_eq!(grant.rounds_started, 0);
         assert_eq!(grant.in_flight, None);
         assert_eq!(grant.status, GoalContinuationStatus::Armed);
@@ -293,9 +333,10 @@ async fn control_buffered_during_store_wait_yields_before_claiming_any_goal_in_a
         1,
         "admission yields; it does not consume controls itself"
     );
-    assert!(
-        matches!(control_receiver.try_recv().unwrap().command, Command::Stop { root_id, .. } if root_id == target)
-    );
+    assert!(matches!(
+        control_receiver.try_recv().unwrap().command,
+        Command::TestFence { .. }
+    ));
     runtime.resources.close().await;
     store.close().await.unwrap();
 }

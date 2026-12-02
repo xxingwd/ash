@@ -98,7 +98,7 @@ export function createConversationScroll(options: {
     if (placed || !moved || resized) return;
     bottomMotion.cancel();
     current.following = atBottom() && !dragging;
-    if (!current.following) options.onScrollAway(host);
+    options.onScrollAway(host);
   };
   return {
     atBottom,

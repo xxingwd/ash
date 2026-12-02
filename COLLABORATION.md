@@ -1,6 +1,6 @@
 # 协作契约
 
-Session 保存 parent_id/root_id；单 Runtime 独占投递、调度、等待、取消和权限校验。
+Session 保存 parent_id/root_id。普通受信宿主投递在 SQLite 事务里校验来源、接收方、分支和路由，提交即接纳，不等待接收方运行。Runtime 管理实际执行、等待和取消。
 Agent 只在执行 Turn 时运行，空闲会话仍可持久接收输入。`ItemBody::Message` 统一保存输入
 与助手正文；工具结果只返回操作信息，不夹带其他 Agent 的报告。输入 ItemId 与执行 TurnId 不同。
 
@@ -13,8 +13,8 @@ source 是 owner 的真实已接受输入，只作因果来源；授权来自私
 
 宿主 mutation 使用 owner 范围的 OperationId，同身份同参数返回原收据、改参冲突；接受 ledger
 持久至 owner 删除，target 删除不清收据，重放不重建子 Agent、不重新启动或改投当前 Branch。
-创建／首输入／Bot 原请求关联同事务；中断绑定接受时的 execution，重放不能取消后续任务。
-程序 wait 是有界进程内等待，不占模型／工具许可、不改变执行并发账本，取消不取消目标；持久
+创建／首输入／Bot 原请求关联同事务；中断在写事务中暂停目标并登记接受时的 Turn。Runtime 只收尾该范围；精确重放只等原收尾，不能取消后续任务。
+程序 wait 不经通用 Runtime 邮箱；它是有界进程内登记，不占模型／工具许可、不改变执行并发账本，取消不取消目标；持久
 Workflow 等待另行建模。完整公开 API、保留期与示例见 [程序协作](docs/programmatic-collaboration.md)。
 
 ## 工具
@@ -34,11 +34,16 @@ Workflow 等待另行建模。完整公开 API、保留期与示例见 [程序�
 `status` 为 `running`、`queued`、`paused`、`stopping` 或 `idle`。`queued` 是排队输入数。
 模型工具不返回 Profile、系统提示词或完整会话数据。
 
+`list_agents`、`list_workspaces`、`query_workspace_agents` 和 `read_goal` 各查一次已提交的
+SQLite 快照，不经过 Runtime 命令邮箱。活动状态和资格提示在返回后可能变化；需要最新状态时重查，
+不把列表当授权。查询仍检查调用 Turn 和可见范围；创建、投递、中断和 Goal 更新不以查询结果为准。
+
 原六个协作操作保持；另有只读工作区查询工具。子仍不能 spawn/followup/interrupt，查询只在自身
 范围，不继承 Bot 的额外 grants。Profile 可以收窄工具，不能扩大实际角色授权。Bot 只使用协作与工作区查询工具，
 文件、Shell 和网页操作由子 Agent 执行；终态报告仍仅在当前启用且无暂停／停止屏障时授权另起执行。
-工具根据可信 ToolContext
-构造来源，每次调用验证当前执行与关系。历史来源、Copy 和 Agent 概览不赋予控制权。
+工具根据可信 `ToolContext` 构造来源。创建、投递和 Goal 更新直接提交到 Store，不排 Runtime 命令；
+Store 接纳时重验调用 Turn、停止屏障和该操作所需的权限。中断先提交目标暂停，再取消接纳时绑定的
+精确 Turn；同一活动调用重放只等待原收尾。历史来源、Copy 和 Agent 概览不赋予控制权。
 根不能向无关会话发送，子不能继续创建子树。默认子继承父创建时固定的工作区引用；可信 Rust
 调用方可显式选择已有 Project 资源；普通模型根只选当前位置，Bot 根只选 self＋额外允许项目。
 产品归属和控制树不变，目录预检后最终接纳仍重查授权，撤权禁止新工作但不阻止取消／报告。
@@ -82,9 +87,9 @@ Copy不复制Goal，同Session的Fork保当前目标但撤销已有续跑资格�
 
 ## 输入与调度
 
-推进规则集中在内部 `progression`：输入只提出意图，Runtime 根据当前状态授予现有 Scheduler 许可，
-Store 的 claim／完成事务仍拥有原子事实。来源、模式、持久 Bot enablement、进程许可与停止屏障
-不能合并。完整规则和回归映射见 [推进策略](docs/progression.md)；此提取不改变默认行为或协议。
+新输入在 SQLite 事务内接纳；能授予调度资格的来源与模式同事务更新 `dispatch_state`。
+重放不授予资格，唤醒不授予资格；Bot 启用、分支暂停、停止屏障与 Goal 的有限授权相互独立。
+认领时重新检查当前分支和资格；Resume 只额外允许一次认领，在提交认领时转为 Queued。
 
 | 投递方式 | 空闲时 | 执行中 |
 | --- | --- | --- |
@@ -150,10 +155,10 @@ interrupt_agent 等显式操作才控制目标执行。重启不恢复旧等待�
 
 ## 历史与展示
 
-公开快照提供有界 Turn 概览、Item 页、队列及来源预览；显式 ItemDetail 按租约读取，图片按
-SessionId／ItemId／content_index 单独读取。输入与助手消息共享 canonical Item，不再暴露永久
-Received 表或用正文推断来源。实时详情 UTF-16 增量必须匹配租约和偏移，缺口、撤回或重连时
-重新取得基线。可信 Rust App 可导出完整事实，但这不是公开 RPC 的权限或载荷契约。
+会话头、协作目录、分支、历史、过程、详情和队列均为普通读；订阅只提示哪个范围与身份变了。
+图片按 SessionId／ItemId／content_index 单独读取。输入与助手消息共享 canonical Item，不暴露
+永久 Received 表，也不从正文猜来源。活动 Item 更新可以合并，重连或撤回后重读受影响的窗口。
+可信 Rust App 可导出完整事实，但这不是公开 RPC 的权限或载荷契约。
 
 Fork 共享同 Session 历史且队列不转移；Regenerate 只对原首输入为本人输入的执行重新入队首输入。
 Edit 已消费输入以 ThroughItem 精确保留之前的确认前缀并返回原输入草稿，不创建虚构执行或
@@ -178,8 +183,8 @@ Edit 已消费输入以 ThroughItem 精确保留之前的确认前缀并返回�
 
 ## 启动迁移边界
 
-默认在线模型是 schema 43／RPC 19，使用同一个 Runtime、Store 和 Scheduler；不保留并行的旧
+默认在线模型是 schema 45／RPC 20，队列和启动资格均由 SQLite 持有；不保留并行的旧
 Message／Part 队列或双写。schema 27 的冻结 Message／Part／delivery 解码位于 `ash-migrate` 的私有迁移模块，
-只在启动恢复前或停机命令中转换。转换保留输入 Item 身份、历史原始参数、创建 ledger 和已接受收据；无证据的旧
+只在显式离线迁移中转换；运行时不打开旧库。转换保留输入 Item 身份、历史原始参数、创建 ledger 和已接受收据；无证据的旧
 来源或冲突拒绝，不能用当前名称、Profile、模型或启停状态猜测。工具与输入旧 UUID 碰撞时使用
 确定性 v5 映射，不造永久别名。迁移或读取不自动发送、恢复调度或授予权限。

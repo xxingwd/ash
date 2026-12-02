@@ -1,6 +1,13 @@
 import { chromium } from 'playwright';
 import assert from 'node:assert/strict';
-import { waitForApp, rpcCall, clickNewSession, selectField, waitForRecoveryValue } from './test-helpers.js';
+import {
+  waitForApp,
+  rpcCall,
+  readSessionHistory,
+  clickNewSession,
+  selectField,
+  waitForRecoveryValue,
+} from './test-helpers.js';
 const base = process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:8092';
 const browser = await chromium.launch({
   executablePath: process.env.ASH_WEB_BROWSER_PATH,
@@ -13,54 +20,13 @@ const data = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAw
 const previewCount = (count) =>
   page.waitForFunction((count) => document.querySelectorAll('.composer-image').length === count, count);
 async function itemDetail(sessionId, itemId) {
-  const socket = new WebSocket(base.replace(/^http/, 'ws') + '/rpc');
-  await new Promise((resolve, reject) => {
-    socket.onopen = resolve;
-    socket.onerror = reject;
+  const { selected_branch_id } = await rpcCall(base, 'session/read', { session_id: sessionId });
+  return rpcCall(base, 'session/itemDetail', {
+    observed_session_id: sessionId,
+    session_id: sessionId,
+    branch_id: selected_branch_id,
+    item_id: itemId,
   });
-  let serial = 0;
-  const listeners = new Set();
-  socket.onmessage = (event) => {
-    const packet = JSON.parse(event.data);
-    for (const listener of listeners) listener(packet);
-  };
-  const receive = (matches) =>
-    new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        listeners.delete(listener);
-        reject(new Error('RPC notification timed out'));
-      }, 10000);
-      const listener = (packet) => {
-        if (!matches(packet)) return;
-        clearTimeout(timer);
-        listeners.delete(listener);
-        if (packet.error) reject(new Error(packet.error.message));
-        else resolve(packet);
-      };
-      listeners.add(listener);
-    });
-  const call = async (method, params) => {
-    const id = ++serial;
-    const result = receive((packet) => packet.id === id);
-    socket.send(JSON.stringify({ jsonrpc: '2.0', id, method, params }));
-    return (await result).result;
-  };
-  try {
-    await call('initialize', { protocol_version: 19 });
-    const snapshot = receive((packet) => packet.method === 'snapshot');
-    const { subscription_id } = await call('subscription/subscribe', {
-      scope: { kind: 'session', session_id: sessionId },
-    });
-    await snapshot;
-    const request_id = crypto.randomUUID();
-    const result = receive((packet) => packet.method === 'page' && packet.params.request_id === request_id);
-    await call('session/itemDetail', { subscription_id, request_id, session_id: sessionId, item_id: itemId });
-    const { page } = (await result).params;
-    assert.equal(page.kind, 'item_detail');
-    return page.detail;
-  } finally {
-    socket.close();
-  }
 }
 async function assertImages(sessionId, item) {
   const detail = await itemDetail(sessionId, item.id);
@@ -128,7 +94,7 @@ try {
   await page.locator('.assistant-message .markdown p').filter({ hasText: 'Fixture reply:' }).waitFor();
   await page.waitForFunction(() => document.querySelector('#composer')?.dataset.phase === 'idle');
   const session = new URL(page.url()).pathname.split('/').at(-1);
-  const original = await rpcCall(base, 'session/read', { session_id: session });
+  const original = await readSessionHistory(base, session);
   const user = userInput(original);
   assert.ok(user);
   await assertImages(session, user);
@@ -138,35 +104,36 @@ try {
   await edit.click();
   await previewCount(2);
   assert.equal(await page.locator('#message-input').inputValue(), '');
-  const fork = await rpcCall(base, 'session/read', { session_id: session });
-  assert.notEqual(
-    fork.sessions.find((s) => s.id === session).selected_branch_id,
-    original.sessions.find((s) => s.id === session).selected_branch_id,
-  );
+  const fork = await readSessionHistory(base, session);
+  assert.notEqual(fork.range.branch_id, original.range.branch_id);
   assert.equal(fork.items.length, 0, 'Editing restores the image draft without submitting');
   await page.reload();
   await waitForApp(page);
   await previewCount(2);
   await page.getByRole('button', { name: '发送消息', exact: true }).click();
   await page.locator('.assistant-message .markdown p').filter({ hasText: 'Fixture reply:' }).waitFor();
+  const originalTurn = await page.locator('.conversation-entry').getAttribute('data-turn');
+  assert.ok(originalTurn);
   const regenerate = page.getByRole('button', { name: '重新生成', exact: true });
   await regenerate.focus();
   await page.keyboard.press('Enter');
+  const newTurn = page.locator(`.conversation-entry[aria-busy="false"]:not([data-turn="${originalTurn}"])`);
+  await newTurn.getByText('Fixture reply:', { exact: false }).waitFor();
   await page.waitForFunction(() => document.querySelector('#composer')?.dataset.phase === 'idle');
   const branchSelect = page.locator('button[aria-label="会话分支"]');
   await branchSelect.click();
   assert.equal(await page.getByRole('option').count(), 3);
   await page.keyboard.press('Escape');
   await page.getByRole('listbox').waitFor({ state: 'hidden' });
-  const regenerated = await rpcCall(base, 'session/read', { session_id: session });
+  const regenerated = await readSessionHistory(base, session);
   await assertImages(session, userInput(regenerated));
-  await selectField(page, '会话分支', original.sessions.find((s) => s.id === session).selected_branch_id);
+  await selectField(page, '会话分支', original.range.branch_id);
   await page.locator(`[data-item="${user.id}"]`).waitFor();
-  assert.deepEqual((await rpcCall(base, 'session/read', { session_id: session })).items, original.items);
-  await assertImages(session, userInput(await rpcCall(base, 'session/read', { session_id: session })));
+  assert.deepEqual((await readSessionHistory(base, session)).items, original.items);
+  await assertImages(session, userInput(await readSessionHistory(base, session)));
   const copyId = crypto.randomUUID();
   await rpcCall(base, 'session/copy', { source_session_id: session, session_id: copyId });
-  const copied = await rpcCall(base, 'session/read', { session_id: copyId });
+  const copied = await readSessionHistory(base, copyId);
   const copiedUser = userInput(copied);
   assert.ok(copiedUser, 'The copied session retains the user input');
   await assertImages(copyId, copiedUser);

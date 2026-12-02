@@ -1,3 +1,4 @@
+import { facts } from './state';
 import { createWorkspace } from './panels';
 import { createStore } from 'solid-js/store';
 import { batch, createSignal } from 'solid-js';
@@ -73,6 +74,13 @@ function createSessionView(project: Project, sessionId: string | null, recovery:
     get sessionId() {
       return currentSessionId();
     },
+    get content() {
+      const id = currentSessionId();
+      return id === null ? undefined : facts.content(id);
+    },
+    get details() {
+      return this.content?.details;
+    },
     get key() {
       return `${project.id}/${currentSessionId() ?? ''}`;
     },
@@ -100,6 +108,8 @@ function createSessionView(project: Project, sessionId: string | null, recovery:
 /** Each project has one new-session input; visited server sessions own their separate input. */
 export const projectViews = new Map<string, SessionView>();
 export const sessionViews = new Map<string, SessionView>();
+// Directory mutations coordinate only their affected session IDs.
+export const sessionMutations = new Set<string>();
 const preparingProjects = new Map<string, Promise<SessionView>>();
 const preparingSessions = new Map<string, Promise<SessionView>>();
 const deletedSessions = new Set<string>();

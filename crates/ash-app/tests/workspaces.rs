@@ -1,8 +1,7 @@
 //! Public API contract: product ownership and execution resources are independent.
 use ash_agent::{AgentConfig, Profile};
 use ash_app::{
-    AgentProfile, App, AppConfig, CreateAgent, Harness, Models, Observed, OperationId, Project,
-    Scope,
+    AgentProfile, App, AppConfig, CreateAgent, Harness, Models, OperationId, Project, Scope,
 };
 use ash_core::{
     AppError, AshError, ContextUpdate, ItemBody, ItemId, ModelClient, ModelEvent, ModelId,
@@ -269,29 +268,19 @@ async fn resource_selection_preserves_ownership_topology_and_observation_scope()
         Err(AshError::App(AppError::Forbidden))
     ));
 
-    let mut observer = app.observer().await.unwrap();
-    for (registration, project, expected) in [(1, owner.id, 3), (2, resource.id, 1)] {
+    let observer = app.observer().await.unwrap();
+    for (project, expected) in [(owner.id, 3), (resource.id, 1)] {
         app.subscribe(
             observer.id(),
-            registration,
             Scope::Project {
                 project_id: project,
             },
         )
         .await
         .unwrap();
-        let Observed::Snapshot {
-            registration: actual,
-            snapshot,
-            ..
-        } = observer.recv().await.unwrap()
-        else {
-            panic!("expected project snapshot");
-        };
-        assert_eq!(actual, registration);
-        assert_eq!(snapshot.sessions.len(), expected);
-        assert!(snapshot
-            .sessions
+        let sessions = app.sessions(Some(project), None).await.unwrap();
+        assert_eq!(sessions.len(), expected);
+        assert!(sessions
             .iter()
             .all(|view| view.session.project_id == project));
     }
@@ -726,15 +715,13 @@ fn workspace_preflight_keeps_runtime_queries_responsive_when_blocking_workers_ar
             app.create_session_in_workspace(root_id, owner.id, definition("", ""), resource.id),
             async {
                 // Poll creation first so its Prepare command precedes this query.
-                let queried = tokio::time::timeout(Duration::from_secs(5), app.projects()).await;
+                let queried = tokio::time::timeout(Duration::from_secs(5), app.drain(SessionId::new())).await;
                 let _ = release.send(());
                 queried
             }
         );
         blocker.await.unwrap();
-        queried
-            .expect("root preflight blocked the Runtime query")
-            .unwrap();
+        assert!(matches!(queried.expect("root preflight blocked the Runtime"), Err(AshError::App(AppError::NotFound))));
         created.unwrap();
         assert_eq!(app.workspace(root_id).await.unwrap(), resource);
 
@@ -749,15 +736,13 @@ fn workspace_preflight_keeps_runtime_queries_responsive_when_blocking_workers_ar
             biased;
             host.create_in_workspace(OperationId::new(), child(), resource.id),
             async {
-                let queried = tokio::time::timeout(Duration::from_secs(5), app.projects()).await;
+                let queried = tokio::time::timeout(Duration::from_secs(5), app.drain(SessionId::new())).await;
                 let _ = release.send(());
                 queried
             }
         );
         blocker.await.unwrap();
-        queried
-            .expect("child preflight blocked the Runtime query")
-            .unwrap();
+        assert!(matches!(queried.expect("child preflight blocked the Runtime"), Err(AshError::App(AppError::NotFound))));
         let receipt = created.unwrap();
         assert_eq!(app.workspace(receipt.agent_id).await.unwrap(), resource);
         drain(&app, parent).await;
@@ -921,10 +906,10 @@ fn a_stop_during_explicit_child_workspace_preflight_prevents_late_acceptance() {
             biased;
             host.create_in_workspace(operation, child(), resource.id),
             async {
-                // Prepare precedes this ordinary query. Stop occurs before the sole
-                // blocking worker can run preflight, then final admission must recheck.
+                // Drain of a missing root is a mailbox fence after Prepare. Stop occurs
+                // before the sole blocking worker can run preflight.
                 let result = tokio::time::timeout(Duration::from_secs(5), async {
-                    app.projects().await.unwrap();
+                    assert!(matches!(app.drain(SessionId::new()).await, Err(AshError::App(AppError::NotFound))));
                     app.stop(parent).await
                 }).await;
                 let _ = release.send(());
@@ -987,12 +972,12 @@ fn dropping_pending_child_workspace_preflight_leaves_the_operation_id_unused() {
         let queried = tokio::select! {
             biased;
             result = &mut pending => panic!("preflight finished while the worker was blocked: {result:?}"),
-            result = tokio::time::timeout(Duration::from_secs(5), app.projects()) => result,
+            result = tokio::time::timeout(Duration::from_secs(5), app.drain(SessionId::new())) => result,
         };
         drop(pending);
         let _ = release.send(());
         blocker.await.unwrap();
-        queried.unwrap().unwrap();
+        assert!(matches!(queried.unwrap(), Err(AshError::App(AppError::NotFound))));
         assert_eq!(app.sessions(None, Some(parent)).await.unwrap().len(), 1);
 
         // A different workspace changes the operation fingerprint, so even a

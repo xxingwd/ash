@@ -1,7 +1,7 @@
 import 'fake-indexeddb/auto';
 import { IDBFactory } from 'fake-indexeddb';
 import { afterEach, expect, it, vi } from 'vite-plus/test';
-import { closeRecovery, readRecovery, writeRecovery } from './recovery';
+import { readRecovery, writeRecovery } from './recovery';
 
 it('persists the exact through-item fork cursor for retry', async () => {
   vi.stubGlobal('indexedDB', new IDBFactory());
@@ -19,7 +19,6 @@ it('persists the exact through-item fork cursor for retry', async () => {
   await writeRecovery(await readRecovery('branch', 's'), request);
   expect((await readRecovery('branch', 's')).value).toEqual(request);
 });
-afterEach(async () => {
-  await closeRecovery();
+afterEach(() => {
   vi.unstubAllGlobals();
 });

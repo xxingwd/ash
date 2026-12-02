@@ -141,7 +141,7 @@ impl Server {
             &mut socket,
             "init",
             "initialize",
-            json!({"protocol_version":19}),
+            json!({"protocol_version":20}),
         )
         .await;
         assert!(response(&mut socket, "init").await.get("result").is_some());
@@ -207,14 +207,11 @@ async fn subscribe(socket: &mut Socket, root: SessionId) -> (Value, Value) {
     )
     .await;
     let result = response(socket, "subscribe").await;
-    let subscription = &result["result"]["subscription_id"];
-    assert!(subscription.is_string());
-    loop {
-        let value = packet(socket).await;
-        if value["method"] == "snapshot" && value["params"]["subscription_id"] == *subscription {
-            return (subscription.clone(), value["params"]["snapshot"].clone());
-        }
-    }
+    assert_eq!(result["result"], Value::Null);
+    let scope = json!({"kind":"session","session_id":root});
+    send(socket, "header", "session/read", json!({"session_id":root})).await;
+    let header = response(socket, "header").await["result"].clone();
+    (scope, header)
 }
 async fn pending_batch(socket: &mut Socket, app: &App, model: &Model, root: SessionId) -> TurnId {
     let revision = app.session(root).await.unwrap().session.revision;
@@ -286,41 +283,19 @@ async fn confirmed_compaction(app: &App, model: &Model, root: SessionId, executi
 }
 
 #[tokio::test]
-async fn observation_and_slow_operation_batch_is_rejected_before_admission() {
+async fn observation_and_independent_read_batch_is_admitted() {
     let directory = tempfile::tempdir().unwrap();
-    let (app, model, root) = fixture(directory.path()).await;
+    let (app, _, root) = fixture(directory.path()).await;
     let mut server = Server::start(app.clone()).await;
     let mut socket = server.connect().await;
-    let revision = app
-        .session(root)
-        .await
-        .unwrap()
-        .session
-        .revision
-        .to_string();
     send_frame(&mut socket, json!([
         {"jsonrpc":"2.0","id":"sub","method":"subscription/subscribe","params":{"scope":{"kind":"session","session_id":root}}},
-        {"jsonrpc":"2.0","id":"compact","method":"session/compact","params":{"session_id":root,"expected_revision":revision}},
-        {"jsonrpc":"2.0","id":"rename","method":"session/rename","params":{"session_id":root,"title":"must not write","expected_revision":revision}}
+        {"jsonrpc":"2.0","id":"read","method":"session/read","params":{"session_id":root}}
     ])).await;
     let reply = packet(&mut socket).await;
-    let outputs = reply
-        .as_array()
-        .expect("batch rejection must return an array");
-    assert_eq!(outputs.len(), 3);
-    for (output, id) in outputs.iter().zip(["sub", "compact", "rename"]) {
-        assert_eq!(output["id"], id);
-        assert_eq!(output["error"]["code"], -32602);
-    }
-    let view = app.session(root).await.unwrap();
-    assert_eq!(view.active_turn_id, None);
-    assert_eq!(view.session.revision.to_string(), revision);
-    assert_eq!(model.summaries.load(Ordering::SeqCst), 0);
-    let (registration, _) = subscribe(&mut socket, root).await;
-    assert_eq!(
-        registration, "1",
-        "mixed batch did not register a subscription"
-    );
+    let outputs = reply.as_array().unwrap();
+    assert_eq!(outputs[0]["result"], Value::Null);
+    assert_eq!(outputs[1]["result"]["id"], root.to_string());
     within(socket.close(None)).await.unwrap();
     server.completed().await;
     server.stop().await;
@@ -328,50 +303,123 @@ async fn observation_and_slow_operation_batch_is_rejected_before_admission() {
 }
 
 #[tokio::test]
-async fn observation_batch_acknowledges_before_its_snapshot_and_pages() {
+async fn history_hints_lead_to_direct_running_and_finished_pages() {
+    let directory = tempfile::tempdir().unwrap();
+    let (app, model, root) = fixture(directory.path()).await;
+    let mut server = Server::start(app.clone()).await;
+    let mut socket = server.connect().await;
+    let (registration, metadata) = subscribe(&mut socket, root).await;
+    assert!(metadata.get("history").is_none());
+    let branch = app.session(root).await.unwrap().session.selected_branch_id;
+    let execution = pending_batch(&mut socket, &app, &model, root).await;
+    async fn history_hint(socket: &mut Socket, registration: &Value, root: SessionId) {
+        loop {
+            let value = packet(socket).await;
+            if value["method"] == "event"
+                && value["params"]["scope"] == *registration
+                && value["params"]["event"] == json!({"kind":"history_changed","session_id":root})
+            {
+                break;
+            }
+        }
+    }
+    let params =
+        json!({"session_id":root,"branch_id":branch,"position":{"kind":"latest"},"limit":1});
+    history_hint(&mut socket, &registration, root).await;
+    send(&mut socket, "running", "session/history", params.clone()).await;
+    let running = response(&mut socket, "running").await;
+    assert_eq!(running["result"]["turns"][0]["id"], execution.to_string());
+    assert_eq!(running["result"]["turns"][0]["state"]["kind"], "running");
+
+    model.release.notify_one();
+    history_hint(&mut socket, &registration, root).await;
+    send(&mut socket, "finished", "session/history", params).await;
+    let finished = response(&mut socket, "finished").await;
+    assert_eq!(finished["result"]["turns"][0]["id"], execution.to_string());
+    assert_eq!(finished["result"]["turns"][0]["state"]["kind"], "finished");
+    within(socket.close(None)).await.unwrap();
+    server.completed().await;
+    server.stop().await;
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn timeline_reads_directly_without_subscription_and_duplicate_scope_conflicts() {
     let directory = tempfile::tempdir().unwrap();
     let (app, _, root) = fixture(directory.path()).await;
     let mut server = Server::start(app.clone()).await;
     let mut socket = server.connect().await;
-    let (registration, _) = subscribe(&mut socket, root).await;
     let branch = app.session(root).await.unwrap().session.selected_branch_id;
+    send(
+        &mut socket,
+        "queue",
+        "session/queue",
+        json!({"session_id":root,"branch_id":branch}),
+    )
+    .await;
+    let queue = packet(&mut socket).await;
+    assert_eq!(queue["id"], "queue");
+    assert_eq!(queue["result"]["branch_id"], branch.to_string());
+    assert_eq!(queue["result"]["turns"], json!([]));
+    send(
+        &mut socket,
+        "wrong-owner",
+        "session/queue",
+        json!({"session_id":SessionId::new(),"branch_id":branch}),
+    )
+    .await;
+    assert_eq!(
+        response(&mut socket, "wrong-owner").await["error"]["data"]["kind"],
+        "NotFound"
+    );
+    send(
+        &mut socket,
+        "history",
+        "session/history",
+        json!({"session_id":root,"branch_id":branch,"position":{"kind":"latest"}}),
+    )
+    .await;
+    let history = packet(&mut socket).await;
+    assert_eq!(history["id"], "history");
+    let turn = &history["result"]["turns"][0]["id"];
+    assert!(turn.is_string());
+    assert!(history["result"]["range"].get("range_id").is_none());
+    send(&mut socket, "timeline", "session/timeline", json!({
+        "observed_session_id":root,"session_id":root,"branch_id":branch,"turn_id":turn,"position":{"kind":"latest"}
+    })).await;
+    let timeline = response(&mut socket, "timeline").await;
+    assert!(timeline["result"]["rows"].is_array(), "{timeline}");
+    assert!(timeline["result"]["range"].get("range_id").is_none());
+    for method in ["subscription/cancelRead", "subscription/releaseRange"] {
+        send(&mut socket, "obsolete", method, json!({})).await;
+        assert_eq!(
+            response(&mut socket, "obsolete").await["error"]["code"],
+            -32601
+        );
+    }
     send_frame(&mut socket, json!([
-        {"jsonrpc":"2.0","id":"queue-ack","method":"session/queue","params":{"subscription_id":registration,"request_id":"queue","branch_id":branch}},
-        {"jsonrpc":"2.0","id":"history-ack","method":"session/history","params":{"subscription_id":registration,"request_id":"history","branch_id":branch,"position":{"kind":"latest"}}},
-        {"jsonrpc":"2.0","id":"sub-ack","method":"subscription/subscribe","params":{"scope":{"kind":"session","session_id":root}}}
+        {"jsonrpc":"2.0","id":"sub-1","method":"subscription/subscribe","params":{"scope":{"kind":"session","session_id":root}}},
+        {"jsonrpc":"2.0","id":"sub-2","method":"subscription/subscribe","params":{"scope":{"kind":"session","session_id":root}}}
     ])).await;
     let ack = packet(&mut socket).await;
     let outputs = ack
         .as_array()
-        .expect("batch response must precede the observations");
-    assert_eq!(outputs.len(), 3);
-    for (output, id) in outputs.iter().zip(["queue-ack", "history-ack", "sub-ack"]) {
-        assert_eq!(output["id"], id);
-        assert!(
-            output.get("result").is_some(),
-            "read not accepted: {output}"
-        );
-    }
-    let new_registration = &outputs[2]["result"]["subscription_id"];
-    let mut observations = Vec::new();
-    for _ in 0..3 {
-        let observation = packet(&mut socket).await;
-        let params = &observation["params"];
-        match observation["method"].as_str() {
-            Some("snapshot") => {
-                assert_eq!(&params["subscription_id"], new_registration);
-                observations.push("snapshot".to_owned());
-            }
-            Some("page") => {
-                assert_eq!(params["subscription_id"], registration);
-                assert_eq!(params["request_id"], params["page"]["kind"]);
-                observations.push(params["request_id"].as_str().unwrap().to_owned());
-            }
-            _ => panic!("unexpected observation: {observation}"),
-        }
-    }
-    observations.sort_unstable();
-    assert_eq!(observations, ["history", "queue", "snapshot"]);
+        .expect("batch response must contain subscription results");
+    assert_eq!(outputs.len(), 2);
+    assert_eq!(
+        outputs
+            .iter()
+            .filter(|output| output["result"].is_null() && output.get("error").is_none())
+            .count(),
+        1
+    );
+    assert_eq!(
+        outputs
+            .iter()
+            .filter(|output| output["error"]["data"]["kind"] == "Conflict")
+            .count(),
+        1
+    );
     within(socket.close(None)).await.unwrap();
     server.completed().await;
     server.stop().await;
@@ -409,24 +457,25 @@ async fn abrupt_disconnect_releases_pending_batch_and_observer_without_cancellin
     );
     assert!(!app.projects().await.unwrap().is_empty());
     confirmed_compaction(&app, &model, root, execution).await;
-    let confirmed = app.read_session(root).await.unwrap();
-    let expected = confirmed
-        .turns
-        .iter()
-        .find(|turn| turn.id == execution)
-        .unwrap();
     let mut socket = server.connect().await;
-    let (subscription, snapshot) = subscribe(&mut socket, root).await;
-    let turn = snapshot["turns"]
+    let (_, snapshot) = subscribe(&mut socket, root).await;
+    assert!(snapshot.get("turns").is_none());
+    let branch = app.session(root).await.unwrap().session.selected_branch_id;
+    send(
+        &mut socket,
+        "history",
+        "session/history",
+        json!({"session_id":root,"branch_id":branch,"position":{"kind":"latest"}}),
+    )
+    .await;
+    let history = response(&mut socket, "history").await;
+    let turn = history["result"]["turns"]
         .as_array()
         .unwrap()
         .iter()
         .find(|turn| turn["id"] == execution.to_string())
         .unwrap();
-    assert_eq!(
-        *turn,
-        serde_json::to_value(dto::TurnView::from(expected.as_ref())).unwrap()
-    );
+    assert_eq!(turn["state"]["kind"], "finished");
     let history = app.export_history(root).await.unwrap();
     let (_, items) = history
         .iter()
@@ -454,27 +503,14 @@ async fn abrupt_disconnect_releases_pending_batch_and_observer_without_cancellin
         "items",
         "session/debugItems",
         json!({
-            "subscription_id": subscription,
-            "request_id": "compaction-items",
             "session_id": root,
             "turn_id": execution,
             "position": {"kind": "latest"}
         }),
     )
     .await;
-    let mut acknowledged = false;
-    let page = loop {
-        let value = packet(&mut socket).await;
-        if value["id"] == "items" {
-            assert_eq!(value.get("result"), Some(&Value::Null));
-            acknowledged = true;
-        } else if value["method"] == "page" && value["params"]["request_id"] == "compaction-items" {
-            assert!(acknowledged, "item page overtook its acknowledgement");
-            break value["params"]["page"].clone();
-        }
-    };
-    assert_eq!(page["kind"], "debug_items");
-    let item = page["page"]["items"]
+    let result = response(&mut socket, "items").await;
+    let item = result["result"]["items"]
         .as_array()
         .unwrap()
         .iter()
@@ -547,7 +583,15 @@ async fn web_shutdown_joins_pending_batch_without_shutting_down_the_app_or_rearm
     let mut replacement = Server::start(app.clone()).await;
     let mut socket = replacement.connect().await;
     let (_, snapshot) = subscribe(&mut socket, root).await;
-    assert!(snapshot["items"]
+    assert!(snapshot.get("items").is_none());
+    send(
+        &mut socket,
+        "queue",
+        "session/queue",
+        json!({"session_id":root,"branch_id":branch}),
+    )
+    .await;
+    assert!(response(&mut socket, "queue").await["result"]["items"]
         .as_array()
         .unwrap()
         .iter()
@@ -575,5 +619,108 @@ async fn web_shutdown_joins_pending_batch_without_shutting_down_the_app_or_rearm
     within(socket.close(None)).await.unwrap();
     replacement.completed().await;
     replacement.stop().await;
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn scope_subscriptions_emit_identity_invalidations_and_unsubscribe() {
+    let directory = tempfile::tempdir().unwrap();
+    let (app, _, root) = fixture(directory.path()).await;
+    let mut server = Server::start(app.clone()).await;
+    let mut socket = server.connect().await;
+    let (scope, header) = subscribe(&mut socket, root).await;
+    assert_eq!(header["id"], root.to_string());
+    let revision = app.session(root).await.unwrap().session.revision;
+    app.rename_session(root, "first".into(), revision)
+        .await
+        .unwrap();
+    let event = loop {
+        let value = packet(&mut socket).await;
+        if value["method"] == "event" && value["params"]["event"]["kind"] == "session_changed" {
+            break value;
+        }
+    };
+    assert_eq!(event["params"]["scope"], scope);
+    assert_eq!(
+        event["params"]["event"],
+        json!({"kind":"session_changed","session_id":root})
+    );
+    send(
+        &mut socket,
+        "unsub",
+        "subscription/unsubscribe",
+        json!({"scope":scope}),
+    )
+    .await;
+    assert_eq!(response(&mut socket, "unsub").await["result"], Value::Null);
+    let revision = app.session(root).await.unwrap().session.revision;
+    app.rename_session(root, "second".into(), revision)
+        .await
+        .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), socket.next())
+            .await
+            .is_err()
+    );
+    within(socket.close(None)).await.unwrap();
+    server.completed().await;
+    server.stop().await;
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn metadata_reads_are_independent_and_require_existing_targets() {
+    let directory = tempfile::tempdir().unwrap();
+    let (app, _, root) = fixture(directory.path()).await;
+    let mut server = Server::start(app.clone()).await;
+    let mut socket = server.connect().await;
+    let session = app.session(root).await.unwrap().session;
+    for (method, params, expected) in [
+        ("session/read", json!({"session_id":root}), "object"),
+        ("session/branches", json!({"session_id":root}), "array"),
+        ("session/collaboration", json!({"session_id":root}), "array"),
+        (
+            "project/sessions",
+            json!({"project_id":session.project_id}),
+            "array",
+        ),
+    ] {
+        send(&mut socket, "read", method, params).await;
+        let result = response(&mut socket, "read").await["result"].clone();
+        if expected == "object" {
+            assert_eq!(result["id"], root.to_string());
+            assert!(result.get("sessions").is_none());
+            assert!(result.get("branches").is_none());
+        } else {
+            assert!(!result.as_array().unwrap().is_empty(), "{method}");
+        }
+    }
+    for method in ["session/read", "session/branches", "session/collaboration"] {
+        send(
+            &mut socket,
+            "missing",
+            method,
+            json!({"session_id":SessionId::new()}),
+        )
+        .await;
+        assert_eq!(
+            response(&mut socket, "missing").await["error"]["data"]["kind"],
+            "NotFound"
+        );
+    }
+    send(
+        &mut socket,
+        "missing",
+        "project/sessions",
+        json!({"project_id":ash_core::ProjectId::new()}),
+    )
+    .await;
+    assert_eq!(
+        response(&mut socket, "missing").await["error"]["data"]["kind"],
+        "NotFound"
+    );
+    within(socket.close(None)).await.unwrap();
+    server.completed().await;
+    server.stop().await;
     app.shutdown().await.unwrap();
 }

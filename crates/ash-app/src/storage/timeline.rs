@@ -1,11 +1,10 @@
 //! Lightweight, branch-bounded timeline grouping. Bodies and tool inputs stay in SQLite.
 use super::{db, decode, id, natural, turn_reads, Result};
 #[cfg(test)]
+use crate::ItemOverview;
+#[cfg(test)]
 use crate::TimelineRow;
-use crate::{
-    ItemCursor, ItemGroup, ItemOverview, ItemPhase, ItemPosition, ItemPreview, MessageContentView,
-    MessageSourcePreview, StatsAccumulator, StatsCoverage, TimelineRange,
-};
+use crate::{ItemCursor, ItemGroup, ItemPosition, StatsAccumulator, StatsCoverage, TimelineRange};
 use ash_core::{AppError, InputMode, ProjectId, SessionId, ToolResource, TurnId};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::Path;
@@ -101,13 +100,62 @@ pub(crate) fn from_part(
     position: u64,
     active: bool,
 ) -> Option<Fact> {
-    use ash_core::{ItemBody, ItemSummary, MessageContent, ToolProgress};
     let cursor = ItemCursor {
         turn_id: turn,
         item_id: ash_core::ItemId::from(uuid::Uuid::from(part.id)),
         position,
     };
-    let input = match part.body.output()? {
+    from_body(cursor, part.body.output()?, active)
+}
+
+pub(crate) fn from_item(item: &ash_core::Item) -> Option<Fact> {
+    use ash_core::{ItemBody, MessageContent, MessageSource};
+    let cursor = ItemCursor {
+        turn_id: item.turn_id,
+        item_id: item.id,
+        position: item.position,
+    };
+    if let ItemBody::Message {
+        source,
+        content,
+        submission,
+        ..
+    } = &item.body
+    {
+        return classify(
+            cursor,
+            Classification::Message {
+                initial: item.position == 0 && submission.is_some(),
+                user_direct: matches!(source, MessageSource::User)
+                    && submission.as_ref().is_some_and(|s| {
+                        matches!(s.original_mode, InputMode::Steer | InputMode::Followup)
+                    }),
+                assistant: matches!(source, MessageSource::Assistant),
+                text: content
+                    .iter()
+                    .any(|c| matches!(c, MessageContent::Text { text } if !text.trim().is_empty())),
+                image: content
+                    .iter()
+                    .any(|c| matches!(c, MessageContent::Image { .. })),
+            },
+        );
+    }
+    let active = matches!(
+        &item.body,
+        ItemBody::Tool {
+            progress: ash_core::ToolProgress::Preparing { .. }
+                | ash_core::ToolProgress::Running { .. },
+            ..
+        } | ItemBody::Summary {
+            progress: ash_core::ItemSummary::Running { .. }
+        }
+    );
+    from_body(cursor, &item.body, active)
+}
+
+fn from_body(cursor: ItemCursor, body: &ash_core::ItemBody, active: bool) -> Option<Fact> {
+    use ash_core::{ItemBody, ItemSummary, MessageContent, ToolProgress};
+    let input = match body {
         ItemBody::Message { content, .. } => match content.as_slice() {
             [MessageContent::Text { text }] => Classification::Message {
                 initial: false,
@@ -153,57 +201,6 @@ pub(crate) fn from_part(
         ItemBody::ContextBaseline { .. }
         | ItemBody::ResponseEnd { .. }
         | ItemBody::ContinuationReset => return None,
-    };
-    classify(cursor, input)
-}
-
-pub(crate) fn from_live(item: &ItemOverview) -> Option<Fact> {
-    let cursor = ItemCursor {
-        turn_id: item.turn_id,
-        item_id: item.id,
-        position: item.position,
-    };
-    let input = match &item.body {
-        ItemPreview::Message {
-            source,
-            content,
-            submission,
-            ..
-        } => Classification::Message {
-            initial: item.position == 0 && submission.is_some(),
-            user_direct: matches!(source, MessageSourcePreview::User)
-                && submission.as_ref().is_some_and(|s| {
-                    matches!(s.original_mode, InputMode::Steer | InputMode::Followup)
-                }),
-            assistant: matches!(source, MessageSourcePreview::Assistant),
-            text: content.iter().any(
-                |c| matches!(c, MessageContentView::Text { text, .. } if !text.trim().is_empty()),
-            ),
-            image: content
-                .iter()
-                .any(|c| matches!(c, MessageContentView::Image { .. })),
-        },
-        ItemPreview::Reasoning { text, finished, .. } => Classification::Reasoning {
-            visible: !text.trim().is_empty(),
-            active: !finished,
-        },
-        ItemPreview::Tool {
-            name,
-            phase,
-            resource,
-            ..
-        } => Classification::Tool {
-            active: matches!(phase, ItemPhase::Preparing | ItemPhase::Running),
-            failed: *phase == ItemPhase::Failed,
-            name: name.clone(),
-            resource: group_tool_resource(name, resource.as_ref(), *phase == ItemPhase::Finished),
-            success: *phase == ItemPhase::Finished,
-        },
-        ItemPreview::Summary { phase, .. } => Classification::Summary {
-            active: matches!(phase, ItemPhase::Preparing | ItemPhase::Running),
-            failed: *phase == ItemPhase::Failed,
-        },
-        ItemPreview::Context { .. } => Classification::Context,
     };
     classify(cursor, input)
 }
@@ -826,7 +823,6 @@ fn page_range(
         _ => (empty.0, empty.0, empty.1, empty.2),
     };
     TimelineRange {
-        range_id: uuid::Uuid::new_v4().to_string(),
         session_id: stored.session,
         turn_id: stored.turn,
         start,

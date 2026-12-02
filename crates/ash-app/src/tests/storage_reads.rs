@@ -134,12 +134,18 @@ async fn withdrawal_rejects_a_wrong_session_before_loading_payloads() {
 async fn reordering_reads_only_ids_for_the_project_sequence() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path()).await.unwrap();
-    let first = store.register_project("first".into(), None).await.unwrap();
-    store
-        .register_project("middle".into(), Some("metadata".repeat(1024)))
+    let first = store
+        .register_project("first".into(), None, None)
         .await
         .unwrap();
-    let last = store.register_project("last".into(), None).await.unwrap();
+    store
+        .register_project("middle".into(), Some("metadata".repeat(1024)), None)
+        .await
+        .unwrap();
+    let last = store
+        .register_project("last".into(), None, None)
+        .await
+        .unwrap();
     start_reads(&store).await;
     store
         .reorder_project(last.id, Some(first.id))

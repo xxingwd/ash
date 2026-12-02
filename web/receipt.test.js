@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
 import { chromium } from 'playwright';
-import { notify } from './test-fixtures/rpc.js';
 import {
   conversationItem,
   conversationTurn,
@@ -53,7 +52,7 @@ const fixture = await mockTurnConversation(page, {
   session: { active_turn_id: null },
   turns: [turn],
   items,
-  handle(call, socket) {
+  handle(call) {
     if (call.method !== 'session/groupItems' || call.params.group.start.item_id !== 'before-0') return;
     const latest = call.params.position.kind === 'latest';
     assert.ok(latest || call.params.position.kind === 'before');
@@ -61,29 +60,21 @@ const fixture = await mockTurnConversation(page, {
       .filter((item) => item.id.startsWith('before-'))
       .slice(latest ? 30 : 0, latest ? 60 : 30);
     const cursor = (item) => ({ turn_id: item.turn_id, item_id: item.id, position: item.position });
-    const deliver = () =>
-      notify(socket, 'page', {
-        request_id: call.params.request_id,
-        subscription_id: call.params.subscription_id,
-        page: {
-          kind: 'items',
-          page: {
-            range: {
-              range_id: latest ? 'before-latest' : 'before-earlier',
-              session_id: sessionId,
-              turn_id: turn.id,
-              start: members[0].position,
-              end: members.at(-1).position + 1,
-              before: latest ? cursor(members[0]) : null,
-              after: latest ? null : cursor(items[31]),
-            },
-            items: members,
-          },
-        },
-      });
-    if (latest) deliver();
-    else deliverEarlier = deliver;
-    return null;
+    const result = {
+      range: {
+        session_id: sessionId,
+        turn_id: turn.id,
+        start: members[0].position,
+        end: members.at(-1).position + 1,
+        before: latest ? cursor(members[0]) : null,
+        after: latest ? null : cursor(items[31]),
+      },
+      items: members,
+    };
+    if (latest) return result;
+    return new Promise((resolve) => {
+      deliverEarlier = () => resolve(result);
+    });
   },
 });
 try {

@@ -207,20 +207,8 @@ export type TurnView = {
   has_output: boolean;
   stats?: TurnStats;
 };
-export type TurnHistoryRange = {
-  range_id: string;
-  branch_id: string;
-  visible_cursor: TurnCursor | null;
-  visible_ends: Array<TurnCursor | null>;
-  copy_items?: Partial<Record<string, string>>;
-  messages_complete: boolean;
-  turn_ids: Array<string>;
-  before: string | null;
-  after: string | null;
-};
 export type ItemCursor = { turn_id: string; item_id: string; position: number };
 export type ItemRange = {
-  range_id: string;
   session_id: string;
   turn_id: string;
   start: number;
@@ -241,15 +229,6 @@ export type TimelineRow =
       failed: boolean;
     };
 export type TimelinePage = { range: TimelineRange; rows: Array<TimelineRow> };
-export type TurnUpdate = {
-  session_id: string;
-  turn_id: string;
-  state: TurnState | null;
-  has_output: boolean | null;
-  stats?: TurnStats;
-  copy_item_id?: string;
-};
-export type ItemUpdate = { session_id: string; turn_id: string; item: ItemOverview };
 export type ItemSummary =
   | { kind: 'running'; started_at: string }
   | { kind: 'finished'; text: string; covered: TurnCursor; elapsed_seconds: number }
@@ -274,10 +253,6 @@ export type ItemDetail = {
   durability: ItemDurability;
   body: ItemDetailBody;
 };
-export type ItemDetailOperation =
-  | { kind: 'text_append'; content_index: number; utf16_offset: number; text: string }
-  | { kind: 'reasoning_append'; utf16_offset: number; text: string }
-  | { kind: 'replace'; detail: ItemDetail };
 export type DebugTurn = {
   turn: TurnView;
   stats: TurnStats;
@@ -286,7 +261,17 @@ export type DebugTurn = {
   input: ItemOverview | null;
 };
 export type DebugTurnPage = { branch_id: string | null; turns: Array<DebugTurn>; before: string | null };
-export type TurnHistoryPage = { range: TurnHistoryRange; turns: Array<TurnView>; items: Array<ItemOverview> };
+export type HistoryWindow = {
+  branch_id: string;
+  visible_cursor: TurnCursor | null;
+  visible_ends: Array<TurnCursor | null>;
+  copy_items?: Partial<Record<string, string>>;
+  messages_complete: boolean;
+  turn_ids: Array<string>;
+  before: string | null;
+  after: string | null;
+};
+export type HistoryPage = { range: HistoryWindow; turns: Array<TurnView>; items: Array<ItemOverview> };
 export type ItemPage = { range: ItemRange; items: Array<ItemOverview> };
 export type QueuePage = {
   branch_id: string;
@@ -306,61 +291,48 @@ export type ItemPosition =
   | { kind: 'anchor'; cursor: ItemCursor }
   | { kind: 'after'; cursor: ItemCursor };
 export type ItemGroup = { start: ItemCursor; end: ItemCursor };
-export type DebugTurnsParams = {
-  subscription_id: string;
-  request_id: string;
-  session_id: string;
-  branch_id?: string | null;
-  before?: string | null;
-};
+export type DebugTurnsParams = { session_id: string; branch_id?: string | null; before?: string | null };
 export type DebugItemsParams = {
-  subscription_id: string;
-  request_id: string;
   session_id: string;
   branch_id?: string | null;
   turn_id: string;
   position: ItemPosition;
 };
-export type DebugItemDetailParams = {
-  subscription_id: string;
-  request_id: string;
-  session_id: string;
-  branch_id?: string | null;
-  item_id: string;
-};
+export type DebugItemDetailParams = { session_id: string; branch_id?: string | null; item_id: string };
 export type HistoryParams = {
-  subscription_id: string;
-  request_id: string;
+  session_id: string;
   branch_id: string;
   position: HistoryPosition;
   limit?: number | null;
 };
-export type QueueParams = {
-  subscription_id: string;
-  request_id: string;
-  branch_id: string;
-  after?: string | null;
-};
+export type QueueParams = { session_id: string; branch_id: string; after?: string | null };
 export type TimelineParams = {
-  subscription_id: string;
-  request_id: string;
+  observed_session_id: string;
+  branch_id: string;
   session_id: string;
   turn_id: string;
   position: ItemPosition;
 };
 export type GroupItemsParams = {
-  subscription_id: string;
-  request_id: string;
+  observed_session_id: string;
+  branch_id: string;
   session_id: string;
   turn_id: string;
   group: ItemGroup;
   position: ItemPosition;
 };
 export type ItemDetailParams = {
-  subscription_id: string;
-  request_id: string;
+  observed_session_id: string;
+  branch_id: string;
   session_id: string;
   item_id: string;
+};
+export type ItemOverviewsParams = {
+  observed_session_id: string;
+  session_id: string;
+  branch_id: string;
+  turn_id: string;
+  item_ids: string[];
 };
 export type Branch = { id: string; session_id: string; fork: TurnCursor | null; head: TurnHead | null };
 export type ToolResource =
@@ -368,17 +340,6 @@ export type ToolResource =
   | { kind: 'edit'; path: string }
   | { kind: 'url'; url: string }
   | { kind: 'session'; session_id: string };
-export type ReadPage =
-  | { kind: 'debug_turns'; page: DebugTurnPage }
-  | { kind: 'debug_items'; page: ItemPage }
-  | { kind: 'debug_item_detail'; detail: ItemDetail }
-  | { kind: 'history'; page: TurnHistoryPage }
-  | { kind: 'timeline'; page: TimelinePage }
-  | { kind: 'items'; page: ItemPage }
-  | { kind: 'item_detail'; range_id: string; detail: ItemDetail }
-  | { kind: 'queue'; range_id: string; page: QueuePage }
-  | { kind: 'error'; error: ReadError };
-export type ReadError = { kind: string; message: string; item_id: string | null };
 export type InstructionFile = { path: string; body: string };
 export type CatalogEntry = { name: string; description: string };
 export type SkillEntry = { name: string; description: string; tools: Array<string> };
@@ -398,37 +359,18 @@ export type ContextUpdate =
   | { kind: 'active_skill'; skill: ActiveSkill | null }
   | { kind: 'mcp_catalog'; servers: Array<McpServerListing> };
 export type Terminal = { id: string; project_id: string; title: string };
-export type Snapshot = {
-  scope: Scope;
-  projects: Array<Project>;
-  sessions: Array<Session>;
-  branches: Array<Branch>;
-  turns: Array<TurnView>;
-  items: Array<ItemOverview>;
-  history: TurnHistoryRange | null;
-  queue_next: string | null;
-  queue_range_id: string | null;
-};
-export type BranchChange = { snapshot: Snapshot; draft: Input | null };
-export type ArchivedSession = { session_id: string; revision: string };
+export type BranchChange = { session: Session; branches: Array<Branch>; draft: Input | null };
 export type Change =
-  | { kind: 'project'; project: Project }
-  | { kind: 'session'; view: Session }
-  | { kind: 'sessions_archived'; sessions: Array<ArchivedSession> }
+  | { kind: 'project_changed'; project_id: string }
+  | { kind: 'projects_changed' }
+  | { kind: 'session_changed'; session_id: string }
+  | { kind: 'sessions_changed'; project_id: string }
   | { kind: 'session_deleted'; session_id: string }
-  | { kind: 'branch'; branch: Branch }
-  | { kind: 'turn_baseline'; range_id: string; turn: TurnView }
-  | { kind: 'item_baseline'; range_id: string; item: ItemOverview }
+  | { kind: 'branches_changed'; session_id: string }
+  | { kind: 'history_changed'; session_id: string }
   | { kind: 'queue_changed'; session_id: string }
-  | { kind: 'turn_update'; update: TurnUpdate }
+  | { kind: 'turn_changed'; session_id: string; turn_id: string }
   | { kind: 'timeline_changed'; session_id: string; turn_id: string }
-  | { kind: 'item_update'; update: ItemUpdate }
-  | {
-      kind: 'item_detail_update';
-      session_id: string;
-      turn_id: string;
-      item_id: string;
-      operation: ItemDetailOperation;
-    }
+  | { kind: 'items_changed'; session_id: string; turn_id: string; item_ids: Array<string> }
   | { kind: 'items_removed'; session_id: string; turn_id: string; item_ids: Array<string> };
 export type InputMode = 'followup' | 'steer' | 'inject';

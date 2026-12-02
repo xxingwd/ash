@@ -26,7 +26,7 @@ pub use error::*;
 pub use event::*;
 pub use model::{
     ModelClient, ModelEvent, ModelId, ModelRequest, ModelRequestRef, ModelStream, ModelUsage,
-    PreparedModelRequest,
+    PreparedModelRequest, PromptPrefix,
 };
 pub use paths::*;
 pub use tool::*;

@@ -2,7 +2,7 @@
 //!
 //! These functions never open a path, schedule work, grant permission, or recover
 //! an execution. The caller owns the connection and admission authority. They are
-//! the storage boundary for the ongoing cutover, not an alternative App Runtime.
+//! the storage boundary for Turn/Item operations, not an alternative App Runtime.
 use super::{db, decode, encode, id, integer, query, turns};
 use crate::{Project, Session};
 use ash_core::{
@@ -30,13 +30,25 @@ pub struct SubmissionRequest {
     pub created_at: String,
 }
 
-/// Admission supplied by a trusted caller after its Runtime permission checks.
+/// Admission supplied by the Store after its durable permission checks.
 #[derive(Debug, Clone, Copy)]
 pub enum Admission {
     /// Only Followup/Steer may start; passive input cannot wake a session.
     Queued,
     /// Prefer Followup/Steer; only otherwise admit an Inject input.
     Resume,
+}
+
+// Queue queries alias the first input as `i`. Resume permits passive Inject,
+// but only after eligible Followup/Steer inputs in the selected branch.
+pub(super) const INJECT_PRIORITY: &str =
+    "json_extract(i.body,'$.submission.original_mode')='inject'";
+
+pub(super) fn eligible_input(resume: &str) -> String {
+    format!(
+        "(json_extract(i.body,'$.submission.original_mode') IN ('followup','steer') OR (({resume}) AND {INJECT_PRIORITY})) AND {}",
+        super::bots::CHANNEL_INPUT_HAS_LIVE_ROUTE
+    )
 }
 
 /// One durability boundary. Usage is cumulative, and positions are compare-and-swap.
@@ -350,6 +362,7 @@ pub fn submit_in(tx: &Transaction<'_>, request: &SubmissionRequest) -> Result<It
     )
     .map_err(db)?;
     tx.execute("UPDATE sessions SET revision=revision+1,updated_at=CASE WHEN ?2='inject' OR updated_at>=?3 THEN updated_at ELSE ?3 END WHERE id=?1",params![branch.session_id.to_string(),encode(&request.mode)?.trim_matches('"'),request.created_at]).map_err(db)?;
+    super::dispatch::ingress(tx, branch.session_id, &request.source, request.mode)?;
     Ok(item)
 }
 
@@ -394,11 +407,9 @@ pub fn admit_in(
     let sql = format!(
         "SELECT t.* FROM turns t JOIN items i ON i.id=t.first_item_id AND i.turn_id=t.id
          WHERE t.branch_id=:branch AND t.state_kind='pending'
-         AND (json_extract(i.body,'$.submission.original_mode') IN ('followup','steer')
-              OR (:resume AND json_extract(i.body,'$.submission.original_mode')='inject'))
-         AND {} ORDER BY json_extract(i.body,'$.submission.original_mode')='inject',
+         AND {} ORDER BY {INJECT_PRIORITY},
          json_extract(i.body,'$.submission.queue_order') LIMIT 1",
-        super::bots::CHANNEL_INPUT_HAS_LIVE_ROUTE,
+        eligible_input(":resume"),
     );
     let selected = tx
         .query_row(
@@ -444,9 +455,15 @@ pub fn admit_in(
 }
 
 /// Start an explicitly requested standalone compaction without inventing a user item.
-pub fn compact(c: &mut Connection, branch_id: BranchId, turn_id: TurnId, at: &str) -> Result<Turn> {
+pub fn compact(
+    c: &mut Connection,
+    branch_id: BranchId,
+    turn_id: TurnId,
+    at: &str,
+    revision: Option<u64>,
+) -> Result<Turn> {
     let tx = transaction(c)?;
-    let turn = compact_in(&tx, branch_id, turn_id, at)?;
+    let turn = compact_in(&tx, branch_id, turn_id, at, revision)?;
     tx.commit().map_err(db)?;
     Ok(turn)
 }
@@ -457,9 +474,21 @@ pub fn compact_in(
     branch_id: BranchId,
     turn_id: TurnId,
     at: &str,
+    revision: Option<u64>,
 ) -> Result<Turn> {
     let branch = branch(tx, branch_id)?;
     writable(tx, &branch)?;
+    let owner = super::get_session(tx, branch.session_id)?;
+    if revision.is_some_and(|revision| revision != owner.revision) {
+        return Err(AppError::Conflict.into());
+    }
+    let workspace = super::workspaces::project_in(tx, owner.id)?;
+    if !super::bots::workspace_allowed(tx, owner.root_id, workspace)? {
+        return Err(AppError::Forbidden.into());
+    }
+    if super::queued_count(tx, owner.id)? > 0 {
+        return Err(AppError::Busy.into());
+    }
     let active: bool = tx
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM turns WHERE session_id=?1 AND state_kind='running')",
@@ -896,5 +925,5 @@ pub fn finish_in(
 mod turn_history;
 pub use turn_history::{
     copy_in, cursor_visible, edit, edit_in, fork, fork_in, history, recover, recover_in,
-    regenerate, regenerate_in, CopyMap,
+    regenerate, regenerate_in,
 };

@@ -7,7 +7,6 @@ import {
   mockTurnConversation,
   waitForApp,
 } from './test-helpers.js';
-import { notify } from './test-fixtures/rpc.js';
 
 const browser = await chromium.launch({
   executablePath: process.env.ASH_WEB_BROWSER_PATH,
@@ -81,7 +80,6 @@ try {
         messageItem(ids[6], 'live-blank-text', 0, ' ', {}, 'temporary'),
         messageItem(ids[6], 'live-answer', 1, '', {}, 'temporary'),
       ];
-      let pageSerial = 0;
       const fixture = await mockTurnConversation(page, {
         turns,
         items,
@@ -99,7 +97,7 @@ try {
             },
           },
         ],
-        handle(call, socket) {
+        handle(call) {
           if (call.method === 'session/timeline' && [ids[0], ids[1], ids[6]].includes(call.params.turn_id)) {
             const values = items.filter(
               (item) =>
@@ -107,52 +105,34 @@ try {
                 item.body.kind === 'message' &&
                 item.body.content.some((part) => part.text?.trim()),
             );
-            notify(socket, 'page', {
-              subscription_id: call.params.subscription_id,
-              request_id: call.params.request_id,
-              page: {
-                kind: 'timeline',
-                page: {
-                  range: {
-                    range_id: `visible-${++pageSerial}`,
-                    session_id: sessionId,
-                    turn_id: call.params.turn_id,
-                    start: values[0]?.position ?? 0,
-                    end: (values.at(-1)?.position ?? -1) + 1,
-                    before: null,
-                    after: null,
-                  },
-                  rows: values.map((item) => ({ kind: 'item', item })),
-                },
+            return {
+              range: {
+                session_id: sessionId,
+                turn_id: call.params.turn_id,
+                start: values[0]?.position ?? 0,
+                end: (values.at(-1)?.position ?? -1) + 1,
+                before: null,
+                after: null,
               },
-            });
-            return null;
+              rows: values.map((item) => ({ kind: 'item', item })),
+            };
           }
           if (call.method === 'session/groupItems' && call.params.turn_id === ids[5]) {
             const all = items.filter((item) => item.turn_id === ids[5] && item.body.kind === 'reasoning');
             const end =
               call.params.position.kind === 'before' ? call.params.position.cursor.position : all.length;
             const values = all.slice(Math.max(0, end - 50), end);
-            notify(socket, 'page', {
-              subscription_id: call.params.subscription_id,
-              request_id: call.params.request_id,
-              page: {
-                kind: 'items',
-                page: {
-                  range: {
-                    range_id: `members-${++pageSerial}`,
-                    session_id: sessionId,
-                    turn_id: ids[5],
-                    start: values[0].position,
-                    end: values.at(-1).position + 1,
-                    before: values[0].position ? cursor(values[0]) : null,
-                    after: null,
-                  },
-                  items: values,
-                },
+            return {
+              range: {
+                session_id: sessionId,
+                turn_id: ids[5],
+                start: values[0].position,
+                end: values.at(-1).position + 1,
+                before: values[0].position ? cursor(values[0]) : null,
+                after: null,
               },
-            });
-            return null;
+              items: values,
+            };
           }
         },
       });
@@ -240,8 +220,10 @@ try {
       );
       items[items.indexOf(old)] = updated;
       fixture.event({
-        kind: 'item_update',
-        update: { session_id: sessionId, turn_id: ids[6], item: updated },
+        kind: 'items_changed',
+        session_id: sessionId,
+        turn_id: ids[6],
+        item_ids: [updated.id],
       });
       fixture.event({ kind: 'timeline_changed', session_id: sessionId, turn_id: ids[6] });
       await live.locator('[data-item="live-blank-text"]').waitFor();

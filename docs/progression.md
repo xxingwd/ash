@@ -1,55 +1,38 @@
 # 推进策略与 Runtime 准入
 
-D05 首版是内部纯规则，不是公开驱动插件或第二个调度器。`progression.rs` 只决定输入意图、
-当前自动唤醒条件、完成报告模式及终态暂停条件；持久事实仍属 Store，Scheduler／活动执行／
-许可／停止屏障仍只属于 Runtime。默认行为不变，无 schema、RPC 或持久队列形状变更。
+schema 44 把启动资格与待执行输入放进同一个 SQLite 事务。Runtime 不再维护会话资格表；
+它只持有执行、停止屏障与唤醒信号。读取、订阅和重放不能授予资格。
 
 ## 模式不等于授权
 
-各领域入口先完成认证、关系校验和输入事务，只在 fresh 输入上提出意图：
-
-| 已接受来源 | Followup | Steer | Inject |
+| 新接纳来源 | Followup | Steer | Inject |
 | --- | --- | --- | --- |
-| 用户输入 | 请求现有 Queued 启动许可 | 请求现有 Queued 启动许可 | 只排队 |
-| 受信 Agent／宿主投递 | 请求现有 Queued 启动许可 | 只排队 | 只排队 |
-| 子执行完成报告 | 请求自动唤醒 Bot | 只排队 | 只排队 |
+| 用户输入 | 授予 Queued | 授予 Queued | 只排队 |
+| 受信 Agent／宿主投递 | 授予 Queued | 只排队 | 只排队 |
+| 完成报告或定时输入 | 仅唤醒符合条件的已启用 Bot | 只排队 | 只排队 |
 
-可信通道的新请求与 Bot Followup 完成报告都只能自动唤醒**持久 enabled 且进程未暂停、无 Stop／
-分支／关闭屏障**的 Bot。普通父收到的完成报告为 Inject，不启动空闲父。普通进度即使来自真实
-子任务，也不会因 provenance 而变成启动许可。受信 App／工具的协作权限检查不由此纯规则替代。
+可信通道也只会自动唤醒已启用且未暂停的 Bot。真实子任务的普通进度不授予启动资格。
+停止屏障默认禁止冲突的新用户写和认领，分支切换在实际提交时暂停，Regenerate 的新输入在同一事务内授权。
 
-`Runtime::request_progression` 将意图应用到现有 Scheduler，不安装活动 execution。实际 dispatch
-再次检查当前屏障、Bot enablement 和容量，并用 Scheduler 当前 permission 在 Store 事务内 claim；
-迟到命令不能凭之前读过的状态直接启动。停止中的 dispatch 保留先拒绝、再跳过无关 Bot 查询的顺序。
-显式用户／协作新 Followup 的既有启用语义不改；disabled Bot 最终仍被 dispatch 拒绝。
-
-读 Session、Bot 列表、受信 host.list、订阅／重连、重复请求和完成事件本身没有推进入口。
-精确操作重试只返回原收据，不因为重放而重新执行。数据队列不是进程启动资格。
-
-## 三种控制事实不能合并
-
-- **Bot 持久 enablement**：跨重启保存；失败／中断／Bot 取消暂停会撤销，显式 enable／Resume 才恢复。
-- **进程 Scheduler permission**：决定是否有资格检查可启动输入；重启不从“有 queued 输入”推导它。
-  `Scheduler::wake` 只请求再检查，不给暂停队列权限。
-- **停止屏障**：Stop／分支变更／关闭在活动执行清理完成前阻止启动。启用、报告或查询不能绕过。
-
-Resume 保留原普通根／子作用域校验与 `StartPermission::Resume`：可授权一次 Inject 起始执行，
-不永久把所有未来 Inject 当成 Followup。Bot enable 走同一 Resume 路径，不另建恢复调度账本。
+`idle`、`paused`、`queued` 和 `resume` 都是会话资格，不是队列副本。认领在同一事务复核选中分支、
+唯一活动执行、实际待办与资格。Queued 选最早符合条件的 Followup／Steer；Resume 在无这两类输入时可
+启动最早的 Inject，首次成功认领就转 Queued。Bot 持久启用与这些资格、Stop 屏障分别判断。
+重启清除上一进程资格，只恢复启用且已有合格工作的 Bot；普通会话的待办保留但不自动运行。
+Goal 独立检查时间、轮数、预算和暂停状态，不借用普通队列资格。
 
 ## 终态与迟到输入
 
 | 原执行结果 | 普通 Session | Bot |
 | --- | --- | --- |
-| Failed／Interrupted | 暂停队列 | 暂停队列并撤销持久 enablement |
-| Cancelled | 保留原已授权的后续队列推进 | 暂停并撤销持久 enablement |
+| Failed／Interrupted | 暂停队列 | 保留 Bot 的后续资格 |
+| Cancelled | 保留原已授权的后续队列推进 | 按既有 Bot 取消规则收尾 |
 | Stopped／Yielded／Truncated | 不额外授予或撤销许可 | 不额外授予或撤销许可 |
 | Preserved | 历史物化结果，不是新执行 | 历史物化结果，不是新执行 |
 
 “不隐式重试”指原 claim／输入／副作用不会被新通知重新执行，**不等于取消全部已授权的后续输入**。
 例如普通会话取消当前执行后，已有新 Followup 仍可启动；Yield／截断后的报告也只表达子执行的
 原始结果，不证明任务完成。轮次继续还是业务验收仍由调用方决定。
-只有 Cancelled 在完成清理时额外读取 Bot 身份；保留原错误传播和短路读取，不给所有终态新增
-Store 失败点。Failed／Interrupted 的持久暂停仍通过原 `pause_session` 实现。
+普通会话的失败暂停与执行终态同事务落盘。精确 Stop 只取消该 Turn；队列 Stop 才撤销后续资格。
 
 Closing 后不重开当前 inbox。迟到报告和输入按原模式保留在队列；未确认输入的 claim、预留、
 提升、撤回和 FIFO 规则不归推进策略重写，仍由 Store／ActiveExecution 守住。
@@ -62,7 +45,7 @@ Closing 后不重开当前 inbox。迟到报告和输入按原模式保留在队
 预读父分支，也不能事后由事件处理器补关键事实。普通父报告模式为 Inject，Bot 父为 Followup；
 Bot 原 request_id／任务关联仍由原事务查询和约束保存。
 
-事务返回后，Runtime 只发布已经保存的通知并按当前状态检查意图；报告插入失败会与终态一起回滚。
+事务返回后，Runtime 只发布已提交的事实和唤醒信号；报告插入失败会与终态一起回滚。
 父后续再切分支不迁移已提交报告；删除父沿已有外键／域收尾规则清理，不另造幽灵协调会话。
 
 ## 回归证据
@@ -71,9 +54,9 @@ Bot 原 request_id／任务关联仍由原事务查询和约束保存。
 
 | 边界 | 现有／新增测试（crate ash-app） |
 | --- | --- |
-| 来源×模式、enablement／pause／Stop、终态矩阵 | `progression::tests` 四项纯规则回归 |
+| 来源×模式、enablement／pause／Stop、终态矩阵 | `storage::dispatch::tests` 事务回归 |
 | Inject 与显式 Followup | `tests::requests::injected_input_cannot_start_work_but_does_not_block_a_later_followup` |
-| wake 不造授权、Resume 不永久放开 Inject | `runtime::step_tests::scheduler_wake_does_not_authorize_a_paused_queue`；`resume_authorizes_one_injected_execution_and_preserves_future_followups` |
+| wake 不造授权、Resume 不永久放开 Inject | `runtime::step_tests::dispatch_wake_does_not_authorize_a_paused_queue`；`resume_authorizes_one_injected_execution_and_preserves_future_followups` |
 | 终态和报告回滚、当前父分支 | `tests::requests::finalization_and_result_enqueue_roll_back_together`；`completion_uses_the_parent_branch_selected_at_commit_and_never_moves_later` |
 | Bot 原路请求与乱序完成 | `tests::bots::bot_delegates_concurrent_requests_and_answers_out_of_order_reports`；`storage::bots::tests::bot_completion_report_is_a_followup_with_the_original_request_route` |
 | Stop／分支暂停／重启 | `tests::bots::stop_between_child_completion_and_report_does_not_resume_the_bot`；`restart_keeps_a_persisted_queued_report_disabled_until_enabled`；`branch_paused_bot_ignores_ingress_and_configuration_until_explicitly_enabled` |
@@ -90,5 +73,5 @@ Bot 原 request_id／任务关联仍由原事务查询和约束保存。
 ## 后续调用方边界
 
 若以后交付 Goal／Workflow，驱动应调用已有受信领域操作提出新输入／Resume 等显式意图，不能
-持有第二份活动 Map、通过查询恢复资格或改写已确认来源。当前没有 Goal 自动续跑、持久 Workflow
+持有第二份活动 Map、通过查询恢复资格或改写已确认来源。Goal 仅可按独立的显式有限授权续跑；当前没有持久 Workflow
 状态或通用策略注册接口；Workflow／Git 流程／RESULT-03—05 仍待定。

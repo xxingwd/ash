@@ -41,9 +41,7 @@ fn timeline_value(selection: SelectedTimeline) -> Value {
                         "stats": stats, "active": active, "failed": failed}),
         })
         .collect();
-    let mut value = json!({"range": selection.range, "rows": rows});
-    value["range"]["range_id"] = Value::Null;
-    value
+    json!({"range": selection.range, "rows": rows})
 }
 
 fn group_value(selection: turn_reads::SelectedPage) -> Value {
@@ -52,9 +50,7 @@ fn group_value(selection: turn_reads::SelectedPage) -> Value {
         .into_iter()
         .map(selected_item_value)
         .collect();
-    let mut value = json!({"range": selection.range, "items": items});
-    value["range"]["range_id"] = Value::Null;
-    value
+    json!({"range": selection.range, "items": items})
 }
 
 #[test]
@@ -721,9 +717,7 @@ fn part_overview_and_stored_classification_agree_on_public_facts() {
             body,
             provider: None,
         };
-        let mut budget = crate::PAGE_BYTES;
-        let view = ItemOverview::new(&item, crate::ItemDurability::Confirmed, &mut budget);
-        let overview_fact = view.as_ref().and_then(from_live);
+        let overview_fact = from_item(&item);
         assert_eq!(
             stored_fact.as_ref().map(|fact| fact.direct),
             expected,

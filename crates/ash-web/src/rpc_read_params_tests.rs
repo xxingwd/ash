@@ -16,11 +16,15 @@ fn invalid<T: serde::de::DeserializeOwned>(value: Value) {
 #[test]
 fn history_params_preserve_optional_limit_and_strict_position() {
     let base = json!({
-        "subscription_id": MAX_DECIMAL, "request_id": "read", "branch_id": UUID,
+        "session_id": UUID, "branch_id": UUID,
         "position": {"kind":"before", "turn_id":UUID},
     });
     let p = parse::<HistoryParams>(named(base.clone())).unwrap();
-    assert_eq!(revision(&p.subscription_id).unwrap(), u64::MAX);
+    assert_eq!(p.session_id.to_string(), UUID);
+    let mut observed = base.clone();
+    observed["subscription_id"] = json!(MAX_DECIMAL);
+    observed["request_id"] = json!("read");
+    invalid::<HistoryParams>(observed);
     assert_eq!(p.limit.unwrap_or_default().get(), ash_app::HISTORY_LIMIT);
     assert!(matches!(
         p.position,
@@ -48,7 +52,11 @@ fn history_params_preserve_optional_limit_and_strict_position() {
 
 #[test]
 fn queue_order_is_a_decimal_string_and_accepts_missing_or_null() {
-    let mut value = json!({"subscription_id":"1", "request_id":"read", "branch_id":UUID});
+    let mut value = json!({"session_id":UUID, "branch_id":UUID});
+    let mut observed = value.clone();
+    observed["subscription_id"] = json!("1");
+    observed["request_id"] = json!("read");
+    invalid::<QueueParams>(observed);
     assert!(parse::<QueueParams>(named(value.clone()))
         .unwrap()
         .after
@@ -66,10 +74,30 @@ fn queue_order_is_a_decimal_string_and_accepts_missing_or_null() {
 }
 
 #[test]
+fn item_detail_requires_a_branch_and_rejects_observation_read_fields() {
+    let mut value =
+        json!({"observed_session_id":UUID,"session_id":UUID,"branch_id":UUID,"item_id":UUID});
+    assert_eq!(
+        parse::<ItemDetailParams>(named(value.clone()))
+            .unwrap()
+            .branch_id
+            .to_string(),
+        UUID
+    );
+    for field in ["subscription_id", "request_id"] {
+        let mut legacy = value.clone();
+        legacy[field] = json!("1");
+        invalid::<ItemDetailParams>(legacy);
+    }
+    value.as_object_mut().unwrap().remove("branch_id");
+    invalid::<ItemDetailParams>(value);
+}
+
+#[test]
 fn group_items_params_decode_the_app_cursor_and_reject_unknown_group_fields() {
     let cursor = json!({"turn_id":UUID, "item_id":UUID, "position":7});
     let mut value = json!({
-        "subscription_id":"1", "request_id":"read", "session_id":UUID, "turn_id":UUID,
+        "observed_session_id":UUID, "branch_id":UUID, "session_id":UUID, "turn_id":UUID,
         "group":{"start":cursor, "end":cursor},
         "position":{"kind":"anchor", "cursor":cursor},
     });
@@ -82,4 +110,30 @@ fn group_items_params_decode_the_app_cursor_and_reject_unknown_group_fields() {
     );
     value["group"]["unexpected"] = json!(true);
     invalid::<GroupItemsParams>(value);
+}
+
+#[test]
+fn timeline_and_group_reject_obsolete_read_fields_and_require_ownership() {
+    let cursor = json!({"turn_id":UUID,"item_id":UUID,"position":7});
+    let timeline = json!({"observed_session_id":UUID,"branch_id":UUID,"session_id":UUID,"turn_id":UUID,"position":{"kind":"latest"}});
+    assert!(parse::<TimelineParams>(named(timeline.clone())).is_ok());
+    let mut group = timeline.clone();
+    group["group"] = json!({"start":cursor,"end":cursor});
+    assert!(parse::<GroupItemsParams>(named(group.clone())).is_ok());
+    for field in ["subscription_id", "request_id"] {
+        let mut old = timeline.clone();
+        old[field] = json!("1");
+        invalid::<TimelineParams>(old);
+        let mut old = group.clone();
+        old[field] = json!("1");
+        invalid::<GroupItemsParams>(old);
+    }
+    for field in ["observed_session_id", "branch_id"] {
+        let mut old = timeline.clone();
+        old.as_object_mut().unwrap().remove(field);
+        invalid::<TimelineParams>(old);
+        let mut old = group.clone();
+        old.as_object_mut().unwrap().remove(field);
+        invalid::<GroupItemsParams>(old);
+    }
 }

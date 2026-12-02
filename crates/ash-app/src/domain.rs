@@ -3,7 +3,7 @@ use ash_core::{
     BranchId, ItemId, ProjectId, SessionId, TurnCursor, TurnHead, TurnId, TurnResult, Usage,
 };
 use serde::{Deserialize, Serialize};
-use std::{path::PathBuf, sync::Arc};
+use std::path::PathBuf;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Project {
@@ -53,7 +53,7 @@ pub struct SessionView {
 pub struct Origin {
     pub session_id: SessionId,
 }
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Scope {
     Projects,
@@ -77,18 +77,6 @@ impl From<&ash_core::TurnBranch> for BranchView {
         }
     }
 }
-#[derive(Debug, Clone, Serialize)]
-pub struct Snapshot {
-    pub scope: Scope,
-    pub projects: Vec<Project>,
-    pub sessions: Vec<SessionView>,
-    pub branches: Vec<BranchView>,
-    pub turns: Vec<Arc<crate::TurnView>>,
-    pub items: Vec<crate::ItemOverview>,
-    pub history: Option<crate::TurnHistoryRange>,
-    pub queue_next: Option<ash_core::QueueOrder>,
-    pub queue_range_id: Option<String>,
-}
 /// A root session and the revision captured when the batch was selected.
 #[derive(Debug, Clone, Copy)]
 pub struct SessionArchiveTarget {
@@ -96,57 +84,43 @@ pub struct SessionArchiveTarget {
     pub expected_revision: u64,
 }
 
-/// The committed metadata delta for one session in an archive batch.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-pub struct ArchivedSession {
-    pub session_id: SessionId,
-    pub revision: u64,
-}
-
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Change {
-    Project {
-        project: Project,
+    ProjectChanged {
+        project_id: ProjectId,
     },
-    Session {
-        view: Box<SessionView>,
+    ProjectsChanged,
+    SessionChanged {
+        session_id: SessionId,
     },
-    SessionsArchived {
-        sessions: Vec<ArchivedSession>,
+    SessionsChanged {
+        project_id: ProjectId,
     },
     SessionDeleted {
         session_id: SessionId,
     },
-    Branch {
-        branch: BranchView,
+    BranchesChanged {
+        session_id: SessionId,
     },
-    TurnBaseline {
-        range_id: String,
-        turn: Arc<crate::TurnView>,
-    },
-    ItemBaseline {
-        range_id: String,
-        item: crate::ItemOverview,
+    HistoryChanged {
+        session_id: SessionId,
     },
     QueueChanged {
         session_id: SessionId,
     },
-    TurnUpdate {
-        update: crate::TurnUpdate,
+    TurnChanged {
+        session_id: SessionId,
+        turn_id: TurnId,
     },
     TimelineChanged {
         session_id: SessionId,
         turn_id: TurnId,
     },
-    ItemUpdate {
-        update: crate::ItemUpdate,
-    },
-    ItemDetailUpdate {
+    ItemsChanged {
         session_id: SessionId,
         turn_id: TurnId,
-        item_id: ItemId,
-        operation: crate::ItemDetailOperation,
+        item_ids: Vec<ItemId>,
     },
     ItemsRemoved {
         session_id: SessionId,
@@ -192,6 +166,7 @@ impl BranchAction {
 }
 #[derive(Debug, Clone, Serialize)]
 pub struct BranchChange {
-    pub snapshot: Snapshot,
+    pub session: SessionView,
+    pub branches: Vec<BranchView>,
     pub draft: Option<ash_core::Input>,
 }

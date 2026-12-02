@@ -17,6 +17,86 @@ fn adapter(protocol: Protocol, options: Value) -> HttpAdapter {
 }
 
 #[test]
+fn prepared_prefix_matches_estimate_and_rejects_scope_changes() {
+    for protocol in [
+        Protocol::AnthropicMessages,
+        Protocol::Completions,
+        Protocol::Responses,
+    ] {
+        let client = adapter(protocol, json!({}));
+        let request = test_support::request(vec![]);
+        let prepared = client.prepare(request.clone()).unwrap();
+        let prefix = prepared.prompt_prefix().unwrap();
+        assert_eq!(prefix.input_tokens(), prepared.estimated_tokens().unwrap());
+        let identical = client.prepare(request.clone()).unwrap();
+        assert_eq!(
+            prefix.shared_tokens(identical.prompt_prefix().unwrap()),
+            prefix.input_tokens()
+        );
+        let mut changed = request;
+        changed.model = ash_core::ModelId::new("another-model");
+        let changed = client.prepare(changed).unwrap();
+        assert_eq!(prefix.shared_tokens(changed.prompt_prefix().unwrap()), 0);
+    }
+}
+
+#[test]
+fn prepared_prefix_matches_independent_estimator_for_provider_images_and_formats() {
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(128, 64)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    let schema = json!({"type": "object", "properties": {"image": {
+        "type": "image", "source": {"data": "example text, not a visual image"}
+    }}});
+    for (protocol, options, field) in [
+        (
+            Protocol::AnthropicMessages,
+            json!({"output_config": {"format": {"type": "json_schema", "schema": schema}}}),
+            "output_config",
+        ),
+        (
+            Protocol::Completions,
+            json!({"response_format": {"type": "json_schema", "json_schema": {"name": "answer", "schema": schema}}}),
+            "response_format",
+        ),
+        (
+            Protocol::Responses,
+            json!({"text": {"format": {"type": "json_schema", "name": "answer", "schema": schema}}}),
+            "text",
+        ),
+    ] {
+        let adapter = adapter(protocol, options);
+        for data in [png.get_ref().clone(), vec![1, 2, 3]] {
+            let mut request = test_support::request(vec![]);
+            request.system = Some("system instruction".into());
+            request.context = ModelContext::default().with_current(
+                Input {
+                    content: vec![
+                        Content::Text("question".into()),
+                        Content::Image {
+                            media_type: "image/png".into(),
+                            data: data.into(),
+                        },
+                    ],
+                },
+                vec![],
+            );
+            let body = adapter.body(request.view());
+            assert!(body.contains_key(field), "{protocol}");
+            let prepared = adapter.prepare(request).unwrap();
+            let expected = estimate_request_shape(&body);
+            assert_eq!(prepared.estimated_tokens(), Some(expected), "{protocol}");
+            assert_eq!(
+                prepared.prompt_prefix().unwrap().input_tokens(),
+                expected,
+                "{protocol}"
+            );
+        }
+    }
+}
+
+#[test]
 fn provider_request_body_and_budget_key_use_the_same_native_options() {
     let mut request = test_support::request(vec![]);
     request.max_tokens = Some(123);
@@ -43,7 +123,8 @@ fn provider_request_body_and_budget_key_use_the_same_native_options() {
             Some(123),
         ),
     ] {
-        let (builder, estimate, key) = adapter(protocol, options).request(request.view()).unwrap();
+        let (builder, estimate, key, _) =
+            adapter(protocol, options).request(request.view()).unwrap();
         let wire = builder.build().unwrap();
         let body = wire.body().unwrap().as_bytes().unwrap();
         assert_eq!(body, serde_json::to_vec(&expected).unwrap(), "{protocol}");
@@ -173,7 +254,7 @@ fn wire_request(
     adapter: &HttpAdapter,
     request: &ModelRequest,
 ) -> (Value, ash_core::RequestEstimate) {
-    let (builder, estimate, _) = adapter.request(request.view()).unwrap();
+    let (builder, estimate, _, _) = adapter.request(request.view()).unwrap();
     let wire = builder.build().unwrap();
     let bytes = wire.body().unwrap().as_bytes().unwrap();
     assert_eq!(estimate.payload_bytes, Some(bytes.len()));

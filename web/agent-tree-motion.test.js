@@ -30,14 +30,14 @@ import '/src/theme';
 import '/src/styles.css';
 import '/src/workspace.css';
 projectRegistry.set(${JSON.stringify(project.id)}, ${JSON.stringify(project)});
-for (const view of ${JSON.stringify(sessions)}) facts.apply({ kind: 'session', view });
+for (const view of ${JSON.stringify(sessions)}) facts.putSession(view);
 projects.publish();
 window.treeFixture = {
   openSidebar: () => openDrawer('projects'),
   closeSidebar: closeDrawer,
   update: () => {
     const view = facts.sessions.get('child');
-    facts.apply({ kind: 'session', view: { ...view, name: 'Updated Child', revision: '2' } });
+    facts.putSession({ ...view, name: 'Updated Child', revision: '2' });
     agents.publish();
     projects.publish();
   },

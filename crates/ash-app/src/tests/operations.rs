@@ -1,3 +1,4 @@
+use super::latest_history;
 use super::{root, send};
 use crate::{
     AgentProfile, AgentState, AgentTask, App, AppConfig, CreateAgent, Models, OperationId,
@@ -327,10 +328,8 @@ async fn host_sources_and_relationships_do_not_grant_tool_or_unrelated_session_p
     let stranger = root(&app, dir.path()).await;
     assert!(app.collaboration(stranger, source).await.is_err());
     assert!(app.collaboration(owner, ItemId::new()).await.is_err());
-    let assistant = app
-        .read_session(owner)
+    let assistant = latest_history(&app, owner)
         .await
-        .unwrap()
         .items
         .into_iter()
         .find(|item| {
@@ -532,16 +531,10 @@ async fn deleting_owner_and_shutdown_finish_pending_host_waits() {
             .unwrap()
             .agent_id;
         gate.started.notified().await;
-        let waiting_app = app.clone();
-        let waiting = tokio::spawn(async move {
-            waiting_app
-                .collaboration(owner, source)
-                .await
-                .unwrap()
-                .wait(wait(child), CancellationToken::new())
-                .await
-        });
-        tokio::task::yield_now().await;
+        let host = app.collaboration(owner, source).await.unwrap();
+        let waiting = host.wait(wait(child), CancellationToken::new());
+        tokio::pin!(waiting);
+        assert!(futures::poll!(waiting.as_mut()).is_pending());
         if shutdown {
             app.shutdown().await.unwrap();
         } else {
@@ -551,7 +544,6 @@ async fn deleting_owner_and_shutdown_finish_pending_host_waits() {
         assert!(
             tokio::time::timeout(std::time::Duration::from_secs(5), waiting)
                 .await
-                .unwrap()
                 .unwrap()
                 .is_err()
         );
@@ -638,26 +630,33 @@ async fn operation_ledger_failure_rolls_back_creation_input_and_delivery() {
 async fn dropped_operation_reply_keeps_committed_identity_without_starting_it_again() {
     let (_dir, app, gate, owner, source) = fixture().await;
     let id = OperationId::new();
-    let operation = crate::operations::HostOperation {
-        id,
-        source: ash_core::ItemRef {
-            session_id: owner,
-            item_id: source,
-            content_index: None,
-        },
-        action: crate::operations::HostAction::Create(create("lost reply")),
-    };
-    let result: Result<crate::operations::OperationReceipt, _> = app
-        .call(false, 100, |_unused| {
-            let (reply, receiver) = tokio::sync::oneshot::channel();
-            drop(receiver);
-            crate::runtime::Command::Collaboration(crate::operations::HostCommand::Mutate(
-                operation, reply,
-            ))
-        })
-        .await;
-    assert!(result.is_err());
     let host = app.collaboration(owner, source).await.unwrap();
+    let (entered, started) = tokio::sync::oneshot::channel();
+    let (release, paused) = tokio::sync::oneshot::channel();
+    let store = app.store.clone();
+    let blocked = tokio::spawn(async move {
+        store
+            .call(move |_| {
+                entered.send(()).unwrap();
+                paused.blocking_recv().unwrap();
+                Ok(())
+            })
+            .await
+            .unwrap();
+    });
+    started.await.unwrap();
+    {
+        let request = host.create(id, create("lost reply"));
+        tokio::pin!(request);
+        assert!(futures::poll!(request.as_mut()).is_pending());
+    }
+    release.send(()).unwrap();
+    blocked.await.unwrap();
+    assert_eq!(
+        app.store.sessions(None, Some(owner)).await.unwrap().len(),
+        2,
+        "dropped caller must not cancel acceptance"
+    );
     let receipt = host.create(id, create("lost reply")).await.unwrap();
     app.drain(owner).await.unwrap();
     let calls = gate.calls.load(Ordering::SeqCst);
@@ -667,7 +666,6 @@ async fn dropped_operation_reply_keeps_committed_identity_without_starting_it_ag
     );
     app.drain(owner).await.unwrap();
     assert_eq!(gate.calls.load(Ordering::SeqCst), calls);
-    assert_eq!(app.sessions(None, Some(owner)).await.unwrap().len(), 2);
     app.shutdown().await.unwrap();
 }
 

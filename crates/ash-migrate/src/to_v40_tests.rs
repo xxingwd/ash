@@ -64,11 +64,11 @@ fn all_acp_versions_upgrade_directly_and_keep_backup_and_native_facts() {
     for version in 36..=39 {
         let dir = fixture(version);
         let preview = inspect(dir.path()).unwrap();
-        assert_eq!(preview.steps, [40, 41, 42, 43]);
+        assert_eq!(preview.steps, [40, 41, 42, 43, 44, 45]);
         assert_eq!(preview.removed_acp_sessions, 2);
         let backup = dir.path().join("old.sqlite");
         let report = apply(dir.path(), &backup).unwrap();
-        assert_eq!(report.steps, [40, 41, 42, 43]);
+        assert_eq!(report.steps, [40, 41, 42, 43, 44, 45]);
         let db = Connection::open(dir.path().join("ash.sqlite3")).unwrap();
         verify_startup(&db).unwrap();
         database::validate_integrity(&db).unwrap();
@@ -169,6 +169,14 @@ fn schema35_keeps_exact_native_config_and_restarts_without_backup() {
       VALUES('s','p','s','b','name',' { \"model\": \"native\" } ','now','now');
       INSERT INTO branches(id,session_id,request,next_queue) VALUES('b','s','null',1); COMMIT;").unwrap();
     drop(db);
+    assert!(matches!(
+        lock.open_database(),
+        Err(InspectionError::UnsupportedVersion(35))
+    ));
+    drop(lock);
+    let backup = dir.path().join("old.sqlite");
+    apply(dir.path(), &backup).unwrap();
+    let lock = LockedDirectory::acquire(dir.path()).unwrap();
     let db = lock.open_database().unwrap();
     assert_eq!(
         db.query_row("SELECT config FROM sessions", [], |r| r.get::<_, String>(0))
@@ -188,9 +196,9 @@ fn schema35_keeps_exact_native_config_and_restarts_without_backup() {
             })
             .count()
     };
-    assert_eq!(count(), 1);
+    assert_eq!(count(), 0);
     drop(lock.open_database().unwrap());
-    assert_eq!(count(), 1);
+    assert_eq!(count(), 0);
 }
 
 #[test]

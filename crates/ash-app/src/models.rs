@@ -17,18 +17,21 @@ use crate::config::AppConfig;
 use ash_agent::DEFAULT_MAX_CONTEXT_TOKENS;
 
 /// Persistent product defaults; an absent child model follows the ordinary default.
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct ModelDefaults {
     pub model: String,
     pub child_model: Option<String>,
 }
 
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS), ts(rename = "Models"))]
 #[derive(Debug, Clone, Serialize)]
 pub struct ModelList {
     pub current: String,
     pub choices: Vec<ModelOption>,
 }
 
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize)]
 pub struct ModelOption {
     pub id: String,
@@ -132,6 +135,14 @@ impl Entry {
 pub struct Models {
     entries: BTreeMap<String, Entry>,
 }
+
+/// The current configuration is shared by admission and execution. Executions
+/// take a snapshot; replacements are ordered by the Store writer.
+pub(crate) struct Catalog {
+    pub(crate) models: Arc<Models>,
+    pub(crate) selected: String,
+}
+pub(crate) type SharedCatalog = Arc<parking_lot::RwLock<Catalog>>;
 
 impl Models {
     pub fn load(config: &AppConfig) -> Result<Arc<Self>> {

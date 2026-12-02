@@ -898,8 +898,7 @@ fn rejected(error: &AshError) -> bool {
     matches!(
         error,
         AshError::App(
-            AppError::Busy
-                | AppError::Conflict
+            AppError::Conflict
                 | AppError::NotFound
                 | AppError::Forbidden
                 | AppError::PayloadTooLarge
@@ -1079,7 +1078,6 @@ mod tests {
     #[test]
     fn only_known_business_rejections_can_consume_an_unpersisted_event() {
         for error in [
-            AppError::Busy,
             AppError::Conflict,
             AppError::NotFound,
             AppError::Forbidden,
@@ -1088,6 +1086,7 @@ mod tests {
             assert!(rejected(&error.into()));
         }
         for error in [
+            AppError::Busy,
             AppError::Overloaded,
             AppError::StorageUnavailable,
             AppError::OutcomeUnknown,

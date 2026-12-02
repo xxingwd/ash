@@ -1,6 +1,7 @@
+import { notifyChange, fixtureMetadata } from './test-fixtures/rpc.js';
 import assert from 'node:assert/strict';
 import { chromium } from 'playwright';
-import { makeTurnSession, mockTurnRpc, turnSnapshot } from './test-helpers.js';
+import { makeTurnSession, mockTurnRpc, turnFixture } from './test-helpers.js';
 
 const browser = await chromium.launch({
   executablePath: process.env.ASH_WEB_BROWSER_PATH,
@@ -15,9 +16,8 @@ let target = makeTurnSession('background', project.id, {
   title: '后台会话',
   active_turn_id: 'background-run',
 });
-let serial = 0,
-  projectSubscription;
-const sockets = await mockTurnRpc(page, (call) => {
+let projectSubscription;
+const sockets = await mockTurnRpc(page, (call, _socket, rpcState) => {
   switch (call.method) {
     case 'model/list':
       return { current: '', choices: [] };
@@ -25,16 +25,14 @@ const sockets = await mockTurnRpc(page, (call) => {
       return null;
     case 'subscription/subscribe': {
       const scope = call.params.scope;
-      const subscription_id = String(++serial);
-      if (scope.kind === 'project') projectSubscription = subscription_id;
+      const scopeKey = JSON.stringify(scope);
+      if (scope.kind === 'project') projectSubscription = scopeKey;
       assert.ok(
         scope.kind !== 'session' || scope.session_id === watched.id,
         'Opening a background session menu must not watch that session',
       );
-      return {
-        subscription_id,
-        snapshot: turnSnapshot(scope, [project], [watched, target]),
-      };
+      rpcState.seed(turnFixture(scope, [project], [watched, target]));
+      return null;
     }
     default:
       throw new Error(`Unexpected menu RPC: ${call.method}`);
@@ -47,14 +45,10 @@ async function update(running) {
     revision: String(Number(target.revision) + 1),
     active_turn_id: running ? `background-run-${target.revision}` : null,
   };
-  for (const socket of sockets)
-    socket.send(
-      JSON.stringify({
-        jsonrpc: '2.0',
-        method: 'event',
-        params: { subscription_id: projectSubscription, event: { kind: 'session', view: target } },
-      }),
-    );
+  for (const socket of sockets) {
+    fixtureMetadata(socket).sessions.set(target.id, target);
+    notifyChange(socket, projectSubscription, { kind: 'session_changed', session_id: target.id });
+  }
 }
 try {
   await page.goto(`${process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:8092'}/sessions/${watched.id}`, {

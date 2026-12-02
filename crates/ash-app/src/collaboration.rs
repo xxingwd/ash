@@ -1,13 +1,14 @@
 use crate::{
-    app::request,
-    operations::{HostOperation, Invocation},
-    runtime::{Command, Queued, Reply, Runtime},
-    storage::Result,
-    AgentProfile, AgentReceipt, AgentTask, CreateAgent, Project, Session,
+    app::{request, write_budget},
+    models::SharedCatalog,
+    operations::DeliveryMode,
+    runtime::{Command, Queued, Runtime},
+    storage::{CollaborationQuery, Result, Store, ToolChild},
+    AgentProfile, AgentReceipt, AgentTask, CreateAgent, Session,
 };
 use ash_core::{
-    AppError, AshError, InputMode, ItemBody, ItemId, MessageSource, ProjectId, SessionId, Tool,
-    ToolContext, ToolError, ToolOutput, ToolTimeout,
+    AppError, AshError, ItemId, ProjectId, SessionId, Tool, ToolContext, ToolError, ToolOutput,
+    ToolTimeout,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -43,9 +44,15 @@ pub(crate) struct Collaboration {
     tools: Vec<Arc<dyn Tool>>,
 }
 impl Collaboration {
-    pub fn new(sender: mpsc::WeakSender<Queued>, bytes: Arc<Semaphore>, session: &Session) -> Self {
+    pub fn new(
+        store: &Store,
+        catalog: &SharedCatalog,
+        sender: mpsc::WeakSender<Queued>,
+        bytes: Arc<Semaphore>,
+        session: &Session,
+    ) -> Self {
         Self {
-            tools: tools(sender, bytes, session),
+            tools: tools(store, catalog, sender, bytes, session),
         }
     }
 }
@@ -100,7 +107,9 @@ impl ToolKind {
         }
     }
 }
-pub(crate) fn tools(
+fn tools(
+    store: &Store,
+    catalog: &SharedCatalog,
     sender: mpsc::WeakSender<Queued>,
     bytes: Arc<Semaphore>,
     session: &Session,
@@ -130,6 +139,8 @@ pub(crate) fn tools(
     .map(|kind| {
         Arc::new(AgentTool {
             kind,
+            store: store.clone(),
+            catalog: catalog.clone(),
             sender: sender.clone(),
             bytes: bytes.clone(),
         }) as Arc<dyn Tool>
@@ -145,6 +156,8 @@ impl AgentReceipt {
 }
 struct AgentTool {
     kind: ToolKind,
+    store: Store,
+    catalog: SharedCatalog,
     sender: mpsc::WeakSender<Queued>,
     bytes: Arc<Semaphore>,
 }
@@ -186,34 +199,6 @@ struct WorkspaceArgs {
 #[serde(deny_unknown_fields)]
 struct Empty {}
 
-#[derive(Serialize)]
-struct AgentListEntry {
-    id: SessionId,
-    name: String,
-    relation: AgentRelation,
-    status: AgentListStatus,
-    queued: usize,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "snake_case")]
-enum AgentRelation {
-    #[serde(rename = "self")]
-    Current,
-    Parent,
-    Child,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "snake_case")]
-enum AgentListStatus {
-    Stopping,
-    Running,
-    Paused,
-    Queued,
-    Idle,
-}
-
 fn schema<T: schemars::JsonSchema>() -> Value {
     schemars::schema_for!(T).to_value()
 }
@@ -222,6 +207,10 @@ fn args<'de, T: Deserialize<'de>>(
 ) -> Result<T> {
     T::deserialize(value).map_err(|e| AshError::Config(e.into()))
 }
+fn tool_error(error: AshError) -> ToolError {
+    ToolError::Execution(error.to_string())
+}
+
 #[async_trait::async_trait]
 impl Tool for AgentTool {
     fn name(&self) -> &str {
@@ -279,6 +268,28 @@ impl Tool for AgentTool {
         context: ToolContext,
         value: Value,
     ) -> std::result::Result<ToolOutput, ToolError> {
+        let read = match self.kind {
+            ToolKind::List | ToolKind::Workspaces => {
+                let _: Empty = args(&value).map_err(tool_error)?;
+                Some(if matches!(self.kind, ToolKind::List) {
+                    CollaborationQuery::Agents
+                } else {
+                    CollaborationQuery::Workspaces
+                })
+            }
+            ToolKind::WorkspaceAgents => {
+                let args: WorkspaceArgs = args(&value).map_err(tool_error)?;
+                Some(CollaborationQuery::WorkspaceAgents(args.workspace))
+            }
+            _ => None,
+        };
+        if let Some(query) = read {
+            return self
+                .store
+                .read_collaboration_tool(context, query)
+                .await
+                .map_err(tool_error);
+        }
         let sender = self
             .sender
             .upgrade()
@@ -286,176 +297,113 @@ impl Tool for AgentTool {
         let size = serde_json::to_vec(&value)
             .map_err(|e| ToolError::Execution(e.to_string()))?
             .len();
-        if matches!(self.kind, ToolKind::Spawn) {
-            let spawn: SpawnArgs =
-                args(&value).map_err(|error| ToolError::Execution(error.to_string()))?;
-            if let Some(workspace) = spawn.workspace {
-                let project = request(&sender, &self.bytes, size, |reply| {
-                    Command::PrepareToolWorkspace {
-                        context: context.clone(),
-                        workspace,
-                        reply,
-                    }
-                })
-                .await
-                .map_err(|error| ToolError::Execution(error.to_string()))?;
-                if let Some(project) = project {
-                    crate::workspace::preflight(project.directory)
-                        .await
-                        .map_err(|error| ToolError::Execution(error.to_string()))?;
-                }
-            }
-        }
-        if matches!(self.kind, ToolKind::Interrupt) {
-            let target: Target = args(value).map_err(|e| ToolError::Execution(e.to_string()))?;
-            request(&sender, &self.bytes, size, |reply| {
-                Command::InterruptAgent {
-                    context,
-                    target: target.agent_id,
-                    reply,
-                }
-            })
+        self.execute_active(context, value, &sender, size)
             .await
-            .map_err(|e| ToolError::Execution(e.to_string()))?;
-            return Ok(json!({"agent_id":target.agent_id,"interrupted":true})
-                .to_string()
-                .into());
-        }
-        request(&sender, &self.bytes, size, |reply| Command::Tool {
-            context,
-            kind: self.kind,
-            args: value,
-            reply,
-        })
-        .await
-        .map_err(|e| ToolError::Execution(e.to_string()))
+            .map_err(tool_error)
     }
 }
-impl Runtime {
-    pub(crate) async fn authorize_workspace(
-        &self,
-        caller: &Session,
-        workspace: ProjectId,
-        model: bool,
-    ) -> Result<Project> {
-        if !self
-            .store
-            .bot_workspace_allowed(caller.root_id, workspace)
-            .await?
-        {
-            return Err(AppError::Forbidden.into());
-        }
-        if model
-            && self.store.bot_enabled(caller.id).await?.is_none()
-            && self.store.workspace_id(caller.id).await? != workspace
-        {
-            return Err(AppError::Forbidden.into());
-        }
-        self.store.project(workspace).await
-    }
 
-    pub(crate) async fn prepare_tool_workspace(
+impl AgentTool {
+    async fn execute_active(
         &self,
-        context: &ToolContext,
-        workspace: ProjectId,
-    ) -> Result<Option<Project>> {
-        let caller = self
-            .validate_invocation(&Invocation::Tool(context.clone()))
-            .await?;
-        if caller.parent_id.is_some() {
-            return Err(AppError::Forbidden.into());
-        }
-        let project = self.authorize_workspace(&caller, workspace, true).await?;
-        if self
-            .store
-            .tool_creation_exists(crate::operations::invocation_ref(context))
-            .await?
-        {
-            Ok(None)
-        } else {
-            Ok(Some(project))
-        }
-    }
-
-    async fn visible_workspaces(
-        &self,
-        caller: &Session,
-    ) -> Result<(ProjectId, Vec<crate::Project>)> {
-        let workspace = self.store.workspace(caller.id).await?;
-        let current = workspace.id;
-        let mut projects = vec![workspace];
-        if caller.parent_id.is_none() && self.store.bot_enabled(caller.id).await?.is_some() {
-            for id in self.store.bot_allowed_projects(caller.id).await? {
-                if id != current {
-                    projects.push(self.store.project(id).await?);
+        context: ToolContext,
+        value: Value,
+        sender: &mpsc::Sender<Queued>,
+        size: usize,
+    ) -> Result<ToolOutput> {
+        match self.kind {
+            ToolKind::Spawn => {
+                let spawn: SpawnArgs = args(value)?;
+                let permit = write_budget(&self.bytes, size)?;
+                // Keep the canonical, originally persisted tool recipe for replay.
+                let spec = serde_json::to_value(&spawn).map_err(|e| AshError::Config(e.into()))?;
+                let preflight = if let Some(workspace) = spawn.workspace {
+                    let directory = self
+                        .store
+                        .tool_workspace_preflight(context.clone(), workspace, spec.clone())
+                        .await?;
+                    if let Some(directory) = &directory {
+                        crate::workspace::preflight(directory.clone()).await?;
+                    }
+                    directory
+                } else {
+                    None
+                };
+                self.store
+                    .create_tool_child(
+                        context,
+                        ToolChild {
+                            request: CreateAgent {
+                                name: spawn.name,
+                                input: spawn.message.into(),
+                                profile: spawn.profile,
+                                request_id: spawn.request_id,
+                            },
+                            workspace: spawn.workspace,
+                            spec,
+                            preflight,
+                        },
+                        self.catalog.clone(),
+                        permit,
+                    )
+                    .await?
+                    .output()
+            }
+            ToolKind::Send | ToolKind::Followup => {
+                let send: SendArgs = args(value)?;
+                let mode = if matches!(self.kind, ToolKind::Send) {
+                    DeliveryMode::Inject
+                } else {
+                    DeliveryMode::Followup
+                };
+                let permit = write_budget(&self.bytes, size)?;
+                self.store
+                    .deliver_tool_input(
+                        context,
+                        send.agent_id,
+                        AgentTask {
+                            input: send.message.into(),
+                            request_id: send.request_id,
+                        },
+                        mode,
+                        permit,
+                    )
+                    .await?
+                    .output()
+            }
+            ToolKind::Interrupt => {
+                let target: Target = args(value)?;
+                let permit = write_budget(&self.bytes, size)?;
+                let settled = self
+                    .store
+                    .interrupt_tool_child(context, target.agent_id, permit)
+                    .await?;
+                tokio::select! {
+                    biased;
+                    _ = settled.cancelled() => {},
+                    _ = self.store.shutdown.cancelled() => return Err(AppError::StorageUnavailable.into()),
                 }
+                Ok(json!({"agent_id": target.agent_id, "interrupted": true})
+                    .to_string()
+                    .into())
+            }
+            ToolKind::Wait => {
+                let args = args(value)?;
+                request(sender, &self.bytes, size, |reply| Command::WaitAgent {
+                    context,
+                    args,
+                    reply,
+                })
+                .await
+            }
+            ToolKind::List | ToolKind::Workspaces | ToolKind::WorkspaceAgents => {
+                Err(AppError::Conflict.into())
             }
         }
-        Ok((current, projects))
     }
+}
 
-    async fn list_workspaces(&self, context: &ToolContext, value: Value) -> Result<ToolOutput> {
-        let _: Empty = args(value)?;
-        let caller = self
-            .validate_invocation(&Invocation::Tool(context.clone()))
-            .await?;
-        let (current, projects) = self.visible_workspaces(&caller).await?;
-        let mut listings = Vec::new();
-        for project in projects {
-            let is_current = project.id == current;
-            let new_work = self
-                .store
-                .bot_workspace_allowed(caller.root_id, project.id)
-                .await?;
-            listings.push(json!({"id": project.id, "name": project.name, "directory": project.directory, "current": is_current, "self": is_current, "archived": project.archived, "new_work": new_work}));
-        }
-        Ok(serde_json::to_string(&listings)
-            .map_err(|error| AshError::Config(error.into()))?
-            .into())
-    }
-
-    async fn query_workspace_agents(
-        &self,
-        context: &ToolContext,
-        value: Value,
-    ) -> Result<ToolOutput> {
-        let args: WorkspaceArgs = args(value)?;
-        let caller = self
-            .validate_invocation(&Invocation::Tool(context.clone()))
-            .await?;
-        let (_, projects) = self.visible_workspaces(&caller).await?;
-        if !projects.iter().any(|project| project.id == args.workspace) {
-            return Err(AppError::Forbidden.into());
-        }
-
-        let mut agents = Vec::new();
-        let mut workspace_allowed = None;
-        for session in self.store.workspace_sessions(args.workspace).await? {
-            let view = self.session_view(session).await?;
-            let session = &view.session;
-            let controllable = session.parent_id == Some(caller.id);
-            let can_start_work = if controllable {
-                match workspace_allowed {
-                    Some(allowed) => allowed,
-                    None => {
-                        let allowed = self
-                            .store
-                            .bot_workspace_allowed(caller.root_id, args.workspace)
-                            .await?;
-                        workspace_allowed = Some(allowed);
-                        allowed
-                    }
-                }
-            } else {
-                false
-            };
-            agents.push(json!({"id":session.id,"name":session.name,"title":session.title,"root_id":session.root_id,"parent_id":session.parent_id,"workspace_id":args.workspace,"active_turn_id":view.active_turn_id,"queued":view.queued,"last_result":view.last_result,"controllable":controllable,"can_start_work":can_start_work}));
-        }
-        Ok(serde_json::to_string(&agents)
-            .map_err(|error| AshError::Config(error.into()))?
-            .into())
-    }
-
+impl Runtime {
     pub(crate) fn validate_context(&self, context: &ToolContext) -> Result<()> {
         let active = self
             .active
@@ -472,273 +420,6 @@ impl Runtime {
         }
         Ok(())
     }
-    pub(crate) async fn tool(
-        &mut self,
-        context: ToolContext,
-        kind: ToolKind,
-        value: Value,
-        reply: Reply<ToolOutput>,
-    ) {
-        if let Err(error) = self.validate_context(&context) {
-            let _ = reply.send(Err(error));
-            return;
-        }
-        if matches!(kind, ToolKind::Wait) {
-            match args(value) {
-                Ok(args) => self.wait_agent(context, args, reply).await,
-                Err(error) => {
-                    let _ = reply.send(Err(error));
-                }
-            }
-            return;
-        }
-        let result = match kind {
-            ToolKind::Spawn => self.spawn_agent(&context, value).await,
-            ToolKind::Send => {
-                self.deliver_agent_input(&context, value, InputMode::Inject)
-                    .await
-            }
-            ToolKind::Followup => {
-                self.deliver_agent_input(&context, value, InputMode::Followup)
-                    .await
-            }
-            ToolKind::List => self.list_agents(&context, value).await,
-            ToolKind::Workspaces => self.list_workspaces(&context, value).await,
-            ToolKind::WorkspaceAgents => self.query_workspace_agents(&context, value).await,
-            ToolKind::Wait | ToolKind::Interrupt => Err(AppError::Conflict.into()),
-        };
-        let _ = reply.send(result);
-    }
-    async fn spawn_agent(&mut self, context: &ToolContext, value: Value) -> Result<ToolOutput> {
-        let args: SpawnArgs = args(value)?;
-        self.collaboration_create(
-            &Invocation::Tool(context.clone()),
-            CreateAgent {
-                name: args.name,
-                input: args.message.into(),
-                profile: args.profile,
-                request_id: args.request_id,
-            },
-            None,
-            args.workspace,
-        )
-        .await?
-        .output()
-    }
-    pub(crate) async fn collaboration_create(
-        &mut self,
-        invocation: &Invocation,
-        request: CreateAgent,
-        operation: Option<HostOperation>,
-        workspace: Option<ProjectId>,
-    ) -> Result<AgentReceipt> {
-        let caller = self.validate_invocation(invocation).await?;
-        if caller.parent_id.is_some() {
-            return Err(AppError::Forbidden.into());
-        }
-        let name = request.name.trim();
-        if name.is_empty() {
-            return Err(AshError::Config("agent name must not be empty".into()));
-        }
-        request.input.validate()?;
-        self.authorize_host_work(invocation, &caller).await?;
-        let selected_workspace = match workspace {
-            Some(project) => project,
-            None => self.store.workspace_id(caller.id).await?,
-        };
-        self.authorize_workspace(
-            &caller,
-            selected_workspace,
-            matches!(invocation, Invocation::Tool(_)),
-        )
-        .await?;
-        let request_id = self
-            .delegation_request(caller.id, request.request_id)
-            .await?;
-        // Match the original request before resolving today's child defaults or environment.
-        let spec = match invocation {
-            Invocation::Tool(_) => serde_json::to_value(SpawnArgs {
-                name: request.name.clone(),
-                message: request.input.text(),
-                profile: request.profile,
-                request_id,
-                workspace,
-            }),
-            Invocation::Host(_) => serde_json::to_value(&request),
-        }
-        .map_err(|e| AshError::Config(e.into()))?;
-        let (id, input_id) = match invocation {
-            Invocation::Tool(context) => {
-                let source = crate::operations::invocation_ref(context);
-                if let Some(receipt) = self
-                    .store
-                    .replay_tool_creation(source.clone(), spec.clone())
-                    .await?
-                {
-                    return Ok(receipt);
-                }
-                let identity = uuid::Uuid::from(source.tool_item_id);
-                (
-                    SessionId::from(identity),
-                    ItemId::from(uuid::Uuid::new_v5(&identity, b"ash.agent_initial")),
-                )
-            }
-            Invocation::Host(_) => {
-                let operation = operation.as_ref().ok_or(AppError::Conflict)?;
-                (
-                    SessionId::from(operation.identity("child")),
-                    ItemId::from(operation.identity("input")),
-                )
-            }
-        };
-        match self.store.session(id).await {
-            Ok(_) => {}
-            Err(AshError::App(AppError::NotFound)) => {
-                if self.store.sessions(None, Some(caller.root_id)).await?.len() >= 200 {
-                    return Err(AppError::Overloaded.into());
-                }
-            }
-            Err(error) => return Err(error),
-        }
-        let session = self
-            .new_session(
-                id,
-                caller.project_id,
-                Some(caller.id),
-                name.into(),
-                Some(
-                    request
-                        .profile
-                        .unwrap_or(AgentProfile::Default)
-                        .name()
-                        .into(),
-                ),
-                None,
-            )
-            .await?;
-        let (session, input, fresh) = self
-            .store
-            .create_agent_operation(
-                session,
-                crate::storage::AgentCreation {
-                    source: invocation.source(),
-                    spec,
-                    initial: (input_id, request.input),
-                    request: request_id,
-                    operation,
-                    workspace,
-                },
-            )
-            .await?;
-        self.publish_agent_input(&session, input, fresh).await?;
-        Ok(AgentReceipt {
-            agent_id: id,
-            input_item_id: input_id,
-        })
-    }
-    async fn deliver_agent_input(
-        &mut self,
-        context: &ToolContext,
-        value: Value,
-        mode: InputMode,
-    ) -> Result<ToolOutput> {
-        let args: SendArgs = args(value)?;
-        self.collaboration_deliver(
-            &Invocation::Tool(context.clone()),
-            args.agent_id,
-            AgentTask {
-                input: args.message.into(),
-                request_id: args.request_id,
-            },
-            mode,
-            None,
-        )
-        .await?
-        .output()
-    }
-    pub(crate) async fn collaboration_deliver(
-        &mut self,
-        invocation: &Invocation,
-        target: SessionId,
-        task: AgentTask,
-        mode: InputMode,
-        operation: Option<HostOperation>,
-    ) -> Result<AgentReceipt> {
-        let caller = self.validate_invocation(invocation).await?;
-        task.input.validate()?;
-        let session = self.store.session(target).await?;
-        self.authorize_relation(&caller, &session)?;
-        if mode == InputMode::Followup {
-            if caller.parent_id.is_some() || session.parent_id != Some(caller.id) {
-                return Err(AppError::Forbidden.into());
-            }
-            self.authorize_host_work(invocation, &caller).await?;
-            self.authorize_workspace(&caller, self.store.workspace_id(session.id).await?, false)
-                .await?;
-        }
-        if self.is_stopping(&session) {
-            return Err(AppError::Busy.into());
-        }
-        let request_id = if mode == InputMode::Followup {
-            self.delegation_request(caller.id, task.request_id).await?
-        } else {
-            if task.request_id.is_some() {
-                return Err(AppError::Conflict.into());
-            }
-            None
-        };
-        let id = match invocation {
-            Invocation::Tool(context) => ItemId::from(uuid::Uuid::new_v5(
-                &uuid::Uuid::from(crate::operations::invocation_ref(context).tool_item_id),
-                b"ash.agent_input",
-            )),
-            Invocation::Host(_) => ItemId::from(
-                operation
-                    .as_ref()
-                    .ok_or(AppError::Conflict)?
-                    .identity("input"),
-            ),
-        };
-        let (input, fresh) = self
-            .store
-            .deliver_operation(
-                session.selected_branch_id,
-                id,
-                AgentTask {
-                    input: task.input,
-                    request_id,
-                },
-                invocation.source(),
-                mode,
-                operation,
-            )
-            .await?;
-        self.publish_agent_input(&session, input, fresh).await?;
-        Ok(AgentReceipt {
-            agent_id: session.id,
-            input_item_id: id,
-        })
-    }
-    pub(crate) fn authorize_relation(&self, source: &Session, target: &Session) -> Result<()> {
-        if target.parent_id == Some(source.id) || source.parent_id == Some(target.id) {
-            Ok(())
-        } else {
-            Err(AppError::Forbidden.into())
-        }
-    }
-    pub(crate) async fn authorize_host_work(
-        &self,
-        invocation: &Invocation,
-        caller: &Session,
-    ) -> Result<()> {
-        if matches!(invocation, Invocation::Host(_))
-            && (self.scheduler.is_paused(&caller.id)
-                || self.store.bot_enabled(caller.id).await? == Some(false))
-        {
-            return Err(AppError::Busy.into());
-        }
-        Ok(())
-    }
     pub(crate) async fn publish_agent_input(
         &mut self,
         session: &Session,
@@ -747,166 +428,25 @@ impl Runtime {
     ) -> Result<()> {
         if fresh {
             tracing::debug!(target: "ash_app::execution", phase = "queued", session_id = %session.id, branch_id = %session.selected_branch_id, turn_id = %input.turn_id, item_id = %input.id);
-            if let ItemBody::Message {
-                submission: Some(submission),
-                ..
-            } = &input.body
-            {
-                let mode = submission.original_mode;
-                let cause = match &input.body {
-                    ItemBody::Message {
-                        source: MessageSource::AgentFinished { .. },
-                        ..
-                    } => crate::progression::InputCause::CompletionReport(mode),
-                    ItemBody::Message {
-                        source: MessageSource::ScheduledTask { .. },
-                        ..
-                    } => crate::progression::InputCause::Scheduled(mode),
-                    _ => crate::progression::InputCause::Agent(mode),
-                };
-                self.request_progression(session, cause).await?;
-            }
-            self.publish_input_item(session, &input)?;
             self.publish(
                 crate::Change::QueueChanged {
                     session_id: session.id,
                 },
                 Some(session),
             );
+            self.wake_dispatch(session.id);
+            self.publish_history_changed(session);
             self.publish_session(session.id).await?;
         }
         Ok(())
     }
-    pub(crate) fn publish_started_turn(&mut self, session: &Session, turn: &ash_core::Turn) {
-        let mut view = crate::TurnView::new(turn, false);
-        view.stats = self.active.get(&session.id).map(|active| active.stats());
+    pub(crate) fn publish_history_changed(&mut self, session: &Session) {
         self.publish(
-            crate::Change::TurnBaseline {
-                range_id: uuid::Uuid::new_v4().to_string(),
-                turn: Arc::new(view),
+            crate::Change::HistoryChanged {
+                session_id: session.id,
             },
             Some(session),
         );
-    }
-    pub(crate) fn publish_input_item(
-        &mut self,
-        session: &Session,
-        input: &ash_core::Item,
-    ) -> Result<()> {
-        let mut budget = crate::PAGE_BYTES;
-        let item = crate::ItemOverview::new(input, crate::ItemDurability::Confirmed, &mut budget)
-            .ok_or(AppError::Conflict)?;
-        self.publish(
-            crate::Change::ItemBaseline {
-                range_id: uuid::Uuid::new_v4().to_string(),
-                item,
-            },
-            Some(session),
-        );
-        Ok(())
-    }
-    async fn delegation_request(
-        &self,
-        owner: SessionId,
-        request: Option<ItemId>,
-    ) -> Result<Option<ItemId>> {
-        if self.store.bot_enabled(owner).await?.is_some() {
-            let Some(id) = request else {
-                if self.store.bot_thread_owner(owner).await?.is_some() {
-                    return Err(AshError::Config(
-                        "Channel delegation requires the original request_id".into(),
-                    ));
-                }
-                return Ok(None);
-            };
-            if self.store.channel_input_owner(id).await? != owner {
-                return Err(AppError::Forbidden.into());
-            }
-            Ok(Some(id))
-        } else if request.is_some() {
-            Err(AppError::Forbidden.into())
-        } else {
-            Ok(None)
-        }
-    }
-    async fn list_agents(&self, context: &ToolContext, value: Value) -> Result<ToolOutput> {
-        let _: Empty = args(value)?;
-        let mut entries = Vec::new();
-        for (session, relation) in self
-            .collaboration_sessions(&Invocation::Tool(context.clone()))
-            .await?
-        {
-            let id = session.id;
-            let queued = self.store.queued_count(id).await?;
-            let status = if self.is_stopping(&session) {
-                AgentListStatus::Stopping
-            } else if self.active.contains_key(&id) {
-                AgentListStatus::Running
-            } else if self.scheduler.is_paused(&id)
-                || self.store.bot_enabled(id).await? == Some(false)
-            {
-                AgentListStatus::Paused
-            } else if queued > 0
-                && self
-                    .store
-                    .startable_input_pending(session.selected_branch_id)
-                    .await?
-            {
-                if self.scheduler.is_enabled(&id) {
-                    AgentListStatus::Queued
-                } else {
-                    AgentListStatus::Paused
-                }
-            } else {
-                AgentListStatus::Idle
-            };
-            entries.push(AgentListEntry {
-                id,
-                name: session.name,
-                relation,
-                status,
-                queued,
-            });
-        }
-        Ok(serde_json::to_string(&entries)
-            .map_err(|e| AshError::Config(e.into()))?
-            .into())
-    }
-
-    async fn collaboration_sessions(
-        &self,
-        invocation: &Invocation,
-    ) -> Result<Vec<(Session, AgentRelation)>> {
-        let caller = self.validate_invocation(invocation).await?;
-        Ok(self
-            .store
-            .sessions(None, Some(caller.root_id))
-            .await?
-            .into_iter()
-            .filter_map(|session| {
-                let relation = if session.id == caller.id {
-                    AgentRelation::Current
-                } else if caller.parent_id == Some(session.id) {
-                    AgentRelation::Parent
-                } else if session.parent_id == Some(caller.id) {
-                    AgentRelation::Child
-                } else {
-                    return None;
-                };
-                Some((session, relation))
-            })
-            .collect())
-    }
-
-    pub(crate) async fn collaboration_list(
-        &self,
-        invocation: &Invocation,
-    ) -> Result<Vec<crate::SessionView>> {
-        let mut views = Vec::new();
-        for (session, _) in self.collaboration_sessions(invocation).await? {
-            views.push(self.session_view(session).await?);
-        }
-        Ok(views)
     }
 }
 
@@ -914,13 +454,26 @@ impl Runtime {
 mod tests {
     use super::*;
 
+    fn test_catalog() -> SharedCatalog {
+        Arc::new(parking_lot::RwLock::new(crate::models::Catalog {
+            models: Arc::new(crate::Models::from_config(serde_json::from_value(json!({
+                "providers": { "p": { "models": { "m": { "protocol": "openai", "context_window": 200000 } } } }
+            })).unwrap()).unwrap()),
+            selected: "p/m".into(),
+        }))
+    }
+
     #[tokio::test]
     async fn every_boundary_returns_collaboration_guidance_and_tools() {
         use ash_core::Extension;
 
         let (sender, _) = mpsc::channel(1);
+        let db = tempfile::tempdir().unwrap();
+        let store = Store::open(db.path()).await.unwrap();
         let tool: Arc<dyn Tool> = Arc::new(AgentTool {
             kind: ToolKind::Wait,
+            store: store.clone(),
+            catalog: test_catalog(),
             sender: sender.downgrade(),
             bytes: Arc::new(Semaphore::new(1024)),
         });
@@ -994,24 +547,170 @@ mod tests {
         "#);
     }
 
-    #[test]
-    fn list_agents_serializes_only_collaboration_metadata() {
-        let entry = AgentListEntry {
-            id: "00000000-0000-0000-0000-000000000001".parse().unwrap(),
-            name: "reviewer".into(),
-            relation: AgentRelation::Child,
-            status: AgentListStatus::Paused,
-            queued: 2,
-        };
-        insta::assert_json_snapshot!(entry, @r#"
-        {
-          "id": "00000000-0000-0000-0000-000000000001",
-          "name": "reviewer",
-          "relation": "child",
-          "status": "paused",
-          "queued": 2
+    #[tokio::test]
+    async fn advisory_tools_read_without_draining_the_mailbox_or_writer() {
+        use ash_core::{Extension, InputMode, PartId, TurnId};
+        use tokio::sync::oneshot;
+        use tokio::time::{timeout, Duration};
+
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path()).await.unwrap();
+        let root = crate::tests::store_root(&store, directory.path()).await;
+        let owner = store.session(root).await.unwrap();
+        let mut child = owner.clone();
+        child.id = "00000000-0000-0000-0000-000000000001".parse().unwrap();
+        child.name = "reviewer".into();
+        child.parent_id = Some(root);
+        child.selected_branch_id = ash_core::BranchId::new();
+        store.create_session(child.clone()).await.unwrap();
+        for branch in [
+            owner.selected_branch_id,
+            child.selected_branch_id,
+            child.selected_branch_id,
+        ] {
+            store
+                .submit_user_input(
+                    branch,
+                    ItemId::new(),
+                    "task".into(),
+                    None,
+                    InputMode::Followup,
+                    None,
+                )
+                .await
+                .unwrap();
         }
-        "#);
+        store
+            .set_dispatch_state(child.id, crate::storage::DispatchState::Paused)
+            .await
+            .unwrap();
+        let (_, turn) = store
+            .claim_dispatch(owner.selected_branch_id, None)
+            .await
+            .unwrap()
+            .unwrap();
+        let context = ToolContext {
+            session_id: root,
+            turn_id: turn.id,
+            part_id: PartId::new(),
+            cancellation: store.execution_cancellation(turn.id),
+            deadline: None,
+        };
+        let (sender, mut commands) = mpsc::channel(1);
+        let (reply, _fence) = oneshot::channel();
+        assert!(sender
+            .try_send(Queued {
+                command: Command::TestFence { reply },
+                _bytes: None
+            })
+            .is_ok());
+        let bytes = Arc::new(Semaphore::new(1024));
+        let tools = tools(
+            &store,
+            &test_catalog(),
+            sender.downgrade(),
+            bytes.clone(),
+            &owner,
+        );
+        let goals = crate::goals::Goals::new(store.clone(), sender.downgrade(), bytes, &owner);
+        let goal_tools = goals
+            .prepare(&ash_core::PrepareContext {
+                session_id: root,
+                turn_id: turn.id,
+                working_directory: directory.path(),
+                cancellation: &context.cancellation,
+                boundary: ash_core::PrepareBoundary::Start,
+            })
+            .await
+            .unwrap()
+            .tools
+            .unwrap()
+            .tools;
+        let (entered, ready) = oneshot::channel();
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        let parked = {
+            let store = store.clone();
+            tokio::spawn(async move {
+                store
+                    .call(move |_| {
+                        entered.send(()).unwrap();
+                        let _ = gate.recv();
+                        Ok(())
+                    })
+                    .await
+            })
+        };
+        timeout(Duration::from_secs(5), ready)
+            .await
+            .unwrap()
+            .unwrap();
+        let read = |name, args| {
+            let tool = tools
+                .iter()
+                .chain(&goal_tools)
+                .find(|tool| tool.name() == name)
+                .unwrap();
+            let context = context.clone();
+            async move {
+                let output = timeout(Duration::from_secs(5), tool.execute(context, args))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                serde_json::from_str::<Value>(&output.text).unwrap()
+            }
+        };
+        let members = read("list_agents", json!({})).await;
+        let entry = members
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["id"] == json!(child.id))
+            .unwrap();
+        assert_eq!(
+            entry,
+            &json!({"id":child.id,"name":"reviewer","relation":"child","status":"paused","queued":2})
+        );
+        let workspaces = read("list_workspaces", json!({})).await;
+        assert_eq!(workspaces[0]["id"], json!(owner.project_id));
+        assert_eq!(workspaces[0]["current"], true);
+        let visible = read(
+            "query_workspace_agents",
+            json!({"workspace":owner.project_id}),
+        )
+        .await;
+        assert!(visible
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["active_turn_id"] == json!(turn.id)));
+        let goal = read("read_goal", json!({})).await;
+        assert_eq!(goal["session_id"], json!(root));
+        assert_eq!(goal["revision"], 0);
+        let queries = tools
+            .iter()
+            .find(|tool| tool.name() == "query_workspace_agents")
+            .unwrap();
+        assert!(queries
+            .execute(context.clone(), json!({"workspace":ProjectId::new()}))
+            .await
+            .is_err());
+        assert!(queries
+            .execute(
+                ToolContext {
+                    turn_id: TurnId::new(),
+                    ..context
+                },
+                json!({"workspace":owner.project_id})
+            )
+            .await
+            .is_err());
+        assert!(matches!(
+            commands.try_recv().unwrap().command,
+            Command::TestFence { .. }
+        ));
+        release.send(()).unwrap();
+        parked.await.unwrap().unwrap();
+        store.close().await.unwrap();
     }
 
     #[test]
@@ -1043,8 +742,10 @@ mod tests {
         "#);
     }
 
-    #[test]
-    fn child_tools_cannot_spawn_followup_or_interrupt() {
+    #[tokio::test]
+    async fn child_tools_cannot_spawn_followup_or_interrupt() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path()).await.unwrap();
         let (sender, _) = mpsc::channel(1);
         let mut session = crate::Session {
             id: SessionId::new(),
@@ -1062,7 +763,13 @@ mod tests {
             archived: false,
         };
         let bytes = Arc::new(Semaphore::new(1024));
-        let root_tools = tools(sender.downgrade(), bytes.clone(), &session);
+        let root_tools = tools(
+            &store,
+            &test_catalog(),
+            sender.downgrade(),
+            bytes.clone(),
+            &session,
+        );
         assert_eq!(
             root_tools
                 .iter()
@@ -1083,7 +790,7 @@ mod tests {
             .iter()
             .all(|tool| !tool.acquires_tool_permit() && tool.timeout() == ToolTimeout::Disabled));
         session.parent_id = Some(session.root_id);
-        let child_tools = tools(sender.downgrade(), bytes, &session);
+        let child_tools = tools(&store, &test_catalog(), sender.downgrade(), bytes, &session);
         assert_eq!(
             child_tools
                 .iter()

@@ -1,7 +1,7 @@
 // Real production RPC and SQLite. Use only a disposable browser_fixture.
 import assert from 'node:assert/strict';
 import { chromium } from 'playwright';
-import { rpcCall, waitForApp } from './test-helpers.js';
+import { rpcCall, readSessionHistory, waitForApp } from './test-helpers.js';
 
 const base = process.env.ASH_WEB_TEST_URL;
 const session = process.env.ASH_WEB_TEST_SESSION;
@@ -14,50 +14,35 @@ const page = await browser.newPage({ viewport: { width: 1440, height: 960 } });
 page.setDefaultTimeout(30000);
 const errors = [];
 const sockets = [];
-const oldRanges = new Set();
-const reconnectReleases = [];
-const held = { snapshot: [], detail: [] };
+const held = { history: [], detail: [] };
 let holdInitialize = false;
 let resumeInitialize;
 let sentInput;
 let toolId;
-let holdSnapshot = true;
+let holdHistory = true;
 let holdDetail = true;
 page.on('pageerror', (error) => errors.push(error.message));
 await page.routeWebSocket('**/rpc', (client) => {
   const reconnect = sockets.length > 0;
   sockets.push(client);
   const server = client.connectToServer();
+  const detailRequests = new Map();
+  const historyRequests = new Set();
   client.onMessage((message) => {
-    const { method, params } = JSON.parse(String(message));
+    const { id, method, params } = JSON.parse(String(message));
+    if (method === 'session/history' && params.session_id === session) historyRequests.add(id);
+    if (method === 'session/itemDetail') detailRequests.set(id, params.item_id);
     if (method === 'session/send') sentInput = params.input_item_id;
-    if (reconnect && method === 'subscription/releaseRange') reconnectReleases.push(params.range_id);
     if (holdInitialize && method === 'initialize') resumeInitialize = () => server.send(message);
     else server.send(message);
   });
   server.onMessage((message) => {
-    const { method, params } = JSON.parse(String(message));
-    const snapshot = method === 'snapshot' ? params.snapshot : undefined;
-    const detailPage = method === 'page' ? params.page : undefined;
-    if (
-      reconnect &&
-      holdSnapshot &&
-      snapshot?.scope.kind === 'session' &&
-      snapshot.scope.session_id === session
-    ) {
-      held.snapshot.push(() => client.send(message));
-    } else if (
-      reconnect &&
-      holdDetail &&
-      detailPage?.kind === 'item_detail' &&
-      detailPage.detail.id === toolId
-    ) {
+    const { id } = JSON.parse(String(message));
+    if (reconnect && historyRequests.delete(id) && holdHistory) {
+      held.history.push(() => client.send(message));
+    } else if (reconnect && holdDetail && detailRequests.has(id) && detailRequests.get(id) === toolId) {
       held.detail.push(() => client.send(message));
     } else {
-      if (!reconnect && detailPage) {
-        const range = detailPage.range_id ?? detailPage.page?.range?.range_id;
-        if (range) oldRanges.add(range);
-      }
       client.send(message);
     }
   });
@@ -158,11 +143,11 @@ try {
   await assertReading('reader is focused and selected before reconnect');
   await sockets.at(-1).close({ code: 1012, reason: 'tool detail reconnect regression' });
 
-  await until(() => held.snapshot.length, 'the new session snapshot');
+  await until(() => held.history.length, 'the new session history');
   await paint();
-  await assertReading('the original reader survives while the reconnect snapshot is held');
-  holdSnapshot = false;
-  for (const deliver of held.snapshot.splice(0)) deliver();
+  await assertReading('the original reader survives while the reconnect history page is held');
+  holdHistory = false;
+  for (const deliver of held.history.splice(0)) deliver();
 
   await until(() => held.detail.length, 'the new baseline for the selected tool');
   await paint();
@@ -173,15 +158,9 @@ try {
   await paint();
   await assertReading('installing the tool detail baseline preserves DOM, focus and selection');
   await page.evaluate(() => window.toolReconnectReading.observer.disconnect());
-  assert.ok(oldRanges.size > 0, 'fixture observed pre-reconnect range IDs');
-  assert.deepEqual(
-    reconnectReleases.filter((id) => oldRanges.has(id)),
-    [],
-    'old observation leases are not released on reconnect',
-  );
   assert.deepEqual(errors, []);
   console.log(
-    'Completed tool reconnect preserved DOM, copy focus and selection across both delayed baselines',
+    'Completed tool reconnect preserved DOM, copy focus and selection across delayed history and detail reads',
   );
 
   await page.evaluate(() => getSelection().removeAllRanges());
@@ -199,8 +178,8 @@ try {
   await sockets.at(-1).close({ code: 1012, reason: 'exercise offline cancellation' });
   await rpcCall(base, 'session/cancel', { session_id: session, turn_id: runningId });
   await rpcCall(base, 'session/stop', { root_id: session });
-  const snapshot = await rpcCall(base, 'session/read', { session_id: session });
-  assert.equal(snapshot.turns.find(({ id }) => id === runningId)?.state.result.kind, 'cancelled');
+  const history = await readSessionHistory(base, session);
+  assert.equal(history.turns.find(({ id }) => id === runningId)?.state.result.kind, 'cancelled');
   const initialize = await until(() => resumeInitialize, 'held initialize');
   assert.equal(
     await oldNode.evaluate((node) => node.isConnected),

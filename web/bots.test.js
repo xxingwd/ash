@@ -1,3 +1,4 @@
+import { notifyChange, fixtureMetadata, seedFixture } from './test-fixtures/rpc.js';
 import assert from 'node:assert/strict';
 import { chromium } from 'playwright';
 import { randomUUID } from 'node:crypto';
@@ -5,7 +6,7 @@ import {
   rpcCall,
   waitForApp,
   makeTurnSession,
-  turnSnapshot,
+  turnFixture,
   botRestView,
   mockTurnRpc,
   waitForRecoveryValue,
@@ -364,8 +365,7 @@ async function mockDeepLink() {
   const releaseOwner = Promise.withResolvers();
   const releaseProjects = Promise.withResolvers();
   async function mockRoute(target, lookup) {
-    let serial = 0;
-    const sockets = await mockTurnRpc(target, async ({ method, params }) => {
+    const sockets = await mockTurnRpc(target, async ({ method, params }, _socket, rpcState) => {
       switch (method) {
         case 'model/list':
           return { current: 'fixture/coding', choices: [] };
@@ -376,10 +376,8 @@ async function mockDeepLink() {
         case 'subscription/subscribe': {
           const { scope } = params;
           if (scope.kind === 'projects') await releaseProjects.promise;
-          return {
-            subscription_id: String(++serial),
-            snapshot: turnSnapshot(scope, [business], [root, child]),
-          };
+          rpcState.seed(turnFixture(scope, [business], [root, child]));
+          return null;
         }
         default:
           throw new Error(`Unexpected deep link RPC: ${method}`);
@@ -462,7 +460,7 @@ async function mockDeepLink() {
   }
 }
 
-// Transport-only fixture: real Solid components consume current RPC19 observation snapshots/events.
+// Transport-only fixture: real Solid components consume RPC 20 metadata reads and change hints.
 async function mockRegression() {
   const fixtureBrowser = await chromium.launch({
     executablePath: process.env.ASH_WEB_BROWSER_PATH,
@@ -502,7 +500,6 @@ async function mockRegression() {
   const configs = new Map(initial.map((bot) => [bot.session.id, bot]));
   let sessions = initial.map((bot) => ({ ...bot.session, revision: '1' }));
   const scopes = new Map();
-  let serial = 0;
   let modelCalls = 0;
   let holdModels = false;
   let modelWaiter;
@@ -518,14 +515,14 @@ async function mockRegression() {
       (localCreation?.session.id === sessionId ? { ...localCreation.session, revision: '1' } : undefined);
     const snapshotSessions =
       current && !sessions.some((session) => session.id === current.id) ? [...sessions, current] : sessions;
-    return turnSnapshot(
+    return turnFixture(
       scope,
       projects,
       snapshotSessions,
       sessionId === 'bot-a' ? 'Bot A history' : undefined,
     );
   };
-  const sockets = await mockTurnRpc(page, (call) => {
+  const sockets = await mockTurnRpc(page, (call, _socket, rpcState) => {
     switch (call.method) {
       case 'terminal/list':
         return [];
@@ -540,10 +537,11 @@ async function mockRegression() {
       case 'subscription/unsubscribe':
         return null;
       case 'subscription/subscribe': {
-        const id = String(++serial);
+        const id = JSON.stringify(call.params.scope);
         const scope = call.params.scope;
         scopes.set(id, scope);
-        return { subscription_id: id, snapshot: snapshot(scope) };
+        rpcState.seed(snapshot(scope));
+        return null;
       }
       default:
         throw new Error(`Unexpected Bot fixture RPC: ${call.method}`);
@@ -552,18 +550,20 @@ async function mockRegression() {
   const emit = (event) => {
     for (const socket of sockets)
       for (const [id, scope] of scopes)
-        if (scope.kind === 'project' && scope.project_id === 'a')
-          socket.send(
-            JSON.stringify({ jsonrpc: '2.0', method: 'event', params: { subscription_id: id, event } }),
-          );
+        if (scope.kind === 'project' && scope.project_id === 'a') notifyChange(socket, id, event);
+  };
+  const emitSession = (view) => {
+    for (const socket of sockets) fixtureMetadata(socket).sessions.set(view.id, view);
+    emit({ kind: 'session_changed', session_id: view.id });
   };
   const push = (session) => {
     sessions = [...sessions.filter((item) => item.id !== session.id), session];
-    emit({ kind: 'session', view: session });
+    emitSession(session);
   };
   const remove = (id) => {
     sessions = sessions.filter((session) => session.id !== id);
     restBots = restBots.filter((bot) => bot.session.id !== id);
+    for (const socket of sockets) fixtureMetadata(socket).sessions.delete(id);
     emit({ kind: 'session_deleted', session_id: id });
   };
   let listCalls = 0;
@@ -768,18 +768,11 @@ async function mockRegression() {
     await dialog.waitFor();
     sessions = [];
     for (const socket of sockets)
-      for (const [id, scope] of scopes)
-        if (scope.kind === 'project' && scope.project_id === 'a')
-          socket.send(
-            JSON.stringify({
-              jsonrpc: '2.0',
-              method: 'snapshot',
-              params: {
-                subscription_id: id,
-                snapshot: turnSnapshot(scope, projects, sessions),
-              },
-            }),
-          );
+      for (const scope of scopes.values())
+        if (scope.kind === 'project' && scope.project_id === 'a') {
+          seedFixture(socket, turnFixture(scope, projects, sessions));
+          notifyChange(socket, scope, { kind: 'sessions_changed', project_id: 'a' });
+        }
     await dialog.waitFor({ state: 'detached' });
     await page.locator('[data-bot="bot-c"]').waitFor({ state: 'detached' });
 
@@ -860,7 +853,7 @@ async function mockRegression() {
       'First empty RPC snapshot cannot be overridden by an old REST-only Bot',
     );
     assert.deepEqual(errors, []);
-    console.log('bots RPC19 mocked lifecycle regression passed');
+    console.log('bots RPC 20 mocked lifecycle regression passed');
   } finally {
     releaseList?.();
     for (const resolve of modelReplies) resolve(catalog('fixture/cleanup'));

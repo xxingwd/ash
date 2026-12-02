@@ -1,3 +1,4 @@
+import { notifyChange, fixtureMetadata, FixtureMetadata } from './test-fixtures/rpc.js';
 import assert from 'node:assert/strict';
 import { chromium } from 'playwright';
 import { makeTurnSession, mockTurnRpc } from './test-helpers.js';
@@ -68,78 +69,79 @@ async function fixture(browser, settings = {}, extraSessions = []) {
       { started: Promise.withResolvers(), release: Promise.withResolvers() },
     ]),
   );
-  let serial = 0;
   let instance = 0;
   let failure = false;
   let delayedAvailable = false;
   let publishSession;
+  const metadata = new FixtureMetadata();
+  metadata.seed({
+    scope: { kind: 'project', project_id: project.id },
+    projects: [project],
+    sessions: [session, child, ...extraSessions],
+    branches: [],
+  });
+  metadata.seed({
+    scope: { kind: 'session', session_id: session.id },
+    projects: [project],
+    sessions: [session, child],
+    branches: [{ id: branch, session_id: session.id, fork: null, head: { kind: 'fixed', cursor } }],
+
+    history: {
+      range: {
+        branch_id: branch,
+        visible_cursor: cursor,
+        visible_ends: [cursor],
+        messages_complete: true,
+        turn_ids: [turn.id],
+        before: null,
+        after: null,
+      },
+      turns: [turn],
+      items: [item],
+    },
+  });
   const handler = async ({ method, params }, connection) => {
     switch (method) {
       case 'initialize':
-        return { protocol_version: 19, instance_id: `independent-fixture-${instance}` };
+        return { protocol_version: 20, instance_id: `independent-fixture-${instance}` };
       case 'model/list':
         return { current: 'fixture/model', choices: [] };
       case 'subscription/unsubscribe':
         return null;
       case 'subscription/subscribe': {
         const scope = params.scope;
-        const delayedRead = scope.kind === 'session' && scope.session_id === delayed.id && delayedAvailable;
-        const reading = scope.kind === 'session' && scope.session_id === session.id && !instance;
-        if (scope.kind === 'session' && !reading && !delayedRead)
-          throw Object.assign(new Error('Fixture session missing'), { kind: 'NotFound' });
-        const gate = gates[delayedRead ? 'delayed' : scope.kind];
-        gate.started.resolve();
-        await gate.release.promise;
-        if (reading && failure)
-          throw Object.assign(new Error('Fixture unavailable'), { kind: 'StorageUnavailable' });
-        const subscription_id = String(++serial);
         if (scope.kind === 'project')
-          publishSession = (view) =>
-            connection.send(
-              JSON.stringify({
-                jsonrpc: '2.0',
-                method: 'event',
-                params: { subscription_id, event: { kind: 'session', view } },
-              }),
-            );
-        return {
-          subscription_id,
-          snapshot: {
-            scope,
-            projects: [project],
-            sessions:
-              scope.kind === 'projects' || instance
-                ? []
-                : delayedRead
-                  ? [delayed]
-                  : scope.kind === 'project'
-                    ? [session, child, ...extraSessions]
-                    : [session, child],
-            branches: reading
-              ? [{ id: branch, session_id: session.id, fork: null, head: { kind: 'fixed', cursor } }]
-              : [],
-            turns: reading ? [turn] : [],
-            items: reading ? [item] : [],
-            history: reading
-              ? {
-                  range_id: `range-${subscription_id}`,
-                  branch_id: branch,
-                  visible_cursor: cursor,
-                  visible_ends: [cursor],
-                  messages_complete: true,
-                  turn_ids: [turn.id],
-                  before: null,
-                  after: null,
-                }
-              : null,
-          },
-        };
+          publishSession = (view) => {
+            fixtureMetadata(connection).sessions.set(view.id, view);
+            notifyChange(connection, scope, { kind: 'session_changed', session_id: view.id });
+          };
+        return null;
       }
       default:
         throw new Error(`Unexpected RPC: ${method}`);
     }
   };
-  const socket = await mockTurnRpc(page, handler, { initialize: false });
+  const socket = await mockTurnRpc(page, handler, {
+    initialize: false,
+    metadata,
+    readMetadata: async (call, facts) => {
+      const { method, params } = call;
+      const id = params?.session_id;
+      if (id && (instance || (id === delayed.id && !delayedAvailable) || !facts.sessions.has(id)))
+        throw Object.assign(new Error('Fixture session missing'), { kind: 'NotFound' });
+      let gate;
+      if (method === 'project/list') gate = gates.projects;
+      else if (method === 'project/sessions') gate = gates.project;
+      else if (method === 'session/read') gate = id === delayed.id ? gates.delayed : gates.session;
+      if (gate) {
+        gate.started.resolve();
+        await gate.release.promise;
+      }
+      if (method === 'session/read' && id === session.id && failure)
+        throw Object.assign(new Error('Fixture unavailable'), { kind: 'StorageUnavailable' });
+      return facts.read(method, params);
+    },
+  });
   return {
     page,
     errors,
@@ -149,6 +151,7 @@ async function fixture(browser, settings = {}, extraSessions = []) {
     publishSession: (view) => publishSession(view),
     allowDelayed: () => {
       delayedAvailable = true;
+      metadata.sessions.set(delayed.id, delayed);
     },
     restartWithoutSession: () => {
       instance++;
@@ -201,7 +204,10 @@ try {
     await page.goto(base + sessionPath);
     await page.getByText('正在加载会话…', { exact: true }).waitFor();
     await gates.session.started.promise;
-    assert.equal(calls.find((call) => call.params?.scope?.kind === 'session').params.history_limit, 5);
+    assert.equal(
+      Object.hasOwn(calls.find((call) => call.params?.scope?.kind === 'session').params, 'history_limit'),
+      false,
+    );
     gates.session.release.resolve();
     const reply = page.locator('#conversation').getByText(body, { exact: true });
     await reply.waitFor();
@@ -219,7 +225,7 @@ try {
       'Late sidebar data does not rebuild the transcript',
     );
     assert.equal(calls.filter((call) => call.params?.scope?.session_id === session.id).length, 1);
-    assert.equal(calls.filter((call) => call.method === 'session/read').length, 0);
+    assert.ok(calls.some((call) => call.method === 'session/read' && call.params.session_id === session.id));
     assert.deepEqual(errors, []);
     await page.close();
   }

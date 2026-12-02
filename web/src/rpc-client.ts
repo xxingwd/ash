@@ -1,4 +1,5 @@
-import type { Change, Scope, Snapshot, ReadPage } from './protocol';
+import { createSignal } from 'solid-js';
+import type { Change, Scope } from './protocol';
 import { bandwidth } from './bandwidth';
 export class RpcError extends Error {
   constructor(
@@ -15,24 +16,21 @@ type Pending = {
   result?: (value: unknown) => void;
   timer?: ReturnType<typeof setTimeout>;
 };
-/** One socket, no business retries. A new connection must establish fresh snapshots. */
+/** One socket, no business retries. A new connection re-registers scopes and reads current facts. */
 export class RpcClient {
-  constructor(private readonly historyLimit = 5) {}
   instanceId = '';
+  private readonly connection = createSignal<number>();
+  identity() {
+    return this.connection[0]();
+  }
   terminalError: RpcError | null = null;
   private socket: WebSocket | null = null;
   private serial = 0;
   private generation = 0;
   private pending = new Map<string, Pending>();
-  private subscriptions = new Map<
-    string,
-    {
-      change: (event: Change) => void;
-      install: (snapshot: Snapshot) => void;
-      page: (requestId: string, page: ReadPage) => void;
-      fail: (error: Error) => void;
-    }
-  >();
+  private subscriptionIntent = new Map<string, (event: Change) => void>();
+  private subscriptions = new Map<string, (event: Change) => void>();
+  private subscriptionOps = new Map<string, Promise<void>>();
   onDisconnect = () => {};
   get connected() {
     return this.socket?.readyState === WebSocket.OPEN;
@@ -72,17 +70,7 @@ export class RpcClient {
           for (const message of Array.isArray(messages) ? messages : [messages]) {
             if (message.jsonrpc !== '2.0') throw new Error('协议版本错误');
             if (message.method === 'event') {
-              this.subscriptions.get(message.params.subscription_id)?.change(message.params.event);
-              continue;
-            }
-            if (message.method === 'snapshot') {
-              this.subscriptions.get(message.params.subscription_id)?.install(message.params.snapshot);
-              continue;
-            }
-            if (message.method === 'page') {
-              this.subscriptions
-                .get(message.params.subscription_id)
-                ?.page(message.params.request_id, message.params.page);
+              this.subscriptions.get(JSON.stringify(message.params.scope))?.(message.params.event);
               continue;
             }
             if (message.method === 'observation/closed') {
@@ -122,13 +110,14 @@ export class RpcClient {
       instance_id: string;
       protocol_version: number;
     }>('initialize', {
-      protocol_version: 19,
+      protocol_version: 20,
     });
-    if (initialized.protocol_version !== 19 || !initialized.instance_id) {
+    if (initialized.protocol_version !== 20 || !initialized.instance_id) {
       this.disconnect();
       throw new RpcError('服务协议不匹配，请刷新页面', 'Conflict');
     }
     this.instanceId = initialized.instance_id;
+    this.connection[1](generation);
   }
   call<T>(method: string, params: object = {}, result?: (value: T) => void): Promise<T> {
     if (!this.connected) return Promise.reject(new RpcError('连接尚未就绪'));
@@ -158,63 +147,56 @@ export class RpcClient {
       }
     });
   }
-  async subscribe(
-    scope: Scope,
-    install: (snapshot: Snapshot) => void,
-    change: (event: Change) => void,
-    page: (requestId: string, page: ReadPage) => void = () => {},
-  ) {
-    let resolve!: () => void, reject!: (error: Error) => void;
-    const initial = new Promise<void>((yes, no) => {
-      resolve = yes;
-      reject = no;
-    });
-    void initial.catch(() => {});
-    const result = await this.call<{ subscription_id: string }>(
-      'subscription/subscribe',
-      {
-        scope,
-        ...(scope.kind === 'session' ? { history_limit: this.historyLimit } : {}),
-      },
-      (value) => {
-        this.subscriptions.set(value.subscription_id, {
-          change,
-          install: (snapshot) => {
-            try {
-              install(snapshot);
-              resolve();
-            } catch (error) {
-              reject(error instanceof Error ? error : new Error(String(error)));
-              throw error;
-            }
-          },
-          page,
-          fail: reject,
-        });
-      },
-    );
-    const timeout = setTimeout(() => {
-      reject(new RpcError('初始页面超时'));
-      this.disconnectForRecovery();
-    }, 120000);
-    try {
-      await initial;
-    } finally {
-      clearTimeout(timeout);
-    }
-    return result.subscription_id;
+  private serializeSubscription(key: string, operation: () => Promise<void>) {
+    const generation = this.generation;
+    const previous = this.subscriptionOps.get(key);
+    const guarded = () => {
+      if (this.generation !== generation) throw new RpcError('连接已替换');
+      return operation();
+    };
+    const pending = previous ? previous.catch(() => {}).then(guarded) : guarded();
+    this.subscriptionOps.set(key, pending);
+    void pending
+      .finally(() => {
+        if (this.subscriptionOps.get(key) === pending) this.subscriptionOps.delete(key);
+      })
+      .catch(() => {});
+    return pending;
   }
-  async unsubscribe(id: string) {
-    this.subscriptions.delete(id);
-    await this.call('subscription/unsubscribe', { subscription_id: id });
+  async subscribe(scope: Scope, change: (event: Change) => void) {
+    const key = JSON.stringify(scope);
+    this.subscriptionIntent.set(key, change);
+    try {
+      await this.serializeSubscription(key, async () => {
+        if (this.subscriptionIntent.get(key) !== change) return;
+        this.subscriptions.set(key, change);
+        await this.call<null>('subscription/subscribe', { scope });
+      });
+    } catch (error) {
+      if (this.subscriptionIntent.get(key) === change) this.subscriptionIntent.delete(key);
+      if (this.subscriptions.get(key) === change) this.subscriptions.delete(key);
+      throw error;
+    }
+  }
+  async unsubscribe(scope: Scope) {
+    const key = JSON.stringify(scope);
+    this.subscriptionIntent.delete(key);
+    this.subscriptions.delete(key);
+    await this.serializeSubscription(key, async () => {
+      this.subscriptions.delete(key);
+      await this.call<null>('subscription/unsubscribe', { scope });
+    });
   }
   disconnect() {
     this.generation++;
+    this.connection[1](undefined);
     const socket = this.socket;
     this.socket = null;
     socket?.close();
     this.failPending();
+    this.subscriptionIntent.clear();
     this.subscriptions.clear();
+    this.subscriptionOps.clear();
   }
   disconnectForRecovery() {
     if (!this.socket) return;
@@ -222,7 +204,6 @@ export class RpcClient {
     this.onDisconnect();
   }
   private failPending() {
-    for (const subscription of this.subscriptions.values()) subscription.fail(new RpcError('连接已断开'));
     for (const pending of this.pending.values()) {
       clearTimeout(pending.timer);
       pending.reject(new RpcError('连接已断开；操作结果可能已经提交'));

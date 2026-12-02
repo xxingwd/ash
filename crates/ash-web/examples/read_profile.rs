@@ -116,7 +116,7 @@ impl Drop for Server {
 type Socket = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>;
 async fn connect(server: &Server) -> anyhow::Result<Socket> {
     let (mut socket, _) = connect_async(format!("ws://{}/rpc", server.socket_address)).await?;
-    send(&mut socket, 1, "initialize", json!({"protocol_version":19})).await?;
+    send(&mut socket, 1, "initialize", json!({"protocol_version":20})).await?;
     let (reply, _) = receive(&mut socket).await?;
     anyhow::ensure!(
         reply["id"] == 1 && reply.get("error").is_none(),
@@ -153,13 +153,7 @@ impl Sample {
 }
 async fn subscribe(socket: &mut Socket, id: u64, scope: Value) -> anyhow::Result<(String, Sample)> {
     let started = Instant::now();
-    send(
-        socket,
-        id,
-        "subscription/subscribe",
-        json!({"scope":scope,"history_limit":HISTORY_LIMIT}),
-    )
-    .await?;
+    send(socket, id, "subscription/subscribe", json!({"scope":scope})).await?;
     let mut bytes = 0;
     let mut subscription = None;
     let mut snapshot = None;
@@ -193,37 +187,17 @@ async fn subscribe(socket: &mut Socket, id: u64, scope: Value) -> anyhow::Result
         }
     }
 }
-async fn page(
-    socket: &mut Socket,
-    id: u64,
-    method: &str,
-    mut params: Value,
-    subscription: &str,
-) -> anyhow::Result<Sample> {
-    let request = format!("profile-{id}");
-    params["subscription_id"] = subscription.into();
-    params["request_id"] = request.clone().into();
+async fn page(socket: &mut Socket, id: u64, method: &str, params: Value) -> anyhow::Result<Sample> {
     let started = Instant::now();
     send(socket, id, method, params).await?;
     let mut bytes = 0;
-    let mut acknowledged = false;
-    let mut result = None;
     loop {
         let (packet, size) = receive(socket).await?;
         bytes += size;
         if packet["id"] == id {
             anyhow::ensure!(packet.get("error").is_none(), "read rejected: {packet}");
-            acknowledged = true;
-        }
-        if packet["method"] == "page"
-            && packet["params"]["request_id"] == request
-            && packet["params"]["subscription_id"] == subscription
-        {
-            result = Some(packet["params"]["page"].clone());
-        }
-        if let (true, Some(value)) = (acknowledged, &result) {
             return Ok(Sample {
-                value: value.clone(),
+                value: packet["result"].clone(),
                 bytes,
                 elapsed: started.elapsed(),
             });
@@ -362,27 +336,27 @@ async fn read_profile(
     session: SessionId,
     branch: BranchId,
 ) -> anyhow::Result<Value> {
-    let (subscription, snapshot) =
+    let (_subscription, snapshot) =
         subscribe(socket, 2, json!({"kind":"session","session_id":session})).await?;
     public_overviews(&snapshot.value)?;
-    let history = page(
-        socket,
-        3,
-        "session/history",
-        json!({"branch_id":branch,"position":{"kind":"latest"},"limit":HISTORY_LIMIT}),
-        &subscription,
-    )
-    .await?;
-    anyhow::ensure!(
-        history.value["kind"] == "history",
-        "history failed: {}",
-        history.value
-    );
-    let turns = history.value["page"]["turns"]
+    let started = Instant::now();
+    send(socket, 3, "session/history", json!({"session_id":session,"branch_id":branch,"position":{"kind":"latest"},"limit":HISTORY_LIMIT})).await?;
+    let history = loop {
+        let (packet, bytes) = receive(socket).await?;
+        if packet["id"] == 3 {
+            anyhow::ensure!(packet.get("error").is_none(), "history failed: {packet}");
+            break Sample {
+                value: packet["result"].clone(),
+                bytes,
+                elapsed: started.elapsed(),
+            };
+        }
+    };
+    let turns = history.value["turns"]
         .as_array()
         .ok_or_else(|| anyhow::anyhow!("history turns missing"))?;
     anyhow::ensure!(turns.len() <= HISTORY_LIMIT, "history limit exceeded");
-    public_overviews(&history.value["page"])?;
+    public_overviews(&history.value)?;
     let turn = turns
         .last()
         .ok_or_else(|| anyhow::anyhow!("profile requires confirmed history"))?["id"]
@@ -391,11 +365,10 @@ async fn read_profile(
         socket,
         4,
         "session/timeline",
-        json!({"session_id":session,"turn_id":turn,"position":{"kind":"latest"}}),
-        &subscription,
+        json!({"observed_session_id":session,"session_id":session,"branch_id":branch,"turn_id":turn,"position":{"kind":"latest"}}),
     )
     .await?;
-    let group = timeline.value["page"]["rows"]
+    let group = timeline.value["rows"]
         .as_array()
         .and_then(|rows| rows.iter().find(|row| row["kind"] == "group"))
         .ok_or_else(|| anyhow::anyhow!("profile requires a visible process group"))?;
@@ -403,57 +376,48 @@ async fn read_profile(
         socket,
         5,
         "session/groupItems",
-        json!({"session_id":session,"turn_id":turn,"group":{"start":group["start"],"end":group["end"]},"position":{"kind":"latest"}}),
-        &subscription,
+        json!({"observed_session_id":session,"session_id":session,"branch_id":branch,"turn_id":turn,"group":{"start":group["start"],"end":group["end"]},"position":{"kind":"latest"}}),
     )
     .await?;
-    anyhow::ensure!(
-        items.value["kind"] == "items",
-        "items failed: {}",
-        items.value
-    );
-    let overviews = items.value["page"]["items"]
+    let overviews = items.value["items"]
         .as_array()
         .ok_or_else(|| anyhow::anyhow!("item page missing"))?;
     anyhow::ensure!(overviews.len() <= ITEM_LIMIT, "item limit exceeded");
-    public_overviews(&items.value["page"])?;
+    public_overviews(&items.value)?;
     let tool = overviews
         .iter()
         .find(|item| item["body"]["kind"] == "tool")
         .ok_or_else(|| anyhow::anyhow!("profile requires a visible Tool Item"))?;
-    let detail = page(
-        socket,
-        6,
-        "session/itemDetail",
-        json!({"session_id":session,"item_id":tool["id"]}),
-        &subscription,
-    )
-    .await?;
-    let detail_value = match detail.value["kind"].as_str() {
-        Some("item_detail") => {
-            anyhow::ensure!(
-                detail.value["detail"]["id"] == tool["id"],
-                "detail identity changed"
-            );
-            anyhow::ensure!(
-                serde_json::to_vec(&detail.value["detail"])?.len() <= DETAIL_BYTES,
-                "detail budget exceeded"
-            );
-            anyhow::ensure!(
-                !detail.value.to_string().contains("PRIVATE_PROVIDER"),
-                "provider metadata leaked into detail"
-            );
-            json!({"kind":"item_detail","input_bytes":serde_json::to_vec(&detail.value["detail"]["body"]["input"] )?.len()})
+    let started = Instant::now();
+    send(socket, 6, "session/itemDetail", json!({"observed_session_id":session,"session_id":session,"branch_id":branch,"item_id":tool["id"]})).await?;
+    let detail = loop {
+        let (value, bytes) = receive(socket).await?;
+        if value["id"] == 6 {
+            break Sample {
+                value,
+                bytes,
+                elapsed: started.elapsed(),
+            };
         }
-        Some("error") => {
-            anyhow::ensure!(
-                detail.value["error"]["kind"] == "item_too_large",
-                "unexpected detail error: {}",
-                detail.value
-            );
-            detail.value.clone()
-        }
-        _ => anyhow::bail!("unexpected detail page: {}", detail.value),
+    };
+    let detail_value = if let Some(result) = detail.value.get("result") {
+        anyhow::ensure!(result["id"] == tool["id"], "detail identity changed");
+        anyhow::ensure!(
+            serde_json::to_vec(result)?.len() <= DETAIL_BYTES,
+            "detail budget exceeded"
+        );
+        anyhow::ensure!(
+            !result.to_string().contains("PRIVATE_PROVIDER"),
+            "provider metadata leaked into detail"
+        );
+        json!({"kind":"item_detail","input_bytes":serde_json::to_vec(&result["body"]["input"])?.len()})
+    } else {
+        let error = &detail.value["error"];
+        anyhow::ensure!(
+            error["data"]["kind"] == "ItemTooLarge",
+            "unexpected detail error: {error}"
+        );
+        json!({"kind":"error","error":error})
     };
     Ok(
         json!({"snapshot":snapshot.metrics(),"history":history.metrics(),"loaded_turns":turns.len(),"timeline":timeline.metrics(),"items":items.metrics(),"loaded_items":overviews.len(),"detail":detail.metrics(),"detail_result":detail_value}),

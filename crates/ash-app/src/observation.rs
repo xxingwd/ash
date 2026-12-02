@@ -1,27 +1,13 @@
-use crate::{Change, Scope, Snapshot};
+use crate::{Change, Scope};
 use ash_core::ByteCount;
 use ash_core::{AppError, AshError, ProjectId, SessionId};
-use std::{
-    collections::{BTreeMap, HashSet},
-    sync::Arc,
-};
+use std::{collections::BTreeMap, sync::Arc};
 use tokio::sync::{mpsc, watch, OwnedSemaphorePermit, Semaphore};
 
 pub enum Observed {
-    Snapshot {
-        registration: u64,
-        snapshot: Snapshot,
-        budget: Option<Arc<OwnedSemaphorePermit>>,
-    },
     Change {
-        registrations: Vec<u64>,
+        scopes: Vec<Scope>,
         change: Arc<Change>,
-        budget: Option<Arc<OwnedSemaphorePermit>>,
-    },
-    Page {
-        registration: u64,
-        request_id: String,
-        page: crate::ReadPage,
         budget: Option<Arc<OwnedSemaphorePermit>>,
     },
     Closed {
@@ -63,52 +49,120 @@ impl Observer {
         self.id
     }
 }
+/// The sole observer registry, shared by direct App operations and Runtime publication.
+#[derive(Default)]
+pub(crate) struct Registry {
+    pub(crate) watchers: std::collections::HashMap<u64, Watcher>,
+    next_id: u64,
+    closed: bool,
+}
+impl Registry {
+    pub(crate) fn create(&mut self) -> Result<Observer, AshError> {
+        if self.closed {
+            return Err(AppError::StorageUnavailable.into());
+        }
+        self.next_id = self.next_id.checked_add(1).ok_or(AppError::Overloaded)?;
+        let id = self.next_id;
+        let (watcher, receiver, closed) = Watcher::new();
+        self.watchers.insert(id, watcher);
+        Ok(Observer {
+            id,
+            receiver,
+            closed,
+            closed_seen: false,
+        })
+    }
+    pub(crate) fn subscribe(
+        &mut self,
+        id: u64,
+        scope: Scope,
+        root: Option<SessionId>,
+    ) -> Result<(), AshError> {
+        if self.closed {
+            return Err(AppError::StorageUnavailable.into());
+        }
+        let watcher = self.watchers.get_mut(&id).ok_or(AppError::NotFound)?;
+        if watcher.scopes.contains_key(&scope) {
+            return Err(AppError::Conflict.into());
+        }
+        watcher.scopes.insert(scope, root);
+        Ok(())
+    }
+    pub(crate) fn unsubscribe(&mut self, id: u64, scope: &Scope) {
+        if let Some(watcher) = self.watchers.get_mut(&id) {
+            watcher.scopes.remove(scope);
+        }
+    }
+    pub(crate) fn release(&mut self, id: u64) {
+        self.watchers.remove(&id);
+    }
+    pub(crate) fn publish(&mut self, change: Change, session: Option<&crate::Session>) {
+        let change = Arc::new(change);
+        let mut charge = None;
+        self.watchers.retain(|_, watcher| {
+            if watcher.sender.is_closed() {
+                return false;
+            }
+            let scopes = watcher.matching(
+                &change,
+                session.map(|s| s.project_id),
+                session.map(|s| s.id),
+                session.map(|s| s.root_id),
+            );
+            if scopes.is_empty() {
+                return true;
+            }
+            charge
+                .get_or_insert_with(|| payload_charge(change.as_ref()))
+                .as_ref()
+                .is_ok_and(|&charge| {
+                    watcher
+                        .send_charged(
+                            Observed::Change {
+                                scopes,
+                                change: change.clone(),
+                                budget: None,
+                            },
+                            charge,
+                        )
+                        .is_ok()
+                })
+        });
+    }
+    /// Publish every deletion before revoking exact scopes, preserving delivery to related scopes.
+    pub(crate) fn deleted(&mut self, sessions: &[crate::Session]) {
+        for session in sessions {
+            self.publish(
+                Change::SessionDeleted {
+                    session_id: session.id,
+                },
+                Some(session),
+            );
+        }
+        for watcher in self.watchers.values_mut() {
+            for session in sessions {
+                watcher.scopes.remove(&Scope::Session {
+                    session_id: session.id,
+                });
+            }
+        }
+    }
+    pub(crate) fn stop_admission(&mut self) {
+        self.closed = true;
+    }
+    pub(crate) fn shutdown(&mut self) {
+        self.stop_admission();
+        self.watchers.clear();
+    }
+}
+
 pub(crate) struct Watcher {
     pub sender: mpsc::Sender<Observed>,
-    pub scopes: BTreeMap<u64, (Scope, Option<SessionId>, crate::HistoryLimit)>,
-    pub ranges: BTreeMap<u64, BTreeMap<String, ReadRange>>,
-    pub active: HashSet<ash_core::TurnId>,
+    pub scopes: BTreeMap<Scope, Option<SessionId>>,
     bytes: Arc<Semaphore>,
     closed: watch::Sender<Option<AppError>>,
 }
 
-pub(crate) enum ReadRange {
-    Turns(HashSet<ash_core::TurnId>),
-    GroupItems(crate::ItemRange),
-    Timeline {
-        turn_id: ash_core::TurnId,
-        direct: HashSet<ash_core::ItemId>,
-    },
-    Detail {
-        turn_id: ash_core::TurnId,
-        item_id: ash_core::ItemId,
-    },
-}
-impl ReadRange {
-    pub fn contains(&self, id: &ash_core::TurnId) -> bool {
-        match self {
-            Self::Turns(ids) => ids.contains(id),
-            Self::GroupItems(range) => range.turn_id == *id,
-            Self::Timeline { turn_id, .. } => turn_id == id,
-            Self::Detail { turn_id, .. } => turn_id == id,
-        }
-    }
-    fn covers_overview(&self, item: &crate::ItemOverview, assistant_text: bool) -> bool {
-        let covers_position = |range: &crate::ItemRange| {
-            range.turn_id == item.turn_id
-                && item.position >= range.start
-                && item.position < range.end
-        };
-        match self {
-            Self::GroupItems(range) => covers_position(range),
-            Self::Detail { turn_id, item_id } => *turn_id == item.turn_id && *item_id == item.id,
-            Self::Timeline { turn_id, direct } => {
-                *turn_id == item.turn_id && direct.contains(&item.id)
-            }
-            Self::Turns(turns) => assistant_text && turns.contains(&item.turn_id),
-        }
-    }
-}
 pub(crate) fn payload_charge(payload: &impl serde::Serialize) -> Result<u32, AshError> {
     let mut counter = ByteCount(0);
     serde_json::to_writer(&mut counter, payload)
@@ -128,8 +182,6 @@ impl Watcher {
             Self {
                 sender,
                 scopes: BTreeMap::new(),
-                ranges: BTreeMap::new(),
-                active: HashSet::new(),
                 bytes: Arc::new(Semaphore::new(64 * 1024 * 1024)),
                 closed,
             },
@@ -140,52 +192,9 @@ impl Watcher {
     pub fn close(&self, reason: AppError) {
         self.closed.send_replace(Some(reason));
     }
-    pub fn wants_detail(&self, item_id: ash_core::ItemId) -> bool {
-        self.ranges
-            .values()
-            .flat_map(|ranges| ranges.values())
-            .any(|range| matches!(range, ReadRange::Detail { item_id: id, .. } if *id == item_id))
-    }
-    pub fn install_snapshot(
-        &mut self,
-        registration: u64,
-        snapshot: Snapshot,
-    ) -> Result<(), AshError> {
-        let mut ranges = BTreeMap::new();
-        if let Some(range) = &snapshot.history {
-            ranges.insert(
-                range.range_id.clone(),
-                ReadRange::Turns(range.turn_ids.iter().copied().collect()),
-            );
-        }
-        if let Some(range_id) = &snapshot.queue_range_id {
-            let ids = snapshot
-                .turns
-                .iter()
-                .filter(|turn| matches!(turn.state, ash_core::TurnState::Pending { .. }))
-                .map(|turn| turn.id)
-                .collect();
-            ranges.insert(range_id.clone(), ReadRange::Turns(ids));
-        }
-        self.ranges.insert(registration, ranges);
-        self.active.extend(
-            snapshot
-                .turns
-                .iter()
-                .filter(|turn| turn.is_running())
-                .map(|turn| turn.id),
-        );
-        self.send(Observed::Snapshot {
-            registration,
-            snapshot,
-            budget: None,
-        })
-    }
     pub fn send(&self, item: Observed) -> Result<(), AshError> {
         let charge = match &item {
-            Observed::Snapshot { snapshot, .. } => payload_charge(snapshot),
             Observed::Change { change, .. } => payload_charge(change),
-            Observed::Page { page, .. } => payload_charge(page),
             Observed::Closed { .. } => return Err(AppError::Conflict.into()),
         }?;
         self.send_charged(item, charge)
@@ -193,9 +202,7 @@ impl Watcher {
 
     pub fn send_charged(&self, mut item: Observed, charge: u32) -> Result<(), AshError> {
         let budget = match &mut item {
-            Observed::Snapshot { budget, .. }
-            | Observed::Change { budget, .. }
-            | Observed::Page { budget, .. } => budget,
+            Observed::Change { budget, .. } => budget,
             Observed::Closed { .. } => return Err(AppError::Conflict.into()),
         };
         let Ok(permit) = self.bytes.clone().try_acquire_many_owned(charge) else {
@@ -210,7 +217,7 @@ impl Watcher {
     }
     pub fn observes_session(&self, session: &crate::Session) -> bool {
         !self.sender.is_closed()
-            && self.scopes.values().any(|(scope, root, _)| {
+            && self.scopes.iter().any(|(scope, root)| {
                 Self::session_in_scope(
                     scope,
                     *root,
@@ -218,6 +225,20 @@ impl Watcher {
                     Some(session.id),
                     Some(session.root_id),
                 )
+            })
+    }
+
+    pub fn observes_session_events(&self, session: &crate::Session) -> bool {
+        !self.sender.is_closed()
+            && self.scopes.iter().any(|(scope, root)| {
+                matches!(scope, Scope::Session { .. })
+                    && Self::session_in_scope(
+                        scope,
+                        *root,
+                        Some(session.project_id),
+                        Some(session.id),
+                        Some(session.root_id),
+                    )
             })
     }
 
@@ -243,57 +264,57 @@ impl Watcher {
         project: Option<ProjectId>,
         session: Option<SessionId>,
         root: Option<SessionId>,
-    ) -> Vec<u64> {
-        let (turn, item) = match change {
-            Change::TurnUpdate { update } => (Some(update.turn_id), None),
-            Change::TurnBaseline { turn, .. } => (Some(turn.id), None),
-            Change::ItemBaseline { item, .. } => (Some(item.turn_id), Some(item)),
-            Change::TimelineChanged { turn_id, .. } => (Some(*turn_id), None),
-            Change::ItemUpdate { update } => (Some(update.turn_id), Some(&update.item)),
-            Change::ItemsRemoved { turn_id, .. } => (Some(*turn_id), None),
-            Change::ItemDetailUpdate { turn_id, .. } => (Some(*turn_id), None),
-            _ => (None, None),
-        };
-        let needs_lease = item.is_some()
-            || matches!(
-                change,
-                Change::TimelineChanged { .. } | Change::ItemDetailUpdate { .. }
-            );
-        let assistant_text = item.is_some_and(|item| matches!(&item.body,
-            crate::ItemPreview::Message { source: crate::MessageSourcePreview::Assistant, content, .. }
-                if content.iter().any(|part| matches!(part, crate::MessageContentView::Text { .. }))));
-        self.scopes.iter().filter_map(|(id, (scope, observed_root, _))| {
-            let session_fact = matches!(change, Change::Session { .. } | Change::SessionDeleted { .. });
-            let matches = match scope {
-                Scope::Projects => matches!(change, Change::Project { .. }),
-                _ if session_fact => Self::session_in_scope(scope, *observed_root, project, session, root),
-                Scope::Project { .. } => false,
-                Scope::Session { session_id } => {
-                    let exact_session = Some(*session_id) == session;
-                    let related = observed_root.is_some() && *observed_root == root;
-                    if !exact_session && !related { return None; }
-                    match turn {
-                        None => exact_session,
-                        Some(turn_id) => {
-                            let active = self.active.contains(&turn_id);
-                            if exact_session && active && !needs_lease { return Some(*id); }
-                            self.ranges.get(id).is_some_and(|ranges| ranges.values().any(|range| {
-                                if let Some(item) = item {
-                                    range.covers_overview(item, assistant_text)
-                                } else {
-                                    match change {
-                                        Change::TimelineChanged { .. } => matches!(range, ReadRange::Timeline { turn_id: owner, .. } if *owner == turn_id),
-                                        Change::ItemDetailUpdate { item_id, .. } => matches!(range, ReadRange::Detail { turn_id: owner, item_id: loaded } if *owner == turn_id && loaded == item_id),
-                                        _ => range.contains(&turn_id),
-                                    }
-                                }
-                            }))
+    ) -> Vec<Scope> {
+        self.scopes
+            .iter()
+            .filter_map(|(scope, observed_root)| {
+                let matches = match scope {
+                    Scope::Projects => matches!(
+                        change,
+                        Change::ProjectChanged { .. } | Change::ProjectsChanged
+                    ),
+                    Scope::Project { project_id } => match change {
+                        Change::SessionsChanged {
+                            project_id: changed,
+                        } => project_id == changed,
+                        Change::SessionChanged { .. } | Change::SessionDeleted { .. } => {
+                            Some(*project_id) == project
+                        }
+                        _ => false,
+                    },
+                    Scope::Session { session_id } => {
+                        if let Change::SessionsChanged { project_id } = change {
+                            Some(*project_id) == project
+                        } else {
+                            let exact = Some(*session_id) == session;
+                            let related = observed_root.is_some() && *observed_root == root;
+                            if matches!(
+                                change,
+                                Change::HistoryChanged { .. } | Change::BranchesChanged { .. }
+                            ) {
+                                exact
+                            } else if matches!(
+                                change,
+                                Change::SessionChanged { .. } | Change::SessionDeleted { .. }
+                            ) {
+                                exact || related
+                            } else {
+                                exact
+                                    || (related
+                                        && matches!(
+                                            change,
+                                            Change::TurnChanged { .. }
+                                                | Change::TimelineChanged { .. }
+                                                | Change::ItemsChanged { .. }
+                                                | Change::ItemsRemoved { .. }
+                                        ))
+                            }
                         }
                     }
-                }
-            };
-            matches.then_some(*id)
-        }).collect()
+                };
+                matches.then(|| scope.clone())
+            })
+            .collect()
     }
 }
 
@@ -301,74 +322,15 @@ impl Watcher {
 mod tests {
     use super::*;
     use ash_core::{ItemId, TurnId};
-    fn process(watcher: &mut Watcher, turn: TurnId, name: &str) {
-        let scope = watcher.scopes.entry(1).or_insert_with(|| {
-            let session_id = SessionId::new();
-            (
-                Scope::Session { session_id },
-                Some(session_id),
-                crate::HistoryLimit::default(),
-            )
-        });
-        let Scope::Session { session_id } = scope.0 else {
-            panic!("session scope");
-        };
-        watcher.ranges.entry(1).or_default().insert(
-            name.into(),
-            ReadRange::GroupItems(crate::ItemRange {
-                range_id: name.into(),
-                session_id,
-                turn_id: turn,
-                start: 0,
-                end: 2,
-                before: None,
-                after: Some(crate::ItemCursor {
-                    turn_id: turn,
-                    item_id: ItemId::new(),
-                    position: 2,
-                }),
-            }),
-        );
-    }
-    fn receives_item(watcher: &Watcher, turn: TurnId, item: ItemId, position: u64) -> bool {
-        let (scope, root, _) = &watcher.scopes[&1];
-        let Scope::Session { session_id } = *scope else {
-            panic!("session scope");
-        };
-        let change = Change::ItemUpdate {
-            update: crate::ItemUpdate {
-                session_id,
-                turn_id: turn,
-                item: crate::ItemOverview {
-                    id: item,
-                    turn_id: turn,
-                    position,
-                    durability: crate::ItemDurability::Temporary,
-                    body: crate::ItemPreview::Reasoning {
-                        text: "test".into(),
-                        elapsed_seconds: 0,
-                        finished: false,
-                    },
-                },
-            },
-        };
-        watcher.matching(&change, None, Some(session_id), *root) == [1]
-    }
-
     fn change() -> Arc<Change> {
-        Arc::new(Change::Project {
-            project: crate::Project {
-                id: ProjectId::new(),
-                directory: std::path::PathBuf::from("fixture"),
-                name: Some("fixture".into()),
-                archived: false,
-            },
+        Arc::new(Change::ProjectChanged {
+            project_id: ProjectId::new(),
         })
     }
     fn enqueue(watcher: &Watcher, change: &Arc<Change>) {
         watcher
             .send(Observed::Change {
-                registrations: vec![1],
+                scopes: vec![Scope::Projects],
                 change: change.clone(),
                 budget: None,
             })
@@ -387,6 +349,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn registry_shutdown_refuses_new_observers_and_drains_queued_changes() {
+        let mut registry = Registry::default();
+        let mut observer = registry.create().unwrap();
+        registry
+            .subscribe(observer.id(), Scope::Projects, None)
+            .unwrap();
+        enqueue(registry.watchers.get(&observer.id()).unwrap(), &change());
+        registry.stop_admission();
+        assert!(matches!(
+            registry.create(),
+            Err(AshError::App(AppError::StorageUnavailable))
+        ));
+        assert!(matches!(
+            registry.subscribe(observer.id(), Scope::Projects, None),
+            Err(AshError::App(AppError::StorageUnavailable))
+        ));
+        registry.shutdown();
+        assert!(matches!(
+            observer.recv().await,
+            Some(Observed::Change { .. })
+        ));
+        assert!(observer.recv().await.is_none());
+    }
+
+    #[tokio::test]
     async fn shared_charge_does_not_share_permits_or_overload_between_watchers() {
         let (mut slow, slow_rx, slow_closed) = Watcher::new();
         let (fast, fast_rx, fast_closed) = Watcher::new();
@@ -398,7 +385,7 @@ mod tests {
         let send = |watcher: &Watcher| {
             watcher.send_charged(
                 Observed::Change {
-                    registrations: vec![1],
+                    scopes: vec![Scope::Projects],
                     change: change.clone(),
                     budget: None,
                 },
@@ -531,110 +518,48 @@ mod tests {
     }
 
     #[test]
-    fn related_sessions_need_the_exact_timeline_lease_but_receive_session_facts() {
+    fn related_session_changes_route_by_scope() {
         let (mut watcher, _, _) = Watcher::new();
         let project_id = ProjectId::new();
         let root = SessionId::new();
         let child = SessionId::new();
-        let turn_id = TurnId::new();
-        let limit = crate::HistoryLimit::default();
-        watcher
-            .scopes
-            .insert(1, (Scope::Session { session_id: root }, Some(root), limit));
-        watcher
-            .scopes
-            .insert(2, (Scope::Project { project_id }, None, limit));
-        watcher.scopes.insert(3, (Scope::Projects, None, limit));
-        watcher.active.insert(turn_id);
-        process(&mut watcher, turn_id, "items");
+        let root_scope = Scope::Session { session_id: root };
+        let child_scope = Scope::Session { session_id: child };
+        let project_scope = Scope::Project { project_id };
+        watcher.scopes.insert(root_scope.clone(), Some(root));
+        watcher.scopes.insert(project_scope.clone(), None);
+        watcher.scopes.insert(Scope::Projects, None);
         let deleted = Change::SessionDeleted { session_id: child };
+        let matches = watcher.matching(&deleted, Some(project_id), Some(child), Some(root));
+        assert!(matches.contains(&root_scope));
+        assert!(matches.contains(&project_scope));
+        assert_eq!(matches.len(), 2);
+        let history = Change::HistoryChanged { session_id: child };
+        assert!(watcher
+            .matching(&history, Some(project_id), Some(child), Some(root))
+            .is_empty());
+        watcher.scopes.insert(child_scope.clone(), Some(root));
         assert_eq!(
-            watcher.matching(&deleted, Some(project_id), Some(child), Some(root)),
-            [1, 2]
+            watcher.matching(&history, Some(project_id), Some(child), Some(root)),
+            std::slice::from_ref(&child_scope)
         );
-        let timeline = Change::TimelineChanged {
+        let turn = Change::TurnChanged {
             session_id: child,
-            turn_id,
+            turn_id: TurnId::new(),
         };
-        assert!(watcher
-            .matching(&timeline, Some(project_id), Some(child), Some(root))
-            .is_empty());
-        watcher.ranges.entry(1).or_default().insert(
-            "timeline".into(),
-            ReadRange::Timeline {
-                turn_id,
-                direct: HashSet::new(),
-            },
-        );
+        let matches = watcher.matching(&turn, Some(project_id), Some(child), Some(root));
+        assert!(matches.contains(&root_scope));
+        assert!(matches.contains(&child_scope));
+        assert_eq!(matches.len(), 2);
+        let item = Change::ItemsChanged {
+            session_id: child,
+            turn_id: TurnId::new(),
+            item_ids: vec![ItemId::new()],
+        };
+        watcher.scopes.remove(&child_scope);
         assert_eq!(
-            watcher.matching(&timeline, Some(project_id), Some(child), Some(root)),
-            [1]
+            watcher.matching(&item, Some(project_id), Some(child), Some(root)),
+            [root_scope]
         );
-        assert!(watcher
-            .matching(
-                &timeline,
-                Some(project_id),
-                Some(child),
-                Some(SessionId::new())
-            )
-            .is_empty());
-    }
-
-    #[test]
-    fn item_ranges_only_cover_the_requested_positions_and_owner() {
-        let (mut watcher, _, _) = Watcher::new();
-        let turn = TurnId::new();
-        process(&mut watcher, turn, "one");
-        let item = ItemId::new();
-        assert!(receives_item(&watcher, turn, item, 0));
-        assert!(!receives_item(&watcher, turn, item, 2));
-        assert!(!receives_item(&watcher, TurnId::new(), item, 0));
-        assert!(!watcher.wants_detail(item));
-    }
-    #[test]
-    fn ranges_share_demand_until_the_last_lease_is_released() {
-        let (mut watcher, _, _) = Watcher::new();
-        let turn = TurnId::new();
-        let item = ItemId::new();
-        process(&mut watcher, turn, "one");
-        process(&mut watcher, turn, "two");
-        watcher.ranges.get_mut(&1).unwrap().remove("one");
-        assert!(receives_item(&watcher, turn, item, 0));
-        watcher.ranges.clear();
-        assert!(!receives_item(&watcher, turn, item, 0));
-    }
-    #[test]
-    fn group_item_leases_never_follow_a_later_group() {
-        let (mut watcher, _, _) = Watcher::new();
-        let turn = TurnId::new();
-        let item = ItemId::new();
-        process(&mut watcher, turn, "group");
-        let ranges = watcher.ranges.get_mut(&1).unwrap();
-        let ReadRange::GroupItems(mut range) = ranges.remove("group").unwrap() else {
-            panic!("items range")
-        };
-        range.after = None;
-        ranges.insert("group".into(), ReadRange::GroupItems(range));
-        watcher.active.insert(turn);
-        assert!(receives_item(&watcher, turn, item, 0));
-        assert!(!receives_item(&watcher, turn, item, 3));
-    }
-    #[test]
-    fn detail_demand_is_bound_to_item_identity_not_reused_position() {
-        let (mut watcher, _, _) = Watcher::new();
-        let turn = TurnId::new();
-        let old = ItemId::new();
-        let replacement = ItemId::new();
-        watcher.ranges.entry(1).or_default().insert(
-            "detail".into(),
-            ReadRange::Detail {
-                turn_id: turn,
-                item_id: old,
-            },
-        );
-        assert!(watcher.wants_detail(old));
-        assert!(!watcher.wants_detail(replacement));
-        watcher.ranges.clear();
-        assert!(!watcher.wants_detail(old));
     }
 }

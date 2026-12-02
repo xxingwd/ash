@@ -1,6 +1,21 @@
 # 数据模型与数据库迁移
 
-## 当前：schema 43／RPC 19
+## 当前：schema 45／RPC 20
+
+RPC 20 的订阅按 `{scope}` 登记和退订，ACK 只返回 `null`；不再发 `subscription_id` 或观察快照。
+`event {scope,event}` 仅通知受影响的范围与对象身份。读 `project/list`、`project/read`、`project/sessions`、
+`session/read`、`session/collaboration` 和 `session/branches` 获取元数据；会话头只返回目标 Session。
+分支写回执改为 `{session,branches,draft}`，不再复用订阅或目录投影。
+历史、队列、过程目录、组内项、概览、详情和 Debug 都走各自的直接查询，不注册观察。
+删除观察分页 ACK、`page`、`cancelRead`、`releaseRange`、`history_limit`、基线和详情偏移补丁。
+客户端（含嵌入 Web）、CLI 与服务端必须同步切换；运行时不接受 RPC 19。
+会话架构的隔离验收和已知限制见 [切换清单](docs/session-architecture-todo.md)。
+
+schema 45 将 schema 44 的 `session_tombstones` 与 `session_start_tombstones` 合并为前者的并集，删除后者及 `session_starts_tombstone` 触发器；现有首发回执保留。新库直接使用当前 schema SQL 创建；已有 schema 44 须停服并显式离线迁移，正常启动拒绝 44。
+
+schema 44 为 `sessions` 增加持久调度资格 `dispatch_state`，取值为 `idle`、`paused`、`queued` 或 `resume`，默认为 `idle`。已有 schema 43 数据目录须停服后按下方路径离线升级至 45。该步骤为已有会话设置 `idle`，不会延续旧进程的调度授权。
+
+schema 44 同时持久记录删除的 Session ID 并禁止复用，包括级联删除的会话；原有启动回执墓碑会迁入该记录。迁移前没有启动回执且已删除的会话 ID 无法从旧库恢复，调用方不得复用历史 ID。此约束不改变未删除会话的幂等重试语义。
 
 schema 43 新增 `bot_schedules`，保存归属 Bot 主会话的计划配置（JSON，包含 `enabled`）、
 下次触发时间及修订、最近运行结果和运行中时间。时间以 Unix 毫秒存储；删除 Bot 时级联删除
@@ -45,35 +60,37 @@ IndexedDB `ash-recovery` 的 `recovery` 表内对应的 `ash.create.<project_id>
 恢复所需的文件。原生历史中指向已删除会话的非外键来源身份保留原样，不代表会话仍存在。
 存在无法安全保留原生数据的交叉依赖、错误的 ACP 绑定、未知配置或损坏外键时拒绝迁移。
 
-启动取得 `ash.lock` 后读取 SQLite `PRAGMA user_version`，验证并自动升级后才进行恢复或
-接收请求。失败、版本未知或结构不匹配均拒绝启动。已是当前版本的库在正常启动时校验表结构，
-不重复执行全库事实和完整性检查；离线预检会做这些检查，升级也会校验转换结果。
+启动取得 `ash.lock` 后，在只读连接上检查已有数据库的 `PRAGMA user_version` 和当前表结构。旧版、未知版本或结构不匹配时不会打开可写连接；即使上次进程退出时留下 WAL，拒绝启动也不会把它 checkpoint 到主库。通过检查后才打开 Store 并恢复。
+正常启动不重复执行全库事实和完整性检查；离线预检会做这些检查，升级也会校验转换结果。
 升级前请审阅预检计数和备份策略。
+
+以下是独立离线工具的路径，运行时不会自动执行：
 
 | 源版本 | 路径 |
 | --- | --- |
-| 27（已知 Message／Part schema） | 27 → 28 → 35 → 40 → 41 → 42 → 43 |
-| 28–34（已知 Turn／Item schema） | 源版本 → 35 → 40 → 41 → 42 → 43 |
-| 35–39 | 源版本 → 40 → 41 → 42 → 43 |
-| 40 | 40 → 41 → 42 → 43 |
-| 41 | 41 → 42 → 43 |
-| 42 | 42 → 43 |
-| 43 | 校验后不写入、不创建备份 |
+| 27（已知 Message／Part schema） | 27 → 28 → 35 → 40 → 41 → 42 → 43 → 44 → 45 |
+| 28–34（已知 Turn／Item schema） | 源版本 → 35 → 40 → 41 → 42 → 43 → 44 → 45 |
+| 35–39 | 源版本 → 40 → 41 → 42 → 43 → 44 → 45 |
+| 40 | 40 → 41 → 42 → 43 → 44 → 45 |
+| 41 | 41 → 42 → 43 → 44 → 45 |
+| 42 | 42 → 43 → 44 → 45 |
+| 43 | 43 → 44 → 45 |
+| 44 | 44 → 45 |
+| 45 | 校验后不写入、不创建备份 |
 | 27 以下 | 先用下文对应的历史脚本升到 27 |
 
-自动迁移前请确保没有外部 SQLite 客户端访问数据目录。升级时会在数据目录内保留
-`ash.sqlite3.pre-v<源版本>-<UUID>.backup`，不会覆盖或自动清理已有备份。
+离线迁移前请确保没有 Ash 进程或外部 SQLite 客户端访问数据目录。显式应用时必须指定不存在的备份路径；备份不会被自动清理。
 
-如需预览变化或指定备份位置，可先停止 Ash 和所有外部 SQLite 客户端，再对已存在的数据目录运行：
+在仓库根目录运行 `scripts/migrate-database.sh`。脚本通过 Cargo 调用仓库的 `ash-migrate` 离线迁移器，将数据库升级到当前仓库支持的版本。
 
 ```sh
 # 预检：检测版本并试转换，不替换数据库
-cargo run -p ash-migrate --locked -- --data-dir /explicit/stopped/data
+./scripts/migrate-database.sh --data-dir /explicit/stopped/data
 # 应用：备份路径必须是不存在的新文件，父目录必须已存在
-cargo run -p ash-migrate --locked -- --data-dir /explicit/stopped/data --apply --backup /explicit/new-backup.sqlite3
+./scripts/migrate-database.sh --data-dir /explicit/stopped/data --apply --backup /explicit/new-backup.sqlite3
 ```
 
-不提供默认路径。应用先在同一文件系统准备并校验目标，再备份源库（包括已提交 WAL），最后替换原库；备份不覆盖已有文件。预检只在内存中准备目标，不授予执行资格。未知结构、缺失约束或无法证明的旧引用会拒绝；不同分支的 Bot-worktree schema 20 不是正常升级链。迁移本身不启动模型、不重放请求、不运行恢复；App 在迁移和校验成功后进入正常启动流程。回退时使用升级前的完整备份和匹配版本，不手改版本号。
+不提供默认路径。应用先在同一文件系统准备并校验目标，再备份源库（包括已提交 WAL），最后替换原库；备份不覆盖已有文件。预检只在内存中准备目标，不授予执行资格。未知结构、缺失约束或无法证明的旧引用会拒绝；不同分支的 Bot-worktree schema 20 不是正常升级链。迁移本身不启动模型、不重放请求、不运行恢复；迁移和校验成功后，需另行启动 App 才进入正常启动流程。回退时使用升级前的完整备份和匹配版本，不手改版本号。
 
 schema 27 转换保留输入模式、队列、引用、图片和已确认历史；无法证明的消费位置保持未知。目标图片按 Item 和内容索引逐条回读并逐字节核验，不再额外保留全库目标图片副本；源快照、转换候选和预检的内存目标库仍可能随库大小增长。旧 `steer_by` 不转为持久授权。详细规则见 [Turn／Item](docs/turn-model.md)。旧渠道白名单、QQ 范围策略和凭证环境变量名称在迁移阶段移除；账号、已存入数据库的凭证及会话历史保留。只在环境变量中持有的凭证不会被迁移器读取；需要启用账号时请重新填写凭证。升级后，任何能在平台上私聊已配置机器人的用户都可以触发 Bot；旧群聊和旧飞书聊天 ID 路由仍只读，升级前请确认接受这一变化。
 
@@ -92,7 +109,7 @@ schema 27 转换保留输入模式、队列、引用、图片和已确认历史�
 ## 历史阶段：Message／Part 与 Goal 续跑，schema27／RPC14
 
 以下保留当时的升级链和阶段记录；“当前”“新库”和“不提供 apply”等时态仅描述当时，
-现行版本与操作以上面的 schema 43／RPC 19 节为准。
+现行版本与操作以上面的 schema 45／RPC 20 节为准。
 
 ### 显式有限 Goal 续跑，schema27／RPC14
 

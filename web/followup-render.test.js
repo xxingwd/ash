@@ -6,7 +6,7 @@ import {
   makeTurnSession,
   messageItem,
   mockTurnConversation,
-  turnSnapshot,
+  turnFixture,
   waitForApp,
 } from './test-helpers.js';
 
@@ -57,12 +57,11 @@ await mockTurnConversation(page, {
   id: sessionId,
   turns: [noticeTurn, taskTurn],
   items,
-  handle(call) {
-    if (call.method === 'subscription/subscribe' && call.params.scope.kind === 'project')
-      return {
-        subscription_id: 'sender-project',
-        snapshot: turnSnapshot(call.params.scope, [project], [session, sender]),
-      };
+  handle(call, _socket, rpcState) {
+    if (call.method === 'subscription/subscribe' && call.params.scope.kind === 'project') {
+      rpcState.seed(turnFixture(call.params.scope, [project], [session, sender]));
+      return null;
+    }
   },
 });
 try {

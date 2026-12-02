@@ -207,11 +207,16 @@ try {
         };
         items[25] = nextSummary;
         fixture.event({
-          kind: 'item_update',
-          update: { session_id: 'render-session', turn_id: turn.id, item: nextSummary },
+          kind: 'items_changed',
+          session_id: 'render-session',
+          turn_id: turn.id,
+          item_ids: [nextSummary.id],
         });
         await page.waitForFunction(async () =>
-          (await import('/src/store.ts')).facts.items.get('summary')?.body.text.endsWith('Updated summary'),
+          (await import('/src/store.ts')).facts
+            .content('render-session')
+            .items.get('summary')
+            ?.body.text.endsWith('Updated summary'),
         );
         await frames(page);
         assert.equal(
@@ -270,8 +275,10 @@ try {
         const nextContext = { ...context, body: { ...context.body, text: 'Updated context rule' } };
         items[27] = nextContext;
         fixture.event({
-          kind: 'item_update',
-          update: { session_id: 'render-session', turn_id: turn.id, item: nextContext },
+          kind: 'items_changed',
+          session_id: 'render-session',
+          turn_id: turn.id,
+          item_ids: [nextContext.id],
         });
         await contextItem.getByText('Updated context rule', { exact: true }).waitFor();
         assert.ok(

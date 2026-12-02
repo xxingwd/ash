@@ -2,7 +2,7 @@ import { IconButton } from './icon-button';
 import { createMemo, For } from 'solid-js';
 import { actions } from '../actions';
 import { recentActivityOrder } from '../session-order';
-import { facts, header, sessionInteractionLocked, projectName, projectRegistry, projects } from '../store';
+import { facts, header, directoryMutationBlocked, projectName, projectRegistry, projects } from '../store';
 import { Icon } from './icon';
 import { rpc } from '../rpc';
 import { setDeleteSessionTarget } from '../overlays';
@@ -17,7 +17,7 @@ export function ArchivedSessionsSettings() {
   });
   const busy = (id: string) => {
     header.version();
-    return !rpc.connected || sessionInteractionLocked(id);
+    return !rpc.connected || directoryMutationBlocked(id);
   };
   return (
     <ul class="archived-sessions" aria-label="归档会话">

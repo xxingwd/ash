@@ -101,6 +101,7 @@ pub(crate) struct Resources {
     sender: mpsc::WeakSender<Queued>,
     bytes: Arc<Semaphore>,
     builtins: Option<Builtins>,
+    pub(crate) extension_settings: Arc<tokio::sync::Mutex<bool>>,
     tools: Vec<Arc<dyn Tool>>,
     extensions: Vec<Arc<dyn Extension>>,
 }
@@ -134,6 +135,7 @@ impl Resources {
             sender,
             bytes,
             builtins,
+            extension_settings: Default::default(),
             tools,
             extensions,
         }
@@ -152,12 +154,18 @@ impl Resources {
     }
 
     pub async fn close(&self) {
+        *self.extension_settings.lock().await = true;
         if let Some(builtins) = &self.builtins {
             builtins.mcp.close().await;
         }
     }
 
-    fn extensions(&self, session: &Session) -> Vec<Arc<dyn Extension>> {
+    fn extensions(
+        &self,
+        store: &Store,
+        catalog: &crate::models::SharedCatalog,
+        session: &Session,
+    ) -> Vec<Arc<dyn Extension>> {
         let mut extensions: Vec<Arc<dyn Extension>> = Vec::new();
         if let Some(builtins) = &self.builtins {
             extensions.extend([
@@ -169,11 +177,14 @@ impl Resources {
                 ),
                 Arc::new(builtins.mcp.with_profile(session.config.profile.as_ref())),
                 Arc::new(crate::collaboration::Collaboration::new(
+                    store,
+                    catalog,
                     self.sender.clone(),
                     self.bytes.clone(),
                     session,
                 )),
                 Arc::new(crate::goals::Goals::new(
+                    store.clone(),
                     self.sender.clone(),
                     self.bytes.clone(),
                     session,
@@ -186,11 +197,13 @@ impl Resources {
 
     async fn assemble_agent(
         &self,
+        store: &Store,
         session: Session,
         directory: PathBuf,
         context_window: usize,
+        catalog: &crate::models::SharedCatalog,
     ) -> Result<Agent> {
-        let extensions = self.extensions(&session);
+        let extensions = self.extensions(store, catalog, &session);
         let include_local_tools = self.builtins.is_some();
         let supplied = self.tools.clone();
         tokio::task::spawn_blocking(move || {
@@ -217,6 +230,7 @@ impl Resources {
         environment: ExecutionEnvironment,
         models: &Models,
         history: ExecutionHistory,
+        catalog: &crate::models::SharedCatalog,
     ) -> Result<PreparedExecution> {
         let route = session.config.model.as_str().to_owned();
         let model = models
@@ -228,9 +242,11 @@ impl Resources {
         }
         let agent = self
             .assemble_agent(
+                store,
                 session,
                 environment.workspace.directory,
                 model.context_window,
+                catalog,
             )
             .await?;
         let context = turn_context::project(

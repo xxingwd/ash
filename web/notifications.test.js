@@ -1,3 +1,4 @@
+import { notifyChange, fixtureMetadata } from './test-fixtures/rpc.js';
 import { chromium } from 'playwright';
 import assert from 'node:assert/strict';
 import { mkdir } from 'node:fs/promises';
@@ -5,7 +6,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import {
   makeTurnSession,
   mockTurnRpc,
-  turnSnapshot,
+  turnFixture,
   openSettings,
   waitForApp,
   waitForRecoveryValue,
@@ -39,7 +40,6 @@ const sessions = ['a', 'b', 'child'].map((id) =>
     last_result: { kind: 'stopped', reason: 'end_turn' },
   }),
 );
-let registration = 0;
 await page.addInitScript(() => {
   localStorage.setItem('ash.last-session', JSON.stringify({ id: 'a' }));
   Object.defineProperty(document, 'hasFocus', { value: () => true });
@@ -56,26 +56,24 @@ await page.addInitScript(() => {
     return show.call(this, title, options);
   };
 });
-const handleRpc = (call, socket) => {
+const handleRpc = (call, socket, rpcState) => {
   calls.push(call);
   if (call.method === 'initialize') {
     observations.clear();
-    return { protocol_version: 19, instance_id: 'fixture-instance' };
+    return { protocol_version: 20, instance_id: 'fixture-instance' };
   }
   if (call.method === 'model/defaults') return { model: 'fixture/coding', child_model: null };
   if (call.method === 'model/list') return { current: 'fixture/coding', choices: [] };
   if (call.method === 'subscription/unsubscribe') {
-    observations.delete(call.params.subscription_id);
+    observations.delete(JSON.stringify(call.params.scope));
     return null;
   }
   if (call.method === 'subscription/subscribe') {
     const scope = call.params.scope,
-      id = String(++registration);
+      id = JSON.stringify(scope);
     observations.set(id, { scope, socket });
-    return {
-      subscription_id: id,
-      snapshot: turnSnapshot(scope, [project], sessions),
-    };
+    rpcState.seed(turnFixture(scope, [project], sessions));
+    return null;
   }
   throw new Error(`Unexpected notification RPC ${call.method}`);
 };
@@ -87,15 +85,11 @@ async function emit(id, patch) {
     ...patch,
     revision: String(Number(sessions[index].revision) + 1),
   });
-  for (const [subscription_id, { scope, socket }] of observations)
-    if (scope.kind === 'project' || (scope.kind === 'session' && scope.session_id === id))
-      socket.send(
-        JSON.stringify({
-          jsonrpc: '2.0',
-          method: 'event',
-          params: { subscription_id, event: { kind: 'session', view } },
-        }),
-      );
+  for (const [scopeKey, { scope, socket }] of observations)
+    if (scope.kind === 'project' || (scope.kind === 'session' && scope.session_id === id)) {
+      fixtureMetadata(socket).sessions.set(view.id, view);
+      notifyChange(socket, scopeKey, { kind: 'session_changed', session_id: view.id });
+    }
   if (id === 'child') return; // The collapsed child has no visible status row.
   await page.waitForFunction(
     ({ id, active }) => {

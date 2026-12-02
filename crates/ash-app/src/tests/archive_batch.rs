@@ -36,6 +36,7 @@ async fn archive_batch_rolls_back_all_sessions_when_commit_fails() {
                     expected_revision: session.revision,
                 })
                 .collect(),
+            None,
         )
         .await;
 

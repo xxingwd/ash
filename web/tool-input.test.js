@@ -72,15 +72,10 @@ try {
         item.body = { ...item.body, phase, description: index === 0 ? 'printf preparing' : null };
         details[index].body = { ...details[index].body, input: index === 0 ? input : null, result };
         fixture.event({
-          kind: 'item_update',
-          update: { session_id: 'render-session', turn_id: turn.id, item },
-        });
-        fixture.event({
-          kind: 'item_detail_update',
+          kind: 'items_changed',
           session_id: 'render-session',
           turn_id: turn.id,
-          item_id: item.id,
-          operation: { kind: 'replace', detail: details[index] },
+          item_ids: [item.id],
         });
       };
       await page.goto(server.resolvedUrls.local[0]);

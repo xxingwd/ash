@@ -1,8 +1,8 @@
 //! A real host with SQLite and the production RPC router; only the model is deterministic.
 use ash_app::{App, AppConfig, Models};
 use ash_core::{
-    ItemId, ModelClient, ModelEvent, ModelItem, ModelRequest, ModelStream, ModelUsage,
-    ProtocolError, SessionId, StopReason, ToolCallId,
+    BranchId, ItemId, ModelClient, ModelEvent, ModelItem, ModelRequest, ModelStream, ModelUsage,
+    ProtocolError, SessionId, StopReason, ToolCallId, TurnCursor,
 };
 use futures::StreamExt;
 use std::{path::PathBuf, sync::Arc, time::Duration};
@@ -141,6 +141,26 @@ async fn main() -> anyhow::Result<()> {
         )
         .await?;
         app.drain(session).await?;
+    }
+    if std::env::var_os("ASH_WEB_FIXTURE_DEBUG").is_some() {
+        let original = app.session(session).await?.session.selected_branch_id;
+        let finalized = app.export_history(session).await?;
+        let prior_turn = finalized.last().expect("fixture history").0.id;
+        app.followup(original, ItemId::new(), "process long".into(), None)
+            .await?;
+        app.drain(session).await?;
+        let revision = app.session(session).await?.session.revision;
+        let changed = app
+            .fork(
+                session,
+                BranchId::new(),
+                Some(TurnCursor::EndOfTurn {
+                    turn_id: prior_turn,
+                }),
+                revision,
+            )
+            .await?;
+        assert!(!changed.branches.is_empty());
     }
     let port = std::env::var("ASH_WEB_FIXTURE_PORT").unwrap_or_else(|_| "8092".into());
     let listener = tokio::net::TcpListener::bind(format!("127.0.0.1:{port}")).await?;

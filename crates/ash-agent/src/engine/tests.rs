@@ -555,7 +555,7 @@ impl ModelClient for Scripted {
                 .current()
                 .is_some_and(|(_, items)| !items.is_empty())
         {
-            85
+            97
         } else {
             20
         };
@@ -593,6 +593,7 @@ fn confirmation_runner(
             initial_permit: None,
             confirmed_tail: None,
             response_boundaries: Vec::new(),
+            last_prompt: None,
             model,
             agent,
             state,
@@ -1534,7 +1535,7 @@ async fn manual_and_automatic_compaction_publish_the_same_block_lifecycle() {
             let tokens = if request.context.summary().is_some() {
                 20
             } else {
-                85
+                97
             };
             Ok(PreparedModelRequest::new(Some(tokens), move || {
                 self.stream(request.clone())
@@ -1662,7 +1663,7 @@ async fn compaction_starts_the_request_validated_before_confirmation() {
     let model = Arc::new(Budgeted {
         preparations: AtomicUsize::new(0),
         streams: AtomicUsize::new(0),
-        tokens: 85,
+        tokens: 97,
         compaction_tokens: Some(20),
         continuation_tokens: Some(20),
         retry: false,
@@ -1704,7 +1705,7 @@ async fn rejected_summary_commit_never_starts_the_validated_request() {
     let model = Arc::new(Budgeted {
         preparations: AtomicUsize::new(0),
         streams: AtomicUsize::new(0),
-        tokens: 85,
+        tokens: 97,
         compaction_tokens: Some(20),
         continuation_tokens: Some(20),
         retry: false,
@@ -1768,7 +1769,7 @@ async fn compaction_rejects_prepared_wire_budget_before_starting_a_stream() {
     let model = Arc::new(Budgeted {
         preparations: AtomicUsize::new(0),
         streams: AtomicUsize::new(0),
-        tokens: 85,
+        tokens: 97,
         compaction_tokens: Some(101),
         continuation_tokens: Some(20),
         retry: false,
@@ -2272,6 +2273,7 @@ fn batch_runner(
             initial_permit: None,
             confirmed_tail: None,
             response_boundaries: Vec::new(),
+            last_prompt: None,
             model,
             agent,
             state,

@@ -97,7 +97,7 @@ async fn editing_a_live_received_input_preserves_its_prefix_in_reads_context_and
         model.release.notify_one();
         model.resumed.notified().await;
         loop {
-            let snapshot = app.read_session(session).await.unwrap();
+            let snapshot = latest_history(&app, session).await;
             if snapshot.items.iter().any(|item| item.turn_id == execution && matches!(&item.body,
                 crate::ItemPreview::Message { source: crate::MessageSourcePreview::Assistant, content, .. }
                 if content.iter().any(|content| matches!(content, crate::MessageContentView::Text { text, .. } if text == "after B")))) {
@@ -127,9 +127,8 @@ async fn editing_a_live_received_input_preserves_its_prefix_in_reads_context_and
         assert!(prefix.iter().any(|item| matches!(&item.body,
             ItemBody::Tool { name, progress: ToolProgress::Finished { result: Ok(_), .. }, .. } if name == "list_agents")));
         assert_eq!(app.session(session).await.unwrap().last_result, Some(TurnResult::Cancelled));
-        let snapshot = app.read_session(session).await.unwrap();
-        assert_eq!(snapshot.turns.iter().map(|turn| turn.id).collect::<Vec<_>>(), changed.snapshot.turns.iter().map(|turn| turn.id).collect::<Vec<_>>());
-        assert_eq!(snapshot.items, changed.snapshot.items);
+        let snapshot = latest_history(&app, session).await;
+        assert_eq!(changed.session.session.selected_branch_id, fork);
         assert_eq!(snapshot.turns.iter().map(|turn| turn.id).collect::<Vec<_>>(), [execution]);
         assert!(snapshot.turns[0].has_output);
         assert!(!snapshot.items.iter().any(|item| item.id == later));
@@ -187,7 +186,7 @@ async fn editing_a_live_received_input_preserves_its_prefix_in_reads_context_and
         let restored = app.export_history(session).await.unwrap();
         assert_eq!(restored, before_reopen);
         assert_eq!(&restored[..1], preserved.as_slice());
-        let snapshot = app.read_session(session).await.unwrap();
+        let snapshot = latest_history(&app, session).await;
         assert!(snapshot.turns.iter().any(|turn| turn.id == execution));
         let revision = app.session(session).await.unwrap().session.revision;
         app.select_branch(session, original, revision)

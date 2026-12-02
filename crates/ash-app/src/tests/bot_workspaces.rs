@@ -652,6 +652,7 @@ fn creation_rechecks_the_latest_grant_after_filesystem_preflight() {
         let owner = bot.session.session.id;
         let (id, source) = source(&app, owner).await;
         let host = app.collaboration(id, source).await.unwrap();
+        let revision = app.session(owner).await.unwrap().session.revision;
         let (release, wait) = std::sync::mpsc::channel();
         let (entered, ready) = tokio::sync::oneshot::channel();
         let blocker = tokio::task::spawn_blocking(move || { let _ = entered.send(()); let _ = wait.recv(); });
@@ -660,7 +661,6 @@ fn creation_rechecks_the_latest_grant_after_filesystem_preflight() {
         let (created, updated) = tokio::join!(biased;
             host.create_in_workspace(operation, child(source), allowed.id),
             async {
-                let revision = app.session(owner).await.unwrap().session.revision;
                 let updated = tokio::time::timeout(Duration::from_secs(5), app.update_bot(owner, configuration(vec![]), revision)).await;
                 let _ = release.send(());
                 updated
@@ -676,4 +676,71 @@ fn creation_rechecks_the_latest_grant_after_filesystem_preflight() {
         assert_eq!(app.workspace(created.agent_id).await.unwrap(), allowed);
         app.shutdown().await.unwrap();
     });
+}
+
+#[tokio::test]
+async fn model_creation_rechecks_revocation_after_workspace_preflight() {
+    use ash_core::{PartId, ToolContext};
+
+    let temp = tempfile::tempdir().unwrap();
+    let model = Arc::new(Model::default());
+    let app = open(&temp.path().join("data"), model.clone()).await;
+    let allowed = project(&app, temp.path(), "allowed").await;
+    let bot = bot(&app, vec![allowed.id]).await;
+    let owner = bot.session.session.id;
+    let gate = Arc::new(Notify::new());
+    model.holds.lock().unwrap().insert(owner, gate.clone());
+    app.followup(
+        bot.session.session.selected_branch_id,
+        ItemId::new(),
+        "start".into(),
+        None,
+    )
+    .await
+    .unwrap();
+    model.reached(owner, 1).await;
+    let turn = app.session(owner).await.unwrap().active_turn_id.unwrap();
+    let context = ToolContext {
+        session_id: owner,
+        turn_id: turn,
+        part_id: PartId::new(),
+        cancellation: app.store.execution_cancellation(turn),
+        deadline: None,
+    };
+    let spec =
+        json!({"name":"delegate","message":"first task","profile":null,"workspace":allowed.id});
+    let preflight = app
+        .store
+        .tool_workspace_preflight(context.clone(), allowed.id, spec.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    crate::workspace::preflight(preflight.clone())
+        .await
+        .unwrap();
+    update(&app, owner, configuration(vec![])).await;
+    let result = app
+        .store
+        .create_tool_child(
+            context,
+            crate::storage::ToolChild {
+                request: CreateAgent {
+                    name: "delegate".into(),
+                    input: "first task".into(),
+                    profile: None,
+                    request_id: None,
+                },
+                workspace: Some(allowed.id),
+                spec,
+                preflight: Some(preflight),
+            },
+            app.catalog.clone(),
+            None,
+        )
+        .await;
+    assert!(matches!(result, Err(AshError::App(AppError::Forbidden))));
+    assert_eq!(app.sessions(None, Some(owner)).await.unwrap().len(), 1);
+    gate.notify_one();
+    drain(&app, owner).await;
+    app.shutdown().await.unwrap();
 }

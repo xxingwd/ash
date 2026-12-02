@@ -5,10 +5,11 @@ import {
   makeTurnSession,
   mockTurnRpc,
   readRecoveryValue,
-  turnSnapshot,
+  turnFixture,
   waitForApp,
+  waitForRecoveryValue,
 } from './test-helpers.js';
-import { notify } from './test-fixtures/rpc.js';
+import { notifyChange, fixtureMetadata } from './test-fixtures/rpc.js';
 
 const base = process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:5207';
 const browser = await chromium.launch({
@@ -46,8 +47,7 @@ try {
   });
   await page.route('**/api/**', (route) => route.fulfill({ json: {} }));
   let fresh;
-  let serial = 0;
-  const traffic = await mockTurnRpc(page, async ({ method, params }) => {
+  const traffic = await mockTurnRpc(page, async ({ method, params }, _socket, rpcState) => {
     switch (method) {
       case 'model/list':
         return { current: 'fixture/coding', choices: [] };
@@ -62,15 +62,15 @@ try {
             await snapshotGate.promise;
           }
         }
-        return {
-          subscription_id: String(++serial),
-          snapshot: turnSnapshot(
+        rpcState.seed(
+          turnFixture(
             scope,
             [project],
             fresh ? [previous, fresh] : [previous],
             scope.session_id === previous.id ? 'Known history' : undefined,
           ),
-        };
+        );
+        return null;
       }
       case 'session/start':
         firstStarted.resolve(params);
@@ -132,6 +132,7 @@ try {
     'PASS cold history starts during recovery; first send and unrelated rows do not wait for history',
   );
   await checkIndependentSessionActions();
+  await checkLateProjectList();
 } finally {
   firstAck.resolve();
   snapshotGate.resolve();
@@ -149,11 +150,13 @@ async function checkIndependentSessionActions() {
   const sendAck = Promise.withResolvers();
   const stopped = Promise.withResolvers();
   let modelLists = 0;
-  let registration = 0;
   const broadcast = (socket) => {
     for (const [id, scope] of scopes) {
       if (scope.kind === 'projects') continue;
-      notify(socket, 'event', { subscription_id: id, event: { kind: 'session', view: session } });
+      {
+        fixtureMetadata(socket).sessions.set(session.id, session);
+        notifyChange(socket, id, { kind: 'session_changed', session_id: session.id });
+      }
     }
   };
   await page.route('**/api/**', (route) => route.fulfill({ json: {} }));
@@ -176,7 +179,7 @@ async function checkIndependentSessionActions() {
       return request;
     };
   });
-  const traffic = await mockTurnRpc(page, async ({ method, params }, socket) => {
+  const traffic = await mockTurnRpc(page, async ({ method, params }, socket, rpcState) => {
     switch (method) {
       case 'model/list':
         modelLists++;
@@ -188,15 +191,13 @@ async function checkIndependentSessionActions() {
           ],
         };
       case 'subscription/unsubscribe':
-        scopes.delete(params.subscription_id);
+        scopes.delete(JSON.stringify(params.scope));
         return null;
       case 'subscription/subscribe': {
-        const id = String(++registration);
+        const id = JSON.stringify(params.scope);
         scopes.set(id, params.scope);
-        return {
-          subscription_id: id,
-          snapshot: turnSnapshot(params.scope, [project], [session, ...(copy ? [copy] : [])]),
-        };
+        rpcState.seed(turnFixture(params.scope, [project], [session, ...(copy ? [copy] : [])]));
+        return null;
       }
       case 'session/setModel':
         session = { ...session, model: params.model, revision: '2' };
@@ -260,6 +261,68 @@ async function checkIndependentSessionActions() {
     );
   } finally {
     sendAck.resolve();
+    await page.close();
+  }
+}
+
+async function checkLateProjectList() {
+  const page = await browser.newPage({ viewport: { width: 1440, height: 960 } });
+  page.setDefaultTimeout(6000);
+  const fresh = makeTurnSession('late-project-live', project.id, { title: 'Live conversation' });
+  const marker = makeTurnSession('late-project-marker', project.id, { title: 'Old list applied' });
+  const started = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const errors = [];
+  page.on('pageerror', (error) => errors.push(error.message));
+  try {
+    await page.route('**/api/**', (route) => route.fulfill({ json: {} }));
+    await mockTurnRpc(
+      page,
+      async ({ method, params }, _socket, rpcState) => {
+        if (method === 'model/list') return { current: 'fixture/coding', choices: [] };
+        if (method === 'subscription/unsubscribe') return null;
+        if (method === 'subscription/subscribe') {
+          rpcState.seed(turnFixture(params.scope, [project], [fresh], 'Live body'));
+          return null;
+        }
+        throw new Error(`Unexpected RPC ${method}`);
+      },
+      {
+        readMetadata: async (call, metadata) => {
+          if (call.method === 'project/sessions') {
+            started.resolve();
+            await release.promise;
+            return [marker];
+          }
+          if (call.method === 'session/read') await started.promise;
+          return metadata.read(call.method, call.params);
+        },
+      },
+    );
+    await page.goto(`${base}/sessions/${fresh.id}`, { waitUntil: 'domcontentloaded', timeout: 30000 });
+    await started.promise;
+    await waitForApp(page);
+    await page.getByText('Live body', { exact: true }).waitFor();
+    const row = page.locator(`[data-sidebar-projects] .session-row[data-session="${fresh.id}"]`);
+    await row.waitFor();
+    const input = page.locator('#message-input');
+    const draft = 'Draft survives an older project list';
+    await input.fill(draft);
+    const key = `ash.input.${project.id}/${fresh.id}`;
+    const saved = await waitForRecoveryValue(page, key, (value) => value?.text === draft);
+    const inputNode = await input.elementHandle();
+    await input.focus();
+    release.resolve();
+    await page.locator(`[data-sidebar-projects] .session-row[data-session="${marker.id}"]`).waitFor();
+    assert.equal(await row.isVisible(), true);
+    assert.equal(await input.inputValue(), draft);
+    assert.deepEqual(await readRecoveryValue(page, key), saved);
+    assert.ok(await inputNode.evaluate((node) => node.isConnected && node === document.activeElement));
+    assert.equal(new URL(page.url()).pathname, `/sessions/${fresh.id}`);
+    assert.deepEqual(errors, []);
+    console.log('PASS late project list preserves the live session and durable draft');
+  } finally {
+    release.resolve();
     await page.close();
   }
 }

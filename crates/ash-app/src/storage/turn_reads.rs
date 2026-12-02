@@ -501,11 +501,28 @@ fn exact_history_rows(
 ) -> Result<HistoryRows> {
     let mut ancestry = branch_order::ReadAncestry::new(head_cursor);
     let mut path = Vec::new();
+    let mut has_older = false;
     while let Some((turn_id, cursor)) = ancestry.step()? {
         let turn = c.query_row("SELECT id,session_id,branch_id,created_at,state FROM turns WHERE id=?1 AND session_id=?2", params![turn_id.to_string(),session.to_string()], turn_row).optional().map_err(db)?.ok_or(AppError::Conflict)?;
         let last = branch_order::item_end_position(c, session, cursor)?;
         ancestry.follow(&turn.state)?;
+        let reached_anchor = matches!(position, crate::HistoryPosition::Anchor { turn_id: anchor } if anchor == turn_id);
+        if reached_anchor {
+            has_older = matches!(
+                turn.state,
+                TurnState::Running {
+                    parent: Some(_),
+                    ..
+                } | TurnState::Finished {
+                    parent: Some(_),
+                    ..
+                }
+            );
+        }
         path.push((turn, last));
+        if reached_anchor {
+            break;
+        }
     }
     path.reverse();
     let index = |id| {
@@ -529,7 +546,7 @@ fn exact_history_rows(
         }
     };
     Ok(HistoryRows {
-        has_before: start > 0,
+        has_before: has_older || start > 0,
         has_after: end < path.len(),
         turns: path.drain(start..end).collect(),
     })
@@ -728,8 +745,7 @@ pub(crate) fn history(
         })
         .collect::<Result<Vec<_>>>()?;
     Ok(crate::TurnHistoryPage {
-        range: crate::TurnHistoryRange {
-            range_id: uuid::Uuid::new_v4().to_string(),
+        range: crate::HistoryWindow {
             branch_id,
             visible_cursor,
             visible_ends,
@@ -1010,7 +1026,6 @@ pub(super) fn project_item_page(
     }
     Ok(SelectedPage {
         range: crate::ItemRange {
-            range_id: uuid::Uuid::new_v4().to_string(),
             session_id: session,
             turn_id: turn,
             start,
@@ -1167,9 +1182,7 @@ mod tests {
     }
     #[tokio::test]
     async fn persisted_assistant_previews_preserve_nul_and_report_output() {
-        use crate::storage::{
-            timeline::SelectedRow, transactions::Confirmation, StartPermission, Store,
-        };
+        use crate::storage::{transactions::Confirmation, StartPermission, Store};
         use crate::{HistoryLimit, HistoryPosition, ItemPosition};
         use ash_core::{InputMode, TurnResult, Usage};
 
@@ -1276,11 +1289,11 @@ mod tests {
             assert_eq!(preview.body, expected);
 
             let timeline = store
-                .timeline_page(session, session, turn.id, ItemPosition::Latest, vec![])
+                .timeline_page(session, session, branch, turn.id, ItemPosition::Latest)
                 .await
                 .unwrap();
             if has_output {
-                let [SelectedRow::Item(SelectedItem::Stored(initial)), SelectedRow::Item(SelectedItem::Stored(preview))] =
+                let [crate::TimelineRow::Item { item: initial }, crate::TimelineRow::Item { item: preview }] =
                     timeline.rows.as_slice()
                 else {
                     panic!("expected initial input and confirmed assistant preview");
@@ -1290,7 +1303,7 @@ mod tests {
                 assert_eq!(preview.body, expected);
             } else {
                 assert!(
-                    matches!(timeline.rows.as_slice(), [SelectedRow::Item(SelectedItem::Stored(initial))] if initial.id == input.id)
+                    matches!(timeline.rows.as_slice(), [crate::TimelineRow::Item { item: initial }] if initial.id == input.id)
                 );
             }
         }
@@ -1748,6 +1761,31 @@ mod tests {
         );
         assert!(!page.range.messages_complete);
         assert_eq!(page.range.copy_items, [(child, answer)].into());
+        let limit = crate::HistoryLimit::new(1).unwrap();
+        let head = history(
+            &c,
+            branch,
+            crate::HistoryPosition::Anchor { turn_id: child },
+            limit,
+        )
+        .unwrap();
+        assert_eq!(head.range.turn_ids, [child]);
+        assert_eq!(head.range.before, Some(child));
+        assert_eq!(head.range.after, None);
+        assert_eq!(head.range.copy_items, page.range.copy_items);
+        let prefix = history(
+            &c,
+            branch,
+            crate::HistoryPosition::Anchor { turn_id: ancestor },
+            limit,
+        )
+        .unwrap();
+        assert_eq!(prefix.range.turn_ids, [ancestor]);
+        assert_eq!(prefix.range.before, None);
+        assert_eq!(prefix.range.after, Some(ancestor));
+        assert_eq!(prefix.range.visible_ends, page.range.visible_ends[..1]);
+        assert!(!prefix.turns[0].has_output);
+
         let blank = ItemId::new();
         insert(
             &c,

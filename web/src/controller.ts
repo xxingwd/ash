@@ -6,6 +6,7 @@ import { recoveryEvents, type BranchAction, type BranchRequest } from './recover
 import {
   beginAction,
   findSessionView,
+  sessionMutations,
   forgetSessionInput,
   clearOperation,
   saveOperation,
@@ -23,11 +24,12 @@ import {
 } from './session-view';
 import type { SessionView } from './session-view';
 import { forgetReadings, readingFor, requestPaneFocus, boardFilters, saveBoardFilters } from './pane-state';
-import { cancellableTurn, viewReady } from './pane-target';
+import { branchReady, cancellableTurn, compactReady, modelReady, sendReady } from './pane-target';
 import type { ArchiveBatch, PaneOrigin } from './actions';
 import { rpc, RpcError } from './rpc';
 import { subscriptions } from './subscriptions';
-import { restoreHistory } from './history-reconnect';
+import { queueReader } from './queue-reader';
+import { HistoryReader } from './history-reader';
 import { bindActions } from './actions';
 import { revealRight } from './layout';
 import {
@@ -49,9 +51,7 @@ import {
   unread,
   sessionWatched,
   boardPreview,
-  interactionLocked,
-  sessionInteractionLocked,
-  sessionMutations,
+  directoryMutationBlocked,
   paneShows,
   previewView,
   type BoardPreview,
@@ -62,7 +62,8 @@ import { forgetAgent } from './sidebar-state';
 import { setNotice, closeDrawer, drawer } from './overlays';
 import { closeContextMenu } from './components/context-menu';
 import type { Project, Models, BranchChange, Input, TurnCursor } from './protocol';
-import type { Change, Snapshot } from './protocol';
+import type { Change } from './protocol';
+import type { ScopeFacts } from './state';
 import { parseRoute, projectPath, sessionPath, boardPath, boardProjectPath, botsPath } from './navigation';
 import { notifyCompletion } from './notifications';
 import { loadBot, loadBotForSession } from './bots-api';
@@ -125,7 +126,7 @@ export function initialize(navigation: NavigationPort): Controller {
   let selectionVersion = 0;
   let sessionRouteLookup: AbortController | undefined;
   let selectionObservation: ReturnType<typeof subscriptions.retain> | undefined;
-  let projectSnapshot = 0;
+  let projectRevision = 0;
   const checking = new WeakMap<SessionView, object>();
   const projectSubscriptions = new Map<string, ReturnType<typeof subscriptions.retain>>();
   const dirtyDrafts = new Set<SessionView>();
@@ -151,23 +152,11 @@ export function initialize(navigation: NavigationPort): Controller {
   }
   function publishChange(event: Change) {
     switch (event.kind) {
-      case 'turn_baseline':
-        publish(queue);
-        publishConversation(event.turn.session_id);
+      case 'history_changed':
+        publishConversation(event.session_id);
         break;
-      case 'turn_update':
-        publish(queue);
-        publishConversation(event.update.session_id);
-        break;
-      case 'item_baseline': {
-        const sessionId = facts.turns.get(event.item.turn_id)?.session_id;
-        if (sessionId) publishConversation(sessionId);
-        publish(queue);
-        break;
-      }
-      case 'item_update':
-        publishConversation(event.update.session_id);
-        publish(queue);
+      case 'turn_changed':
+      case 'items_changed':
         break;
       case 'items_removed':
         publishConversation(event.session_id);
@@ -178,46 +167,53 @@ export function initialize(navigation: NavigationPort): Controller {
       case 'queue_changed':
         publish(queue);
         break;
-      case 'branch':
-        publishConversation(event.branch.session_id);
-        break;
       case 'session_deleted':
         publish(projects, agents, queue);
         break;
-      case 'session':
-        publish(projects, agents, queue);
-        publishConversation(event.view.id);
-        break;
-      case 'sessions_archived':
-        publish(projects, agents);
-        if (event.sessions.some(({ session_id }) => sessionWatched(session_id))) publish(header);
-        break;
-      case 'project':
-        publish(projects, header);
-        break;
     }
   }
-  function install(snapshot: Snapshot) {
-    if (snapshot.scope.kind === 'projects') {
-      projectSnapshot++;
+  function refreshQueue(sessionId: string) {
+    void queueReader.invalidate(sessionId).then(confirmInput).catch(report);
+  }
+  function installMetadata(metadata: ScopeFacts) {
+    if (metadata.scope.kind === 'projects') {
+      projectRevision++;
       projectRegistry.clear();
-      for (const project of snapshot.projects) projectRegistry.set(project.id, project);
+      for (const project of metadata.projects) {
+        projectRegistry.set(project.id, project);
+        if (!projectSubscriptions.has(project.id)) void watchProject(project.id).catch(report);
+      }
     }
-    const known = [...facts.sessions.values()];
-    for (const session of snapshot.sessions) void notifyCompletion(facts.sessions.get(session.id), session);
-    facts.install(snapshot);
-    if (snapshot.scope.kind === 'session') {
-      const view = sessionViews.get(snapshot.scope.session_id);
-      if (view) view.loaded = true;
+    const previousBranches = new Map(
+      metadata.sessions.map((session) => [session.id, facts.sessions.get(session.id)?.selected_branch_id]),
+    );
+    for (const session of metadata.sessions) {
+      const previous = facts.sessions.get(session.id);
+      if (
+        facts.sessionPresence(session.id) === 'deleted' ||
+        (previous && BigInt(previous.revision) > BigInt(session.revision))
+      )
+        continue;
+      observeView(session);
+      void notifyCompletion(previous, session);
     }
-    for (const session of known)
-      if (!facts.sessions.has(session.id)) forgetSession(session.id, session.project_id);
+    facts.installMetadata(metadata);
+    if (metadata.scope.kind === 'session' && !facts.content(metadata.scope.session_id).sessionScope)
+      facts.content(metadata.scope.session_id).observe();
+    for (const session of metadata.sessions) {
+      const previous = previousBranches.get(session.id);
+      const current = facts.sessions.get(session.id)?.selected_branch_id;
+      if (subscriptions.identity(session.id) && previous && previous !== current) {
+        refreshQueue(session.id);
+        void historyReader.invalidate(session.id);
+      }
+    }
     confirmInput();
     publish(projects);
-    if (snapshot.scope.kind === 'projects') publish(header);
+    if (metadata.scope.kind === 'projects') publish(header);
     else {
       publish(agents, queue);
-      for (const session of snapshot.sessions) publishConversation(session.id);
+      for (const session of metadata.sessions) publishConversation(session.id);
     }
   }
   function forgetSession(id: string, projectId?: string) {
@@ -254,40 +250,50 @@ export function initialize(navigation: NavigationPort): Controller {
     }
   }
   function change(event: Change) {
-    if (event.kind === 'project') {
-      projectRegistry.set(event.project.id, event.project);
-      if (!projectSubscriptions.has(event.project.id)) void watchProject(event.project.id).catch(report);
-    }
-    if (event.kind === 'session') {
-      observeView(event.view);
-      void notifyCompletion(facts.sessions.get(event.view.id), event.view);
-    }
+    if (event.kind === 'items_removed')
+      historyReader.removeItems(event.session_id, event.turn_id, event.item_ids);
     const deleted = event.kind === 'session_deleted' ? facts.sessions.get(event.session_id) : null;
-    if (facts.apply(event) === 'item-content') {
-      publish(itemContent);
-      return;
+    facts.apply(event);
+    if (event.kind === 'items_removed')
+      requestAnimationFrame(() => facts.existingContent(event.session_id)?.trim());
+    if (event.kind === 'history_changed') void historyReader.invalidate(event.session_id);
+    if (event.kind === 'turn_changed') void historyReader.invalidateTurn(event.session_id, event.turn_id);
+    if (event.kind === 'items_changed') {
+      for (const itemId of event.item_ids) subscriptions.detailChanged(event.session_id, itemId);
+      void historyReader.invalidateItems(event.session_id, event.turn_id, event.item_ids);
     }
-    if (event.kind === 'turn_baseline' || event.kind === 'item_baseline' || event.kind === 'items_removed')
-      requestAnimationFrame(() => facts.trim());
-    if (event.kind === 'queue_changed') {
-      const id = event.session_id;
-      const branch = facts.sessions.get(id)?.selected_branch_id;
-      const observed = subscriptions.identity(id);
-      if (branch && observed)
-        void subscriptions.queue(id, branch, null).catch((error) => {
-          if (
-            sessionWatched(id) &&
-            subscriptions.identity(id) === observed &&
-            facts.sessions.get(id)?.selected_branch_id === branch
-          )
-            report(error);
-        });
-    }
+    if (event.kind === 'items_removed')
+      for (const itemId of event.item_ids) subscriptions.detailRemoved(event.session_id, itemId);
+    if (event.kind === 'queue_changed') refreshQueue(event.session_id);
     if (event.kind === 'session_deleted') forgetSession(event.session_id, deleted?.project_id);
     confirmInput();
     publishChange(event);
   }
   const report = (error: unknown) => setNotice(error instanceof Error ? error.message : String(error));
+  const historyReader = new HistoryReader(
+    facts,
+    rpc,
+    subscriptions,
+    (sessionId, source) => {
+      if (source === 'refresh') {
+        const view = sessionViews.get(sessionId);
+        if (view && !historyReader.error(sessionId)) view.loaded = true;
+        confirmInput();
+      }
+      publishConversation(sessionId);
+      requestAnimationFrame(() => facts.existingContent(sessionId)?.trim());
+    },
+    report,
+    (sessionId, changed) => {
+      if (changed === 'body') publish(itemContent);
+      else {
+        confirmInput();
+        publishConversation(sessionId);
+        publish(queue);
+      }
+    },
+  );
+
   let recoveryWarning: Error | null = null;
   const reportRecovery = (error: Error) => {
     recoveryWarning = error;
@@ -299,10 +305,10 @@ export function initialize(navigation: NavigationPort): Controller {
     for (const view of sessionViews.values()) {
       const pending = view.uncertain;
       if (!pending || pending.session !== view.sessionId) continue;
-      const item = facts.items.get(pending.id);
+      const item = view.content?.items.get(pending.id);
       if (
         !item ||
-        facts.turns.get(item.turn_id)?.session_id !== pending.session ||
+        view.content?.turns.get(item.turn_id)?.session_id !== pending.session ||
         item.body.kind !== 'message' ||
         item.body.source.kind !== 'user' ||
         view.inflight.send ||
@@ -354,50 +360,56 @@ export function initialize(navigation: NavigationPort): Controller {
       return;
     await finishSubmission(view, pending);
   }
-  subscriptions.install = install;
+  subscriptions.metadata = installMetadata;
+  const earlyReads = new Set<string>();
+  subscriptions.opened = (sessionId) => {
+    const content = facts.content(sessionId);
+    if (!content.sessionScope) content.observe();
+    if (facts.sessions.get(sessionId)?.selected_branch_id) {
+      earlyReads.add(sessionId);
+      refreshQueue(sessionId);
+      void historyReader.invalidate(sessionId);
+    }
+  };
   subscriptions.released = (sessionId, cache) => {
-    if (cache) facts.pauseObservation(sessionId);
-    else facts.releaseObservation(sessionId);
+    earlyReads.delete(sessionId);
+    facts.releaseObservation(sessionId, cache);
     const view = sessionViews.get(sessionId);
-    if (view) view.loaded = facts.historyRecovering(sessionId);
-    facts.trim();
+    if (view) view.loaded = facts.existingContent(sessionId)?.historyRecovering() ?? false;
   };
   subscriptions.ready = (sessionId) => {
-    if (!facts.historyRecovering(sessionId)) return;
-    void restoreHistory(
-      { facts, subscriptions, active: () => !disposed, report, publish: publishConversation },
-      [sessionId],
-    );
+    if (earlyReads.delete(sessionId)) return;
+    refreshQueue(sessionId);
+    void historyReader.invalidate(sessionId);
   };
   subscriptions.interrupted = (sessionId) => {
-    facts.pauseObservation(sessionId);
-    facts.trim();
+    earlyReads.delete(sessionId);
+    facts.releaseObservation(sessionId, true);
     publishConversation(sessionId);
   };
-  facts.trimmed = (sessionIds) => {
-    for (const sessionId of sessionIds) {
-      const view = sessionViews.get(sessionId);
-      if (view && !subscriptions.identity(sessionId) && !facts.historyRecovering(sessionId))
-        view.loaded = false;
-      publishConversation(sessionId);
-    }
+  facts.trimmed = (sessionId) => {
+    const view = sessionViews.get(sessionId);
+    if (view && !subscriptions.identity(sessionId) && !facts.existingContent(sessionId)?.historyRecovering())
+      view.loaded = false;
+    publishConversation(sessionId);
     publish(queue);
   };
-  facts.releaseRange = (sessionId, rangeId) => {
-    void subscriptions.releaseRange(sessionId, rangeId).catch(report);
-  };
-  subscriptions.detailReleased = (rangeId) => facts.releaseDetail(rangeId);
-  facts.invalid = (observed, sessionId, itemId) => {
-    void subscriptions.refreshDetail(observed, sessionId, itemId).catch(report);
-  };
+  subscriptions.detailError = report;
   subscriptions.change = change;
   subscriptions.selectedBranch = (sessionId) => facts.sessions.get(sessionId)?.selected_branch_id;
-  subscriptions.page = (sessionId, page, branchId) => {
-    facts.page(sessionId, page, branchId);
-    if (page.kind === 'queue') publish(queue);
-    else if (page.kind === 'item_detail' || page.kind === 'debug_item_detail') publish(itemContent);
-    else publishConversation(sessionId);
-    requestAnimationFrame(() => facts.trim());
+  subscriptions.targetBranchScope = (sessionId) => facts.content(sessionId).branchScope;
+  subscriptions.processVersion = (sessionId, turnId) =>
+    facts.content(sessionId).timelineVersions.get(turnId) ?? 0;
+  subscriptions.processStamp = (sessionId) => facts.content(sessionId).processStamp();
+  subscriptions.timelinePage = (sessionId, branchId, page, stamp) => {
+    facts.content(sessionId).installTimeline(branchId, page, stamp);
+    publishConversation(sessionId);
+    requestAnimationFrame(() => facts.existingContent(sessionId)?.trim());
+  };
+  subscriptions.groupPage = (sessionId, branchId, page, stamp) => {
+    facts.content(sessionId).installGroup(branchId, page, stamp);
+    publishConversation(sessionId);
+    requestAnimationFrame(() => facts.existingContent(sessionId)?.trim());
   };
   async function watchProject(id: string) {
     let observation = projectSubscriptions.get(id);
@@ -518,7 +530,7 @@ export function initialize(navigation: NavigationPort): Controller {
     try {
       const view = await visitSession(id, project);
       if (disposed || version !== selectionVersion || view.disposed) return;
-      if (subscriptions.identity(id)) view.loaded = true;
+      view.loaded = historyReader.loaded(id) || (view.content?.historyRecovering() ?? false);
       const rootId = knownBotRoot ?? botRoot(id);
       selectView(view, rootId);
       setPath(sessionPath(id), replace);
@@ -597,7 +609,7 @@ export function initialize(navigation: NavigationPort): Controller {
             }
             if (!session || session.archived || !project || project.archived) return null;
             const view = await visitSession(target.id, project);
-            if (subscriptions.identity(target.id)) view.loaded = true;
+            view.loaded = historyReader.loaded(target.id) || (view.content?.historyRecovering() ?? false);
             return view;
           }
         }
@@ -673,7 +685,7 @@ export function initialize(navigation: NavigationPort): Controller {
       let project = observation.projects()?.find(({ id }) => id === session.project_id);
       let rootId = botRoot(id);
       if (!project) {
-        // Hidden Bot workspaces are not listed in the session baseline's projects.
+        // Hidden Bot workspaces are not listed in the session metadata projects.
         const { signal } = lookup;
         const bot = await loadBotForSession(session.root_id, signal).catch((error: unknown) => {
           if (!(error instanceof ApiError) || error.status !== 404) throw error;
@@ -691,7 +703,7 @@ export function initialize(navigation: NavigationPort): Controller {
       }
       const view = await visitSession(id, project);
       if (!current() || view.disposed) return;
-      view.loaded = true;
+      view.loaded = historyReader.loaded(id) || (view.content?.historyRecovering() ?? false);
       selectView(view, rootId);
       if (fromHome) setPath(sessionPath(id), true);
       if (!rootId) writePreference('ash.last-session', JSON.stringify({ id }));
@@ -840,14 +852,14 @@ export function initialize(navigation: NavigationPort): Controller {
     const next = previous.filter((key) => key !== id);
     next.splice(beforeProjectId === null ? next.length : next.indexOf(beforeProjectId), 0, id);
     if (next.every((key, index) => key === previous[index])) return;
-    const snapshot = projectSnapshot;
+    const revision = projectRevision;
     setProjectOrderBusy(true);
     orderProjects(next);
     publish(projects);
     try {
       await rpc.call('project/reorder', { project_id: id, before_project_id: beforeProjectId });
     } catch (error) {
-      if (!disposed && snapshot === projectSnapshot) {
+      if (!disposed && revision === projectRevision) {
         orderProjects(previous);
         publish(projects);
       }
@@ -858,7 +870,7 @@ export function initialize(navigation: NavigationPort): Controller {
   }
 
   function lockSessions(ids: readonly string[]) {
-    if (ids.some(sessionInteractionLocked)) return;
+    if (ids.some(directoryMutationBlocked)) return;
     for (const id of ids) sessionMutations.add(id);
     return () => {
       for (const id of ids) sessionMutations.delete(id);
@@ -867,9 +879,8 @@ export function initialize(navigation: NavigationPort): Controller {
 
   async function selectModel(model: string, origin: PaneOrigin) {
     const owner = origin.view;
-    if (interactionLocked(owner) || owner.target().kind === 'creating') return;
     const session = owner.sessionId ? facts.sessions.get(owner.sessionId) : null;
-    if (session?.active_turn_id) return;
+    if (!modelReady(owner, session)) return;
     const ticket = {};
     const sessionId = session?.id;
     const revision = session?.revision;
@@ -932,8 +943,7 @@ export function initialize(navigation: NavigationPort): Controller {
     // Only a new session needs a listed project; an existing Bot has a hidden workspace.
     if (
       isExternalBotSession(sessionId) ||
-      interactionLocked(owner) ||
-      !viewReady(owner) ||
+      !sendReady(owner, sessionId ? facts.sessions.get(sessionId) : null) ||
       (sessionId === null && !projectRegistry.has(projectId)) ||
       (!pendingStart &&
         !owner.uncertain &&
@@ -991,6 +1001,15 @@ export function initialize(navigation: NavigationPort): Controller {
         }
       }
       if (disposed || owner.disposed || owner.inflight.send !== ticket) return;
+      // The selected branch may have changed while the submission identity was persisted.
+      if (
+        !sendReady(owner, facts.sessions.get(sessionId), ticket) ||
+        facts.sessions.get(sessionId)?.selected_branch_id !== branch
+      ) {
+        const saved = owner.recovery.uncertain?.value;
+        if (!uncertain && saved?.id === messageId) await clearOperation(owner, 'uncertain', saved);
+        throw new Error('分支已变化，请确认目标后重试。');
+      }
       await rpc.call('session/send', {
         branch_id: branch,
         input_item_id: messageId,
@@ -1082,7 +1101,7 @@ export function initialize(navigation: NavigationPort): Controller {
     const { action } = intent;
     const owner = origin.view;
     const session = owner.sessionId ? facts.sessions.get(owner.sessionId) : undefined;
-    if (!session || isExternalBotSession(session.id) || interactionLocked(owner) || !viewReady(owner)) return;
+    if (!session || isExternalBotSession(session.id) || !branchReady(owner, session)) return;
     const revision = session.revision;
     const sessionId = session.id;
     const ticket = beginAction(owner, action);
@@ -1094,7 +1113,7 @@ export function initialize(navigation: NavigationPort): Controller {
         !saved &&
         intent.action === 'fork' &&
         intent.cursor.kind === 'end_of_turn' &&
-        facts.turns.get(intent.cursor.turn_id)?.state.kind === 'running'
+        owner.content?.turns.get(intent.cursor.turn_id)?.state.kind === 'running'
       )
         throw new Error('运行中的任务只能按已确认的步骤创建分支。');
       if (saved && !matchesBranch(saved, intent)) throw new Error('请先确认上次分支操作的结果。');
@@ -1109,13 +1128,20 @@ export function initialize(navigation: NavigationPort): Controller {
       );
       const current = facts.sessions.get(sessionId);
       if (disposed || findSessionView(sessionId) !== owner || !current) return;
-      const returned = result.snapshot.sessions.find((session) => session.id === sessionId);
-      // The observation may already have advanced beyond the command's snapshot.
+      const returned = result.session;
+      if (returned.id !== sessionId || result.branches.some((branch) => branch.session_id !== sessionId))
+        throw new Error('分支操作响应目标错误');
+      // The observation may already have advanced beyond the command's result.
       const observed =
         current.selected_branch_id === request.params.branch_id &&
-        facts.branches.has(request.params.branch_id);
-      if (!observed && returned && BigInt(returned.revision) >= BigInt(current.revision))
-        install(result.snapshot);
+        owner.content?.branches.has(request.params.branch_id);
+      if (!observed && BigInt(returned.revision) >= BigInt(current.revision))
+        installMetadata({
+          scope: { kind: 'session', session_id: sessionId },
+          projects: [],
+          sessions: [returned],
+          branches: result.branches,
+        });
       if (
         request.action !== 'edit' &&
         paneShows(origin.paneId, owner) &&
@@ -1195,7 +1221,7 @@ export function initialize(navigation: NavigationPort): Controller {
     const session = owner.sessionId ? facts.sessions.get(owner.sessionId) : undefined;
     if (!session) return;
     const active = cancellableTurn(owner, session);
-    if (action === 'cancel' ? !active : owner.inflight.action) return;
+    if (action === 'cancel' ? !active : !compactReady(owner, session)) return;
     const sessionId = session.id;
     const revision = session.revision;
     const ticket = beginAction(owner, action, action === 'cancel');
@@ -1221,7 +1247,7 @@ export function initialize(navigation: NavigationPort): Controller {
     await globalObservation?.ready;
     if (disposed || epoch !== startup || !rpc.connected) return;
     await subscriptions.restore('projects').catch(report);
-    // The server builds snapshots serially. Keep unrelated lists out of the foreground queue.
+    // Restore project observations sequentially to keep unrelated reads out of the foreground queue.
     for (const project of projectRegistry.values()) {
       if (disposed || epoch !== startup || !rpc.connected) return;
       await watchProject(project.id).catch(report);
@@ -1310,6 +1336,7 @@ export function initialize(navigation: NavigationPort): Controller {
   document.addEventListener('visibilitychange', visibility);
   window.addEventListener('pagehide', saveDraftsInBackground);
   bindActions({
+    history: historyReader,
     duplicateSession,
     branch: (action, target, origin) =>
       branch(

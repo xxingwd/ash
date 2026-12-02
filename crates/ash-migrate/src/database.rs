@@ -33,7 +33,7 @@ impl fmt::Display for InspectionError {
             Self::InUse => "data directory is in use by another Ash host or migration",
             Self::Database => "could not read the existing SQLite database",
             Self::Schema => "expected the supported schema27 structure; no migration was applied",
-            Self::UnsupportedVersion(version) => return write!(f, "unsupported database schema {version}; see MIGRATING.md"),
+            Self::UnsupportedVersion(version) => return write!(f, "unsupported database schema {version}; see MIGRATING.md; use a new data directory"),
             Self::Unversioned => "unrecognized unversioned database schema; see MIGRATING.md",
             Self::CurrentSchema => "database layout does not match the current schema; see MIGRATING.md",
             Self::Upgrade => "could not upgrade to the current schema; source database not replaced",
@@ -81,53 +81,61 @@ impl LockedDirectory {
         Ok(Self { path, lock })
     }
 
-    /// Open an empty or current database, migrating supported old versions first.
+    /// Open an independent reader for the already initialized database.
+    pub fn open_read_only(&self) -> Result<Connection, InspectionError> {
+        open_source(&self.path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+    }
+
+    /// Open an empty or current database; older versions require offline migration.
     /// No application recovery is performed here.
     pub fn open_database(&self) -> Result<Connection, InspectionError> {
         use rusqlite::OpenFlags;
         let path = self.path.join("ash.sqlite3");
-        let mut connection = match fs::symlink_metadata(&path) {
-            Ok(metadata) if metadata.is_file() => {
-                open_source(&self.path, OpenFlags::SQLITE_OPEN_READ_WRITE)?
-            }
+        // Even a rejected writable connection can checkpoint a crashed host's WAL on close.
+        // Decide whether to initialize or reuse the database under the directory lock, read-only.
+        let initialize = match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.is_file() => needs_initialization(&self.open_read_only()?)?,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 create_database_file(&path)?;
-                open_source(&self.path, OpenFlags::SQLITE_OPEN_READ_WRITE)?
+                true
             }
             _ => return Err(InspectionError::Database),
         };
-        let old = version(&connection)?;
-        match old {
-            0 => {
-                let occupied: bool = connection
-                    .query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema)", [], |row| {
-                        row.get(0)
-                    })
-                    .map_err(|_| InspectionError::Database)?;
-                if occupied {
-                    return Err(InspectionError::Unversioned);
-                }
-                let tx = connection
-                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-                    .map_err(|_| InspectionError::Database)?;
-                crate::initialize_schema(&tx).map_err(|_| InspectionError::TargetStorage)?;
-                tx.commit().map_err(|_| InspectionError::TargetStorage)?;
-            }
-            crate::CURRENT_SCHEMA_VERSION => {}
-            old => {
-                crate::require_migration_source(old)?;
-                connection.close().map_err(|_| InspectionError::Database)?;
-                let backup = self.path.join(format!(
-                    "ash.sqlite3.pre-v{old}-{}.backup",
-                    uuid::Uuid::new_v4()
-                ));
-                crate::apply_locked(self, &backup)?;
-                connection = open_source(&self.path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-            }
+        let mut connection = open_source(&self.path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        if initialize {
+            let tx = connection
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(|_| InspectionError::Database)?;
+            crate::initialize_schema(&tx).map_err(|_| InspectionError::TargetStorage)?;
+            crate::verify_startup(&tx)?;
+            tx.commit().map_err(|_| InspectionError::TargetStorage)?;
         }
-        crate::verify_startup(&connection)?;
         protect_database(&path)?;
         Ok(connection)
+    }
+}
+
+fn needs_initialization(probe: &Connection) -> Result<bool, InspectionError> {
+    match version(probe)? {
+        0 => {
+            let empty: bool = probe
+                .query_row(
+                    "SELECT NOT EXISTS(SELECT 1 FROM sqlite_schema)",
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(|_| InspectionError::Database)?;
+            if empty {
+                Ok(true)
+            } else {
+                Err(InspectionError::Unversioned)
+            }
+        }
+        crate::CURRENT_SCHEMA_VERSION => {
+            crate::verify_startup(probe)?;
+            Ok(false)
+        }
+        old => Err(InspectionError::UnsupportedVersion(old)),
     }
 }
 
@@ -236,17 +244,8 @@ pub(crate) fn apply<R>(
     backup_path: &Path,
     prepare: impl FnOnce(&Connection, &mut Connection) -> Result<(R, bool), InspectionError>,
 ) -> Result<R, InspectionError> {
-    let guard = LockedDirectory::lock(directory, false)?;
-    apply_locked(&guard, backup_path, prepare)
-}
-
-/// Reuse the startup lock without leaving a handoff gap or reacquiring it.
-pub(crate) fn apply_locked<R>(
-    guard: &LockedDirectory,
-    backup_path: &Path,
-    prepare: impl FnOnce(&Connection, &mut Connection) -> Result<(R, bool), InspectionError>,
-) -> Result<R, InspectionError> {
     use std::time::Duration;
+    let guard = LockedDirectory::lock(directory, false)?;
     let directory = &guard.path;
     let lock_path = directory.join("ash.lock");
     let db_path = directory.join("ash.sqlite3");

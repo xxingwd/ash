@@ -1,6 +1,13 @@
 import { chromium } from 'playwright';
 import assert from 'node:assert/strict';
-import { waitForApp, rpcCall, clickNewSession, selectField, waitForRecoveryValue } from './test-helpers.js';
+import {
+  waitForApp,
+  rpcCall,
+  readSessionHistory,
+  clickNewSession,
+  selectField,
+  waitForRecoveryValue,
+} from './test-helpers.js';
 const base = process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:8092';
 const browser = await chromium.launch({
   executablePath: process.env.ASH_WEB_BROWSER_PATH,
@@ -112,8 +119,7 @@ try {
   await page.locator('#message-input').fill('keep this draft');
   await rpcCall(base, 'session/stop', { root_id: id });
   await until(() => document.querySelector('#composer')?.dataset.phase === 'idle');
-  const stoppedSnapshot = await rpcCall(base, 'session/read', { session_id: id });
-  const stopped = stoppedSnapshot.sessions.find((s) => s.id === id);
+  const stopped = await rpcCall(base, 'session/read', { session_id: id });
   assert.equal(stopped.queued, 1);
   assert.equal(stopped.active_turn_id, null);
   assert.equal(stopped.dispatch_enabled, false);
@@ -124,10 +130,7 @@ try {
   );
   await page.reload();
   await waitForApp(page);
-  assert.equal(
-    (await rpcCall(base, 'session/read', { session_id: id })).sessions.find((s) => s.id === id).queued,
-    1,
-  );
+  assert.equal((await rpcCall(base, 'session/read', { session_id: id })).queued, 1);
   assert.equal(
     await page.locator('#message-input').inputValue(),
     'keep this draft',
@@ -142,8 +145,8 @@ try {
       ).length === 2,
   );
   await until(() => document.querySelector('#composer')?.dataset.phase === 'idle');
-  const original = await rpcCall(base, 'session/read', { session_id: id });
-  const originalBranch = original.sessions.find((s) => s.id === id).selected_branch_id;
+  const original = await readSessionHistory(base, id);
+  const originalBranch = original.range.branch_id;
   await clickUserAction('撤回输入');
   await page.waitForFunction(() => document.querySelector('#message-input')?.value === 'survive stop');
   assert.equal(
@@ -151,15 +154,18 @@ try {
     id,
     'Editing remains in the same session',
   );
-  const fork = await rpcCall(base, 'session/read', { session_id: id });
-  const branch = fork.sessions.find((s) => s.id === id).selected_branch_id;
+  const fork = await readSessionHistory(base, id);
+  const branch = fork.range.branch_id;
   assert.notEqual(branch, originalBranch);
   assert.equal(fork.items.length, original.items.length - 2);
-  await sibling.locator('button[aria-label="会话分支"]').waitFor();
+  await sibling.waitForFunction(
+    (count) => document.querySelectorAll('#conversation .conversation-entry').length === count,
+    fork.turns.length,
+  );
   assert.equal(
     await sibling.locator('#conversation .conversation-entry').count(),
     fork.turns.filter((turn) => turn.state.kind !== 'pending').length,
-    'The peer receives the new path snapshot',
+    'The peer reads the selected branch history',
   );
   await page.locator('#message-input').press('Enter');
   await until(
@@ -169,16 +175,16 @@ try {
       ).length === 2,
   );
   await until(() => document.querySelector('#composer')?.dataset.phase === 'idle');
-  const newPath = await rpcCall(base, 'session/read', { session_id: id });
+  const newPath = await readSessionHistory(base, id);
   const duplicate = crypto.randomUUID();
   await rpcCall(base, 'session/copy', { source_session_id: id, session_id: duplicate });
-  const copy = await rpcCall(base, 'session/read', { session_id: duplicate });
+  const copy = await readSessionHistory(base, duplicate);
   assert.equal(copy.items.length, newPath.items.length);
   assert.ok(copy.items.every((item) => !newPath.items.some((originalItem) => originalItem.id === item.id)));
   await selectField(page, '会话分支', originalBranch);
   await page.locator(`[data-item="${original.items.at(-1).id}"]`).waitFor();
   assert.deepEqual(
-    (await rpcCall(base, 'session/read', { session_id: id })).items,
+    (await readSessionHistory(base, id)).items,
     original.items,
     'The entire source path remains unchanged',
   );

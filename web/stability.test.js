@@ -1,14 +1,14 @@
+import { notifyChange, setFixtureBranch } from './test-fixtures/rpc.js';
 import { chromium } from 'playwright';
 import assert from 'node:assert/strict';
 import {
   makeTurnSession,
   mockTurnRpc,
-  turnSnapshot,
+  turnFixture,
   openSettings,
   waitForApp,
   zeroUsage,
 } from './test-helpers.js';
-import { notify } from './test-fixtures/rpc.js';
 const browser = await chromium.launch({
   executablePath: process.env.ASH_WEB_BROWSER_PATH,
   args: ['--no-sandbox'],
@@ -30,9 +30,9 @@ async function fixture() {
     { length: 80 },
     (_, i) => `历史段落 ${i}，选区、阅读位置和内容节点应保持稳定。`,
   ).join('\n\n');
-  const initial = turnSnapshot({ kind: 'session', session_id: 'root' }, [project], sessions, text);
-  const turn = initial.turns[0];
-  const answer = initial.items[0];
+  const initial = turnFixture({ kind: 'session', session_id: 'root' }, [project], sessions, text);
+  const turn = initial.history.turns[0];
+  const answer = initial.history.items[0];
   answer.id = 'output-text';
   answer.position = 2;
   const tool = {
@@ -85,10 +85,10 @@ async function fixture() {
     state: { kind: 'pending', first_item: input.id },
     has_output: false,
   };
+  const appended = [];
   const cursor = (item) => ({ turn_id: item.turn_id, item_id: item.id, position: item.position });
   const group = { start: cursor(tool), end: cursor(thought) };
-  const range = (id, start, end) => ({
-    range_id: id,
+  const range = (_id, start, end) => ({
     session_id: 'root',
     turn_id: turn.id,
     start,
@@ -110,15 +110,13 @@ async function fixture() {
       has_detail: false,
     },
   };
-  let registration = 0,
-    projectSubscription,
-    detailSubscription;
+  let projectSubscription, detailSubscription;
   await page.addInitScript(() => localStorage.setItem('ash.last-session', JSON.stringify({ id: 'root' })));
   const sockets = await mockTurnRpc(
     page,
-    (call, socket) => {
+    (call, _socket, rpcState) => {
       calls.push(call.method);
-      if (call.method === 'initialize') return { protocol_version: 19, instance_id: 'fixture-instance' };
+      if (call.method === 'initialize') return { protocol_version: 20, instance_id: 'fixture-instance' };
       if (call.method === 'model/defaults') return { model: 'fixture/coding', child_model: null };
       if (call.method === 'model/list')
         return {
@@ -130,7 +128,7 @@ async function fixture() {
       if (call.method === 'subscription/unsubscribe') return null;
       if (call.method === 'subscription/subscribe') {
         const scope = call.params.scope,
-          id = String(++registration);
+          id = JSON.stringify(scope);
         if (scope.kind === 'project') projectSubscription = id;
         if (scope.kind === 'session' && scope.session_id === 'root') detailSubscription = id;
         const snapshot =
@@ -138,76 +136,72 @@ async function fixture() {
             ? {
                 ...initial,
                 scope,
-                turns: [turn, queuedTurn],
-                items: [answer, input],
-                queue_range_id: 'queue-range',
               }
-            : turnSnapshot(scope, [project], sessions);
-        return { subscription_id: id, snapshot };
+            : turnFixture(scope, [project], sessions);
+        rpcState.seed(snapshot);
+        return null;
       }
-      const page = (value) =>
-        notify(socket, 'page', {
-          subscription_id: call.params.subscription_id,
-          request_id: call.params.request_id,
-          page: value,
-        });
-      if (call.method === 'session/timeline' && call.params.turn_id === 'live-turn') {
-        page({
-          kind: 'timeline',
-          page: {
-            range: { ...range('live-timeline', 0, 1), turn_id: 'live-turn' },
-            rows: [{ kind: 'item', item: live }],
+      if (call.method === 'session/history') {
+        const range = initial.history.range;
+        return {
+          range: {
+            ...range,
+            turn_ids: [turn.id, ...appended.map(({ turn }) => turn.id)],
+            visible_ends: [...range.visible_ends, ...appended.map(() => null)],
           },
-        });
-        return null;
+          turns: [turn, ...appended.map(({ turn }) => turn)],
+          items: [answer, ...appended.map(({ item }) => item)],
+        };
       }
-      if (call.method === 'session/timeline' && call.params.turn_id === 'queued-turn') {
-        page({
-          kind: 'timeline',
-          page: {
-            range: { ...range('queued-timeline', 0, 1), turn_id: 'queued-turn' },
-            rows: [{ kind: 'item', item: input }],
-          },
-        });
-        return null;
-      }
-      if (call.method === 'session/timeline') {
-        page({
-          kind: 'timeline',
-          page: {
-            range: range('timeline-range', 0, 3),
-            rows: [
-              { kind: 'group', ...group, item_count: 2, stats: turn.stats, active: false, failed: false },
-              { kind: 'item', item: answer },
-            ],
-          },
-        });
-        return null;
-      }
-      if (call.method === 'session/groupItems') {
-        page({ kind: 'items', page: { range: range('group-range', 0, 2), items: [tool, thought] } });
-        return null;
-      }
+      if (call.method === 'session/queue')
+        return {
+          branch_id: call.params.branch_id,
+          after: call.params.after ?? null,
+          turns:
+            call.params.session_id === 'root' && !appended.some(({ turn }) => turn.id === queuedTurn.id)
+              ? [queuedTurn]
+              : [],
+          items:
+            call.params.session_id === 'root' && !appended.some(({ turn }) => turn.id === queuedTurn.id)
+              ? [input]
+              : [],
+          next: null,
+        };
+      if (call.method === 'session/timeline' && call.params.turn_id === 'live-turn')
+        return {
+          range: { ...range('live-timeline', 0, 1), turn_id: 'live-turn' },
+          rows: [{ kind: 'item', item: live }],
+        };
+      if (call.method === 'session/timeline' && call.params.turn_id === 'queued-turn')
+        return {
+          range: { ...range('queued-timeline', 0, 1), turn_id: 'queued-turn' },
+          rows: [{ kind: 'item', item: input }],
+        };
+      if (call.method === 'session/timeline')
+        return {
+          range: range('timeline-range', 0, 3),
+          rows: [
+            { kind: 'group', ...group, item_count: 2, stats: turn.stats, active: false, failed: false },
+            { kind: 'item', item: answer },
+          ],
+        };
+      if (call.method === 'session/groupItems')
+        return { range: range('group-range', 0, 2), items: [tool, thought] };
       if (call.method === 'session/itemDetail') {
-        page({
-          kind: 'item_detail',
-          range_id: 'detail-range',
-          detail: {
-            ...tool,
-            body: {
-              kind: 'tool',
-              call_id: 'call-read',
-              name: 'bash',
-              input: { command: 'pwd' },
-              result: { Ok: { text: 'fixture', attachments: [] } },
-            },
+        return {
+          ...tool,
+          body: {
+            kind: 'tool',
+            call_id: 'call-read',
+            name: 'bash',
+            input: { command: 'pwd' },
+            result: { Ok: { text: 'fixture', attachments: [] } },
           },
-        });
-        return null;
+        };
       }
       throw new Error(`Unexpected stability RPC: ${call.method}`);
     },
-    { initialize: false },
+    { initialize: false, queue: true, history: true },
   );
   await page.goto(process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:8092');
   await waitForApp(page);
@@ -218,19 +212,27 @@ async function fixture() {
   await frames(page);
   async function emit(event) {
     for (const socket of sockets)
-      socket.send(
-        JSON.stringify({
-          jsonrpc: '2.0',
-          method: 'event',
-          params: {
-            subscription_id: event.kind === 'session' ? projectSubscription : detailSubscription,
-            event,
-          },
-        }),
+      notifyChange(
+        socket,
+        event.kind === 'session_changed' ? projectSubscription : detailSubscription,
+        event,
       );
     await frames(page);
   }
-  return { page, sessions, input, live, calls, errors, emit };
+  const emitSession = async (view) => {
+    sockets.metadata.sessions.set(view.id, view);
+    await emit({ kind: 'session_changed', session_id: view.id });
+  };
+  const emitBranch = async (branch) => {
+    setFixtureBranch(sockets.metadata, branch);
+    await emit({ kind: 'branches_changed', session_id: branch.session_id });
+  };
+  const append = async (turn, item) => {
+    appended.push({ turn, item });
+    await emit({ kind: 'history_changed', session_id: 'root' });
+    await emit({ kind: 'queue_changed', session_id: 'root' });
+  };
+  return { page, sessions, input, live, calls, errors, emit, emitSession, emitBranch, append };
 }
 /** @type {Array<[string, (state: Awaited<ReturnType<typeof fixture>>) => Promise<void>]>} */
 const tests = [
@@ -250,23 +252,22 @@ const tests = [
   ],
   [
     'Agent status updates retain the focused member row',
-    async ({ page, sessions, emit }) => {
+    async ({ page, sessions, emitSession }) => {
       const button = page.locator('.agent-member .agent-row').first();
       await button.focus();
       const original = await button.elementHandle();
       sessions[0] = { ...sessions[0], revision: '2', usage: { ...zeroUsage, input_tokens: 123 } };
-      await emit({ kind: 'session', view: sessions[0] });
+      await emitSession(sessions[0]);
       await page.locator('.agent-meta').filter({ hasText: '123' }).waitFor();
       assert.ok(await original.evaluate((node) => node.isConnected && node === document.activeElement));
     },
   ],
   [
     'Agent folds retain descendant state',
-    async ({ page, emit }) => {
-      await emit({
-        kind: 'session',
-        view: makeTurnSession('grandchild', 'project', { parent_id: 'child', root_id: 'root', name: 'nova' }),
-      });
+    async ({ page, emitSession }) => {
+      await emitSession(
+        makeTurnSession('grandchild', 'project', { parent_id: 'child', root_id: 'root', name: 'nova' }),
+      );
       const root = page.locator('[data-collaboration="root"]');
       const child = page.locator('[data-collaboration="child"]');
       const toggle = (node) => node.locator(':scope > .agent-member > .agent-fold-toggle');
@@ -291,7 +292,7 @@ const tests = [
   ],
   [
     'archived metadata updates retain the focused action',
-    async ({ page, sessions, emit }) => {
+    async ({ page, sessions, emitSession }) => {
       await openSettings(page, '归档会话');
       for (const width of [1440, 375])
         for (const theme of ['light', 'dark']) {
@@ -308,7 +309,7 @@ const tests = [
             revision: String(Number(sessions[2].revision) + 1),
             title: `归档名称 ${width} ${theme}`,
           };
-          await emit({ kind: 'session', view: sessions[2] });
+          await emitSession(sessions[2]);
           await page.getByText(sessions[2].title, { exact: true }).waitFor();
           assert.ok(await original.evaluate((node) => node.isConnected && node === document.activeElement));
         }
@@ -316,21 +317,21 @@ const tests = [
   ],
   [
     'command results survive background session updates',
-    async ({ page, sessions, emit }) => {
+    async ({ page, sessions, emitSession }) => {
       await page.locator('#show-commands').click();
       const search = page.getByRole('combobox', { name: '搜索命令或会话' });
       await search.fill('新建会话');
       const option = page.getByRole('option', { name: /新建会话/ });
       const original = await option.elementHandle();
       sessions[0] = { ...sessions[0], revision: '2', usage: { ...zeroUsage, input_tokens: 123 } };
-      await emit({ kind: 'session', view: sessions[0] });
+      await emitSession(sessions[0]);
       assert.ok(await original.evaluate((node) => node.isConnected));
       assert.ok(await search.evaluate((node) => node === document.activeElement));
     },
   ],
   [
     'claiming a queued input moves it into history and retains existing content',
-    async ({ page, input, emit }) => {
+    async ({ page, input, emitBranch, append }) => {
       await page.locator('[data-pending-entry="queued-input"]').waitFor();
       assert.equal(await page.locator('[data-item="queued-input"]').count(), 0);
       const output = await page.locator('[data-item="output-text"] .markdown p').first().elementHandle();
@@ -349,17 +350,13 @@ const tests = [
           consumed_through: null,
         },
       };
-      await emit({
-        kind: 'branch',
-        branch: {
-          id: 'root-branch',
-          session_id: 'root',
-          fork: null,
-          head: { kind: 'running', turn_id: running.id },
-        },
+      await emitBranch({
+        id: 'root-branch',
+        session_id: 'root',
+        fork: null,
+        head: { kind: 'running', turn_id: running.id },
       });
-      await emit({ kind: 'turn_baseline', range_id: 'queue-live', turn: running });
-      await emit({ kind: 'item_baseline', range_id: 'queue-live', item: input });
+      await append(running, input);
       await page.locator('[data-item="queued-input"]').waitFor();
       await page.locator('[data-pending-entry="queued-input"]').waitFor({ state: 'detached' });
       assert.ok(
@@ -416,7 +413,7 @@ const tests = [
   ],
   [
     'streaming respects a selection while following the bottom',
-    async ({ page, emit, live }) => {
+    async ({ page, emitBranch, live, append }) => {
       await page.locator('#conversation').evaluate((node) => {
         node.scrollTop = node.scrollHeight;
       });
@@ -448,17 +445,13 @@ const tests = [
           consumed_through: null,
         },
       };
-      await emit({
-        kind: 'branch',
-        branch: {
-          id: 'root-branch',
-          session_id: 'root',
-          fork: null,
-          head: { kind: 'running', turn_id: liveTurn.id },
-        },
+      await emitBranch({
+        id: 'root-branch',
+        session_id: 'root',
+        fork: null,
+        head: { kind: 'running', turn_id: liveTurn.id },
       });
-      await emit({ kind: 'turn_baseline', range_id: 'live-range', turn: liveTurn });
-      await emit({ kind: 'item_baseline', range_id: 'live-range', item: live });
+      await append(liveTurn, live);
       await page.locator('[data-item="live-text"] .markdown p').nth(29).waitFor();
       await frames(page);
       assert.equal(await page.locator('#conversation').evaluate((node) => node.scrollTop), before);

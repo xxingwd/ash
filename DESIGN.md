@@ -1,12 +1,12 @@
 # Ash architecture
 
-The default App uses schema 43 and RPC 19: Session and Branch own Turn history, and each Turn
+The default App uses schema 45 and RPC 20: Session and Branch own Turn history, and each Turn
 contains ordered canonical Items. [PROTOCOL.md](PROTOCOL.md) is the wire contract and
 [MIGRATING.md](MIGRATING.md) describes the offline data boundary. This is a breaking cutover;
 remaining integration and acceptance work is tracked separately, not implied complete by this design.
 
-One host owns a data directory. SQLite owns durable facts, one private Runtime orders mutations
-and scheduling, and the existing Store and Scheduler serve the same execution engine. There is no
+One host owns a data directory. The Store serializes commits; Runtime claims, runs and retires
+execution tasks. SQLite is the sole authority for queue and admission; wake hints carry only target identities. There is no
 dual write, second queue or parallel execution lifecycle. Sessions have no resident actors; an Agent
 and model context exist while a conversation or compaction Turn executes. The engine SDK's MessageId
 and Part are execution-local projections at the boundary, not durable Message entities.
@@ -14,7 +14,7 @@ and Part are execution-local projections at the boundary, not durable Message en
 Schema 27 is frozen as an offline source; `ash-migrate` privately decodes its historical Message/Part
 facts only for explicit scripts and conversion. Conversion preserves original input identity,
 provenance and operation fingerprints, with deterministic collision mappings rather than aliases.
-Startup migrates supported older schemas under the data directory lock before recovery. Trusted Rust App
+Startup rejects older schemas without rewriting them. Offline migration requires a stopped host. Trusted Rust App
 export can access complete durable facts; public RPC exposes filtered, bounded projections instead.
 
 ## Boundaries
@@ -29,17 +29,20 @@ export can access complete durable facts; public RPC exposes filtered, bounded p
 | ash-web | Public JSON-RPC DTOs, subscriptions, resources, PTY and Web assets |
 | ash-cli | Process entry, Web host, confirmed CLI output, drain and Ctrl-C |
 
-App and RPC do not maintain another lifecycle. Runtime owns active tasks, cancellation,
-reservations, dispatch eligibility, stop barriers and observers. Database IO runs on one blocking
-worker; models and tools run outside dispatch. There is no generic repository, event bus,
-operation registry, per-session actor or second message log.
+App and RPC do not maintain another execution lifecycle. SQLite holds the accepted queue and
+per-session dispatch eligibility. One Store worker owns writes; independent WAL snapshots serve
+ordinary reads. Runtime holds active tasks, cancellation, reservations and stop coordination, not an
+idle eligibility mirror. Commits wake the target session. A claim in flight reserves one execution
+slot; Runtime can process another session's completion without waiting for that claim. SQLite still
+serializes admission: the transaction checks the selected branch, Bot/workspace authorization and
+unique running Turn, and resolves the model for the admitted input. Models and tools run outside the write worker.
+There is no long-lived per-session actor, connection pool, or second message log.
 
-Configuration saves also pass through Runtime: validation, atomic file replacement and source
+Configuration saves run outside Runtime: validation, atomic file replacement and source
 revision invalidation finish before acknowledgement. On Unix the file and its parent directory are
 synced before a successful acknowledgement. If directory sync fails after replacement, the live
 configuration still matches the visible file and the reply reports `OutcomeUnknown`. Dropping the
-caller does not interrupt an accepted save. Configuration payloads share the command channel's byte
-budget with other writes.
+caller does not interrupt an accepted save. Configuration payloads share the App write-byte budget with other writes.
 Blocking file work stays off the async executor. Public App configuration operations
 return AshError; Config and Storage retain underlying error sources until the transport formats them.
 
@@ -79,7 +82,7 @@ is required, and no alternate backend or persistent Workflow is introduced.
 
 ## Execution workspaces
 
-Session.project_id remains product ownership for lists, snapshots, subscriptions and navigation;
+Session.project_id remains product ownership for lists, subscriptions and navigation;
 parent/root remain the collaboration control domain. Schema 24 stores one session_workspaces row
 per Session, referencing an existing Project resource. Project.directory is the sole durable path.
 Defaults preserve owner-project roots and snapshot inheritance from the parent's bound workspace;
@@ -87,16 +90,16 @@ a trusted App/Collaboration caller can explicitly select another registered reso
 topology or permissions. Model tools may select the current workspace; Bot roots may also select
 explicitly granted Projects. Children do not inherit their parent's extra grants or acquire spawn rights.
 
-Explicit creation preflight compares prior identities/replays in Runtime, resolves files outside
-dispatch in the App caller, then revalidates and atomically accepts. Precise retries do not reread
+Explicit creation preflight checks visibility and replay identity in one read-only snapshot,
+resolves the directory outside Runtime, then revalidates at Store commit. Precise retries do not reread
 a deleted directory. Execution preparation resolves the fixed reference again and passes the same
 directory to file/search/shell tools, PromptContext, Instructions, Skills, MCP and Environment.
 Missing or redirected canonical directories fail, with no owner-project fallback. Copy preserves
 only the reference; Stop/Delete remain scoped by root and never delete user resource directories.
 
-The Store holds the data directory lock from version detection and migration through shutdown. `ash-migrate` upgrades supported sources before recovery, publishing a backup before replacement. Runtime readers only see schema 43; missing or invalid migration paths abort startup.
+The Store holds the data directory lock from the read-only version probe through shutdown. Startup accepts only schema 45 or a fresh database; it refuses older and newer formats before recovery or modification. New databases use the current schema directly. Existing schema 44 databases require a stopped, explicit offline migration; runtime never migrates them.
 Earlier schema 26 added Goal facts and schema 25 Bot-owned markers/grants.
-Older migrations remain versioned and are applied offline. RPC 19 retains typed Goal continuation origin
+Older migrations remain versioned and are applied offline. RPC 20 retains typed Goal continuation origin
 and finite-grant methods; workspace_id remains separate from project_id without changing durable
 Session or Scope shapes.
 Managed Git resources, repository-generation validation and automatic resource collection remain
@@ -124,18 +127,17 @@ not Git resource leasing or recursive artifact disposal. See [cleanup](docs/bot-
 
 ## Progression and admission
 
-The private progression module contains pure decisions for input intent, automatic Bot eligibility,
-completion-report mode and terminal pause. User/Agent/terminal-report causes are distinct from input
-mode. Fresh accepted inputs propose an intent; Runtime alone mutates Scheduler permissions and
-rechecks stop barriers and durable Bot enablement before atomic Store claim. Reads, reconnects and
-operation replays never grant permission. The module owns no tasks, queue, storage or resource permits.
+SQLite stores admission separately from queue entries as `idle`, `paused`, `queued`, or `resume`.
+Fresh user Followup/Steer and Agent Followup submit and grant admission in the same transaction.
+Automatic traffic can wake eligible enabled Bots but cannot lift a pause. Replays never grant
+admission. Claim revalidates the selected branch, pending input and grant; consuming Resume
+changes it to Queued in the claim transaction. A wakeup requests a check, never grants work;
+startup and newly available capacity can discover eligible sessions directly from SQLite.
 
 Completion and required reports stay in one Store transaction, including the parent's current Branch
-and original Bot request routes. Runtime publishes committed facts, not a second event-sourced finish.
-Bot enablement, process-local permission and stopping barriers remain independent. The extraction
-preserves admission short-circuit reads, terminal handling and existing Resume/Closing behavior;
-it is not an automatic retry or persistent Workflow implementation. See [Progression](docs/progression.md)
-for the policy matrix, authority boundaries, regression evidence and limits.
+and original Bot request routes. Bot enablement, queue admission and in-progress stopping barriers
+remain independent. Boot clears prior process grants and reauthorizes only eligible enabled Bots.
+Goal continuations keep their separate time and budget grant; their claim also checks durable pause.
 
 ## Goal facts, not continuation authority
 
@@ -145,7 +147,7 @@ Clear leaves a revision tombstone; changing content resets derived progress/stat
 edit preserves them. Completion is an attributed claim with checked confirmed Item/Turn references
 inside the root/direct-child control domain, never an independently verified result.
 
-Goal state does not enqueue, enable Scheduler, cancel work or override Stop. Active survives as data
+Goal state does not enqueue, grant queue admission, cancel work or override Stop. Active survives as data
 but has no automatic run authority. Fork/Edit/Regenerate/select keep the current Session Goal; Copy
 omits Goal rows and current preparation revokes the copied historical projection. Session deletion
 cascades Goal data, not evidence-retention leases. Default Harness contributes the goal/current
@@ -155,7 +157,7 @@ and trusted ToolContext. The business transaction may precede engine ToolResult 
 updated_by is operation provenance, not proof a referenced tool Item is confirmed. Same-batch tools may continue
 and external side effects cannot be rolled back by Goal Pause or Clear.
 
-RPC 19 exposes the host Goal input origin and finite continuation operations. A grant belongs only to
+RPC 20 exposes the host Goal input origin and finite continuation operations. A grant belongs only to
 this Runtime process and one ordinary non-Bot root/current Branch. Explicit arm requires Active and
 a matching Goal revision; state reads, Resume, restart and Copy never recreate a grant. It sets
 bounded root-round, stalled-progress and time allowances, not shared token/cost reservations.
@@ -219,7 +221,7 @@ checks, timed capacity requests/wait/expiry, and actual PreparedModelRequest::st
 synchronous adapter error counts as an attempt. ExecutionReport and the memory host's RunResult
 return final statistics; Observer and persistent App outcomes do not acquire a parallel metrics
 store. These counters are not delivery receipts, billing facts, or shared budget reservations.
-The timeout itself changes no schema or wire data; the current host is schema 43/RPC 19.
+The timeout itself changes no schema or wire data; the current host is schema 45/RPC 20.
 See [engine verification](docs/engine-verification.md) and [SDK](docs/embedded-agent.md).
 
 ### Request budgeting and compaction
@@ -302,7 +304,9 @@ ordered segments use bounded indexes, while non-monotonic paths require a comple
 
 ## Execution preparation
 
-App owns the Instructions, Skills and Mcp resources; collaboration reads Runtime facts. A small
+App owns the Instructions, Skills and Mcp resources. Collaboration and Goal tools read advisory
+state from one committed snapshot and submit writes directly to Store. Runtime only coordinates
+active waits, promotion, compaction startup, and lifecycle. A small
 Extension contract returns a complete typed section snapshot and optional replacement tool candidates.
 Runner observes all sources at Start and before each model request; source modules own any resource
 caches and invalidation. Optional before-tools consistency checks preserve the narrower instruction
@@ -392,12 +396,11 @@ See [context-updates.md](docs/context-updates.md) and [COLLABORATION.md](COLLABO
 
 ## Bots and channels
 
-A Bot is a registered root Session, not another execution host. Runtime owns its enablement,
+A Bot is a registered root Session, not another execution host. SQLite owns its enablement; Runtime coordinates
 request/task association and stop barriers; the existing Turn queue owns input and child reports.
-Registration, channel routing and delivery facts are retained in schema 40. Each Bot has at most one exact channel binding. Validated channel
+Registration, channel routing and delivery facts are retained in SQLite. Each Bot can have multiple independent channel conversations. Validated channel
 inputs retain their trusted origin and request identity; `bot_reply` persists an explicit reply intent
-for that original request rather than accepting a model-provided destination. Final assistant text
-is not implicitly sent to a platform. The transactional `(channel_id, external_id)` receipt mapping
+for that original request rather than accepting a model-provided destination. A successful external conversation may automatically reply with its final assistant text to the original request. The transactional `(channel_id, external_id)` receipt mapping
 owns inbound deduplication; a genuinely new receipt gets a fresh input ItemId. Deleting a channel removes
 its routing receipts, not conversation history. Recreating its textual ID never reuses a historical
 Item or redirects an old request's replies to the new binding.
@@ -425,11 +428,12 @@ its original mode remains immutable for submission retries, and an unconsumed pr
 finish or recovery. Inject never starts another task. Agent and human inputs share the same queue.
 Single-execution
 cancel releases reservations and continues eligible queued work; Failed/Interrupted pause it.
-Runtime keeps scheduling eligibility, round-robin order and wakeups together in Scheduler.
-Root stop disables scheduling, cancels and joins its scope, preserving queued inputs. Pending branch
-operations settle before the stop barrier is released, so regenerated input also remains paused. Resume or a
+SQLite keeps scheduling eligibility; the Runtime does not mirror it in memory.
+Root stop disables scheduling in the Store writer and signals execution cleanup for its scope,
+preserving queued inputs. Pending branch operations settle before the stop barrier is released, so
+regenerated input also remains paused. Resume or a
 new genuine input enables work. No read, subscription, reconnect or unarchive activates execution.
-Startup marks running Turns Interrupted and starts all queues disabled; it never replays tools.
+Startup marks running Turns Interrupted, clears stale admission and reauthorizes eligible enabled Bots; it never replays tools.
 
 | Execution state | Followup | Steer | Inject |
 | --- | --- | --- | --- |
@@ -454,9 +458,10 @@ successful confirmation atomically moves canonical inbox
 Items, removes empty Pending Turns, writes bodies/provider data, consumed checkpoint and usage.
 Engine installs the candidate only after Store acknowledgement. Confirmed tool effects survive
 cancellation; unconfirmed attempts are discarded. Runtime alone owns live temporary output and
-publishes Item updates, including UTF-16 append offsets and confirmations. CLI drains confirmed
-Items and can use trusted full-fact export to recover missed observations; diagnostics stay on stderr.
-The publisher coalesces live updates, and flushes before commit, completion and read baselines.
+publishes identity-only hints; clients read Item overviews and details as needed. CLI subscribes before
+reading its initial confirmed history, then reads durable assistant text in Turn position order on Item
+hints. The final history read after drain fills gaps without printing an Item twice; diagnostics stay on stderr.
+The publisher coalesces live updates and flushes before commit and completion. History changes at claim, input promotion and finish notify the session, which can re-read without a Runtime command.
 
 Execution, observation and transport channels have item and byte bounds; slow observers cannot block execution.
 App's observation FIFO holds at most 128 items / 64 MiB. Explicit terminal closure takes precedence
@@ -465,9 +470,9 @@ once, including when recv was already waiting. Delivered events remain owned by 
 dropped. Cancelling a pending recv does not consume its next event. Normal observer release/sender
 shutdown with no terminal reason still permits draining queued facts before None; neither release,
 overload, reconnect nor subscription changes cancel or authorize execution. Confirmed facts remain in
-Store and a fresh subscription reads a new snapshot, not a command to Resume or re-arm a Goal.
+Store. Reconnecting registers scopes and separately reads metadata and ordinary history windows. Neither step resumes work or re-arms a Goal.
 WebSocket connection teardown cancels and joins its RPC/observer/writer tasks, then releases the App
-observer. Losing a reply does not revoke an operation already accepted by Runtime, and closing a
+observer. Losing a reply does not revoke an operation already committed, and closing a
 connection cannot cancel its parent Web scope. Cancelling the Web scope closes its child connections
 but is not App Stop/Shutdown. Tests use real TCP upgrades and wait for the actual serve future to
 finish while a model-gated accepted compaction remains active; reopening reads its eventual fact,
@@ -559,8 +564,9 @@ owns input, pending operations and a workspace. Reading position, follow and exp
 the pane instance, so the same session can be open twice without sharing scroll state. An uncached
 selection first prepares its local recovery asynchronously, then publishes the target atomically;
 concurrent preparation shares one view, and obsolete navigation/deletion cannot publish a stale view.
-A scoped subscription supplies fresh server facts independently. Cached content stays visible during
-resubscription, but commands require a live scope. Model catalogs are independent of navigation.
+A scoped subscription invalidates data; direct queries refresh it. Cached content stays visible during
+resubscription. Commands check their target branch or Turn rather than waiting for the history refresh.
+Model catalogs are independent of navigation.
 
 Typed browser recovery lives in one IndexedDB `ash-recovery` / `recovery` store through `idb`;
 lightweight preferences remain in localStorage. Updates compare persisted revisions, with tombstones
@@ -585,13 +591,13 @@ references and text are bounded. Public overviews exclude provider continuation,
 results and image bytes. Authorized detail and image reads are scoped to the owning Session and Item;
 they cannot schedule, consume queues or mutate context. Trusted App export is not public RPC.
 
-Read acceptance and its baseline share the observation stream with later updates. Runtime flushes
-pending updates, captures a page and registers its range at one serial boundary. Cancellation yields
-an error without a range; releasing a range does not release overlapping leases. Item-detail leases
-receive UTF-16 append offsets and confirmation/replacement; a gap, revocation or reconnect requires
-a fresh baseline rather than applying a guessed patch. Shared clients keep canonical Item identities,
-while each pane owns reading position and disclosure. Unknown submission retries use the original
-ItemId and immutable input/mode; observation, not a possibly stale response, installs facts.
+History, process directory, group members, queue, and Item details return typed RPC results
+without creating observation ranges. Query side authorization uses the collaboration root, selected
+branch and visible endpoints as applicable. Process reads use a read-only WAL snapshot and sample
+only the requested live previews from the active execution; durable Items win overlap. Notifications
+carry session-scope invalidation or existing live overview updates, not read responses. Shared
+clients keep canonical Item identities, while each pane owns reading position and disclosure.
+Unknown submission retries use the original ItemId and immutable input/mode.
 
 The outer Turn summary counts confirmed tool calls and deduplicates successful edits/writes across
 its branch-visible range, independently of directory reads. Active statistics advance on confirmation

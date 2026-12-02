@@ -121,20 +121,6 @@ function database(): Promise<IDBPDatabase<RecoveryDatabase>> {
   return opening;
 }
 
-/** Closes only this module's connection. Stored data and database version are untouched. */
-export async function closeRecovery(): Promise<void> {
-  const current = connection;
-  connection = null;
-  lifecycleError = null;
-  if (current) {
-    try {
-      (await current).close();
-    } catch {
-      // An unsuccessful opening owns no connection to close.
-    }
-  }
-}
-
 function object(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && Object.getPrototypeOf(value) === Object.prototype;
 }

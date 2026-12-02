@@ -134,7 +134,10 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             fixture(dir.path(), json!(true), enabled);
             let backup = dir.path().join("backup.sqlite");
-            assert_eq!(crate::apply(dir.path(), &backup).unwrap().steps, [42, 43]);
+            assert_eq!(
+                crate::apply(dir.path(), &backup).unwrap().steps,
+                [42, 43, 44, 45]
+            );
             let db = Connection::open(dir.path().join("ash.sqlite3")).unwrap();
             let (config, spec): (String, String) = db.query_row("SELECT s.config,b.creation_spec FROM sessions s JOIN bots b ON b.session_id=s.id",[],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
             let config: serde_json::Value = serde_json::from_str(&config).unwrap();
@@ -173,7 +176,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         fixture(dir.path(), json!(null), None);
         let backup = dir.path().join("backup.sqlite");
-        assert_eq!(crate::apply(dir.path(), &backup).unwrap().steps, [42, 43]);
+        assert_eq!(
+            crate::apply(dir.path(), &backup).unwrap().steps,
+            [42, 43, 44, 45]
+        );
     }
 
     #[test]

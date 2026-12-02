@@ -610,6 +610,81 @@ mod tests {
             .any(|item| matches!(item.as_ref(), ModelItem::Continuation(_))));
     }
     #[test]
+    fn compaction_quotes_respect_sources_completion_and_branch_cutoffs() {
+        use ash_core::StopReason;
+
+        let mut previous = turn(SessionId::new(), None);
+        previous.state = TurnState::Finished {
+            execution: TurnKind::Conversation,
+            parent: None,
+            started_at: previous.created_at.clone(),
+            finished_at: previous.created_at.clone(),
+            result: TurnResult::Stopped(StopReason::EndTurn),
+            usage: Usage::default(),
+            consumed_through: None,
+        };
+        let initial = incoming(&previous, 0, MessageSource::User, "最初的要求");
+        let intermediate = text(&previous, 1, "intermediate progress");
+        let boundary = item(&previous, 2, ItemBody::ResponseEnd { budget: None });
+        let channel = incoming(
+            &previous,
+            3,
+            MessageSource::Channel {
+                channel_id: "review".into(),
+                sender: "Alice".into(),
+            },
+            "Correction: keep \"this\" text",
+        );
+        let goal = incoming(
+            &previous,
+            4,
+            MessageSource::Goal { revision: 1 },
+            "not a user quote",
+        );
+        let end = item(&previous, 7, ItemBody::ResponseEnd { budget: None });
+        let covered = TurnCursor::EndOfTurn {
+            turn_id: previous.id,
+        };
+        let next = turn(previous.session_id, Some(covered));
+        let future = incoming(&next, 0, MessageSource::User, "not covered");
+        let truncated = TurnCursor::ThroughItem {
+            turn_id: previous.id,
+            item_id: channel.id,
+        };
+        let mut items = vec![
+            initial,
+            intermediate,
+            boundary,
+            channel,
+            goal,
+            text(&previous, 5, "First part."),
+            text(&previous, 6, "Second part."),
+            end,
+        ];
+        let path = vec![(previous.clone(), items.clone()), (next, vec![future])];
+        let quotes = crate::compaction_history::quotes(&path, covered, 2048).unwrap();
+        let quotes: Vec<serde_json::Value> = quotes
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(
+            quotes,
+            vec![
+                serde_json::json!({"source":"user", "text":["最初的要求"]}),
+                serde_json::json!({"source":"channel", "channel_id":"review", "sender":"Alice", "text":["Correction: keep \"this\" text"]}),
+                serde_json::json!({"source":"final_answer", "text":["First part.", "Second part."]}),
+            ]
+        );
+        items.truncate(4);
+        let fork = turn(previous.session_id, Some(truncated));
+        let fork_path = [(previous, items), (fork, vec![])];
+        let quotes = crate::compaction_history::quotes(&fork_path, truncated, 2048).unwrap();
+        assert_eq!(quotes.lines().count(), 2);
+        assert!(!quotes.contains("final_answer"));
+        assert!(crate::compaction_history::quotes(&fork_path, covered, 2048).is_err());
+    }
+
+    #[test]
     fn half_turn_summary_keeps_only_the_uncovered_tail_and_does_not_repeat_the_trigger() {
         let turn = turn(SessionId::new(), None);
         let first = incoming(&turn, 0, MessageSource::User, "first");

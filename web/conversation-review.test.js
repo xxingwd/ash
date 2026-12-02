@@ -4,7 +4,6 @@ import { mkdir } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright';
 import { createServer } from 'vite-plus';
-import { notify } from './test-fixtures/rpc.js';
 import { waitForApp } from './test-helpers.js';
 import {
   conversationItem,
@@ -84,7 +83,6 @@ const nextAnswer = messageItem(nextTurnId, 'next-answer', 1, '已复测密码重
 const members = items.slice(1, -1).sort((a, b) => a.position - b.position);
 const cursor = (item) => ({ turn_id: turnId, item_id: item.id, position: item.position });
 const range = {
-  range_id: 'review-range',
   session_id: id,
   turn_id: turnId,
   start: 0,
@@ -146,41 +144,31 @@ try {
       turns: [turn, nextTurn],
       items: [...items, openingInput, nextAnswer],
       details,
-      handle(call, socket) {
+      handle(call) {
         calls.push(call);
         if (call.params?.turn_id !== turnId) return;
         if (call.method !== 'session/timeline' && call.method !== 'session/groupItems') return;
-        const page =
-          call.method === 'session/timeline'
-            ? {
-                kind: 'timeline',
-                page: {
-                  range,
-                  rows: [
-                    { kind: 'item', item: items[0] },
-                    {
-                      kind: 'group',
-                      start: cursor(members[0]),
-                      end: cursor(members.at(-1)),
-                      item_count: members.length,
-                      stats: { tool_calls: 0, edited_files: 0, coverage: 'complete' },
-                      active: true,
-                      failed: true,
-                    },
-                    { kind: 'item', item: items.at(-1) },
-                  ],
+        return call.method === 'session/timeline'
+          ? {
+              range,
+              rows: [
+                { kind: 'item', item: items[0] },
+                {
+                  kind: 'group',
+                  start: cursor(members[0]),
+                  end: cursor(members.at(-1)),
+                  item_count: members.length,
+                  stats: { tool_calls: 0, edited_files: 0, coverage: 'complete' },
+                  active: true,
+                  failed: true,
                 },
-              }
-            : {
-                kind: 'items',
-                page: { range: { ...range, range_id: 'review-members', start: 1, end: 11 }, items: members },
-              };
-        notify(socket, 'page', {
-          request_id: call.params.request_id,
-          subscription_id: call.params.subscription_id,
-          page,
-        });
-        return null;
+                { kind: 'item', item: items.at(-1) },
+              ],
+            }
+          : {
+              range: { ...range, start: 1, end: 11 },
+              items: members,
+            };
       },
     });
     await page.goto(`${server.resolvedUrls.local[0]}sessions/${id}`, { waitUntil: 'commit' });

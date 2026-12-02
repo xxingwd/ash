@@ -7,7 +7,7 @@ use crate::goals::{GoalAction, GoalRecord, GoalState, GOAL_BYTES};
 use crate::Session;
 use ash_core::{
     AppError, BranchId, ByteCount, Input, InputMode, Item, ItemId, MessageSource, Reference,
-    SessionId, Turn, TurnCursor, TurnHead, TurnId, TurnState,
+    SessionId, ToolContext, Turn, TurnCursor, TurnHead, TurnId, TurnState,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use std::sync::Arc;
@@ -16,6 +16,10 @@ pub(crate) type GoalClaim = (Session, Arc<Item>, Arc<Turn>);
 
 fn root(c: &Connection, session: SessionId) -> Result<()> {
     let session = get_session(c, session)?;
+    check_root(&session)
+}
+
+fn check_root(session: &Session) -> Result<()> {
     if session.parent_id.is_some() || session.root_id != session.id {
         return Err(AppError::Forbidden.into());
     }
@@ -39,6 +43,10 @@ fn record(row: &rusqlite::Row<'_>) -> rusqlite::Result<GoalRecord> {
 
 fn read(c: &Connection, session: SessionId) -> Result<GoalRecord> {
     root(c, session)?;
+    read_record(c, session)
+}
+
+fn read_record(c: &Connection, session: SessionId) -> Result<GoalRecord> {
     c.query_row(
         "SELECT * FROM goals WHERE session_id=?1",
         [session.to_string()],
@@ -378,6 +386,9 @@ pub(super) fn claim_goal_in(
     {
         return Err(AppError::Conflict.into());
     }
+    if super::dispatch::state(&tx, session)?.is_paused() {
+        return Err(AppError::Conflict.into());
+    }
     if value.archived || value.selected_branch_id != branch {
         return Err(AppError::Conflict.into());
     }
@@ -426,11 +437,47 @@ pub(super) fn claim_goal_in(
     Ok(Some((value, Arc::new(input), Arc::new(assistant))))
 }
 
+fn update_and_notify(
+    store: &Store,
+    c: &mut Connection,
+    session: SessionId,
+    expected: u64,
+    action: GoalAction,
+    updated_by: Option<Reference>,
+) -> Result<GoalRecord> {
+    let progress = matches!(action, GoalAction::Progress { .. });
+    let source = match &updated_by {
+        Some(Reference::Invocation { target }) => Some(target.turn_id),
+        _ => None,
+    };
+    let record = update(c, session, expected, action, updated_by)?;
+    store
+        .goal_drivers
+        .lock()
+        .goal_updated(&record, source, progress);
+    store.input_changes.ready.notify_one();
+    Ok(record)
+}
+
 impl Store {
+    pub async fn read_goal(&self, session: SessionId) -> Result<GoalRecord> {
+        self.read(move |c| read(c, session)).await
+    }
+
+    pub(crate) async fn read_tool_goal(&self, context: ToolContext) -> Result<GoalRecord> {
+        self.read_tool_snapshot(context, |c, owner, _| {
+            check_root(&owner)?;
+            read_record(c, owner.id)
+        })
+        .await
+    }
+
+    // Internal goal driver decisions use the serialized writer.
     pub async fn goal(&self, session: SessionId) -> Result<GoalRecord> {
         self.call(move |c| read(c, session)).await
     }
 
+    #[cfg(test)]
     pub async fn update_goal(
         &self,
         session: SessionId,
@@ -438,8 +485,122 @@ impl Store {
         action: GoalAction,
         updated_by: Option<Reference>,
     ) -> Result<GoalRecord> {
-        self.call(move |c| update(c, session, expected, action, updated_by))
+        self.write_goal(session, expected, action, updated_by, None)
             .await
+    }
+
+    pub(crate) async fn write_goal(
+        &self,
+        session: SessionId,
+        expected: u64,
+        action: GoalAction,
+        updated_by: Option<Reference>,
+        permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    ) -> Result<GoalRecord> {
+        let store = self.clone();
+        self.call(move |c| {
+            let _permit = permit;
+            let flags = store.control.read();
+            if flags.shutdown {
+                return Err(AppError::Busy.into());
+            }
+            update_and_notify(&store, c, session, expected, action, updated_by)
+        })
+        .await
+    }
+
+    pub(crate) async fn write_tool_goal(
+        &self,
+        context: ToolContext,
+        expected: u64,
+        action: GoalAction,
+        permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    ) -> Result<GoalRecord> {
+        let store = self.clone();
+        self.call(move |c| {
+            let _permit = permit;
+            let flags = store.control.read();
+            let owner = super::tool_owner(c, &flags, &context)?;
+            check_root(&owner)?;
+            let source = Reference::Invocation {
+                target: crate::operations::invocation_ref(&context),
+            };
+            update_and_notify(&store, c, owner.id, expected, action, Some(source))
+        })
+        .await
+    }
+
+    pub(crate) async fn read_goal_continuation(
+        &self,
+        root: SessionId,
+    ) -> Result<Option<crate::GoalContinuation>> {
+        self.read_goal(root).await?;
+        let mut drivers = self.goal_drivers.lock();
+        if drivers.expire() {
+            self.input_changes.ready.notify_one();
+        }
+        Ok(drivers.view(root))
+    }
+
+    pub(crate) async fn disarm_goal(
+        &self,
+        root: SessionId,
+    ) -> Result<Option<crate::GoalContinuation>> {
+        let store = self.clone();
+        self.call(move |c| {
+            let flags = store.control.read();
+            if flags.shutdown {
+                return Err(AppError::Busy.into());
+            }
+            read(c, root)?;
+            let mut drivers = store.goal_drivers.lock();
+            drivers.disarm(root, crate::GoalDisarmReason::Explicit);
+            store.input_changes.ready.notify_one();
+            Ok(drivers.view(root))
+        })
+        .await
+    }
+
+    pub(crate) async fn arm_goal(
+        &self,
+        root: SessionId,
+        revision: u64,
+        policy: crate::GoalPolicy,
+    ) -> Result<crate::GoalContinuation> {
+        let store = self.clone();
+        let clock = tokio::runtime::Handle::current();
+        self.call(move |c| {
+            let _entered = clock.enter();
+            let flags = store.control.read();
+            let record = read(c, root)?;
+            let session = get_session(c, root)?;
+            if super::bots::bot_enabled(c, root)?.is_some() {
+                return Err(AppError::Forbidden.into());
+            }
+            if record.revision != revision
+                || !matches!(
+                    record.goal.as_ref().map(|goal| &goal.state),
+                    Some(GoalState::Active)
+                )
+                || session.archived
+                || get_project(c, session.project_id)?.archived
+                || get_project(c, super::workspaces::project_in(c, root)?)?.archived
+            {
+                return Err(AppError::Conflict.into());
+            }
+            if flags.is_stopping(&session) || super::dispatch::state(c, root)?.is_paused() {
+                return Err(AppError::Busy.into());
+            }
+            let grant = store.goal_drivers.lock().arm(
+                root,
+                revision,
+                policy,
+                session.selected_branch_id,
+            )?;
+            store.input_changes.ready.notify_one();
+            Ok(grant)
+        })
+        .await
     }
 
     /// Admit exactly one host continuation for an explicitly armed Active Goal.
@@ -452,12 +613,22 @@ impl Store {
         branch: BranchId,
         revision: u64,
         deadline: tokio::time::Instant,
+        model: ash_core::ModelId,
     ) -> Result<Option<GoalClaim>> {
         // The Store worker has no Tokio context. Enter the caller's runtime so
         // Instant::now observes the same (possibly paused) clock as the driver.
         let clock = tokio::runtime::Handle::current();
+        let store = self.clone();
         self.call(move |c| {
             let _entered = clock.enter();
+            if store.goal_drivers.lock().candidate(session) != Some((revision, branch, deadline)) {
+                return Ok(None);
+            }
+            if get_session(c, session)?.config.model != model {
+                store.goal_drivers.lock().wake();
+                store.input_changes.ready.notify_one();
+                return Ok(None);
+            }
             claim_goal_in(c, session, branch, revision, deadline)
         })
         .await
@@ -536,6 +707,83 @@ mod tests {
             .unwrap()
     }
 
+    async fn claim(
+        store: &Store,
+        session: SessionId,
+        branch: BranchId,
+        revision: u64,
+        deadline: tokio::time::Instant,
+    ) -> Result<Option<GoalClaim>> {
+        let clock = tokio::runtime::Handle::current();
+        store
+            .call(move |c| {
+                let _entered = clock.enter();
+                claim_goal_in(c, session, branch, revision, deadline)
+            })
+            .await
+    }
+
+    #[tokio::test]
+    async fn tool_goal_write_checks_live_context_before_committing() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path()).await.unwrap();
+        let owner = store_root(&store, directory.path()).await;
+        let branch = store.session(owner).await.unwrap().selected_branch_id;
+        store
+            .send_mode(
+                branch,
+                ItemId::new(),
+                Input::user("task"),
+                None,
+                None,
+                InputMode::Followup,
+            )
+            .await
+            .unwrap();
+        let (_, execution) = store
+            .claim_authorized(branch, StartPermission::Queued)
+            .await
+            .unwrap()
+            .unwrap();
+        let cancellation = store.execution_cancellation(execution.id);
+        let context = ToolContext {
+            session_id: owner,
+            turn_id: execution.id,
+            part_id: ash_core::PartId::new(),
+            cancellation: cancellation.clone(),
+            deadline: None,
+        };
+        let permits = Arc::new(tokio::sync::Semaphore::new(2));
+        let permit = permits.clone().acquire_owned().await.unwrap();
+        let record = store
+            .write_tool_goal(
+                context.clone(),
+                0,
+                GoalAction::Create {
+                    content: "task".into(),
+                },
+                Some(permit),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            record.updated_by,
+            Some(Reference::Invocation {
+                target: crate::operations::invocation_ref(&context)
+            })
+        );
+        cancellation.cancel();
+        let permit = permits.acquire_owned().await.unwrap();
+        assert!(matches!(
+            store
+                .write_tool_goal(context, 1, GoalAction::Clear {}, Some(permit))
+                .await,
+            Err(ash_core::AshError::Cancelled)
+        ));
+        assert_eq!(store.goal(owner).await.unwrap(), record);
+        store.close().await.unwrap();
+    }
+
     #[tokio::test]
     async fn goal_claim_checks_before_enqueue_and_rolls_back_a_failed_assistant_insert() {
         let directory = tempfile::tempdir().unwrap();
@@ -546,9 +794,7 @@ mod tests {
             (BranchId::new(), revision),
         ] {
             assert!(matches!(
-                store
-                    .claim_goal(session.id, branch, goal_revision, deadline())
-                    .await,
+                claim(&store, session.id, branch, goal_revision, deadline()).await,
                 Err(ash_core::AshError::App(AppError::Conflict))
             ));
         }
@@ -567,19 +813,29 @@ mod tests {
             .await
             .unwrap();
         let before = store.session(session.id).await.unwrap();
-        assert!(store
-            .claim_goal(session.id, session.selected_branch_id, revision, deadline())
-            .await
-            .unwrap()
-            .is_none());
+        assert!(claim(
+            &store,
+            session.id,
+            session.selected_branch_id,
+            revision,
+            deadline()
+        )
+        .await
+        .unwrap()
+        .is_none());
         assert_eq!(message_count(&store).await, 1);
         assert_eq!(store.session(session.id).await.unwrap(), before);
         store.withdraw(session.id, human).await.unwrap();
         store.call(|c| c.execute_batch("CREATE TRIGGER reject_goal_claim BEFORE UPDATE OF state ON turns WHEN json_extract(NEW.state,'$.kind')='running' BEGIN SELECT RAISE(ABORT,'injected Goal claim failure'); END;").map_err(db)).await.unwrap();
         let before = store.session(session.id).await.unwrap();
-        let failed = store
-            .claim_goal(session.id, session.selected_branch_id, revision, deadline())
-            .await;
+        let failed = claim(
+            &store,
+            session.id,
+            session.selected_branch_id,
+            revision,
+            deadline(),
+        )
+        .await;
         assert!(matches!(failed, Err(ash_core::AshError::Storage(_))));
         assert_eq!(
             message_count(&store).await,
@@ -594,11 +850,16 @@ mod tests {
             })
             .await
             .unwrap();
-        let (_, input, assistant) = store
-            .claim_goal(session.id, session.selected_branch_id, revision, deadline())
-            .await
-            .unwrap()
-            .unwrap();
+        let (_, input, assistant) = claim(
+            &store,
+            session.id,
+            session.selected_branch_id,
+            revision,
+            deadline(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert!(
             matches!(&input.body,ItemBody::Message {source:MessageSource::Goal {revision:actual},..} if *actual==revision)
         );
@@ -645,7 +906,8 @@ mod tests {
         });
         ready.await.unwrap();
         {
-            let claim = store.claim_goal(
+            let claim = claim(
+                &store,
                 session.id,
                 session.selected_branch_id,
                 revision,

@@ -53,8 +53,8 @@ try {
   await paragraph.waitFor();
   await page.locator('#composer[data-phase="idle"]').waitFor();
   session = await page.locator('.session-row.selected').first().getAttribute('data-session');
-  const snapshot = await rpcCall(base, 'session/read', { session_id: session });
-  const branch = snapshot.sessions.find((view) => view.id === session).selected_branch_id;
+  const metadata = await rpcCall(base, 'session/read', { session_id: session });
+  const branch = metadata.selected_branch_id;
   await rpcCall(base, 'session/send', {
     mode: 'followup',
     branch_id: branch,
@@ -80,7 +80,7 @@ try {
   const keptRow = page.locator(`[data-pending-entry="${kept}"]`);
   await row.waitFor();
   await keptRow.waitFor();
-  const beforeWithdrawal = await rpcCall(base, 'session/read', { session_id: session });
+  const beforeWithdrawal = await rpcCall(base, 'session/queue', { session_id: session, branch_id: branch });
   assert.ok(
     beforeWithdrawal.items.some(({ id }) => id === queued) &&
       beforeWithdrawal.items.some(({ id }) => id === kept),
@@ -117,7 +117,7 @@ try {
   await row.waitFor({ state: 'detached' });
   await keptRow.waitFor({ state: 'detached' });
   await rpcCall(base, 'session/withdraw', { session_id: session, input_item_id: queued });
-  const server = await rpcCall(base, 'session/read', { session_id: session });
+  const server = await rpcCall(base, 'session/queue', { session_id: session, branch_id: branch });
   assert.ok(
     !server.items.some(({ id }) => id === queued),
     'The server no longer returns the withdrawn entry',
@@ -163,14 +163,12 @@ async function checkRetryScheduling(browser) {
   const errors = [];
   page.on('pageerror', (error) => errors.push(error.message));
   await page.clock.install();
-  let sequence = 0;
   let restored = Promise.withResolvers();
-  const sockets = await mockTurnRpc(page, ({ method, params }) => {
-    if (method === 'subscription/subscribe')
-      return {
-        subscription_id: String(++sequence),
-        snapshot: { scope: params.scope, projects: [], sessions: [], branches: [], turns: [], items: [] },
-      };
+  const sockets = await mockTurnRpc(page, ({ method, params }, _socket, rpcState) => {
+    if (method === 'subscription/subscribe') {
+      rpcState.seed({ scope: params.scope, projects: [], sessions: [], branches: [] });
+      return null;
+    }
     if (method === 'model/list') {
       restored.resolve();
       return { current: null, choices: [] };

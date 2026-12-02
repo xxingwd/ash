@@ -641,6 +641,7 @@ pub(super) async fn ingest_feishu_authenticated(
     let Some(input) = envelope.get("event").and_then(message_input) else {
         return true;
     };
+    // A Stop or branch barrier is transient; do not acknowledge an uncommitted event.
     match ingress.receive(&state.app, input, None).await {
         Ok(receipt) => {
             if receipt.is_some() {
@@ -651,7 +652,6 @@ pub(super) async fn ingest_feishu_authenticated(
         Err(AshError::App(
             AppError::Forbidden
             | AppError::NotFound
-            | AppError::Busy
             | AppError::Conflict
             | AppError::PayloadTooLarge
             | AppError::ItemTooLarge { .. },

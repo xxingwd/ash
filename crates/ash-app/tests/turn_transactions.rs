@@ -774,6 +774,16 @@ fn copy_in_remaps_all_owned_identities_and_clears_provider_without_copying_grant
     .unwrap()
     .unwrap();
     let mut response = output(&source, run.id, 1);
+    let ItemBody::Message { reply_to, .. } = &mut response.body else {
+        panic!("expected an assistant message");
+    };
+    *reply_to = Some(ash_core::Reference::Item {
+        target: ash_core::ItemRef {
+            session_id: source.id,
+            item_id: input.item_id,
+            content_index: Some(0),
+        },
+    });
     response.provider = Some(ash_core::ProviderData {
         tools_hash: None,
         route: "route".into(),
@@ -808,44 +818,39 @@ fn copy_in_remaps_all_owned_identities_and_clears_provider_without_copying_grant
     let tx = db.transaction().unwrap();
     tx.execute_batch("PRAGMA defer_foreign_keys=ON;").unwrap();
     tx.execute("INSERT INTO sessions(id,project_id,parent_id,root_id,selected_branch_id,name,title,config,archived,revision,origin,created_at,updated_at) SELECT ?1,project_id,NULL,?1,?2,name,title,config,archived,revision,origin,created_at,updated_at FROM sessions WHERE id=?3",rusqlite::params![dest.id.to_string(),dest.selected_branch_id.to_string(),source.id.to_string()]).unwrap();
-    let map = turns::copy_in(&tx, source.id, &dest).unwrap();
+    let selected = turns::copy_in(&tx, source.id, source.selected_branch_id, &dest).unwrap();
     tx.commit().unwrap();
-    let copied_turn = map.turns[&run.id];
-    let copied_input = map.items[&input.item_id];
-    let copied_output = map.items[&response.id];
-    let items = turns::items(&db, copied_turn).unwrap();
-    assert_eq!(
-        items.iter().map(|i| i.id).collect::<Vec<_>>(),
-        vec![copied_input, copied_output]
-    );
-    assert!(items[1].provider.is_none());
-    assert_eq!(items[1].body, response.body);
+    assert_ne!(selected, source.selected_branch_id);
+    let branch = turns::get_branch(&db, selected).unwrap();
+    let history = turns::history(&db, &branch, None).unwrap();
+    let [(copied, items)] = history.as_slice() else {
+        panic!("expected one copied Turn");
+    };
+    assert_eq!(copied.session_id, dest.id);
+    assert_ne!(copied.id, run.id);
+    let [copied_input, copied_output] = items.as_slice() else {
+        panic!("expected the copied input and output");
+    };
+    assert_ne!(copied_input.id, input.item_id);
+    assert_ne!(copied_output.id, response.id);
+    assert!(copied_output.provider.is_none());
+    let ItemBody::Message { reply_to, .. } = &mut response.body else {
+        panic!("expected an assistant message");
+    };
+    *reply_to = Some(ash_core::Reference::Item {
+        target: ash_core::ItemRef {
+            session_id: dest.id,
+            item_id: copied_input.id,
+            content_index: Some(0),
+        },
+    });
+    assert_eq!(copied_output.body, response.body);
     assert_eq!(
         turns::get_item(&db, response.id).unwrap().provider,
         response.provider
     );
     assert!(
-        matches!(turns::get_turn(&db,copied_turn).unwrap().state,TurnState::Finished {usage:actual,consumed_through:Some(id),..} if actual==usage() && id==copied_input)
-    );
-    let branch = turns::get_branch(&db, map.branches[&source.selected_branch_id]).unwrap();
-    assert_eq!(turns::history(&db, &branch, None).unwrap()[0].1.len(), 2);
-    let mut reference = ash_core::Reference::Item {
-        target: ash_core::ItemRef {
-            session_id: source.id,
-            item_id: input.item_id,
-            content_index: Some(0),
-        },
-    };
-    map.reference(&mut reference).unwrap();
-    assert_eq!(
-        reference,
-        ash_core::Reference::Item {
-            target: ash_core::ItemRef {
-                session_id: dest.id,
-                item_id: copied_input,
-                content_index: Some(0)
-            }
-        }
+        matches!(copied.state,TurnState::Finished {usage:actual,consumed_through:Some(id),..} if actual==usage() && id==copied_input.id)
     );
 }
 
@@ -896,6 +901,7 @@ fn empty_failed_compaction_is_a_real_turn_and_a_valid_fixed_parent() {
         session.selected_branch_id,
         id,
         "2026-01-01T00:00:01Z",
+        Some(session.revision),
     )
     .unwrap();
     assert!(matches!(

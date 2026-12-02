@@ -2,19 +2,14 @@ import 'fake-indexeddb/auto';
 import { IDBFactory, IDBObjectStore, IDBVersionChangeEvent, forceCloseDatabase } from 'fake-indexeddb';
 import { openDB, type IDBPDatabase } from 'idb';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test';
-import {
-  closeRecovery,
-  commitRecovery,
-  readRecovery,
-  recoveryChange,
-  recoveryEvents,
-  RecoveryError,
-  writeRecovery,
-  type BranchRequest,
-  type DraftInput,
-  type RecoveryKind,
-  type RecoveryValues,
-} from './recovery';
+import type { BranchRequest, DraftInput, RecoveryKind, RecoveryValues } from './recovery';
+
+let readRecovery: typeof import('./recovery').readRecovery;
+let writeRecovery: typeof import('./recovery').writeRecovery;
+let commitRecovery: typeof import('./recovery').commitRecovery;
+let recoveryChange: typeof import('./recovery').recoveryChange;
+let recoveryEvents: typeof import('./recovery').recoveryEvents;
+let RecoveryError: typeof import('./recovery').RecoveryError;
 
 const draft = (text = '草稿'): DraftInput => ({ text, attachments: [] });
 const fixtures: RecoveryValues = {
@@ -64,13 +59,15 @@ const branchRequests: BranchRequest[] = [
 const kinds = Object.keys(fixtures) as RecoveryKind[];
 let peers: IDBPDatabase[];
 
-beforeEach(() => {
+beforeEach(async () => {
+  vi.resetModules();
+  ({ readRecovery, writeRecovery, commitRecovery, recoveryChange, recoveryEvents, RecoveryError } =
+    await import('./recovery'));
   vi.stubGlobal('indexedDB', new IDBFactory());
   peers = [];
   recoveryEvents.onError = vi.fn();
 });
-afterEach(async () => {
-  await closeRecovery();
+afterEach(() => {
   for (const peer of peers) peer.close();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
@@ -267,8 +264,9 @@ describe('recovery records', () => {
     await writeRecovery(record, value);
     value.text = '修改调用者对象';
     expect(record.value?.text).toBe('大图片');
-    await closeRecovery();
-    expect((await readRecovery('input', 's')).value).toEqual({ ...value, text: '大图片' });
+    vi.resetModules();
+    const reloaded = await import('./recovery');
+    expect((await reloaded.readRecovery('input', 's')).value).toEqual({ ...value, text: '大图片' });
   });
 });
 
@@ -446,11 +444,7 @@ describe('recovery database lifecycle', () => {
   });
 
   it('reports termination and refuses to pretend data was saved', async () => {
-    const record = await readRecovery('input', 's');
-    const db = await peer();
-    // A real forced close raises the same unexpected-close event used by idb's terminated callback.
-    // Capture the module connection while opening it, rather than merely terminating the peer.
-    await closeRecovery();
+    // Capture the module's first connection; terminating a peer would not exercise its callback.
     const original = indexedDB.open.bind(indexedDB);
     let moduleConnection: IDBDatabase | undefined;
     vi.spyOn(indexedDB, 'open').mockImplementationOnce((...args) => {
@@ -458,7 +452,8 @@ describe('recovery database lifecycle', () => {
       request.addEventListener('success', () => (moduleConnection = request.result));
       return request;
     });
-    await readRecovery('input', 's');
+    const record = await readRecovery('input', 's');
+    const db = await peer();
     expect(moduleConnection).toBeDefined();
     const terminated = new Promise<Error>((resolve) => {
       recoveryEvents.onError = resolve;

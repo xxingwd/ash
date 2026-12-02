@@ -30,19 +30,15 @@ async function conversation(id, source) {
     update(text, complete = false) {
       item.body.content[0].text = text;
       if (complete) item.durability = 'confirmed';
-      fixture.event({ kind: 'item_update', update: { session_id: 'render-session', turn_id: id, item } });
+      fixture.event({
+        kind: 'items_changed',
+        session_id: 'render-session',
+        turn_id: id,
+        item_ids: [item.id],
+      });
       if (complete) {
-        const state = conversationTurn(id, { parent: turn.state.parent }).state;
-        fixture.event({
-          kind: 'turn_update',
-          update: {
-            session_id: 'render-session',
-            turn_id: id,
-            state,
-            has_output: true,
-            copy_item_id: item.id,
-          },
-        });
+        turn.state = conversationTurn(id, { parent: turn.state.parent }).state;
+        fixture.event({ kind: 'turn_changed', session_id: 'render-session', turn_id: id });
       }
     },
   };

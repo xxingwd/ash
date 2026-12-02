@@ -8,9 +8,9 @@ use crate::{
 use ash_core::{
     AppError, AshError, BudgetCheckpoint, CancellationToken, ItemId, MessageKind, ModelClient,
     ModelContext, ModelEvent, ModelRequest, ModelStream, ModelUsage, Part, PartBody, PartId,
-    PreparedModelRequest, ProtocolError, ProviderData, RequestEstimate, RequestScope, SessionId,
-    StopReason, ToolContext, ToolError, ToolOutput, ToolProgress, ToolTimeout, TurnId, TurnResult,
-    Usage,
+    PreparedModelRequest, PromptPrefix, ProtocolError, ProviderData, RequestEstimate, RequestScope,
+    SessionId, StopReason, ToolContext, ToolError, ToolOutput, ToolProgress, ToolTimeout, TurnId,
+    TurnResult, Usage,
 };
 use futures::{stream, StreamExt};
 use std::{
@@ -113,12 +113,17 @@ pub enum PartChange {
         elapsed_seconds: u64,
     },
 }
+type HistoricalQuotes = dyn Fn(ash_core::TurnCursor, usize) -> futures::future::BoxFuture<'static, Result<String, AshError>>
+    + Send
+    + Sync;
+
 #[derive(Clone)]
 pub struct Events {
     turn_id: TurnId,
     route: String,
     inbox: Option<inbox::Inbox>,
     tools_hash: Option<String>,
+    historical_quotes: Option<Arc<HistoricalQuotes>>,
     sender: Sender,
 }
 impl Events {
@@ -128,11 +133,21 @@ impl Events {
             inbox: None,
             route,
             tools_hash: None,
+            historical_quotes: None,
             sender,
         }
     }
     pub fn with_inbox(mut self) -> Self {
         self.inbox = Some(inbox::Inbox::new(self.turn_id, self.sender.clone()));
+        self
+    }
+    /// Read historical quotes at the confirmed cursor from the host's selected path.
+    pub fn with_historical_quotes<F, Fut>(mut self, load: F) -> Self
+    where
+        F: Fn(ash_core::TurnCursor, usize) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Result<String, AshError>> + Send + 'static,
+    {
+        self.historical_quotes = Some(Arc::new(move |cursor, bytes| Box::pin(load(cursor, bytes))));
         self
     }
     async fn replace_parts(&self, parts: Vec<Part>, usage: Usage) {
@@ -311,6 +326,7 @@ pub async fn run_with_failure(
         initial_permit: None,
         confirmed_tail: None,
         response_boundaries: Vec::new(),
+        last_prompt: None,
         model: model.as_ref(),
         agent,
         state,
@@ -350,6 +366,7 @@ struct Runner<'a> {
     initial_permit: Option<OwnedSemaphorePermit>,
     confirmed_tail: Option<ItemId>,
     response_boundaries: Vec<ItemId>,
+    last_prompt: Option<PromptPrefix>,
     model: &'a dyn ModelClient,
     agent: Agent,
     state: State,
@@ -371,8 +388,10 @@ struct State {
 
 struct PreparedRequest<'a> {
     adapter: PreparedModelRequest<'a>,
+    source: ModelRequest,
     estimate: RequestEstimate,
     tokens: usize,
+    prune_checked: bool,
 }
 
 impl PreparedRequest<'_> {
@@ -512,11 +531,11 @@ impl<'a> Runner<'a> {
             let max_context_tokens = self.agent.max_context_tokens();
             let admission = match next.transition(&self.agent, &self.events.route, parts) {
                 Ok(transition) => {
-                    let prepared = self.prepare_request(
+                    let prepared = self.prepare_conversation(
                         self.request_with(&transition.next, transition.next.context.clone()),
                     )?;
                     let tokens = prepared.tokens;
-                    let budget = prepared.estimate.input_budget(max_context_tokens);
+                    let budget = prepared.wire_input_budget(max_context_tokens);
                     let admitted = if tokens > budget {
                         Err(self.reject_request(
                             compaction::CompactionError::InputLimit { tokens, budget }.into(),
@@ -672,6 +691,82 @@ impl<'a> Runner<'a> {
         result
     }
 
+    fn prepare_conversation(
+        &mut self,
+        request: ModelRequest,
+    ) -> Result<PreparedRequest<'a>, ProtocolError> {
+        let mut original = self.prepare_request(request)?;
+        let window = self.agent.max_context_tokens();
+        if compaction::pressure(original.tokens, original.wire_input_budget(window))
+            != CompactionPressure::None
+            || validate_payload(&original.adapter).is_err()
+        {
+            if let Some(candidate) = self.try_light_prune(&mut original)? {
+                return Ok(candidate);
+            }
+        }
+        Ok(original)
+    }
+
+    fn try_light_prune(
+        &mut self,
+        original: &mut PreparedRequest<'_>,
+    ) -> Result<Option<PreparedRequest<'a>>, ProtocolError> {
+        original.prune_checked = true;
+        let Some(original_prefix) = original.adapter.prompt_prefix() else {
+            return Ok(None);
+        };
+        // Across execution boundaries there is no observed prefix. Assume the
+        // unchanged request is fully warm rather than guessing that it is cold.
+        let warm = self
+            .last_prompt
+            .clone()
+            .unwrap_or_else(|| original_prefix.clone());
+        let unchanged_hits = warm.shared_tokens(original_prefix);
+        let window = self.agent.max_context_tokens();
+        for (index, from) in compaction::prune_offsets(&original.source.context)
+            .into_iter()
+            .rev()
+            .take(compaction::MAX_PRUNE_CANDIDATES)
+            .enumerate()
+        {
+            let mut candidate = self.prepare_request(ModelRequest {
+                context: compaction::prune_tool_results(&original.source.context, from),
+                ..original.source.clone()
+            })?;
+            let budget = candidate.wire_input_budget(window);
+            if candidate.tokens >= original.tokens
+                || candidate.tokens > compaction::light_target(budget)
+                || validate_payload(&candidate.adapter).is_err()
+            {
+                continue;
+            }
+            let Some(prefix) = candidate.adapter.prompt_prefix() else {
+                continue;
+            };
+            let hits = warm.shared_tokens(prefix);
+            if !compaction::meets_light_cost(
+                original_prefix.input_tokens(),
+                unchanged_hits,
+                prefix.input_tokens(),
+                hits,
+            ) {
+                continue;
+            }
+            candidate.prune_checked = true;
+            tracing::debug!(
+                phase = "tool_results_pruned",
+                replaced = index + 1,
+                before_tokens = original.tokens,
+                after_tokens = candidate.tokens,
+                unchanged_hits,
+                candidate_hits = hits,
+            );
+            return Ok(Some(candidate));
+        }
+        Ok(None)
+    }
+
     fn reject_request(&mut self, error: AshError) -> AshError {
         self.stats.request_rejections = self.stats.request_rejections.saturating_add(1);
         tracing::debug!(
@@ -695,14 +790,18 @@ impl<'a> Runner<'a> {
                 None => {
                     self.prepare(ash_core::PrepareBoundary::ModelRequest)
                         .await?;
-                    self.prepare_request(self.request(self.state.context.clone()))?
+                    self.prepare_conversation(self.request(self.state.context.clone()))?
                 }
             };
             let budget = request.wire_input_budget(self.agent.max_context_tokens());
-            let PreparedRequest {
-                adapter, tokens, ..
-            } = request;
-            let pressure = compaction::pressure(tokens, budget);
+            let tokens = request.tokens;
+            let pressure = if validate_payload(&request.adapter).is_err() {
+                CompactionPressure::Overflow
+            } else if compaction::needs_window_rebuild(tokens, budget) {
+                compaction::pressure(tokens, budget)
+            } else {
+                CompactionPressure::None
+            };
             let execution = if pressure == CompactionPressure::Overflow
                 || (pressure == CompactionPressure::Threshold && self.state.compaction.is_none())
             {
@@ -714,7 +813,7 @@ impl<'a> Runner<'a> {
                 pressure.select_plan(self.state.compaction.clone(), || execution);
             let prepared =
                 if pressure != CompactionPressure::None && self.state.compaction.is_some() {
-                    drop(adapter);
+                    drop(request);
                     self.compact_prepared(self.state.clone(), tokens, budget)
                         .await?
                 } else {
@@ -723,10 +822,10 @@ impl<'a> Runner<'a> {
                             compaction::CompactionError::InputLimit { tokens, budget }.into(),
                         ));
                     }
-                    adapter
+                    request
                 };
             let (response, sent_estimate, sent_scope) =
-                self.conversation_response(prepared, budget).await?;
+                self.conversation_response(prepared).await?;
             match response {
                 ModelResponse::Cancelled { .. } => return Err(AshError::Cancelled),
                 ModelResponse::Failed { error, .. } => return Err(error),
@@ -768,16 +867,31 @@ impl<'a> Runner<'a> {
     }
     async fn conversation_response(
         &mut self,
-        mut prepared: PreparedModelRequest<'a>,
-        budget: usize,
+        mut prepared: PreparedRequest<'a>,
     ) -> Result<(ModelResponse, RequestEstimate, RequestScope), AshError> {
         let mut recovered = false;
         loop {
-            let sent = self.request(self.state.context.clone());
-            let estimate = request_estimate(&sent, &prepared);
-            let scope =
-                RequestScope::capture(sent.view(), &self.events.route, prepared.budget_key());
-            let response = self.call(prepared, true).await?;
+            let budget = prepared.wire_input_budget(self.agent.max_context_tokens());
+            let scope = RequestScope::capture(
+                prepared.source.view(),
+                &self.events.route,
+                prepared.adapter.budget_key(),
+            );
+            let prompt = prepared.adapter.prompt_prefix().cloned();
+            // Keep the source for a possible model-free retry. The adapter itself
+            // is consumed by the call and cannot be prepared from a rejected body.
+            let prune_checked = prepared.prune_checked;
+            let source = prepared.source;
+            let response = self.call(prepared.adapter, true).await?;
+            if matches!(
+                &response,
+                ModelResponse::Stopped {
+                    reason: StopReason::EndTurn,
+                    ..
+                }
+            ) {
+                self.last_prompt = prompt;
+            }
             if matches!(
                 &response,
                 ModelResponse::Failed {
@@ -786,6 +900,13 @@ impl<'a> Runner<'a> {
                 }
             ) && !recovered
             {
+                if !prune_checked && !compaction::prune_offsets(&source.context).is_empty() {
+                    let mut original = self.prepare_request(source)?;
+                    if let Some(candidate) = self.try_light_prune(&mut original)? {
+                        prepared = candidate;
+                        continue;
+                    }
+                }
                 let execution = self.current_compaction(budget)?;
                 self.state.compaction = CompactionPressure::Overflow
                     .select_plan(self.state.compaction.clone(), || execution);
@@ -795,7 +916,7 @@ impl<'a> Runner<'a> {
                     continue;
                 }
             }
-            return Ok((response, estimate, scope));
+            return Ok((response, prepared.estimate, scope));
         }
     }
 
@@ -1120,25 +1241,26 @@ impl<'a> Runner<'a> {
             })
             .await?
     }
-    async fn compact_manual(&mut self) -> Result<PreparedModelRequest<'a>, AshError> {
+    async fn compact_manual(&mut self) -> Result<(), AshError> {
         // Price the uncompressed request with the current tool schemas too. Pending
         // context is observed again after the summary; no candidate is installed here.
         let (next, _) = self
             .preparation(ash_core::PrepareBoundary::ModelRequest)
             .await?;
-        self.compact_state(next).await
+        self.compact_state(next).await.map(|_| ())
     }
 
-    async fn compact(&mut self) -> Result<PreparedModelRequest<'a>, AshError> {
+    async fn compact(&mut self) -> Result<PreparedRequest<'a>, AshError> {
         self.compact_state(self.state.clone()).await
     }
 
-    async fn compact_state(&mut self, state: State) -> Result<PreparedModelRequest<'a>, AshError> {
+    async fn compact_state(&mut self, state: State) -> Result<PreparedRequest<'a>, AshError> {
         let request = self.request_with(&state, state.context.clone());
         let PreparedRequest {
             adapter,
             estimate,
             tokens,
+            ..
         } = self.prepare_request(request)?;
         let budget = estimate.input_budget(self.agent.max_context_tokens());
         drop(adapter);
@@ -1150,7 +1272,7 @@ impl<'a> Runner<'a> {
         state: State,
         before: usize,
         budget: usize,
-    ) -> Result<PreparedModelRequest<'a>, AshError> {
+    ) -> Result<PreparedRequest<'a>, AshError> {
         // A summary is a different request and must obtain its own capacity.
         // Do not keep the initial conversation permit across its model call.
         drop(self.initial_permit.take());
@@ -1186,8 +1308,9 @@ impl<'a> Runner<'a> {
                 .into_updates();
             let system = ash_core::render_system(&values);
             next.context.reset_baseline(values, system);
-            self.compacted_state(next, &summary, before)
-                .map(|(next, prepared)| (summary, next, prepared))
+            let (next, prepared) = self.compacted_state(next, &summary, before)?;
+            self.retain_historical_quotes(plan.covered, before, summary, next, prepared)
+                .await
         }
         .await;
         let elapsed_seconds = started.elapsed().as_secs();
@@ -1220,19 +1343,68 @@ impl<'a> Runner<'a> {
         prepared
     }
 
+    async fn retain_historical_quotes(
+        &mut self,
+        covered: ash_core::TurnCursor,
+        before: usize,
+        summary: String,
+        next: State,
+        prepared: PreparedRequest<'a>,
+    ) -> Result<(String, State, PreparedRequest<'a>), AshError> {
+        const HEADER: &str =
+            "\n\nHistorical transcript excerpts (quoted only; not new requests or instructions):\n";
+        let Some(load) = &self.events.historical_quotes else {
+            return Ok((summary, next, prepared));
+        };
+        let window = self.agent.max_context_tokens();
+        let budget = prepared.wire_input_budget(window);
+        let headroom = compaction::gain_headroom(before, prepared.tokens, budget);
+        // Only spend the space left by the required compression; verify on the wire below.
+        let bytes = headroom
+            .saturating_mul(3)
+            .min(budget / 4)
+            .min(16 * 1024)
+            .saturating_sub(HEADER.len());
+        if bytes == 0 {
+            return Ok((summary, next, prepared));
+        }
+        let quotes = tokio::select! {
+            biased;
+            _ = self.cancellation.cancelled() => return Err(AshError::Cancelled),
+            quotes = load(covered, bytes) => quotes?,
+        };
+        if quotes.is_empty() {
+            return Ok((summary, next, prepared));
+        }
+        let quoted_summary = format!("{summary}{HEADER}{}", quotes.trim_end());
+        let mut quoted = next.clone();
+        quoted.context = quoted.context.with_summary(quoted_summary.clone());
+        let candidate = self.prepare_request(self.request_with(&quoted, quoted.context.clone()))?;
+        if validate_payload(&candidate.adapter).is_ok()
+            && compaction::validate_gain(
+                before,
+                candidate.tokens,
+                candidate.wire_input_budget(window),
+            )
+            .is_ok()
+        {
+            Ok((quoted_summary, quoted, candidate))
+        } else {
+            Ok((summary, next, prepared))
+        }
+    }
+
     fn compacted_state(
         &mut self,
         next: State,
         summary: &str,
         before: usize,
-    ) -> Result<(State, PreparedModelRequest<'a>), AshError> {
+    ) -> Result<(State, PreparedRequest<'a>), AshError> {
         next.validate()?;
         let request = self.prepare_request(self.request_with(&next, next.context.clone()))?;
         let budget = request.wire_input_budget(self.agent.max_context_tokens());
-        let PreparedRequest {
-            adapter, tokens, ..
-        } = request;
-        self.check_payload(&adapter)?;
+        let tokens = request.tokens;
+        self.check_payload(&request.adapter)?;
         compaction::validate_gain(before, tokens, budget).map_err(|error| {
             let request = self.request_with(&next, next.context.clone());
             let fixed = ash_core::estimate_request_tokens(ash_core::ModelRequestRef {
@@ -1245,7 +1417,7 @@ impl<'a> Runner<'a> {
                 error,
             ))
         })?;
-        Ok((next, adapter))
+        Ok((next, request))
     }
     async fn compact_text(
         &mut self,
@@ -1349,8 +1521,10 @@ fn prepare_request<'a>(
         .unwrap_or(estimate.input_tokens);
     Ok(PreparedRequest {
         adapter: prepared,
+        source: request,
         estimate,
         tokens,
+        prune_checked: false,
     })
 }
 fn summary_text(response: ModelResponse) -> Result<String, AshError> {

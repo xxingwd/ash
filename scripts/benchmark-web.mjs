@@ -12,7 +12,13 @@ import { fileURLToPath } from 'node:url';
 import { gzipSync } from 'node:zlib';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const options = { runs: 7, updates: 100, cpu: 4, interval: 16, out: `/tmp/ash-web-benchmark-${Date.now()}` };
+const options = {
+  runs: 7,
+  updates: 100,
+  cpu: 4,
+  interval: 16,
+  out: `/tmp/ash-web-benchmark-${Date.now()}`,
+};
 for (let i = 2; i < process.argv.length; i += 2) {
   const key = process.argv[i].slice(2);
   if (!(key in options) || !process.argv[i + 1])
@@ -23,7 +29,7 @@ for (const key of ['runs', 'updates', 'cpu', 'interval'])
   assert.ok(Number.isInteger(options[key]) && options[key] > 0);
 const require = createRequire(join(root, 'web/package.json'));
 const { chromium } = require('playwright');
-const protocolVersion = 19;
+const protocolVersion = 20;
 const client = { name: 'solid', dir: 'web' };
 const scenarios = ['history-open', 'stream-prose', 'stream-markdown', 'session-status', 'stream-burst'];
 await mkdir(options.out, { recursive: true });
@@ -96,7 +102,11 @@ const assets = [];
 for (const path of await files(build)) {
   if (!['.js', '.css'].includes(extname(path))) continue;
   const data = await readFile(path);
-  assets.push({ file: path.slice(build.length + 1), bytes: data.length, gzip: gzipSync(data).length });
+  assets.push({
+    file: path.slice(build.length + 1),
+    bytes: data.length,
+    gzip: gzipSync(data).length,
+  });
 }
 
 const contentTypes = {
@@ -152,11 +162,7 @@ const branchId = fixtureId(2000);
 const activeTurnId = fixtureId(3019);
 const activeItemId = fixtureId(4019);
 const instanceId = fixtureId(2);
-const protocolRanges = {
-  history: fixtureId(3),
-  queue: fixtureId(4),
-  timeline: fixtureId(5),
-};
+const historyRangeId = fixtureId(3);
 const itemSelector = `[data-item="${activeItemId}"]`;
 const rowSelector = `.session-row[data-session="${sessionId}"] .session-title`;
 const inputName = '向 Ash 发送消息';
@@ -268,7 +274,7 @@ function seed(scenario) {
     active_started_at: i ? null : date,
   }));
   const history = {
-    range_id: protocolRanges.history,
+    range_id: historyRangeId,
     branch_id: branchId,
     visible_cursor: null, // The running Turn's only Item is still temporary.
     visible_ends: turns.map((turn) => (turn.id === activeTurnId ? null : endOfTurn(turn.id))),
@@ -279,11 +285,15 @@ function seed(scenario) {
     after: null,
   };
   const branches = [
-    { id: branchId, session_id: sessionId, fork: null, head: { kind: 'running', turn_id: activeTurnId } },
+    {
+      id: branchId,
+      session_id: sessionId,
+      fork: null,
+      head: { kind: 'running', turn_id: activeTurnId },
+    },
   ];
   const timeline = {
     range: {
-      range_id: protocolRanges.timeline,
       session_id: sessionId,
       turn_id: activeTurnId,
       start: 0,
@@ -313,44 +323,36 @@ function seed(scenario) {
     expected,
   };
 }
-function eventPackets(scenario, data, subscriptionId) {
+function eventPackets(scenario, scope) {
   const packet = (event) =>
-    JSON.stringify({ jsonrpc: '2.0', method: 'event', params: { subscription_id: subscriptionId, event } });
-  // The host emits an Item overview upsert, then a detail append for observers with that lease.
-  // Every streaming workload already exceeds the overview budget, so this upsert stays unchanged.
+    JSON.stringify({
+      jsonrpc: '2.0',
+      method: 'event',
+      params: { scope, event },
+    });
+  // The overview remains capped while the authoritative full detail grows.
   const overviewPacket = packet({
-    kind: 'item_update',
-    update: { session_id: sessionId, turn_id: activeTurnId, item: data.activeItem },
+    kind: 'items_changed',
+    session_id: sessionId,
+    turn_id: activeTurnId,
+    item_ids: [activeItemId],
   });
-  let offset = data.text.length;
   return Array.from({ length: options.updates }, (_, i) => {
     const marker = `BENCH_${String(i).padStart(5, '0')}`;
     if (scenario === 'session-status') {
       return {
         expected: marker,
-        packets: [
-          packet({
-            kind: 'session',
-            view: {
-              ...baseSession,
-              revision: String(i + 2),
-              title: marker,
-              usage: { ...usage, output_tokens: i + 1 },
-            },
-          }),
-        ],
+        session: {
+          ...baseSession,
+          revision: String(i + 2),
+          title: marker,
+          usage: { ...usage, output_tokens: i + 1 },
+        },
+        packets: [packet({ kind: 'session_changed', session_id: sessionId })],
       };
     }
     const text = ` Stream token ${marker}.`;
-    const detailPacket = packet({
-      kind: 'item_detail_update',
-      session_id: sessionId,
-      turn_id: activeTurnId,
-      item_id: activeItemId,
-      operation: { kind: 'text_append', content_index: 0, utf16_offset: offset, text },
-    });
-    offset += text.length; // JavaScript string length is in UTF-16 code units, not UTF-8 bytes.
-    return { expected: text, packets: [overviewPacket, detailPacket] };
+    return { expected: text, append: true, packets: [overviewPacket] };
   });
 }
 const metricValues = (result) => Object.fromEntries(result.metrics.map(({ name, value }) => [name, value]));
@@ -384,17 +386,7 @@ async function sample(browser, client, scenario) {
     return route.abort();
   });
   await page.addInitScript(
-    ({
-      selector,
-      data,
-      project,
-      protocolVersion,
-      protocolRanges,
-      sessionId,
-      activeTurnId,
-      activeItemId,
-      instanceId,
-    }) => {
+    ({ selector, data, project, protocolVersion, sessionId, activeTurnId, activeItemId, instanceId }) => {
       const ready = new MutationObserver(() => {
         if (
           document.querySelector(selector)?.textContent.includes(data.expected) &&
@@ -412,9 +404,6 @@ async function sample(browser, client, scenario) {
       window.__benchCalls = [];
       window.__benchUnexpected = [];
       const subscriptions = new Map();
-      let serial = 0;
-      let rangeSerial = 0;
-      const detailRanges = new Map();
       window.__benchSubscriptions = subscriptions;
       // Mock only the socket boundary. The app's real JSON parser, projection and UI still run.
       window.WebSocket = class extends EventTarget {
@@ -432,7 +421,6 @@ async function sample(browser, client, scenario) {
             throw new Error(`Unexpected WebSocket: ${this.url}`);
           }
           subscriptions.clear();
-          detailRanges.clear();
           window.__benchSocket = this;
           queueMicrotask(() => {
             this.readyState = 1;
@@ -454,9 +442,9 @@ async function sample(browser, client, scenario) {
           this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(packet) }));
         }
         publish(update) {
-          if (update.packets.length === 2) this.text += update.expected;
-          const packets = detailRanges.size ? update.packets : update.packets.slice(0, 1);
-          for (const data of packets) this.dispatchEvent(new MessageEvent('message', { data }));
+          if (update.append) this.text += update.expected;
+          if (update.session) data.sessions[0] = update.session;
+          for (const data of update.packets) this.dispatchEvent(new MessageEvent('message', { data }));
         }
         send(raw) {
           const req = JSON.parse(raw);
@@ -464,7 +452,7 @@ async function sample(browser, client, scenario) {
           queueMicrotask(() => {
             const params = req.params;
             const scope = params.scope;
-            const observed = subscriptions.get(params.subscription_id);
+            const scopeKey = JSON.stringify(scope);
             const respond = (result) => this.receive({ jsonrpc: '2.0', id: req.id, result });
             if (req.method === 'initialize' && params.protocol_version === protocolVersion) {
               respond({ instance_id: instanceId, protocol_version: protocolVersion });
@@ -474,7 +462,13 @@ async function sample(browser, client, scenario) {
               respond({
                 current: 'fixture',
                 choices: [
-                  { id: 'fixture', name: 'Fixture', provider: 'fixture', current: true, recent: true },
+                  {
+                    id: 'fixture',
+                    name: 'Fixture',
+                    provider: 'fixture',
+                    current: true,
+                    recent: true,
+                  },
                 ],
               });
               return;
@@ -483,74 +477,86 @@ async function sample(browser, client, scenario) {
               const selected = scope.kind === 'session' && scope.session_id === sessionId;
               const inProject = scope.kind === 'project' && scope.project_id === project.id;
               if (selected || inProject || scope.kind === 'projects') {
-                const subscription_id = String(++serial);
-                subscriptions.set(subscription_id, scope);
-                respond({ subscription_id });
-                this.receive({
-                  jsonrpc: '2.0',
-                  method: 'snapshot',
-                  params: {
-                    subscription_id,
-                    snapshot: {
-                      scope,
-                      projects: [project],
-                      sessions: selected ? data.sessions.slice(0, 1) : inProject ? data.sessions : [],
-                      turns: selected ? data.turns : [],
-                      items: selected ? data.historyItems : [],
-                      branches: selected ? data.branches : [],
-                      history: selected ? data.history : null,
-                      queue_next: null,
-                      queue_range_id: selected ? protocolRanges.queue : null,
-                    },
-                  },
-                });
-                return;
-              }
-            }
-            if (observed?.kind === 'session' && params.session_id === sessionId && params.request_id) {
-              let page;
-              if (
-                req.method === 'session/timeline' &&
-                params.turn_id === activeTurnId &&
-                params.position?.kind === 'latest'
-              )
-                page = { kind: 'timeline', page: data.timeline };
-              else if (
-                req.method === 'session/itemDetail' &&
-                params.item_id === activeItemId &&
-                data.needsDetail
-              ) {
-                const range_id = `00000000-0000-4000-8000-${(++rangeSerial + 6000).toString(16).padStart(12, '0')}`;
-                detailRanges.set(range_id, params.subscription_id);
-                const detail = {
-                  ...data.detail,
-                  body: {
-                    ...data.detail.body,
-                    content: [{ kind: 'text', text: this.text, truncated: false }],
-                  },
-                };
-                page = { kind: 'item_detail', range_id, detail };
-              }
-              if (page) {
+                subscriptions.set(scopeKey, scope);
                 respond(null);
-                this.receive({
-                  jsonrpc: '2.0',
-                  method: 'page',
-                  params: { subscription_id: params.subscription_id, request_id: params.request_id, page },
-                });
                 return;
               }
             }
-            if (observed && req.method === 'subscription/unsubscribe') {
-              subscriptions.delete(params.subscription_id);
-              for (const [range, subscription] of detailRanges)
-                if (subscription === params.subscription_id) detailRanges.delete(range);
-              respond(null);
+            if (req.method === 'project/list') return respond([project]);
+            if (req.method === 'project/read' && params.project_id === project.id) return respond(project);
+            if (req.method === 'project/sessions' && params.project_id === project.id)
+              return respond(data.sessions);
+            if (req.method === 'session/read' && params.session_id === sessionId)
+              return respond(data.sessions[0]);
+            if (req.method === 'session/collaboration' && params.session_id === sessionId)
+              return respond(data.sessions.slice(0, 1));
+            if (req.method === 'session/branches' && params.session_id === sessionId)
+              return respond(data.branches);
+            if (
+              req.method === 'session/history' &&
+              params.session_id === sessionId &&
+              params.branch_id === data.history.branch_id &&
+              params.position?.kind === 'latest'
+            ) {
+              const { range_id: _rangeId, ...range } = data.history;
+              respond({ range, turns: data.turns, items: data.historyItems });
               return;
             }
-            if (observed && ['subscription/cancelRead', 'subscription/releaseRange'].includes(req.method)) {
-              if (detailRanges.get(params.range_id) === params.subscription_id)
-                detailRanges.delete(params.range_id);
+            if (
+              req.method === 'session/queue' &&
+              params.session_id === sessionId &&
+              params.branch_id === data.history.branch_id
+            ) {
+              respond({
+                branch_id: params.branch_id,
+                after: params.after ?? null,
+                turns: [],
+                items: [],
+                next: null,
+              });
+              return;
+            }
+            if (
+              req.method === 'session/itemOverviews' &&
+              params.observed_session_id === sessionId &&
+              params.session_id === sessionId &&
+              params.branch_id === data.history.branch_id &&
+              params.turn_id === activeTurnId &&
+              params.item_ids.length <= 32
+            ) {
+              respond(params.item_ids.includes(activeItemId) ? [data.activeItem] : []);
+              return;
+            }
+            if (
+              req.method === 'session/itemDetail' &&
+              params.observed_session_id === sessionId &&
+              params.session_id === sessionId &&
+              params.branch_id === data.history.branch_id &&
+              params.item_id === activeItemId &&
+              data.needsDetail
+            ) {
+              respond({
+                ...data.detail,
+                body: {
+                  ...data.detail.body,
+                  content: [{ kind: 'text', text: this.text, truncated: false }],
+                },
+              });
+              return;
+            }
+            if (
+              req.method === 'session/timeline' &&
+              params.observed_session_id === sessionId &&
+              params.session_id === sessionId &&
+              params.branch_id === data.history.branch_id &&
+              params.turn_id === activeTurnId &&
+              params.position?.kind === 'latest'
+            ) {
+              respond(data.timeline);
+              return;
+            }
+            if (req.method === 'subscription/unsubscribe') {
+              subscriptions.delete(scopeKey);
               respond(null);
               return;
             }
@@ -576,7 +582,6 @@ async function sample(browser, client, scenario) {
       data,
       project,
       protocolVersion,
-      protocolRanges,
       sessionId,
       activeTurnId,
       activeItemId,
@@ -615,9 +620,11 @@ async function sample(browser, client, scenario) {
     await page.evaluate(() => document.fonts.ready);
     initial.settled = await page.evaluate(
       ({ selector }) => ({
-        resources: performance
-          .getEntriesByType('resource')
-          .map((e) => ({ name: new URL(e.name).pathname, type: e.initiatorType, bytes: e.encodedBodySize })),
+        resources: performance.getEntriesByType('resource').map((e) => ({
+          name: new URL(e.name).pathname,
+          type: e.initiatorType,
+          bytes: e.encodedBodySize,
+        })),
         messageWidth: document.querySelector(`${selector} p`).getBoundingClientRect().width,
       }),
       { selector: itemSelector },
@@ -628,13 +635,13 @@ async function sample(browser, client, scenario) {
       () => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))),
     );
     const targetScope = scenario === 'session-status' ? 'project' : 'session';
-    const subscriptionId = await page.evaluate(
-      (kind) => [...window.__benchSubscriptions].find(([, scope]) => scope.kind === kind)?.[0],
+    const scope = await page.evaluate(
+      (kind) => [...window.__benchSubscriptions.values()].find((scope) => scope.kind === kind),
       targetScope,
     );
-    assert.ok(subscriptionId, `Missing ${targetScope} observation`);
+    assert.ok(scope, `Missing ${targetScope} observation`);
     assert.ok(scenario === 'history-open' || scenario === 'session-status' || data.needsDetail);
-    const updates = scenario === 'history-open' ? [] : eventPackets(scenario, data, subscriptionId);
+    const updates = scenario === 'history-open' ? [] : eventPackets(scenario, scope);
     const expectedTail =
       scenario === 'session-status'
         ? updates.at(-1).expected

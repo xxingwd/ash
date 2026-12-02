@@ -4,6 +4,7 @@ import { mkdir } from 'node:fs/promises';
 import {
   waitForApp,
   rpcCall,
+  readSessionHistory,
   openSettings,
   clickNewSession,
   readRecoveryValue,
@@ -127,7 +128,7 @@ try {
   await current.getByText('Fixture reply: lost response 😀', { exact: true }).waitFor();
   await waitForRecoveryValue(current, `ash.uncertain.${identity.session}`, (value) => value === null);
   assert.equal(await readRecoveryValue(current, `ash.uncertain.${identity.session}`), null);
-  const original = await rpcCall(base, 'session/read', { session_id: identity.session });
+  const original = await readSessionHistory(base, identity.session);
   assert.equal(
     original.items.filter((item) => item.body.kind === 'message' && item.body.source.kind === 'user').length,
     1,
@@ -142,10 +143,7 @@ try {
     input_item_id: identity.id,
     input: { content: [{ kind: 'text', text: identity.text }] },
   });
-  assert.equal(
-    (await rpcCall(base, 'session/read', { session_id: identity.session })).items.length,
-    original.items.length,
-  );
+  assert.equal((await readSessionHistory(base, identity.session)).items.length, original.items.length);
   await current.locator('.session-row.selected').first().click({ button: 'right' });
   assert.deepEqual(
     (await current.getByRole('menuitem').allTextContents()).map((text) => text.trim()),
@@ -168,9 +166,7 @@ try {
   await rename.getByRole('button', { name: '取消', exact: true }).click();
   await rename.waitFor({ state: 'hidden' });
   assert.equal(
-    (await rpcCall(base, 'session/read', { session_id: identity.session })).sessions.find(
-      (s) => s.id === identity.session,
-    ).title,
+    (await rpcCall(base, 'session/read', { session_id: identity.session })).title,
     'lost response',
   );
   await current.locator('.session-row.selected').first().focus();
@@ -226,10 +222,11 @@ try {
     identity.session,
   );
   const copy = await current.locator('.session-row.selected').first().getAttribute('data-session');
-  const snapshot = await rpcCall(base, 'session/read', { session_id: copy });
-  assert.equal(snapshot.items.length, original.items.length);
-  assert.ok(snapshot.items.every((e) => !original.items.some((o) => o.id === e.id)));
-  assert.equal(snapshot.sessions.find((s) => s.id === copy).origin.session_id, identity.session);
+  const copied = await rpcCall(base, 'session/read', { session_id: copy });
+  const copiedHistory = await readSessionHistory(base, copy, copied.selected_branch_id);
+  assert.equal(copiedHistory.items.length, original.items.length);
+  assert.ok(copiedHistory.items.every((e) => !original.items.some((o) => o.id === e.id)));
+  assert.equal(copied.origin.session_id, identity.session);
   await current.locator('.session-row.selected').first().click({ button: 'right' });
   await current.locator('[data-menu-action="archive"]').click();
   await current.locator(`.session-row[data-session="${copy}"]`).first().waitFor({ state: 'detached' });
@@ -288,10 +285,13 @@ try {
   await retry.click();
   await current.waitForFunction(() => document.querySelector('#message-input').value === 'fail');
   assert.equal(await current.locator('#message-input').inputValue(), 'fail');
+  const edited = await rpcCall(base, 'session/read', { session_id: copy });
+  const queue = await rpcCall(base, 'session/queue', {
+    session_id: copy,
+    branch_id: edited.selected_branch_id,
+  });
   assert.equal(
-    (await rpcCall(base, 'session/read', { session_id: copy })).turns.filter(
-      (turn) => turn.state.kind === 'pending',
-    ).length,
+    queue.turns.length,
     0,
     'Withdrawing the failed input forks and fills a draft without submitting',
   );
@@ -417,8 +417,7 @@ try {
       await confirmation(current).getByRole('button', { name: '永久删除', exact: true }).click();
       await started;
     }
-    const snapshot = await rpcCall(base, 'session/read', { session_id: remoteDeleted });
-    const revision = snapshot.sessions.find((session) => session.id === remoteDeleted).revision;
+    const { revision } = await rpcCall(base, 'session/read', { session_id: remoteDeleted });
     await rpcCall(base, 'session/delete', { session_id: remoteDeleted, expected_revision: revision });
     await remoteRow.waitFor({ state: 'detached' });
     await confirmation(current).waitFor({ state: 'hidden' });
@@ -506,8 +505,7 @@ try {
   await peer.waitForFunction(() => document.getElementById('notice').classList.contains('hidden'));
   await assert.rejects(rpcCall(base, 'session/read', { session_id: other }), /not found/);
   // Permanent deletion from Settings also removes history, including a currently bound Agent panel.
-  const selected = await rpcCall(base, 'session/read', { session_id: copy });
-  const view = selected.sessions.find((s) => s.id === copy);
+  const view = await rpcCall(base, 'session/read', { session_id: copy });
   await rpcCall(base, 'session/setArchived', {
     session_id: copy,
     archived: true,

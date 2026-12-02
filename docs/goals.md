@@ -3,7 +3,7 @@
 Goal 是一个根 Session 的可选、带修订的目标事实。普通请求无需创建 Goal；不把所有用户约束
 结构化，也不把固定步骤改写成目标循环。当前交付**状态服务、可信操作、模型投影和显式有限续跑**。
 续跑资格只在进程内，不是持久Workflow、目标费用账本或独立验收器。
-当前默认 Store／Runtime 已使用 **schema 40 的 Turn／Item 事实，WebSocket 为 RPC19**；
+当前默认 Store／Runtime 已使用 **schema 45 的 Turn／Item 事实，WebSocket 为 RPC20**；
 Goal 引用不再使用旧 Message／Part 身份。升级前提见[迁移指南](../MIGRATING.md)。
 
 ## 绑定与生命周期
@@ -85,7 +85,7 @@ async fn configure(app: &App, root: SessionId) -> Result<(), ash_core::AshError>
 
 ## RPC 与工具
 
-当前 RPC19 保留两个状态方法（首次新增于 RPC13）及续跑方法（首次新增于 RPC14）：
+当前 RPC20 保留两个状态方法（首次新增于 RPC13）及续跑方法（首次新增于 RPC14）：
 
 ```json
 {"method":"goal/read","params":{"session_id":"<root UUID>"}}
@@ -198,16 +198,16 @@ Resume 误启动的 queued“继续”。期间刚到、尚未被宿主接受的
 
 ## 存储、升级与示例
 
-当前 schema 40 的 `goals(session_id,revision,goal,updated_by)` 保存 `Reference` 形态的事实；
+当前 schema 45 的 `goals(session_id,revision,goal,updated_by)` 保存 `Reference` 形态的事实；
 默认 Store／Runtime 已与 Turn／Item 联合切换，不是候选库或第二 Runtime。grant／计数仍只在
-进程内，升级、正常重开和历史读取均不恢复续跑资格。当前 RPC19 明确拒绝 RPC18 及更早客户端，
+进程内，升级、正常重开和历史读取均不恢复续跑资格。当前 RPC20 明确拒绝 RPC19 及更早客户端，
 前后端必须一起升级。
 
 ### 历史 schema26／27 与当前升级路径
 
 schema26 首次新增 Goal 表。历史 schema27 保持该关系表不变，因新增
 `InputOrigin::Goal {revision}` payload 而提高旧 Message／Part 读者的兼容门槛；这是历史记录，
-不是当前的在线来源类型。支持的旧 schema 会在启动恢复前自动迁移。
+不是当前的在线来源类型。旧 schema 必须停服并显式离线迁移；启动不会自动迁移。
 
 停止使用明确目标目录的全部 Ash 宿主及外部 SQLite 客户端后，旧库须按
 [迁移指南](../MIGRATING.md)的官方链逐级到 schema27。以下仅展示历史 25→26→27 步骤；
@@ -220,7 +220,7 @@ python3 scripts/migrate-schema27.py --data-dir /explicit/stopped/data
 python3 scripts/migrate-schema27.py --data-dir /explicit/stopped/data --apply
 ```
 
-到达受支持的 schema27 后，再执行正式 27→28→35 预检及显式应用：
+到达受支持的 schema27 后，再执行正式 27→28→35→40→41→42→43→44→45 预检及显式应用：
 
 ```sh
 cargo run -p ash-migrate --locked -- --data-dir /explicit/stopped/data
@@ -228,7 +228,7 @@ cargo run -p ash-migrate --locked -- --data-dir /explicit/stopped/data --apply -
 ```
 
 `--apply` 必须同时指定 `--backup`；备份须为不存在的新文件，父目录须已存在，没有默认数据
-目录。历史脚本沿用锁、0600 备份、事务／外键／完整性检查；正式 27→28→35 迁移将冻结解码的旧
+目录。历史脚本沿用锁、0600 备份、事务／外键／完整性检查；正式离线迁移将冻结解码的旧
 事实转换为目标库、完整回读校验后原子替换，不是保留旧表的在线双写。未知 DDL、无法证明的
 身份／引用拒绝，不能只改版本号。停机、备份、失败状态与恢复边界以[迁移指南](../MIGRATING.md)
 为准；迁移本身不运行 recovery 或授予执行权，之后正常启动才处理遗留 Running／Sending。

@@ -3,11 +3,11 @@
 Ash 是 Rust 编写的 coding agent：支持 Anthropic Messages、OpenAI Chat Completions 和
 Responses 的流式模型接口，文件/shell 工具、持久会话、直属子 Agent 协作，以及内嵌 Web 界面。
 
-Ash 使用 SQLite + 单 Runtime + WebSocket JSON-RPC。Session 保存持久数据，Branch 指向共享
-Message 历史，Part 保存有序内容；Agent 只在消息执行时存在。页面状态和输入调度均由事件推进。
+Ash 使用 SQLite + 单 Runtime + WebSocket JSON-RPC。Session／Branch 管理共享历史，持久内容按
+Turn 和有序 Item 保存；消息 Item 内含文字或图片 Content，Agent 只在执行 Turn 时存在。
 目前提供 Web 与非交互 CLI，TUI 将作为普通 RPC 客户端实现。
 
-新库直接建当前 schema；启动时会备份并自动迁移受支持的旧库。缺少迁移路径则拒绝启动。数据边界见 [MIGRATING.md](MIGRATING.md)。
+新库直接创建 schema 45；启动只接受当前结构，旧库须停服后显式离线预检、备份并迁移。数据边界见 [MIGRATING.md](MIGRATING.md)。
 
 ## Bots 与消息通道
 
@@ -16,11 +16,11 @@ Session/Runtime，使用固定自有工作区，按显式范围委派直属子 A
 不会被报告自动解除。配置仅保留名称、启停、模型、Skills、MCP 和额外允许项目，不编辑完整
 Profile。工作区范围只约束托管协作，不是文件系统沙箱。
 同一 Bot 可接入多个独立的 QQ、飞书或微信 iLink 会话，共用固定工作区；
-历史及回复路由隔离。平台接入仅需出站网络，不需要公网回调；只有列入频道账号白名单的发送者才能触发；其新聊天第一条有效消息自动建会话。
+历史及回复路由隔离。平台接入仅需出站网络，不需要公网回调；任何能私聊已配置平台账号的用户都可触发 Bot；其新聊天第一条有效消息自动建会话，接入前应配置平台准入并隔离运行环境。
 平台账号需要自己的准入和凭证；可在 Web 渠道表单直接保存密钥，保存后不回显。Bot 可显式覆盖或跟随普通默认模型，
 全局设置分别维护普通／子 Agent 默认，新草稿选择只影响本地待创建会话。
 使用、数据版本及信任边界见 [Bots 与消息通道](docs/bots.md)。已有旧 schema 数据
-schema 27 以下需先停机按历史步骤迁移；受支持的版本由服务启动时自动升级。删除 Bot 不隐含删除产物；已退役、
+schema 27 以下需先停机按历史步骤迁移；受支持的旧版本也须显式离线升级。删除 Bot 不隐含删除产物；已退役、
 无引用及终端的空自有工作区可用[离线清理工具](docs/bot-workspace-cleanup.md)显式回收，非空或
 旧业务目录保留。
 
@@ -55,7 +55,7 @@ Rust 应用可通过 `ash_agent::memory` 注入模型、工具和初始上下文
 运行 `cargo run -p ash-app --example goals --locked` 可验证临时模型的完整公开调用。普通非Bot根
 还可用 `arm_goal` 显式授权有轮数／无进展／时长上限的进程内续跑，Stop、人工输入和目标编辑
 撤资格，重启／Fork／Copy不自动恢复；`cargo run -p ash-app --example goal_continuation --locked`
-演示两轮后明确等待人工。当前使用 schema 43／RPC 19，跨层累计成本账本和Workflow仍未交付。
+演示两轮后明确等待人工。当前使用 schema 45／RPC 20，跨层累计成本账本和Workflow仍未交付。
 
 ## 文件资源
 
@@ -214,10 +214,10 @@ Web 的扩展设置管理 MCP 服务器和禁用技能；MCP 连接、工具和�
 `send_message({"agent_id":"...","message":"..."})` 向父或直属子投递。
 `wait_agent({"agent_ids":["..."]})` 等待输入或任一目标就绪，只返回原因和状态，不返回报告正文；
 子 Agent 的完成报告自动进入父级 inbox，无需通过 wait 消费。
-消息保留源 Session / Message / Part 和可选回复引用，可直接用于通信视图。
+协作输入保留来源 Session／Turn／Item 和可选回复引用，可在接收会话的队列及历史中查看。
 
-多个 Session 不相互持有内存实体。等待不占模型/普通工具额度；消费与工具 Part 同事务确认，
-取消释放未确认预留。没有伪造的成功/失败消息；结果通过真实 Message 执行事实呈现。
+多个 Session 不相互持有内存实体。等待不占模型/普通工具额度；消费与工具输出同事务确认，
+取消释放未确认预留。没有伪造的成功/失败消息；结果由真实 Turn 终态及 Item 呈现。
 详细契约见 [COLLABORATION.md](COLLABORATION.md)。
 
 ## 架构与迁移计划

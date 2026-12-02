@@ -18,6 +18,9 @@ from pathlib import Path
 from migration import backup_database, checked_transaction, open_database
 
 
+SUPPORTED_SCHEMAS = (25, 26, 27, 28, 35, 40, 41, 42, 43, 44, 45)
+
+
 def ensure_no_terminals(directory, project_id):
     """Inspect only this App data directory's private tmux server, without killing it."""
     identity = uuid.uuid5(uuid.NAMESPACE_URL, str(directory))
@@ -107,8 +110,9 @@ def cleanup(directory, project_id, write=False):
         raise ValueError('project-id must be a canonical UUID')
     with open_database(directory, write) as (database, connection):
         version = connection.execute('PRAGMA user_version').fetchone()[0]
-        if version not in (25, 26, 27, 28, 35, 40, 41, 42):
-            raise ValueError(f'requires schema 25, 26, 27, 28, 35, 40, 41 or 42; found {version}')
+        if version not in SUPPORTED_SCHEMAS:
+            supported = ', '.join(map(str, SUPPORTED_SCHEMAS))
+            raise ValueError(f'requires schema {supported}; found {version}')
         path = candidate(connection, database.parent, project_id)
         if path is None:
             print(f'Project {project_id} does not exist; nothing to reclaim.')

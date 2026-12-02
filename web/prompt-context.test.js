@@ -1,3 +1,4 @@
+import { setFixtureBranch } from './test-fixtures/rpc.js';
 import { chromium } from 'playwright';
 import assert from 'node:assert/strict';
 import {
@@ -71,26 +72,21 @@ try {
   const sectionNode = await savedSection.elementHandle();
   await sectionToggle.focus();
   const later = conversationTurn('later-entry', { parent: { kind: 'end_of_turn', turn_id: turn.id } });
-  const running = conversationTurn(later.id, { parent: later.state.parent, running: true });
   const reply = messageItem(later.id, 'later-answer', 0, 'Later answer');
   turns.push(later);
   items.push(reply);
-  const range_id = 'later-live';
-  fixture.event({ kind: 'turn_baseline', turn: running, range_id });
-  fixture.event({ kind: 'item_baseline', item: reply, range_id });
-  fixture.event({
-    kind: 'turn_update',
-    update: { session_id: later.session_id, turn_id: later.id, state: later.state, has_output: true },
-  });
-  fixture.event({
-    kind: 'branch',
-    branch: {
+  fixture.event({ kind: 'history_changed', session_id: later.session_id });
+  fixture.event({ kind: 'turn_changed', session_id: later.session_id, turn_id: later.id });
+  (() => {
+    const branch = {
       id: later.branch_id,
       session_id: later.session_id,
       fork: null,
       head: { kind: 'fixed', cursor: { kind: 'end_of_turn', turn_id: later.id } },
-    },
-  });
+    };
+    setFixtureBranch(fixture.sockets.metadata, branch);
+    return fixture.event({ kind: 'branches_changed', session_id: branch.session_id });
+  })();
   await page.getByText('Later answer', { exact: true }).waitFor();
   assert.ok(await sectionNode.evaluate((node) => node.isConnected), 'Unrelated replies retain context DOM');
   assert.equal(await sectionToggle.getAttribute('aria-expanded'), 'true');

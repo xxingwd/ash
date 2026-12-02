@@ -379,11 +379,27 @@ async fn compacting_the_first_image_exchange_preserves_original_history_and_fork
     let summary_id = TurnCursor::EndOfTurn {
         turn_id: summary_turn.id,
     };
-    assert!(summary_items.iter().any(|item| matches!(
-        &item.body,
-        ItemBody::Summary { progress: ItemSummary::Finished { covered: actual, text, .. } }
-        if *actual == covered && text == HANDOFF
-    )));
+    let stored_summary = summary_items
+        .iter()
+        .find_map(|item| match &item.body {
+            ItemBody::Summary {
+                progress:
+                    ItemSummary::Finished {
+                        covered: actual,
+                        text,
+                        ..
+                    },
+            } if *actual == covered => Some(text),
+            _ => None,
+        })
+        .unwrap();
+    assert!(stored_summary.starts_with(HANDOFF));
+    assert!(stored_summary.contains(r#"{"source":"final_answer","text":["answer"]}"#));
+    assert!(
+        !stored_summary.contains("Inspect this original picture"),
+        "oversized user text should not be copied"
+    );
+
     let input = app.item(input_id).await.unwrap();
     assert!(matches!(&input.body, ItemBody::Message { content, .. }
         if content == &vec![MessageContent::Text { text: "Inspect this original picture. ".repeat(2000) },
@@ -394,7 +410,7 @@ async fn compacting_the_first_image_exchange_preserves_original_history_and_fork
     let compacted = load_context(&store, branch, None, "p/m", "openai", "m", 200000)
         .await
         .unwrap();
-    assert_eq!(compacted.model.summary(), Some(HANDOFF));
+    assert_eq!(compacted.model.summary(), Some(stored_summary.as_str()));
     assert!(compacted.model.history().is_empty());
     let inherited = BranchId::new();
     store
@@ -431,7 +447,7 @@ async fn compacting_the_first_image_exchange_preserves_original_history_and_fork
         let restored = load_context(&store, compacted_branch, None, "p/m", "openai", "m", 200000)
             .await
             .unwrap();
-        assert_eq!(restored.model.summary(), Some(HANDOFF));
+        assert_eq!(restored.model.summary(), Some(stored_summary.as_str()));
         assert!(restored.model.history().is_empty());
     }
     store.close().await.unwrap();

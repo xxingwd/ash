@@ -6,7 +6,7 @@ import {
   mockTurnConversation,
   mockTurnRpc,
   toolItem,
-  turnSnapshot,
+  turnFixture,
   waitForApp,
   zeroUsage,
 } from './test-helpers.js';
@@ -44,15 +44,12 @@ async function historyErrors(browser) {
     ]),
   );
   const calls = [];
-  let serial = 0,
-    rangeSerial = 0,
-    rejectB;
+  let rejectB;
   const bRequested = Promise.withResolvers();
   function historyPage(id, turns) {
     const start = history[id].indexOf(turns[0]);
     return {
       range: {
-        range_id: `r${++rangeSerial}`,
         branch_id: `${id}-branch`,
         visible_cursor: cursor(`${id}-29`),
         visible_ends: turns.map((turn) => cursor(turn.id)),
@@ -79,23 +76,23 @@ async function historyErrors(browser) {
     };
   }
   await page.addInitScript(() => localStorage.setItem('ash.last-session', JSON.stringify({ id: 'a' })));
-  await mockTurnRpc(page, async (call, socket) => {
+  await mockTurnRpc(page, async (call, _socket, rpcState) => {
     calls.push(call);
     switch (call.method) {
       case 'model/list':
         return { current: '', choices: [] };
       case 'subscription/unsubscribe':
-      case 'subscription/releaseRange':
         return null;
       case 'subscription/subscribe': {
         const scope = call.params.scope;
-        const snapshot = turnSnapshot(scope, [project], sessions);
+        const snapshot = turnFixture(scope, [project], sessions);
         if (scope.kind === 'session') {
           const page = historyPage(scope.session_id, history[scope.session_id].slice(-5));
-          Object.assign(snapshot, { turns: page.turns, items: page.items, history: page.range });
+          snapshot.history = page;
           snapshot.branches[0].head = { kind: 'fixed', cursor: cursor(`${scope.session_id}-29`) };
         }
-        return { subscription_id: String(++serial), snapshot };
+        rpcState.seed(snapshot);
+        return null;
       }
       case 'session/history': {
         const id = call.params.branch_id[0];
@@ -107,18 +104,7 @@ async function historyErrors(browser) {
           });
         const end = history[id].findIndex((turn) => turn.id === call.params.position.turn_id);
         const page = historyPage(id, history[id].slice(Math.max(0, end - call.params.limit), end));
-        socket.send(
-          JSON.stringify({
-            jsonrpc: '2.0',
-            method: 'page',
-            params: {
-              subscription_id: call.params.subscription_id,
-              request_id: call.params.request_id,
-              page: { kind: 'history', page },
-            },
-          }),
-        );
-        return null;
+        return page;
       }
       default:
         throw new Error(`Unexpected ${call.method}`);
@@ -180,23 +166,12 @@ async function latestEdit(browser) {
     turns: [turn],
     items: tools.map((tool) => tool.item),
     details: tools.map((tool) => tool.detail),
-    handle: async (call, socket) => {
+    handle: async (call) => {
       if (call.method !== 'session/itemDetail' || call.params.item_id !== 'a') return undefined;
       await new Promise((resolve) => {
         releaseA = resolve;
       });
-      socket.send(
-        JSON.stringify({
-          jsonrpc: '2.0',
-          method: 'page',
-          params: {
-            subscription_id: call.params.subscription_id,
-            request_id: call.params.request_id,
-            page: { kind: 'item_detail', range_id: 'a-detail', detail: tools[0].detail },
-          },
-        }),
-      );
-      return null;
+      return tools[0].detail;
     },
   });
   await page.goto(base);

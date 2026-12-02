@@ -1,6 +1,5 @@
 import 'fake-indexeddb/auto';
-import { deleteDB } from 'idb';
-import { closeRecovery } from './recovery';
+import { openDB } from 'idb';
 import { visitSession, sessionViews, projectViews } from './session-view';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test';
 import { forgetReadings, readingFor } from './pane-state';
@@ -47,8 +46,13 @@ function session(id: string, extra: Partial<Session> = {}): Session {
 
 describe('pane reading', () => {
   afterEach(async () => {
-    await closeRecovery();
-    await deleteDB('ash-recovery');
+    const db = await openDB('ash-recovery', 1, {
+      upgrade(database) {
+        database.createObjectStore('recovery');
+      },
+    });
+    await db.clear('recovery');
+    db.close();
     sessionViews.clear();
     projectViews.clear();
     forgetReadings('s');

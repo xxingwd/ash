@@ -90,7 +90,7 @@ fn queue(
 
 impl Store {
     pub(crate) async fn bot_schedules(&self, bot: SessionId) -> Result<Vec<BotSchedule>> {
-        self.call(move |c| {
+        self.read(move |c| {
             require_bot(c, bot)?;
             query(
                 c,
@@ -106,8 +106,10 @@ impl Store {
         &self,
         bot: SessionId,
         config: ScheduleConfig,
+        permit: Option<tokio::sync::OwnedSemaphorePermit>,
     ) -> Result<BotSchedule> {
         self.call(move |c| {
+            let _permit = permit;
             require_bot(c, bot)?;
             let schedule = BotSchedule { id: Uuid::new_v4(), bot_id: bot, revision: 1, next_at: now_ms() + config.interval_ms(), config, last_run: None, running_at: None };
             c.execute("INSERT INTO bot_schedules(id,bot_id,config,next_at,revision) VALUES(?1,?2,?3,?4,1)",
@@ -122,8 +124,16 @@ impl Store {
         id: Uuid,
         config: ScheduleConfig,
         revision: u64,
+        permit: Option<tokio::sync::OwnedSemaphorePermit>,
     ) -> Result<BotSchedule> {
+        let control = self.control.clone();
+        let tokens = self.schedule_tokens.clone();
         self.call(move |c| {
+            let _permit = permit;
+            let flags = control.read();
+            if flags.shutdown {
+                return Err(AppError::StorageUnavailable.into());
+            }
             let mut value = check_revision(c, bot, id, revision)?;
             if value.config != config {
                 if value.config.interval_seconds != config.interval_seconds
@@ -144,6 +154,9 @@ impl Store {
                 ],
             )
             .map_err(db)?;
+            if let Some(token) = tokens.lock().get(&id) {
+                token.cancel();
+            }
             Ok(value)
         })
         .await
@@ -155,10 +168,19 @@ impl Store {
         id: Uuid,
         revision: u64,
     ) -> Result<()> {
+        let control = self.control.clone();
+        let tokens = self.schedule_tokens.clone();
         self.call(move |c| {
+            let flags = control.read();
+            if flags.shutdown {
+                return Err(AppError::StorageUnavailable.into());
+            }
             check_revision(c, bot, id, revision)?;
             c.execute("DELETE FROM bot_schedules WHERE id=?1", [id.to_string()])
                 .map_err(db)?;
+            if let Some(token) = tokens.lock().get(&id) {
+                token.cancel();
+            }
             Ok(())
         })
         .await
@@ -184,8 +206,27 @@ impl Store {
         branch: BranchId,
         now: i64,
     ) -> Result<ScheduledItem> {
+        let control = self.control.clone();
         self.call(move |c| {
+            let flags = control.read();
             let tx = c.transaction().map_err(db)?;
+            let Some(current) = self::schedule(&tx, schedule.bot_id, schedule.id)? else {
+                return Ok(None);
+            };
+            let session = get_session(&tx, schedule.bot_id)?;
+            if current.revision != schedule.revision
+                || current.next_at != schedule.next_at
+                || current.running_at.is_some()
+                || !current.config.enabled
+                || current.next_at > now
+                || session.selected_branch_id != branch
+                || flags.is_stopping(&session)
+                || super::dispatch::state(&tx, session.id)?.is_paused()
+                || super::bots::bot_enabled(&tx, session.id)? != Some(true)
+                || !writable_session(&tx, session.id)?
+            {
+                return Ok(None);
+            }
             let (due, next) = next_occurrence(&schedule, now);
             let mut run = ScheduleRun::new(due, ScheduleRunStatus::Queued);
             let ScheduleAction::Prompt { prompt } = &schedule.config.action else {
@@ -214,12 +255,20 @@ impl Store {
         &self,
         schedule: BotSchedule,
         now: i64,
-    ) -> Result<Option<i64>> {
+    ) -> Result<Option<(i64, ash_core::CancellationToken)>> {
+        let tokens = self.schedule_tokens.clone();
+        let control = self.control.clone();
         self.call(move |c| {
+            let flags = control.read();
+            let session = get_session(c, schedule.bot_id)?;
+            if flags.is_stopping(&session) || super::dispatch::state(c, session.id)?.is_paused() || super::bots::bot_enabled(c, session.id)? != Some(true) || !writable_session(c, session.id)? { return Ok(None); }
             let (due, next) = next_occurrence(&schedule, now);
             let changed = c.execute("UPDATE bot_schedules SET next_at=?2,running_at=?3 WHERE id=?1 AND running_at IS NULL AND next_at=?4 AND revision=?5",
                 params![schedule.id.to_string(), next, due, schedule.next_at, integer(schedule.revision)?]).map_err(db)?;
-            Ok((changed == 1).then_some(due))
+            if changed == 0 { return Ok(None); }
+            let token = ash_core::CancellationToken::new();
+            tokens.lock().insert(schedule.id, token.clone());
+            Ok(Some((due, token)))
         }).await
     }
 
@@ -229,7 +278,9 @@ impl Store {
         mut run: ScheduleRun,
         branch: Option<BranchId>,
     ) -> Result<ScheduledItem> {
+        let control = self.control.clone();
         self.call(move |c| {
+            let flags = control.read();
             let tx = c.transaction().map_err(db)?;
             let Some(current) = schedule(&tx, started.bot_id, started.id)? else {
                 return Ok(None);
@@ -237,11 +288,18 @@ impl Store {
             if current.running_at != Some(run.scheduled_at) {
                 return Ok(None);
             }
+            if current.revision != started.revision {
+                run = ScheduleRun::new(run.scheduled_at, ScheduleRunStatus::Interrupted);
+            }
             let mut item = None;
             if let (Some(branch), ScheduleAction::Script { notify, .. }) =
                 (branch, &current.config.action)
             {
-                if current.config.enabled
+                let owner = get_session(&tx, current.bot_id)?;
+                if owner.selected_branch_id == branch
+                    && !flags.is_stopping(&owner)
+                    && !super::dispatch::state(&tx, owner.id)?.is_paused()
+                    && current.config.enabled
                     && current.revision == started.revision
                     && run.status == ScheduleRunStatus::Succeeded
                     && !run.stdout.trim().is_empty()

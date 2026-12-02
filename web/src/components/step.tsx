@@ -58,7 +58,7 @@ export function ItemStep(props: {
   const [near, setNear] = createSignal(false);
   const [protectedItem, setProtectedItem] = createSignal(false);
   const demand = facts.reader();
-  createEffect(() => demand.use(props.sessionId, near() || protectedItem() ? [item().id] : []));
+  createEffect(() => demand.use(props.observed, near() || protectedItem() ? [item().id] : []));
   onCleanup(demand.release);
   onMount(() => {
     const observer = new IntersectionObserver(

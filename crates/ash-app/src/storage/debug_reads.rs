@@ -226,7 +226,19 @@ pub(crate) fn history(
                 .optional()
                 .map_err(db)?
                 .ok_or(AppError::NotFound)?,
-            None => i64::MAX,
+            None => {
+                let exists = c
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1)",
+                        [session.to_string()],
+                        |row| row.get::<_, bool>(0),
+                    )
+                    .map_err(db)?;
+                if !exists {
+                    return Err(AppError::NotFound.into());
+                }
+                i64::MAX
+            }
         };
         let mut statement = c.prepare("SELECT id,session_id,branch_id,created_at,state FROM turns INDEXED BY turns_session_order WHERE session_id=?1 AND rowid<?2 ORDER BY rowid DESC LIMIT ?3").map_err(db)?;
         let rows = statement
@@ -433,8 +445,10 @@ mod tests {
     }
     fn io_fixture() -> (Connection, SessionId, BranchId) {
         let c = Connection::open_in_memory().unwrap();
-        c.execute_batch("CREATE TABLE branches(id TEXT PRIMARY KEY,session_id TEXT,head TEXT,fork TEXT,rowid_ordered INTEGER NOT NULL DEFAULT 0); CREATE TABLE turns(id TEXT PRIMARY KEY,session_id TEXT,branch_id TEXT,created_at TEXT,state TEXT,state_kind TEXT GENERATED ALWAYS AS (json_extract(state,'$.kind')) VIRTUAL); CREATE INDEX turns_session ON turns(session_id,id); CREATE INDEX turns_session_order ON turns(session_id); CREATE INDEX turns_branch_state ON turns(session_id,branch_id,state_kind); CREATE TABLE items(id TEXT PRIMARY KEY,session_id TEXT,turn_id TEXT,position INTEGER,body TEXT,provider TEXT,kind TEXT GENERATED ALWAYS AS (json_extract(body,'$.kind')) VIRTUAL, UNIQUE(turn_id,position)); CREATE TABLE item_images(item_id TEXT,data BLOB); CREATE TABLE projects(id TEXT,directory TEXT); CREATE TABLE session_workspaces(session_id TEXT,project_id TEXT);").unwrap();
+        c.execute_batch("CREATE TABLE sessions(id TEXT PRIMARY KEY); CREATE TABLE branches(id TEXT PRIMARY KEY,session_id TEXT,head TEXT,fork TEXT,rowid_ordered INTEGER NOT NULL DEFAULT 0); CREATE TABLE turns(id TEXT PRIMARY KEY,session_id TEXT,branch_id TEXT,created_at TEXT,state TEXT,state_kind TEXT GENERATED ALWAYS AS (json_extract(state,'$.kind')) VIRTUAL); CREATE INDEX turns_session ON turns(session_id,id); CREATE INDEX turns_session_order ON turns(session_id); CREATE INDEX turns_branch_state ON turns(session_id,branch_id,state_kind); CREATE TABLE items(id TEXT PRIMARY KEY,session_id TEXT,turn_id TEXT,position INTEGER,body TEXT,provider TEXT,kind TEXT GENERATED ALWAYS AS (json_extract(body,'$.kind')) VIRTUAL, UNIQUE(turn_id,position)); CREATE TABLE item_images(item_id TEXT,data BLOB); CREATE TABLE projects(id TEXT,directory TEXT); CREATE TABLE session_workspaces(session_id TEXT,project_id TEXT);").unwrap();
         let session = SessionId::new();
+        c.execute("INSERT INTO sessions VALUES(?1)", [session.to_string()])
+            .unwrap();
         let branch = BranchId::new();
         let project = ProjectId::new();
         c.execute(
@@ -530,12 +544,6 @@ mod tests {
         position: crate::HistoryPosition,
     ) -> crate::TurnHistoryPage {
         turn_reads::history(c, branch, position, crate::HistoryLimit::new(2).unwrap()).unwrap()
-    }
-
-    fn comparable(page: crate::TurnHistoryPage) -> serde_json::Value {
-        let mut value = serde_json::to_value(page).unwrap();
-        value["range"]["range_id"] = serde_json::Value::Null;
-        value
     }
 
     #[test]
@@ -648,8 +656,8 @@ mod tests {
         .unwrap();
         for (page, position) in pages.into_iter().zip(positions) {
             assert_eq!(
-                comparable(page),
-                comparable(ordinary_page(&c, branch, position))
+                serde_json::to_value(page).unwrap(),
+                serde_json::to_value(ordinary_page(&c, branch, position)).unwrap()
             );
         }
     }
@@ -1119,6 +1127,17 @@ mod tests {
         )
         .unwrap();
         drop(c);
+        let path = dir.path().join("ash.sqlite3");
+        let before = std::fs::read(&path).unwrap();
+        let error = super::super::Store::open(dir.path())
+            .await
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("unsupported database schema 28"), "{error}");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        let backup = dir.path().join("offline-backup.sqlite");
+        ash_migrate::apply(dir.path(), &backup).unwrap();
         let store = super::super::Store::open(dir.path()).await.unwrap();
         let page = store.debug_turns(session, None, None).await.unwrap();
         assert_eq!(page.turns.len(), 1);
@@ -1283,8 +1302,10 @@ mod tests {
     #[test]
     fn debug_branch_paths_preserve_fork_endpoints_and_all_mode_keeps_detached_turns() {
         let c = Connection::open_in_memory().unwrap();
-        c.execute_batch("CREATE TABLE branches(id TEXT,session_id TEXT,head TEXT,fork TEXT,rowid_ordered INTEGER NOT NULL DEFAULT 0); CREATE TABLE turns(id TEXT PRIMARY KEY,session_id TEXT,branch_id TEXT,created_at TEXT,state TEXT,state_kind TEXT GENERATED ALWAYS AS (json_extract(state,'$.kind')) VIRTUAL); CREATE INDEX turns_session_order ON turns(session_id); CREATE INDEX turns_branch_state ON turns(session_id,branch_id,state_kind); CREATE TABLE items(id TEXT,session_id TEXT,turn_id TEXT,position INTEGER,body TEXT,kind TEXT GENERATED ALWAYS AS (json_extract(body,'$.kind')) VIRTUAL); CREATE TABLE projects(id TEXT,directory TEXT); CREATE TABLE session_workspaces(session_id TEXT,project_id TEXT);").unwrap();
+        c.execute_batch("CREATE TABLE sessions(id TEXT PRIMARY KEY); CREATE TABLE branches(id TEXT,session_id TEXT,head TEXT,fork TEXT,rowid_ordered INTEGER NOT NULL DEFAULT 0); CREATE TABLE turns(id TEXT PRIMARY KEY,session_id TEXT,branch_id TEXT,created_at TEXT,state TEXT,state_kind TEXT GENERATED ALWAYS AS (json_extract(state,'$.kind')) VIRTUAL); CREATE INDEX turns_session_order ON turns(session_id); CREATE INDEX turns_branch_state ON turns(session_id,branch_id,state_kind); CREATE TABLE items(id TEXT,session_id TEXT,turn_id TEXT,position INTEGER,body TEXT,kind TEXT GENERATED ALWAYS AS (json_extract(body,'$.kind')) VIRTUAL); CREATE TABLE projects(id TEXT,directory TEXT); CREATE TABLE session_workspaces(session_id TEXT,project_id TEXT);").unwrap();
         let session = SessionId::new();
+        c.execute("INSERT INTO sessions VALUES(?1)", [session.to_string()])
+            .unwrap();
         let other = SessionId::new();
         let parent_branch = BranchId::new();
         let fork = BranchId::new();

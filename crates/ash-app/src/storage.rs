@@ -1,7 +1,12 @@
 mod bots;
 mod branch_order;
+mod collaboration_reads;
 mod creation_source;
+pub(crate) use collaboration_reads::CollaborationQuery;
 mod debug_reads;
+mod dispatch;
+pub(crate) use dispatch::DispatchClaim;
+pub(crate) use dispatch::DispatchState;
 mod goals;
 #[cfg(test)]
 mod images;
@@ -9,22 +14,27 @@ pub(crate) mod timeline;
 pub(crate) mod turn_reads;
 
 mod history_api;
+pub(crate) use history_api::CompactionClaim;
 mod operations;
+pub(crate) use operations::ToolChild;
 mod read_api;
-pub(crate) use read_api::{check_detail_size, SessionFacts};
+pub(crate) use read_api::check_detail_size;
+#[cfg(test)]
+pub(crate) use read_api::{capture_history_preview, overlay_history_preview};
 mod requests;
 mod schedules;
 pub mod transactions;
 #[path = "turn_storage.rs"]
 pub(crate) mod turns;
 mod workspaces;
-use crate::{ArchivedSession, Project, Session, SessionArchiveTarget};
+use crate::{Project, Session, SessionArchiveTarget};
 use ash_core::{AppError, AshError, BranchId, Input, ProjectId, SessionId, Usage};
+#[cfg(test)]
 pub(crate) use requests::AgentCreation;
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::{de::DeserializeOwned, Serialize};
 use std::{collections::HashSet, path::Path, sync::Arc, thread};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, RwLock};
 pub(crate) type Result<T> = std::result::Result<T, AshError>;
 fn db(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> AshError {
     AshError::Storage(error.into())
@@ -106,14 +116,74 @@ enum Job {
     Run(Work),
     Close(oneshot::Sender<()>),
 }
+#[cfg(test)]
 #[derive(Clone, Copy)]
 pub(crate) enum StartPermission {
     Queued,
     Resume,
 }
+/// Volatile barriers only; durable dispatch admission remains in SQLite.
+#[derive(Default, Clone)]
+pub(crate) struct LiveControl {
+    pub(crate) scopes: HashSet<SessionId>,
+    pub(crate) branches: HashSet<SessionId>,
+    pub(crate) pending_stops: HashSet<SessionId>,
+    pub(crate) stop_settled: std::collections::HashMap<SessionId, StopCompletion>,
+    pub(crate) shutdown: bool,
+}
+impl LiveControl {
+    pub(crate) fn is_stopping(&self, session: &Session) -> bool {
+        self.shutdown
+            || self.branches.contains(&session.id)
+            || self.scopes.contains(&session.id)
+            || self.scopes.contains(&session.root_id)
+    }
+}
+#[derive(Clone, Default)]
+pub(crate) struct StopCompletion {
+    pub(crate) settled: ash_core::CancellationToken,
+    host_interrupt: Option<crate::OperationId>,
+}
+
+type ToolInterrupts =
+    std::collections::HashMap<ash_core::ItemId, (SessionId, ash_core::CancellationToken)>;
+
+#[derive(Clone, Default)]
+struct ExecutionSignals {
+    cancel: ash_core::CancellationToken,
+    retired: ash_core::CancellationToken,
+    tool_interrupts: Arc<parking_lot::Mutex<ToolInterrupts>>,
+}
+
+pub(crate) struct PendingDeletion {
+    root: SessionId,
+    pub(crate) reply: oneshot::Sender<Result<()>>,
+}
+
 #[derive(Clone)]
 pub(crate) struct Store {
     sender: mpsc::Sender<Job>,
+    pub(crate) input_changes: Arc<dispatch::InputChanges>,
+    pub(crate) drain_waits: Arc<dispatch::DrainWaits>,
+    pub(crate) pending_host_waits: Arc<parking_lot::Mutex<Vec<crate::waiting::HostWaitRequest>>>,
+    pub(crate) schedule_tokens:
+        Arc<parking_lot::Mutex<std::collections::HashMap<uuid::Uuid, ash_core::CancellationToken>>>,
+    pub(crate) observers: Arc<parking_lot::Mutex<crate::observation::Registry>>,
+    executions:
+        Arc<parking_lot::Mutex<std::collections::HashMap<ash_core::TurnId, ExecutionSignals>>>,
+    pub(crate) shutdown: ash_core::CancellationToken,
+    pub(crate) active_parts: Arc<parking_lot::RwLock<crate::active_parts::LiveParts>>,
+    pub(crate) control: Arc<parking_lot::RwLock<LiveControl>>,
+    pub(crate) pending_deletions:
+        Arc<parking_lot::Mutex<std::collections::HashMap<SessionId, PendingDeletion>>>,
+    pub(crate) goal_drivers: Arc<parking_lot::Mutex<crate::goal_driver::GoalDrivers>>,
+    pub(crate) reservations: Arc<
+        parking_lot::Mutex<
+            std::collections::HashMap<SessionId, crate::runtime::SharedReservations>,
+        >,
+    >,
+    directory: Arc<RwLock<Option<ash_migrate::LockedDirectory>>>,
+    pub(crate) model_save: Arc<tokio::sync::Mutex<()>>,
 }
 pub(crate) fn update_session_in(
     tx: &rusqlite::Transaction<'_>,
@@ -148,20 +218,46 @@ pub(crate) fn update_session_in(
     }
     Ok(())
 }
+fn resolve_session_model_in(
+    tx: &rusqlite::Transaction<'_>,
+    mut session: Session,
+    is_bot: bool,
+    catalog: &crate::models::SharedCatalog,
+) -> Result<(Session, Arc<crate::Models>)> {
+    let catalog = catalog.read();
+    let desired = if is_bot {
+        bots::model_override(tx, session.id)?.unwrap_or_else(|| catalog.selected.clone())
+    } else {
+        session.config.model.as_str().to_owned()
+    };
+    let selected = if catalog.models.context_window(&desired).is_ok() {
+        desired
+    } else {
+        catalog.selected.clone()
+    };
+    if session.config.model.as_str() != selected {
+        session.config.model = ash_core::ModelId::new(selected);
+        update_session_in(tx, &session, session.revision)?;
+        session = get_session(tx, session.id)?;
+    }
+    Ok((session, catalog.models.clone()))
+}
+
 fn set_session_archived_in(
     tx: &rusqlite::Transaction<'_>,
     id: SessionId,
     archived: bool,
     expected: u64,
 ) -> Result<u64> {
-    tx.query_row(
-        "UPDATE sessions SET archived=?2,revision=revision+1 WHERE id=?1 AND revision=?3 RETURNING revision",
+    let revision = tx.query_row(
+        "UPDATE sessions SET archived=?2,revision=revision+1,dispatch_state=CASE WHEN ?2 AND dispatch_state IN ('queued','resume') THEN 'idle' ELSE dispatch_state END WHERE id=?1 AND revision=?3 RETURNING revision",
         params![id.to_string(), archived, integer(expected)?],
         |row| natural(row, "revision"),
     )
     .optional()
     .map_err(db)?
-    .ok_or(AppError::Conflict.into())
+    .ok_or(AppError::Conflict)?;
+    Ok(revision)
 }
 fn recover_database(mut connection: Connection) -> Result<Connection> {
     connection
@@ -178,6 +274,7 @@ fn recover_database(mut connection: Connection) -> Result<Connection> {
         |row| id(row, "id"),
     )?;
     transactions::recover_in(&tx, &now())?;
+    dispatch::reset_boot(&tx)?;
     for id in running {
         requests::finish_in(&tx, &transactions::get_turn(&tx, id)?)?;
     }
@@ -192,21 +289,50 @@ const LISTED_PROJECTS_SQL: &str = "SELECT p.* FROM projects p WHERE (
         AND NOT EXISTS(SELECT 1 FROM bots b WHERE b.session_id=s.id))
 )";
 
+fn tool_owner(
+    c: &Connection,
+    flags: &LiveControl,
+    context: &ash_core::ToolContext,
+) -> Result<Session> {
+    if flags.shutdown {
+        return Err(AppError::StorageUnavailable.into());
+    }
+    if context.cancellation.is_cancelled() {
+        return Err(AshError::Cancelled);
+    }
+    let owner = get_session(c, context.session_id)?;
+    if flags.is_stopping(&owner) {
+        return Err(AppError::Busy.into());
+    }
+    let branch = transactions::get_branch(c, owner.selected_branch_id)?;
+    if branch.head
+        != Some(ash_core::TurnHead::Running {
+            turn_id: context.turn_id,
+        })
+    {
+        return Err(AppError::Conflict.into());
+    }
+    Ok(owner)
+}
+
 impl Store {
     pub async fn open(directory: &Path) -> Result<Self> {
-        let directory = directory.to_owned();
+        let path = directory.to_owned();
+        let directory = Arc::new(RwLock::new(None));
+        let owner = directory.clone();
         let (sender, mut receiver) = mpsc::channel::<Job>(128);
         let (ready, result) = oneshot::channel();
         thread::Builder::new()
             .name("ash-sqlite".into())
             .spawn(move || {
                 let opened = (|| {
-                    let lock = ash_migrate::LockedDirectory::acquire(&directory).map_err(db)?;
+                    let lock = ash_migrate::LockedDirectory::acquire(&path).map_err(db)?;
                     let connection = recover_database(lock.open_database().map_err(db)?)?;
                     Ok::<_, AshError>((connection, lock))
                 })();
                 match opened {
-                    Ok((mut connection, _lock)) => {
+                    Ok((mut connection, lock)) => {
+                        *owner.blocking_write() = Some(lock);
                         let closed = if ready.send(Ok(())).is_ok() {
                             loop {
                                 match receiver.blocking_recv() {
@@ -219,7 +345,8 @@ impl Store {
                             None
                         };
                         drop(connection);
-                        drop(_lock);
+                        // Only shutdown waits for readers, before releasing the directory to another host.
+                        drop(owner.blocking_write().take());
                         if let Some(reply) = closed {
                             let _ = reply.send(());
                         }
@@ -231,7 +358,55 @@ impl Store {
             })
             .map_err(AshError::Io)?;
         result.await.map_err(|_| AppError::StorageUnavailable)??;
-        Ok(Self { sender })
+        Ok(Self {
+            sender,
+            input_changes: Default::default(),
+            drain_waits: Default::default(),
+            pending_host_waits: Default::default(),
+            schedule_tokens: Default::default(),
+            observers: Default::default(),
+            directory,
+            active_parts: Default::default(),
+            executions: Default::default(),
+            shutdown: Default::default(),
+            control: Default::default(),
+            pending_deletions: Default::default(),
+            goal_drivers: Default::default(),
+            reservations: Default::default(),
+            model_save: Default::default(),
+        })
+    }
+    pub(crate) async fn read<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&Connection) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let access = self.directory.clone().read_owned().await;
+        tokio::task::spawn_blocking(move || {
+            let directory = access.as_ref().ok_or(AppError::StorageUnavailable)?;
+            let mut connection = directory.open_read_only().map_err(db)?;
+            connection
+                .busy_timeout(std::time::Duration::from_secs(2))
+                .map_err(db)?;
+            let snapshot = connection.transaction().map_err(db)?;
+            work(&snapshot)
+        })
+        .await
+        .map_err(db)?
+    }
+    /// Advisory reads validate the tool invocation in the same committed
+    /// snapshot as its data. They do not wait for the execution coordinator.
+    async fn read_tool_snapshot<T: Send + 'static>(
+        &self,
+        context: ash_core::ToolContext,
+        select: impl FnOnce(&Connection, Session, LiveControl) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let control = self.control.clone();
+        self.read(move |db| {
+            let flags = control.read().clone();
+            let owner = tool_owner(db, &flags, &context)?;
+            select(db, owner, flags)
+        })
+        .await
     }
     pub async fn call<T: Send + 'static>(
         &self,
@@ -246,7 +421,23 @@ impl Store {
             .map_err(|_| AppError::StorageUnavailable)?;
         result.await.map_err(|_| AppError::StorageUnavailable)?
     }
+    pub(crate) async fn subscribe(&self, observer: u64, scope: crate::Scope) -> Result<()> {
+        let registry = self.observers.clone();
+        self.call(move |c| {
+            let root = match &scope {
+                crate::Scope::Projects => None,
+                crate::Scope::Project { project_id } => {
+                    get_project(c, *project_id)?;
+                    None
+                }
+                crate::Scope::Session { session_id } => Some(get_session(c, *session_id)?.root_id),
+            };
+            registry.lock().subscribe(observer, scope, root)
+        })
+        .await
+    }
     pub async fn close(&self) -> Result<()> {
+        self.shutdown.cancel();
         let (reply, result) = oneshot::channel();
         self.sender
             .send(Job::Close(reply))
@@ -255,11 +446,8 @@ impl Store {
         result.await.map_err(|_| AppError::StorageUnavailable)?;
         Ok(())
     }
-    pub async fn project(&self, id: ProjectId) -> Result<Project> {
-        self.call(move |c| get_project(c, id)).await
-    }
     pub async fn projects(&self) -> Result<Vec<Project>> {
-        self.call(|c| {
+        self.read(|c| {
             query(
                 c,
                 &format!("{LISTED_PROJECTS_SQL} ORDER BY p.sort_order"),
@@ -270,7 +458,7 @@ impl Store {
         .await
     }
     pub(crate) async fn listed_project(&self, id: ProjectId) -> Result<Option<Project>> {
-        self.call(move |c| {
+        self.read(move |c| {
             c.query_row(
                 &format!("{LISTED_PROJECTS_SQL} AND p.id=?1"),
                 [id.to_string()],
@@ -283,7 +471,7 @@ impl Store {
     }
     pub async fn registered_workspace(&self, directory: &Path) -> Result<Project> {
         let directory = directory.to_string_lossy().into_owned();
-        self.call(move |c| {
+        self.read(move |c| {
             c.query_row(
                 "SELECT p.* FROM projects p LEFT JOIN bot_workspaces w ON w.project_id=p.id
                  WHERE p.directory=?1 AND (w.project_id IS NULL OR w.bot_id IS NOT NULL OR EXISTS (
@@ -303,12 +491,18 @@ impl Store {
         &self,
         directory: std::path::PathBuf,
         name: Option<String>,
+        permit: Option<tokio::sync::OwnedSemaphorePermit>,
     ) -> Result<Project> {
+        let store = self.clone();
         self.call(move |c| {
+            let _permit = permit;
+            let flags = store.control.read();
+            if flags.shutdown { return Err(AppError::Busy.into()); }
             let tx = c.transaction().map_err(db)?;
             tx.execute("INSERT INTO projects(id,directory,name,sort_order) VALUES(?1,?2,?3,(SELECT coalesce(max(sort_order),-1)+1 FROM projects)) ON CONFLICT(directory) DO UPDATE SET archived=0,name=coalesce(excluded.name,projects.name)", params![ProjectId::new().to_string(), directory.to_string_lossy(), name]).map_err(db)?;
             let result = tx.query_row("SELECT * FROM projects WHERE directory=?1", [directory.to_string_lossy()], project).map_err(db)?;
             tx.commit().map_err(db)?;
+            store.input_changes.notify_project(result.id);
             Ok(result)
         })
         .await
@@ -324,63 +518,77 @@ impl Store {
         self.call(move |c| select_sessions(c, project, root, Ok))
             .await
     }
-    pub async fn replay_session_start(
+    pub(crate) async fn start_session(
         &self,
-        session: SessionId,
-        project: ProjectId,
-        model: String,
-        item: ash_core::ItemId,
-        input: Input,
-    ) -> Result<Option<BranchId>> {
-        self.call(move |c| start_receipt(c, session, project, &model, item, &input))
-            .await
-    }
-
-    pub async fn start_session(
-        &self,
-        value: Session,
-        item: ash_core::ItemId,
-        input: Input,
+        request: SessionStart,
+        permit: Option<tokio::sync::OwnedSemaphorePermit>,
+        build: impl FnOnce(SessionId, ProjectId, &str) -> Result<Session> + Send + 'static,
     ) -> Result<(BranchId, bool)> {
+        let store = self.clone();
         self.call(move |c| {
+            let _permit = permit;
+            let SessionStart { id, project_id, model, item_id, input } = request;
+            let control = store.control.read();
             let tx = c.transaction().map_err(db)?;
-            let model = value.config.model.as_str();
-            if let Some(branch) = start_receipt(&tx, value.id, value.project_id, model, item, &input)? {
+            // Replay stays valid even when the original model is no longer configured.
+            if let Some(branch) = start_receipt(&tx, id, project_id, &model, item_id, &input)? {
                 return Ok((branch, false));
             }
+            if control.shutdown {
+                return Err(AppError::Busy.into());
+            }
+            ensure_session_id_available(&tx, id)?;
+            let value = build(id, project_id, &model)?;
             let input_hash = start_input_hash(&input)?;
+            let branch = value.selected_branch_id;
             create_session_in(&tx, &value, None)?;
-            submit_in(&tx, value.selected_branch_id, item, input, ash_core::MessageSource::User, None, ash_core::InputMode::Followup)?;
-            tx.execute("INSERT INTO session_starts(session_id,project_id,model,branch_id,input_item_id,input_hash) VALUES(?1,?2,?3,?4,?5,?6)", params![value.id.to_string(), value.project_id.to_string(), model, value.selected_branch_id.to_string(), item.to_string(), input_hash]).map_err(db)?;
+            submit_in(&tx, branch, item_id, input, ash_core::MessageSource::User, None, ash_core::InputMode::Followup)?;
+            tx.execute("INSERT INTO session_starts(session_id,project_id,model,branch_id,input_item_id,input_hash) VALUES(?1,?2,?3,?4,?5,?6)", params![id.to_string(), project_id.to_string(), model, branch.to_string(), item_id.to_string(), input_hash]).map_err(db)?;
             tx.commit().map_err(db)?;
-            Ok((value.selected_branch_id, true))
+            store.notify_input(id, false);
+            Ok((branch, true))
         }).await
     }
 
+    pub(crate) async fn create_root(
+        &self,
+        workspace: Option<ProjectId>,
+        permit: Option<tokio::sync::OwnedSemaphorePermit>,
+        build: impl FnOnce() -> Result<Session> + Send + 'static,
+    ) -> Result<()> {
+        let store = self.clone();
+        self.call(move |c| {
+            let _permit = permit;
+            let control = store.control.read();
+            if control.shutdown {
+                return Err(AppError::Busy.into());
+            }
+            let tx = c.transaction().map_err(db)?;
+            let value = build()?;
+            if create_session_once(&tx, &value, workspace)? {
+                tx.commit().map_err(db)?;
+                store.input_changes.notify_session(value.id);
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    #[cfg(test)]
     pub async fn create_session(&self, value: Session) -> Result<()> {
         self.create_session_with_workspace(value, None).await
     }
+    #[cfg(test)]
     pub async fn create_session_with_workspace(
         &self,
         value: Session,
         workspace: Option<ProjectId>,
     ) -> Result<()> {
         self.call(move |c| {
-            match get_session(c, value.id) {
-                Ok(existing) => {
-                    let selected = workspaces::selected_in(c, &value, workspace)?;
-                    return if workspaces::same_creation(c, &existing, &value, selected)? {
-                        Ok(())
-                    } else {
-                        Err(AppError::Conflict.into())
-                    };
-                }
-                Err(AshError::App(AppError::NotFound)) => {}
-                Err(error) => return Err(error),
-            }
             let tx = c.transaction().map_err(db)?;
-            create_session_in(&tx, &value, workspace)?;
-            tx.commit().map_err(db)?;
+            if create_session_once(&tx, &value, workspace)? {
+                tx.commit().map_err(db)?;
+            }
             Ok(())
         })
         .await
@@ -399,19 +607,112 @@ impl Store {
     pub async fn set_preference(&self, key: String, value: String) -> Result<()> {
         self.call(move |c| c.execute("INSERT INTO preferences(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value", params![key, value]).map(|_| ()).map_err(db)).await
     }
-    pub async fn set_optional_preference(&self, key: String, value: Option<String>) -> Result<()> {
-        match value {
-            Some(value) => self.set_preference(key, value).await,
-            None => {
-                self.call(move |c| {
-                    c.execute("DELETE FROM preferences WHERE key=?1", [key])
-                        .map(|_| ())
-                        .map_err(db)
-                })
-                .await
-            }
-        }
+    pub(crate) async fn model_defaults(
+        &self,
+        catalog: crate::models::SharedCatalog,
+    ) -> Result<crate::ModelDefaults> {
+        self.read(move |c| {
+            let catalog = catalog.read();
+            let child_model = c
+                .query_row(
+                    "SELECT value FROM preferences WHERE key='child_model'",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(db)?;
+            Ok(crate::ModelDefaults {
+                model: catalog.selected.clone(),
+                child_model,
+            })
+        })
+        .await
     }
+    pub(crate) async fn set_model_preference(
+        &self,
+        catalog: crate::models::SharedCatalog,
+        model: Option<String>,
+        child: bool,
+        permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    ) -> Result<()> {
+        let control = self.control.clone();
+        self.call(move |c| {
+            let _permit = permit;
+            let guard = control.read();
+            if guard.shutdown { return Err(AppError::StorageUnavailable.into()); }
+            let mut current = catalog.write();
+            if let Some(value) = model.as_deref() {
+                current.models.context_window(value).map_err(|e| AshError::Config(e.into()))?;
+            }
+            let key = if child { "child_model" } else { "model" };
+            if let Some(value) = model {
+                c.execute("INSERT INTO preferences(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value", params![key, value]).map_err(db)?;
+                if !child { current.selected = value; }
+            } else {
+                c.execute("DELETE FROM preferences WHERE key=?1", [key]).map_err(db)?;
+            }
+            Ok(())
+        }).await
+    }
+    pub(crate) async fn publish_models(
+        &self,
+        catalog: crate::models::SharedCatalog,
+        models: crate::Models,
+    ) -> Result<()> {
+        self.call(move |c| {
+            let preferred: Option<String> = c
+                .query_row("SELECT value FROM preferences WHERE key='model'", [], |r| {
+                    r.get(0)
+                })
+                .optional()
+                .map_err(db)?;
+            let selected = models
+                .select(None, preferred.as_deref())
+                .map_err(|e| AshError::Config(e.into()))?;
+            *catalog.write() = crate::models::Catalog {
+                models: Arc::new(models),
+                selected,
+            };
+            Ok(())
+        })
+        .await
+    }
+    pub(crate) async fn rename_session(
+        &self,
+        id: SessionId,
+        title: String,
+        expected: u64,
+        permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    ) -> Result<()> {
+        if title.trim().is_empty() {
+            return Err(AshError::Config("session title must not be empty".into()));
+        }
+        let control = self.control.clone();
+        let changes = self.input_changes.clone();
+        self.call(move |c| {
+            let _permit = permit;
+            let flags = control.read();
+            if flags.branches.contains(&id) || flags.shutdown {
+                return Err(AppError::Busy.into());
+            }
+            let tx = c.transaction().map_err(db)?;
+            get_session(&tx, id)?;
+            let changed = tx
+                .execute(
+                    "UPDATE sessions SET title=?2,revision=revision+1 WHERE id=?1 AND revision=?3",
+                    params![id.to_string(), title.trim(), integer(expected)?],
+                )
+                .map_err(db)?;
+            if changed == 0 {
+                return Err(AppError::Conflict.into());
+            }
+            tx.commit().map_err(db)?;
+            changes.notify_session(id);
+            Ok(())
+        })
+        .await
+    }
+    #[cfg(test)]
     pub async fn update_session(&self, value: Session, expected: u64) -> Result<()> {
         self.call(move |c| {
             let tx = c.transaction().map_err(db)?;
@@ -420,18 +721,54 @@ impl Store {
         })
         .await
     }
+    pub(crate) async fn resolve_session_model(
+        &self,
+        id: SessionId,
+        is_bot: bool,
+        expected: Option<u64>,
+        catalog: crate::models::SharedCatalog,
+    ) -> Result<(Session, Arc<crate::Models>)> {
+        let control = self.control.clone();
+        self.call(move |c| {
+            let flags = control.read();
+            let tx = c.transaction().map_err(db)?;
+            let session = get_session(&tx, id)?;
+            if flags.is_stopping(&session) {
+                return Err(AppError::Busy.into());
+            }
+            if expected.is_some_and(|revision| revision != session.revision) {
+                return Err(AppError::Conflict.into());
+            }
+            let resolved = resolve_session_model_in(&tx, session, is_bot, &catalog)?;
+            tx.commit().map_err(db)?;
+            Ok(resolved)
+        })
+        .await
+    }
     pub async fn set_session_archived(
         &self,
         id: SessionId,
         archived: bool,
         expected: u64,
-    ) -> Result<SessionId> {
+    ) -> Result<()> {
+        let store = self.clone();
         self.call(move |c| {
+            let flags = store.control.read();
+            if flags.shutdown || flags.branches.contains(&id) {
+                return Err(AppError::Busy.into());
+            }
             let tx = c.transaction().map_err(db)?;
             let root = get_session(&tx, id)?.root_id;
             set_session_archived_in(&tx, id, archived, expected)?;
             tx.commit().map_err(db)?;
-            Ok(root)
+            if archived {
+                store
+                    .goal_drivers
+                    .lock()
+                    .disarm(root, crate::GoalDisarmReason::Inactive);
+            }
+            store.input_changes.notify_session(id);
+            Ok(())
         })
         .await
     }
@@ -439,20 +776,29 @@ impl Store {
         &self,
         project_id: ProjectId,
         targets: Vec<SessionArchiveTarget>,
-    ) -> Result<Vec<ArchivedSession>> {
+        permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    ) -> Result<()> {
         if targets.is_empty() {
             return Err(AshError::Config("archive batch must not be empty".into()));
         }
-        let mut seen = HashSet::with_capacity(targets.len());
-        if targets.iter().any(|target| !seen.insert(target.session_id)) {
+        let mut roots = HashSet::with_capacity(targets.len());
+        if targets
+            .iter()
+            .any(|target| !roots.insert(target.session_id))
+        {
             return Err(AshError::Config(
                 "duplicate session in archive batch".into(),
             ));
         }
+        let store = self.clone();
         self.call(move |c| {
+            let _permit = permit;
+            let flags = store.control.read();
+            if flags.shutdown || !flags.branches.is_disjoint(&roots) {
+                return Err(AppError::Busy.into());
+            }
             let tx = c.transaction().map_err(db)?;
             get_project(&tx, project_id)?;
-            let mut archived = Vec::with_capacity(targets.len());
             for target in targets {
                 let session = get_session(&tx, target.session_id)?;
                 if session.project_id != project_id || session.parent_id.is_some() {
@@ -461,38 +807,112 @@ impl Store {
                 if session.archived || session.revision != target.expected_revision {
                     return Err(AppError::Conflict.into());
                 }
-                let revision =
-                    set_session_archived_in(&tx, session.id, true, target.expected_revision)?;
-                archived.push(ArchivedSession {
-                    session_id: session.id,
-                    revision,
-                });
+                set_session_archived_in(&tx, session.id, true, target.expected_revision)?;
             }
             tx.commit().map_err(db)?;
-            Ok(archived)
+            {
+                let mut goals = store.goal_drivers.lock();
+                for root in &roots {
+                    goals.disarm(*root, crate::GoalDisarmReason::Inactive);
+                }
+            }
+            store.input_changes.notify_archived(project_id, roots);
+            Ok(())
         })
         .await
     }
     /// An explicit session model choice also pins a Bot override, in the same revision transaction.
-    pub async fn set_session_model(&self, value: Session, expected: u64) -> Result<()> {
+    pub(crate) async fn set_session_model(
+        &self,
+        id: SessionId,
+        model: String,
+        expected: u64,
+        catalog: crate::models::SharedCatalog,
+        permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    ) -> Result<()> {
+        let store = self.clone();
         self.call(move |c| {
+            let _permit = permit;
+            let flags = store.control.read();
             let tx = c.transaction().map_err(db)?;
+            let mut value = get_session(&tx, id)?;
+            let running: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM turns WHERE session_id=?1 AND state_kind='running')", [id.to_string()], |row| row.get(0)).map_err(db)?;
+            if running || flags.is_stopping(&value) { return Err(AppError::Busy.into()); }
+            catalog.read().models.context_window(&model).map_err(|e| AshError::Config(e.into()))?;
+            value.config.model = ash_core::ModelId::new(model);
             update_session_in(&tx, &value, expected)?;
             tx.execute(
                 "UPDATE bots SET model_override=?2 WHERE session_id=?1",
-                params![value.id.to_string(), value.config.model.as_str()],
-            )
-            .map_err(db)?;
-            tx.commit().map_err(db)
+                params![id.to_string(), value.config.model.as_str()],
+            ).map_err(db)?;
+            tx.commit().map_err(db)?;
+            store.input_changes.notify_session(id);
+            Ok(())
+        }).await
+    }
+    pub(crate) async fn request_delete(
+        &self,
+        id: SessionId,
+        expected: u64,
+        require_bot: bool,
+    ) -> Result<()> {
+        let store = self.clone();
+        let (reply, result) = oneshot::channel();
+        self.call(move |c| {
+            let mut flags = store.control.write();
+            if flags.shutdown {
+                return Err(AppError::StorageUnavailable.into());
+            }
+            let tx = c.transaction().map_err(db)?;
+            let owner = get_session(&tx, id)?;
+            if require_bot && bots::bot_enabled(&tx, id)?.is_none() {
+                return Err(AppError::NotFound.into());
+            }
+            ensure_no_bot_threads(&tx, id)?;
+            if owner.revision != expected {
+                return Err(AppError::Conflict.into());
+            }
+            let mut deletes = store.pending_deletions.lock();
+            if flags.is_stopping(&owner)
+                || deletes
+                    .values()
+                    .any(|pending| pending.root == owner.root_id)
+            {
+                return Err(AppError::Busy.into());
+            }
+            dispatch::pause_scope(&tx, &owner)?;
+            tx.commit().map_err(db)?;
+            store
+                .goal_drivers
+                .lock()
+                .disarm(owner.root_id, crate::GoalDisarmReason::Stop);
+            deletes.insert(
+                id,
+                PendingDeletion {
+                    root: owner.root_id,
+                    reply,
+                },
+            );
+            flags.scopes.insert(id);
+            flags.pending_stops.insert(id);
+            store.input_changes.ready.notify_one();
+            Ok(())
         })
-        .await
+        .await?;
+        tokio::select! {
+            biased;
+            result = result => result.map_err(|_| AppError::OutcomeUnknown)?,
+            _ = self.shutdown.cancelled() => Err(AppError::StorageUnavailable.into()),
+        }
     }
     pub async fn delete_session(&self, id: SessionId) -> Result<Vec<Session>> {
+        let observers = self.observers.clone();
         self.call(move |c| {
             let tx = c.transaction().map_err(db)?;
             tx.execute_batch("PRAGMA defer_foreign_keys=ON;")
                 .map_err(db)?;
             get_session(&tx, id)?;
+            ensure_no_bot_threads(&tx, id)?;
             let deleted = query(
                 &tx,
                 "SELECT * FROM sessions WHERE id=?1 OR root_id=?1",
@@ -508,6 +928,7 @@ impl Store {
             )
             .map_err(db)?;
             tx.commit().map_err(db)?;
+            observers.lock().deleted(&deleted);
             Ok(deleted)
         })
         .await
@@ -517,6 +938,7 @@ impl Store {
         id: ProjectId,
         before_project_id: Option<ProjectId>,
     ) -> Result<()> {
+        let changes = self.input_changes.clone();
         self.call(move |c| {
             let tx = c.transaction().map_err(db)?;
             let source = get_project(&tx, id)?;
@@ -552,7 +974,9 @@ impl Store {
                 )
                 .map_err(db)?;
             }
-            tx.commit().map_err(db)
+            tx.commit().map_err(db)?;
+            changes.notify_projects();
+            Ok(())
         })
         .await
     }
@@ -561,20 +985,40 @@ impl Store {
         id: ProjectId,
         name: Option<String>,
         archived: bool,
+        permit: Option<tokio::sync::OwnedSemaphorePermit>,
     ) -> Result<Project> {
+        let store = self.clone();
         self.call(move |c| {
-            let changed = c
-                .execute(
-                    "UPDATE projects SET name=?2,archived=?3 WHERE id=?1",
-                    params![id.to_string(), name, archived],
-                )
-                .map_err(db)?;
-            if changed == 0 {
-                return Err(AppError::NotFound.into());
+            let _permit = permit;
+            let flags = store.control.read();
+            if flags.shutdown { return Err(AppError::Busy.into()); }
+            let tx = c.transaction().map_err(db)?;
+            let changed = tx.execute(
+                "UPDATE projects SET name=?2,archived=?3 WHERE id=?1",
+                params![id.to_string(), name, archived],
+            ).map_err(db)?;
+            if changed == 0 { return Err(AppError::NotFound.into()); }
+            let project = get_project(&tx, id)?;
+            let mut disarmed = Vec::new();
+            if archived {
+                tx.execute("UPDATE sessions SET dispatch_state='idle' WHERE project_id=?1 AND dispatch_state IN ('queued','resume')", [id.to_string()]).map_err(db)?;
+                let roots = store.goal_drivers.lock().armed_roots();
+                for root in roots {
+                    let belongs: bool = tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM sessions s JOIN session_workspaces w ON w.session_id=s.id WHERE s.id=?1 AND (s.project_id=?2 OR w.project_id=?2))",
+                        params![root.to_string(), id.to_string()], |row| row.get(0),
+                    ).map_err(db)?;
+                    if belongs { disarmed.push(root); }
+                }
             }
-            get_project(c, id)
-        })
-        .await
+            tx.commit().map_err(db)?;
+            if !disarmed.is_empty() {
+                let mut goals = store.goal_drivers.lock();
+                for root in disarmed { goals.disarm(root, crate::GoalDisarmReason::Inactive); }
+            }
+            store.input_changes.notify_project(id);
+            Ok(project)
+        }).await
     }
 }
 fn get_project(c: &Connection, id: ProjectId) -> Result<Project> {
@@ -586,6 +1030,21 @@ fn get_project(c: &Connection, id: ProjectId) -> Result<Project> {
     .optional()
     .map_err(db)?
     .ok_or(AppError::NotFound.into())
+}
+fn ensure_no_bot_threads(c: &Connection, id: SessionId) -> Result<()> {
+    let has_threads: bool = c
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM bot_threads WHERE owner_id=?1)",
+            [id.to_string()],
+            |row| row.get(0),
+        )
+        .map_err(db)?;
+    if has_threads {
+        return Err(AshError::Config(
+            "请先删除已接入的外部会话，再删除 Bot".into(),
+        ));
+    }
+    Ok(())
 }
 fn get_session(c: &Connection, id: SessionId) -> Result<Session> {
     c.query_row(
@@ -648,13 +1107,137 @@ fn item_exists(c: &Connection, id: ash_core::ItemId) -> Result<bool> {
     .map_err(db)
 }
 
+fn startable_input_in(c: &Connection, branch: BranchId) -> Result<bool> {
+    let sql = format!(
+        "SELECT EXISTS(SELECT 1 FROM turns t JOIN items i ON i.id=t.first_item_id
+         WHERE t.branch_id=:branch AND t.state_kind='pending'
+         AND {})",
+        transactions::eligible_input("0")
+    );
+    c.query_row(
+        &sql,
+        rusqlite::named_params! {":branch": branch.to_string()},
+        |row| row.get(0),
+    )
+    .map_err(db)
+}
+
+fn check_inbox_head(
+    c: &Connection,
+    flags: &LiveControl,
+    session: SessionId,
+    branch: BranchId,
+    turn: ash_core::TurnId,
+    cancellation: &ash_core::CancellationToken,
+) -> Result<()> {
+    let owner = get_session(c, session)?;
+    if cancellation.is_cancelled()
+        || flags.is_stopping(&owner)
+        || owner.selected_branch_id != branch
+        || transactions::get_branch(c, branch)?.head
+            != Some(ash_core::TurnHead::Running { turn_id: turn })
+    {
+        return Err(AppError::Conflict.into());
+    }
+    Ok(())
+}
+
 impl Store {
+    pub(crate) fn execution_cancellation(
+        &self,
+        turn: ash_core::TurnId,
+    ) -> ash_core::CancellationToken {
+        self.execution_signals(turn).cancel
+    }
+
+    fn execution_signals(&self, turn: ash_core::TurnId) -> ExecutionSignals {
+        self.executions.lock().entry(turn).or_default().clone()
+    }
+
+    pub(crate) fn retire_execution(&self, turn: ash_core::TurnId) {
+        if let Some(signals) = self.executions.lock().remove(&turn) {
+            signals.retired.cancel();
+        }
+    }
+
+    fn cancel_running(&self, c: &Connection, turn: &ash_core::Turn) -> Result<()> {
+        let root = get_session(c, turn.session_id)?.root_id;
+        self.goal_drivers
+            .lock()
+            .disarm(root, crate::GoalDisarmReason::Stop);
+        // A durable claim can be visible just before Runtime spawns its task.
+        // Both paths use this same per-Turn token; no replacement Turn is affected.
+        self.execution_cancellation(turn.id).cancel();
+        Ok(())
+    }
+
+    pub(crate) async fn cancel_execution(
+        &self,
+        session: SessionId,
+        id: ash_core::TurnId,
+    ) -> Result<()> {
+        let store = self.clone();
+        self.call(move |c| {
+            let turn = transactions::get_turn(c, id)?;
+            if turn.session_id != session {
+                return Err(AppError::NotFound.into());
+            }
+            match turn.state {
+                ash_core::TurnState::Running { .. } => store.cancel_running(c, &turn),
+                ash_core::TurnState::Finished { .. } => Ok(()),
+                ash_core::TurnState::Pending { .. } | ash_core::TurnState::Withdrawn { .. } => {
+                    Err(AppError::Conflict.into())
+                }
+            }
+        })
+        .await
+    }
+
+    pub(crate) async fn cancel_input_execution(
+        &self,
+        session: SessionId,
+        id: ash_core::ItemId,
+    ) -> Result<()> {
+        let store = self.clone();
+        self.call(move |c| {
+            let item = transactions::get_item(c, id)?;
+            if item.session_id != session {
+                return Err(AppError::NotFound.into());
+            }
+            if !matches!(
+                item.body,
+                ash_core::ItemBody::Message {
+                    source: ash_core::MessageSource::User,
+                    submission: Some(_),
+                    ..
+                }
+            ) {
+                return Err(AppError::Conflict.into());
+            }
+            let turn = transactions::get_turn(c, item.turn_id)?;
+            if matches!(turn.state, ash_core::TurnState::Running { .. }) {
+                store.cancel_running(c, &turn)?;
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    #[cfg(test)]
     pub async fn item(&self, id: ash_core::ItemId) -> Result<Arc<ash_core::Item>> {
         self.call(move |c| transactions::get_item(c, id).map(Arc::new))
             .await
     }
+    pub(crate) async fn read_item(&self, id: ash_core::ItemId) -> Result<Arc<ash_core::Item>> {
+        self.read(move |c| transactions::get_item(c, id).map(Arc::new))
+            .await
+    }
+    #[cfg(test)]
     pub async fn turn(&self, id: ash_core::TurnId) -> Result<ash_core::Turn> {
         self.call(move |c| transactions::get_turn(c, id)).await
+    }
+    pub(crate) async fn read_turn(&self, id: ash_core::TurnId) -> Result<ash_core::Turn> {
+        self.read(move |c| transactions::get_turn(c, id)).await
     }
     #[cfg(test)]
     pub async fn items(&self, id: ash_core::TurnId) -> Result<Vec<ash_core::Item>> {
@@ -664,24 +1247,11 @@ impl Store {
     pub async fn item_exists(&self, id: ash_core::ItemId) -> Result<bool> {
         self.call(move |c| item_exists(c, id)).await
     }
-    pub(crate) async fn user_input_target(
-        &self,
-        branch: BranchId,
-        item: ash_core::ItemId,
-    ) -> Result<(Session, bool)> {
-        self.call(move |c| {
-            let branch = transactions::get_branch(c, branch)?;
-            let session = get_session(c, branch.session_id)?;
-            if bots::bot_thread_owner(c, session.root_id)?.is_some() {
-                return Err(AppError::Forbidden.into());
-            }
-            Ok((session, item_exists(c, item)?))
-        })
-        .await
-    }
+    #[cfg(test)]
     pub async fn branch(&self, id: BranchId) -> Result<ash_core::TurnBranch> {
         self.call(move |c| transactions::get_branch(c, id)).await
     }
+    #[cfg(test)]
     pub async fn branches(&self, session: SessionId) -> Result<Vec<ash_core::TurnBranch>> {
         self.call(move |c| branch_records(c, session)).await
     }
@@ -693,39 +1263,76 @@ impl Store {
         self.call(move |c| transactions::history(c, &transactions::get_branch(c, id)?, current))
             .await
     }
-    pub async fn startable_bots(&self) -> Result<Vec<SessionId>> {
-        self.call(|c| {
-            let sql = format!(
-                "SELECT s.id FROM bots b
-                 JOIN sessions s ON s.id=b.session_id
-                 LEFT JOIN bot_threads thread ON thread.session_id=b.session_id
-                 LEFT JOIN bots owner ON owner.session_id=thread.owner_id
-                 WHERE b.enabled=1 AND COALESCE(owner.enabled,1)=1 AND s.archived=0
-                 AND EXISTS(SELECT 1 FROM turns t JOIN items i ON i.id=t.first_item_id
-                     WHERE t.branch_id=s.selected_branch_id AND t.state_kind='pending'
-                     AND json_extract(i.body,'$.submission.original_mode') IN ('followup','steer')
-                     AND {}) ORDER BY s.id",
-                bots::CHANNEL_INPUT_HAS_LIVE_ROUTE
-            );
-            query(c, &sql, [], |r| id(r, "id"))
+    #[cfg(test)]
+    pub async fn startable_input_pending(&self, branch: BranchId) -> Result<bool> {
+        self.read(move |c| startable_input_in(c, branch)).await
+    }
+    pub(crate) async fn read_wait_targets(
+        &self,
+        root: SessionId,
+        owner: SessionId,
+        ids: Option<Vec<SessionId>>,
+        active: HashSet<SessionId>,
+    ) -> Result<Vec<SessionId>> {
+        self.read(move |c| {
+            if let Some(ids) = ids {
+                for id in &ids {
+                    match get_session(c, *id) {
+                        Ok(child) if child.parent_id == Some(owner) => {}
+                        Err(AshError::App(AppError::NotFound)) => {}
+                        Ok(_) => return Err(AppError::Forbidden.into()),
+                        Err(error) => return Err(error),
+                    }
+                }
+                return Ok(ids);
+            }
+            let children = query(
+                c,
+                "SELECT * FROM sessions WHERE root_id=?1 AND parent_id=?2 ORDER BY id",
+                params![root.to_string(), owner.to_string()],
+                session,
+            )?;
+            let mut ids = Vec::new();
+            for child in children {
+                if active.contains(&child.id) || startable_input_in(c, child.selected_branch_id)? {
+                    ids.push(child.id);
+                }
+            }
+            Ok(ids)
         })
         .await
     }
-    pub async fn startable_input_pending(&self, id: BranchId) -> Result<bool> {
-        self.call(move |c| {
-            let sql = format!(
-                "SELECT EXISTS(SELECT 1 FROM turns t JOIN items i ON i.id=t.first_item_id
-                 WHERE t.branch_id=:branch AND t.state_kind='pending'
-                 AND json_extract(i.body,'$.submission.original_mode') IN ('followup','steer')
-                 AND {})",
-                bots::CHANNEL_INPUT_HAS_LIVE_ROUTE
-            );
-            c.query_row(
-                &sql,
-                rusqlite::named_params! {":branch": id.to_string()},
-                |r| r.get(0),
-            )
-            .map_err(db)
+    pub(crate) async fn read_wait_states(
+        &self,
+        ids: Vec<SessionId>,
+        active: HashSet<SessionId>,
+    ) -> Result<Vec<crate::TargetState>> {
+        use crate::{AgentState, TargetState};
+        self.read(move |c| {
+            ids.into_iter()
+                .map(|agent_id| {
+                    let state = match get_session(c, agent_id) {
+                        Err(AshError::App(AppError::NotFound)) => AgentState::Deleted,
+                        Err(error) => return Err(error),
+                        Ok(_) if active.contains(&agent_id) => AgentState::Running,
+                        Ok(target) => {
+                            let dispatch = dispatch::state(c, agent_id)?;
+                            if startable_input_in(c, target.selected_branch_id)? {
+                                if dispatch.is_enabled() {
+                                    AgentState::Queued
+                                } else {
+                                    AgentState::Paused
+                                }
+                            } else if dispatch.is_paused() {
+                                AgentState::Paused
+                            } else {
+                                AgentState::Idle
+                            }
+                        }
+                    };
+                    Ok(TargetState { agent_id, state })
+                })
+                .collect()
         })
         .await
     }
@@ -742,6 +1349,7 @@ impl Store {
             c.query_row("SELECT EXISTS(SELECT 1 FROM turns t JOIN items i ON i.id=t.first_item_id WHERE t.branch_id=?1 AND t.state_kind='pending' AND i.id NOT IN (SELECT value FROM json_each(?3)) AND (json_extract(i.body,'$.submission.original_mode') IN ('steer','inject') OR (json_extract(i.body,'$.submission.original_mode')='followup' AND json_extract(i.body,'$.source.kind')='user' AND i.id IN (SELECT value FROM json_each(?2)))))",params![branch.to_string(),encode(&promoted)?,encode(&reserved)?],|row|row.get(0)).map_err(db)
         }).await
     }
+    #[cfg(test)]
     pub async fn inbox(&self, branch: BranchId) -> Result<Vec<Arc<ash_core::Item>>> {
         self.call(move |c| {
             transactions::pending(c, branch)?
@@ -756,6 +1364,146 @@ impl Store {
         })
         .await
     }
+    pub(crate) async fn validate_promotion(
+        &self,
+        session: SessionId,
+        branch: BranchId,
+        turn: ash_core::TurnId,
+        item_id: ash_core::ItemId,
+        cancellation: ash_core::CancellationToken,
+    ) -> Result<()> {
+        let control = self.control.clone();
+        self.call(move |c| {
+            let flags = control.read();
+            check_inbox_head(c, &flags, session, branch, turn, &cancellation)?;
+            let item = transactions::get_item(c, item_id)?;
+            let owner = transactions::get_turn(c, item.turn_id)?;
+            if owner.branch_id != branch
+                || owner.state
+                    != (ash_core::TurnState::Pending {
+                        first_item: item_id,
+                    })
+                || !matches!(
+                    item.body,
+                    ash_core::ItemBody::Message {
+                        source: ash_core::MessageSource::User,
+                        submission: Some(ash_core::Submission {
+                            original_mode: ash_core::InputMode::Followup,
+                            ..
+                        }),
+                        ..
+                    }
+                )
+            {
+                return Err(AppError::Conflict.into());
+            }
+            Ok(())
+        })
+        .await
+    }
+    pub(crate) async fn reserve_inbox(
+        &self,
+        session: SessionId,
+        branch: BranchId,
+        turn: ash_core::TurnId,
+        promoted: std::collections::HashSet<ash_core::ItemId>,
+        reservations: crate::runtime::SharedReservations,
+        cancellation: ash_core::CancellationToken,
+    ) -> Result<(ash_core::PartId, Vec<Arc<ash_core::Item>>)> {
+        let shared = self.reservations.clone();
+        let control = self.control.clone();
+        self.call(move |c| {
+            let flags = control.read();
+            check_inbox_head(c, &flags, session, branch, turn, &cancellation)?;
+            let mut items = Vec::new();
+            for pending in transactions::pending(c, branch)? {
+                let ash_core::TurnState::Pending { first_item } = pending.state else {
+                    return Err(AppError::Conflict.into());
+                };
+                let item = Arc::new(transactions::get_item(c, first_item)?);
+                let ash_core::ItemBody::Message {
+                    submission: Some(submission),
+                    ..
+                } = &item.body
+                else {
+                    return Err(AppError::Conflict.into());
+                };
+                if submission.original_mode != ash_core::InputMode::Followup
+                    || promoted.contains(&item.id)
+                {
+                    items.push(item);
+                }
+            }
+            let part = ash_core::PartId::new();
+            let mut map = reservations.lock();
+            if !map.is_empty() {
+                return Err(AppError::Conflict.into());
+            }
+            for item in &items {
+                map.insert(
+                    item.id,
+                    crate::runtime::Reservation {
+                        part_id: part,
+                        input: item.clone(),
+                    },
+                );
+            }
+            drop(map);
+            shared.lock().insert(session, reservations);
+            Ok((part, items))
+        })
+        .await
+    }
+    pub(crate) async fn submit_user_input(
+        &self,
+        branch: BranchId,
+        item_id: ash_core::ItemId,
+        input: Input,
+        reply_to: Option<ash_core::ItemId>,
+        mode: ash_core::InputMode,
+        permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    ) -> Result<()> {
+        use ash_core::{InputMode, ItemRef, MessageSource, Reference};
+        let store = self.clone();
+        self.call(move |c| {
+            let _permit = permit;
+            let control = store.control.read();
+            let tx = c.transaction().map_err(db)?;
+            let session = get_session(&tx, transactions::get_branch(&tx, branch)?.session_id)?;
+            if bots::bot_thread_owner(&tx, session.root_id)?.is_some() {
+                return Err(AppError::Forbidden.into());
+            }
+            let existing = item_exists(&tx, item_id)?;
+            if !existing {
+                if control.is_stopping(&session) {
+                    return Err(AppError::Busy.into());
+                }
+                if mode != InputMode::Inject
+                    && !bots::workspace_allowed(&tx, session.root_id, workspaces::project_in(&tx, session.id)?)?
+                {
+                    return Err(AppError::Forbidden.into());
+                }
+            }
+            let reply_to = reply_to.map(|id| {
+                let item = transactions::get_item(&tx, id)?;
+                Ok::<_, AshError>(Reference::Item { target: ItemRef {
+                    session_id: item.session_id, item_id: item.id, content_index: None,
+                } })
+            }).transpose()?;
+            let (item, fresh) = submit_in(&tx, branch, item_id, input, MessageSource::User, reply_to, mode)?;
+            // Revocation follows a successful commit on the same worker as automatic claim.
+            // An exact replay never revokes a subsequently re-armed grant.
+            tx.commit().map_err(db)?;
+            drop(control);
+            if fresh {
+                store.goal_drivers.lock().disarm(session.root_id, crate::GoalDisarmReason::Input);
+                tracing::debug!(target: "ash_app::execution", phase = "queued", session_id = %session.id, branch_id = %branch, turn_id = %item.turn_id, %item_id);
+                store.notify_input(session.id, false);
+            }
+            Ok(())
+        }).await
+    }
+    #[cfg(test)]
     pub async fn send_mode(
         &self,
         branch: BranchId,
@@ -783,6 +1531,7 @@ impl Store {
         })
         .await
     }
+    #[cfg(test)]
     pub async fn claim_authorized(
         &self,
         branch: BranchId,
@@ -849,7 +1598,23 @@ impl Store {
                 .optional()
                 .map_err(db)?
                 .unwrap_or(false);
+            let running = tx
+                .query_row(
+                    "SELECT state_kind='running' FROM turns WHERE id=?1",
+                    [id.to_string()],
+                    |row| row.get::<_, bool>(0),
+                )
+                .optional()
+                .map_err(db)?
+                .unwrap_or(false);
+            let pause = matches!(
+                result,
+                ash_core::TurnResult::Failed(_) | ash_core::TurnResult::Interrupted
+            );
             let turn = transactions::finish_in(&tx, id, result, usage, &at)?;
+            if running && pause && bots::bot_enabled(&tx, turn.session_id)?.is_none() {
+                dispatch::set(&tx, turn.session_id, DispatchState::Paused)?;
+            }
             if queue_reply {
                 bots::enqueue_finished_reply(&tx, &turn, &at)?;
             }
@@ -864,7 +1629,21 @@ impl Store {
         session: SessionId,
         id: ash_core::ItemId,
     ) -> Result<Arc<ash_core::Item>> {
+        let control = self.control.clone();
+        let reservations = self.reservations.clone();
+        let store = self.clone();
         self.call(move |c| {
+            let guard = control.read();
+            if guard.branches.contains(&session) {
+                return Err(AppError::Busy.into());
+            }
+            if reservations
+                .lock()
+                .get(&session)
+                .is_some_and(|items| items.lock().contains_key(&id))
+            {
+                return Err(AppError::Busy.into());
+            }
             let owner: Option<SessionId> = c
                 .query_row(
                     "SELECT session_id FROM items WHERE id=?1",
@@ -876,10 +1655,13 @@ impl Store {
             if owner != Some(session) {
                 return Err(AppError::NotFound.into());
             }
-            transactions::withdraw(c, id, &now()).map(Arc::new)
+            let item = transactions::withdraw(c, id, &now())?;
+            store.notify_input(session, false);
+            Ok(Arc::new(item))
         })
         .await
     }
+    #[cfg(test)]
     pub async fn queued_count(&self, session: SessionId) -> Result<usize> {
         self.call(move |c| queued_count(c, session)).await
     }
@@ -1027,16 +1809,7 @@ fn start_receipt(
     item: ash_core::ItemId,
     input: &Input,
 ) -> Result<Option<BranchId>> {
-    let deleted: bool = c
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM session_start_tombstones WHERE session_id=?1)",
-            [session.to_string()],
-            |row| row.get(0),
-        )
-        .map_err(db)?;
-    if deleted {
-        return Err(AppError::NotFound.into());
-    }
+    ensure_session_id_available(c, session)?;
     let receipt: Option<(String, String, BranchId, String, String)> = c.query_row(
         "SELECT project_id,model,branch_id,input_item_id,input_hash FROM session_starts WHERE session_id=?1",
         [session.to_string()], |row| Ok((row.get(0)?, row.get(1)?, id(row, "branch_id")?, row.get(3)?, row.get(4)?)),
@@ -1060,11 +1833,96 @@ fn start_receipt(
     }
 }
 
+pub(crate) struct SessionStart {
+    pub(crate) id: SessionId,
+    pub(crate) project_id: ProjectId,
+    pub(crate) model: String,
+    pub(crate) item_id: ash_core::ItemId,
+    pub(crate) input: Input,
+}
+
+pub(crate) fn new_root(
+    id: SessionId,
+    project_id: ProjectId,
+    model: &str,
+    profile: ash_agent::Profile,
+) -> Session {
+    configured_root(
+        id,
+        project_id,
+        ash_agent::AgentConfig::new(
+            ash_core::ModelId::new(model),
+            Some(profile),
+            Some(ash_agent::BASE_INSTRUCTIONS.into()),
+        ),
+    )
+}
+
+pub(crate) fn configured_root(
+    id: SessionId,
+    project_id: ProjectId,
+    config: ash_agent::AgentConfig,
+) -> Session {
+    let created_at = now();
+    Session {
+        id,
+        project_id,
+        parent_id: None,
+        root_id: id,
+        selected_branch_id: BranchId::new(),
+        name: "root".into(),
+        title: None,
+        config,
+        archived: false,
+        revision: 0,
+        origin: None,
+        updated_at: created_at.clone(),
+        created_at,
+    }
+}
+
+fn create_session_once(
+    tx: &rusqlite::Transaction<'_>,
+    value: &Session,
+    workspace: Option<ProjectId>,
+) -> Result<bool> {
+    match get_session(tx, value.id) {
+        Ok(existing) => {
+            let selected = workspaces::selected_in(tx, value, workspace)?;
+            if workspaces::same_creation(tx, &existing, value, selected)? {
+                Ok(false)
+            } else {
+                Err(AppError::Conflict.into())
+            }
+        }
+        Err(AshError::App(AppError::NotFound)) => {
+            create_session_in(tx, value, workspace)?;
+            Ok(true)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn ensure_session_id_available(c: &Connection, id: SessionId) -> Result<()> {
+    let deleted: bool = c
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM session_tombstones WHERE session_id=?1)",
+            [id.to_string()],
+            |row| row.get(0),
+        )
+        .map_err(db)?;
+    if deleted {
+        return Err(AppError::NotFound.into());
+    }
+    Ok(())
+}
+
 fn create_session_in(
     tx: &rusqlite::Transaction<'_>,
     value: &Session,
     workspace: Option<ProjectId>,
 ) -> Result<()> {
+    ensure_session_id_available(tx, value.id)?;
     get_project(tx, value.project_id)?;
     if let Some(parent) = value.parent_id {
         let parent = get_session(tx, parent)?;
@@ -1166,17 +2024,10 @@ mod schema_tests {
                 .err()
                 .unwrap()
                 .to_string();
-            if version == 27 {
-                assert!(
-                    error.contains("expected the supported schema27 structure"),
-                    "{error}"
-                );
-            } else {
-                assert!(
-                    error.contains("could not upgrade") || error.contains("database facts"),
-                    "schema {version}: {error}"
-                );
-            }
+            assert!(
+                error.contains(&format!("unsupported database schema {version}")),
+                "schema {version}: {error}"
+            );
             assert_eq!(std::fs::read(path).unwrap(), before, "schema {version}");
         }
     }
@@ -1205,6 +2056,7 @@ mod schema_tests {
             "{error}"
         );
         assert!(!error.contains("ash-migrate"), "{error}");
+        assert!(!error.contains("offline migration"), "{error}");
         assert_eq!(std::fs::read(path).unwrap(), before);
     }
 
@@ -1459,6 +2311,28 @@ mod session_start_tests {
     use super::*;
     use ash_core::{ItemId, TurnState};
 
+    async fn start(
+        store: &Store,
+        value: &Session,
+        item_id: ItemId,
+        input: Input,
+    ) -> Result<(BranchId, bool)> {
+        let value = value.clone();
+        store
+            .start_session(
+                SessionStart {
+                    id: value.id,
+                    project_id: value.project_id,
+                    model: value.config.model.as_str().into(),
+                    item_id,
+                    input,
+                },
+                None,
+                |_, _, _| Ok(value),
+            )
+            .await
+    }
+
     #[tokio::test]
     async fn start_receipt_replays_original_branch_without_resurrecting_withdrawn_input() {
         let directory = tempfile::tempdir().unwrap();
@@ -1470,15 +2344,10 @@ mod session_start_tests {
         proposed.selected_branch_id = BranchId::new();
         let id = proposed.id;
         let branch = proposed.selected_branch_id;
-        let project = proposed.project_id;
-        let model = proposed.config.model.as_str().to_owned();
         let item = ItemId::new();
         let input: Input = "hello".into();
         assert_eq!(
-            store
-                .start_session(proposed.clone(), item, input.clone())
-                .await
-                .unwrap(),
+            start(&store, &proposed, item, input.clone()).await.unwrap(),
             (branch, true)
         );
         let mut changed = store.session(id).await.unwrap();
@@ -1487,23 +2356,40 @@ mod session_start_tests {
         store.update_session(changed, revision).await.unwrap();
         assert_eq!(
             store
-                .replay_session_start(id, project, model.clone(), item, input.clone())
+                .start_session(
+                    SessionStart {
+                        id,
+                        project_id: proposed.project_id,
+                        model: proposed.config.model.as_str().into(),
+                        item_id: item,
+                        input: input.clone(),
+                    },
+                    None,
+                    |_, _, _| panic!("replay must skip model validation")
+                )
                 .await
                 .unwrap(),
-            Some(branch)
+            (branch, false)
         );
         assert!(matches!(
             store
-                .replay_session_start(id, project, "other/model".into(), item, input.clone())
+                .start_session(
+                    SessionStart {
+                        id,
+                        project_id: proposed.project_id,
+                        model: "other/model".into(),
+                        item_id: item,
+                        input: input.clone(),
+                    },
+                    None,
+                    |_, _, _| panic!("conflicting replay must skip model validation")
+                )
                 .await,
             Err(AshError::App(AppError::Conflict))
         ));
         store.withdraw(id, item).await.unwrap();
         assert_eq!(
-            store
-                .start_session(proposed.clone(), item, input.clone())
-                .await
-                .unwrap(),
+            start(&store, &proposed, item, input.clone()).await.unwrap(),
             (branch, false)
         );
         let stored = store.item(item).await.unwrap();
@@ -1512,15 +2398,11 @@ mod session_start_tests {
             TurnState::Withdrawn { .. }
         ));
         assert!(matches!(
-            store
-                .start_session(proposed.clone(), item, "different".into())
-                .await,
+            start(&store, &proposed, item, "different".into()).await,
             Err(AshError::App(AppError::Conflict))
         ));
         assert!(matches!(
-            store
-                .replay_session_start(id, project, model, ItemId::new(), input)
-                .await,
+            start(&store, &proposed, ItemId::new(), input).await,
             Err(AshError::App(AppError::Conflict))
         ));
         store.delete_session(id).await.unwrap();
@@ -1537,7 +2419,33 @@ mod session_start_tests {
             .unwrap();
         assert_eq!(count, 0);
         assert!(matches!(
-            store.start_session(proposed, item, "hello".into()).await,
+            start(&store, &proposed, item, "hello".into()).await,
+            Err(AshError::App(AppError::NotFound))
+        ));
+        store.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn starting_deleted_session_without_a_receipt_rejects_before_model_validation() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path()).await.unwrap();
+        let id = crate::tests::store_root(&store, directory.path()).await;
+        let project_id = store.session(id).await.unwrap().project_id;
+        store.delete_session(id).await.unwrap();
+        assert!(matches!(
+            store
+                .start_session(
+                    SessionStart {
+                        id,
+                        project_id,
+                        model: "missing".into(),
+                        item_id: ItemId::new(),
+                        input: "hello".into(),
+                    },
+                    None,
+                    |_, _, _| panic!("deleted ID must not reach model validation")
+                )
+                .await,
             Err(AshError::App(AppError::NotFound))
         ));
         store.close().await.unwrap();
@@ -1550,17 +2458,14 @@ mod session_start_tests {
         let root = crate::tests::store_root(&store, directory.path()).await;
         let mut proposed = store.session(root).await.unwrap();
         assert!(matches!(
-            store
-                .start_session(proposed.clone(), ItemId::new(), "hello".into())
-                .await,
+            start(&store, &proposed, ItemId::new(), "hello".into()).await,
             Err(AshError::App(AppError::Conflict))
         ));
         proposed.id = SessionId::new();
         proposed.root_id = proposed.id;
         proposed.selected_branch_id = BranchId::new();
         let id = proposed.id;
-        assert!(store
-            .start_session(proposed, ItemId::new(), "".into())
+        assert!(start(&store, &proposed, ItemId::new(), "".into())
             .await
             .is_err());
         assert!(matches!(

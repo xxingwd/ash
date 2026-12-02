@@ -568,7 +568,7 @@ async fn compaction_reload_fork_and_copy_preserve_context_facts_and_revocation()
             .0
     }
     let first = response(&store, branch, rule.clone()).await;
-    let compact = store.compact(branch).await.unwrap();
+    let compact = store.compact(branch, None).await.unwrap();
     confirm_parts(
         &store,
         &compact,

@@ -7,7 +7,7 @@ import {
   readRecoveryValue,
   rpcCall,
   seedRecoveryAt,
-  turnSnapshot,
+  turnFixture,
   waitForApp,
   waitForRecoveryValue,
 } from './test-helpers.js';
@@ -40,7 +40,7 @@ const pending = (session) => ({
 });
 const snapshot = (scope) => {
   const session = sessions.find(({ id }) => id === scope.session_id);
-  return turnSnapshot(scope, [project], sessions, session && `${session.title} conversation`);
+  return turnFixture(scope, [project], sessions, session && `${session.title} conversation`);
 };
 
 async function check(delivery) {
@@ -50,7 +50,6 @@ async function check(delivery) {
   page.on('pageerror', (error) => errors.push(error.message));
   const started = Promise.withResolvers(),
     response = Promise.withResolvers();
-  let registration = 0;
   await seedRecoveryAt(
     page,
     base,
@@ -62,14 +61,14 @@ async function check(delivery) {
       [`ash.branch.${session.id}`, pending(session)],
     ]),
   );
-  await mockTurnRpc(page, async (call) => {
+  await mockTurnRpc(page, async (call, _socket, rpcState) => {
     calls.push(call.method);
     switch (call.method) {
       case 'model/list':
         return { current: 'fixture/coding', choices: [] };
       case 'subscription/subscribe': {
-        const subscription_id = String(++registration);
-        return { subscription_id, snapshot: snapshot(call.params.scope) };
+        rpcState.seed(snapshot(call.params.scope));
+        return null;
       }
       case 'subscription/unsubscribe':
         return null;
@@ -77,7 +76,11 @@ async function check(delivery) {
         started.resolve(call.params);
         await response.promise;
         if (delivery === 'failure') throw Object.assign(new Error('Branch rejected'), { kind: 'Conflict' });
-        return { snapshot: snapshot({ kind: 'session', session_id: 'session-a' }), draft: null };
+        return {
+          session: sessions[0],
+          branches: snapshot({ kind: 'session', session_id: 'session-a' }).branches,
+          draft: null,
+        };
       default:
         throw new Error(`Unexpected branch ownership RPC: ${call.method}`);
     }
@@ -222,15 +225,13 @@ async function check(delivery) {
 async function realSession(projectId, title) {
   const id = randomUUID();
   await rpcCall(api, 'session/create', { session_id: id, project_id: projectId });
-  let snapshot = await rpcCall(api, 'session/read', { session_id: id });
-  let session = snapshot.sessions.find((entry) => entry.id === id);
+  let session = await rpcCall(api, 'session/read', { session_id: id });
   await rpcCall(api, 'session/rename', {
     session_id: id,
     title,
     expected_revision: session.revision,
   });
-  snapshot = await rpcCall(api, 'session/read', { session_id: id });
-  session = snapshot.sessions.find((entry) => entry.id === id);
+  session = await rpcCall(api, 'session/read', { session_id: id });
   return { id, title, branch: session.selected_branch_id, revision: session.revision };
 }
 
@@ -333,10 +334,8 @@ async function checkReal(delivery) {
     const pendingB = await readRecoveryValue(page, `ash.branch.${b.id}`);
     assert.deepEqual(pendingB, bPending);
     const draftB = await readRecoveryValue(page, `ash.input.${realProject.id}/${b.id}`);
-    const backendBefore = await rpcCall(api, 'session/read', { session_id: b.id });
-    const sessionBefore = backendBefore.sessions.find((entry) => entry.id === b.id);
-    const backendBeforeA = await rpcCall(api, 'session/read', { session_id: a.id });
-    const sessionBeforeA = backendBeforeA.sessions.find((entry) => entry.id === a.id);
+    const sessionBefore = await rpcCall(api, 'session/read', { session_id: b.id });
+    const sessionBeforeA = await rpcCall(api, 'session/read', { session_id: a.id });
     const before = await page.evaluate(
       async ({ id, url }) => {
         const { sessionViews } = await import(url);
@@ -406,12 +405,10 @@ async function checkReal(delivery) {
       false,
       'The failed owner is not the visible pane',
     );
-    const backendAfter = await rpcCall(api, 'session/read', { session_id: b.id });
-    const sessionAfter = backendAfter.sessions.find((entry) => entry.id === b.id);
+    const sessionAfter = await rpcCall(api, 'session/read', { session_id: b.id });
     assert.equal(sessionAfter.selected_branch_id, sessionBefore.selected_branch_id);
     assert.equal(sessionAfter.revision, sessionBefore.revision);
-    const backendAfterA = await rpcCall(api, 'session/read', { session_id: a.id });
-    const sessionAfterA = backendAfterA.sessions.find((entry) => entry.id === a.id);
+    const sessionAfterA = await rpcCall(api, 'session/read', { session_id: a.id });
     assert.equal(sessionAfterA.selected_branch_id, sessionBeforeA.selected_branch_id);
     assert.equal(sessionAfterA.revision, sessionBeforeA.revision);
     assert.deepEqual(errors, []);

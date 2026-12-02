@@ -67,7 +67,11 @@ pub(super) fn finish_in(tx: &Transaction<'_>, execution: &Turn) -> Result<Option
                 },
                 result: result.clone(),
             },
-            mode: crate::progression::completion_mode(bot),
+            mode: if bot {
+                InputMode::Followup
+            } else {
+                InputMode::Inject
+            },
             reply_to: None,
             created_at: super::now(),
         },
@@ -141,7 +145,7 @@ pub(crate) struct AgentCreation {
     pub workspace: Option<ash_core::ProjectId>,
 }
 
-fn tool_creation(
+pub(super) fn tool_creation(
     c: &Connection,
     source: &ash_core::InvocationRef,
     spec: &serde_json::Value,
@@ -162,22 +166,15 @@ fn tool_creation(
     }
 }
 impl Store {
-    /// Preparation may skip filesystem resolution for an accepted invocation, not grant work.
+    #[cfg(test)]
     pub async fn tool_creation_exists(&self, source: ash_core::InvocationRef) -> Result<bool> {
-        self.call(move |c| c.query_row(
+        self.read(move |c| c.query_row(
             "SELECT EXISTS(SELECT 1 FROM agent_creations WHERE source_session=?1 AND tool_item_id=?2 AND tool_turn_id=?3)",
             params![source.session_id.to_string(),source.tool_item_id.to_string(),source.turn_id.to_string()],
             |row|row.get(0),
         ).map_err(db)).await
     }
-    /// Existing tool acceptance owns its identities, including migrated v5 input mappings.
-    pub async fn replay_tool_creation(
-        &self,
-        source: ash_core::InvocationRef,
-        spec: serde_json::Value,
-    ) -> Result<Option<crate::AgentReceipt>> {
-        self.call(move |c| tool_creation(c, &source, &spec)).await
-    }
+    #[cfg(test)]
     pub async fn create_agent_operation(
         &self,
         value: crate::Session,
@@ -235,6 +232,18 @@ pub(super) fn create_in(
     };
     if let Some(request) = request {
         super::bots::validate_request_in(tx, owner, request)?;
+    }
+    // Host and active tools share this limit; neither may reserve a slot by
+    // counting outside the transaction that creates the child.
+    let count: i64 = tx
+        .query_row(
+            "SELECT count(*) FROM sessions WHERE root_id=?1",
+            [value.root_id.to_string()],
+            |row| row.get(0),
+        )
+        .map_err(db)?;
+    if count >= 200 {
+        return Err(AppError::Overloaded.into());
     }
     super::create_session_in(tx, &value, workspace)?;
     let input = transactions::submit_in(

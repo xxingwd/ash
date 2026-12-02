@@ -71,7 +71,7 @@ async fn repeated_edit_copy_extend_and_regenerate_preserve_original_history() {
     let session = store_root(&store, dir.path()).await;
     let original = store.session(session).await.unwrap().selected_branch_id;
     let (_, base) = response(&store, original, "base".into(), 3).await;
-    let compact = store.compact(original).await.unwrap();
+    let compact = store.compact(original, None).await.unwrap();
     let summary = Item {
         id: ItemId::new(),
         session_id: session,
@@ -256,7 +256,7 @@ async fn repeated_edit_copy_extend_and_regenerate_preserve_original_history() {
     );
     store.close().await.unwrap();
     let app = open(dir.path(), Fake::new(false)).await;
-    let snapshot = app.read_session(copy).await.unwrap();
+    let snapshot = latest_history(&app, copy).await;
     let partial = snapshot
         .turns
         .iter()

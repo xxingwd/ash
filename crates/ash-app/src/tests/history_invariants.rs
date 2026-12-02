@@ -312,7 +312,7 @@ async fn failed_and_cancelled_summaries_preserve_history_and_provider() {
             .await
             .unwrap()
             .model;
-        let compact = store.compact(branch).await.unwrap();
+        let compact = store.compact(branch, None).await.unwrap();
         let failed = summary_item(&compact, 0, progress);
         confirm(
             &store,

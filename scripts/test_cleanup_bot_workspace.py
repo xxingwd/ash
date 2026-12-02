@@ -257,7 +257,7 @@ class BotWorkspaceCleanupTests(unittest.TestCase):
             self.assertFalse(self.reclaim(False))
             with self.assertRaisesRegex(ValueError, 'Ash is running'):
                 self.reclaim()
-        for version in [24, 29, 36, 39, 43]:
+        for version in [24, 29, 36, 39, 999]:
             self.c.execute(f'PRAGMA user_version={version}')
             self.c.commit()
             with self.assertRaisesRegex(ValueError, f'; found {version}$'):
@@ -279,18 +279,20 @@ class Schema28BotWorkspaceCleanupTests(BotWorkspaceCleanupTests):
     def schema_sql(self, name):
         return (self.schema_dir / name).read_text()
 
+    def schema(self):
+        return self.schema_prefix + ''.join(self.schema_sql(name) for name in [
+            'storage/base.sql', 'turn_storage.sql', 'turn_branch_storage.sql',
+            'storage/workspaces.sql', 'creation_storage.sql', 'bot_turn_storage.sql',
+            'bot_thread_storage.sql',
+        ]) + self.schema_suffix + 'COMMIT;'
+
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
         self.path = Path(self.directory.name)
         self.c = sqlite3.connect(self.path / 'ash.sqlite3')
         self.addCleanup(self.c.close)
-        schema = self.schema_prefix + ''.join(self.schema_sql(name) for name in [
-            'storage/base.sql', 'turn_storage.sql', 'turn_branch_storage.sql',
-            'storage/workspaces.sql', 'creation_storage.sql', 'bot_turn_storage.sql',
-            'bot_thread_storage.sql',
-        ]) + self.schema_suffix + 'COMMIT;'
-        self.c.executescript(schema)
+        self.c.executescript(self.schema())
         self.c.execute('PRAGMA foreign_keys=ON')
         self.c.execute(f'PRAGMA user_version={self.version}')
         self.c.execute('BEGIN')
@@ -341,7 +343,7 @@ def migration_schema(version):
     match = re.search(r'pub\(super\) const SCHEMA: &str = ("(?:[^"\\]|\\.)*");', source)
     if match is None:
         raise ValueError(f'cannot find schema {version} SQL')
-    return ast.literal_eval(match.group(1))
+    return ast.literal_eval(match.group(1).replace("\n", "\\n"))
 
 
 class Schema41BotWorkspaceCleanupTests(Schema35BotWorkspaceCleanupTests):
@@ -364,6 +366,31 @@ class Schema41BotWorkspaceCleanupTests(Schema35BotWorkspaceCleanupTests):
 class Schema42BotWorkspaceCleanupTests(Schema41BotWorkspaceCleanupTests):
     version = 42
     schema_suffix = migration_schema(41) + migration_schema(42)
+
+
+class Schema43BotWorkspaceCleanupTests(Schema42BotWorkspaceCleanupTests):
+    version = 43
+    schema_suffix = migration_schema(41) + migration_schema(42) + migration_schema(43)
+
+    def test_existing_bot_schedules_survive_reclamation_and_backup(self):
+        self.c.execute(
+            "INSERT INTO bot_schedules(id,bot_id,config,next_at,revision,last_run,running_at) "
+            "VALUES('schedule','one','{}',123,7,'last',456)"
+        )
+        self.c.commit()
+        expected = self.c.execute('SELECT * FROM bot_schedules').fetchall()
+        self.assertTrue(self.reclaim())
+        with contextlib.closing(sqlite3.connect(self.backups()[0])) as saved:
+            for connection in [self.c, saved]:
+                self.assertEqual(connection.execute('SELECT * FROM bot_schedules').fetchall(), expected)
+                self.assertEqual(connection.execute('PRAGMA foreign_key_check').fetchall(), [])
+
+
+class Schema45BotWorkspaceCleanupTests(Schema35BotWorkspaceCleanupTests):
+    version = 45
+
+    def schema(self):
+        return (self.schema_dir.parent / 'schema_45.sql').read_text()
 
 
 class TerminalInspectionTests(unittest.TestCase):

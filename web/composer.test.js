@@ -1,10 +1,11 @@
+import { notifyChange, fixtureMetadata } from './test-fixtures/rpc.js';
 import { chromium } from 'playwright';
 import assert from 'node:assert/strict';
 import {
   clickNewSession,
   makeTurnSession,
   mockTurnRpc,
-  turnSnapshot,
+  turnFixture,
   waitForApp,
   readRecoveryValue,
   waitForRecoveryValue,
@@ -32,117 +33,116 @@ const lateReply = Promise.withResolvers();
 const creationRequests = [];
 let currentModel = 'fixture/coding';
 const firstModels = Promise.withResolvers();
-let registration = 0,
-  finishSend,
+let finishSend,
   finishStop,
   sends = 0,
   stops = 0;
 const subscriptions = new Map();
-const publish = (event = { kind: 'session', view: session }) => {
-  for (const [subscription_id, { socket, scope }] of subscriptions) {
-    if (scope.kind !== 'projects')
-      socket.send(
-        JSON.stringify({
-          jsonrpc: '2.0',
-          method: 'event',
-          params: { subscription_id, event },
-        }),
-      );
+let queued = [];
+const publish = (event) => {
+  for (const [scopeKey, { socket, scope }] of subscriptions) {
+    if (scope.kind !== 'projects') notifyChange(socket, scopeKey, event);
   }
 };
-await mockTurnRpc(page, async (call, socket) => {
-  switch (call.method) {
-    case 'model/list':
-      await firstModels.promise;
-      return {
-        current: currentModel,
-        choices: [
-          {
-            id: currentModel,
-            name: 'A very long provider and model display name',
-            provider: 'fixture',
-            current: true,
-            recent: true,
-          },
-        ],
-      };
-    case 'subscription/subscribe': {
-      const scope = call.params.scope,
-        subscription_id = String(++registration);
-      subscriptions.set(subscription_id, { socket, scope });
-      return {
-        subscription_id,
-        snapshot: (() => {
-          const value = turnSnapshot(
-            scope,
-            [project],
-            [session, ...(createdSession ? [createdSession] : [])],
-          );
-          if (scope.kind === 'session' && scope.session_id === session.id) {
-            value.branches = branches;
-            value.queue_range_id = 'fixture-live';
-          }
-          return value;
-        })(),
-      };
-    }
-    case 'subscription/unsubscribe':
-      subscriptions.delete(call.params.subscription_id);
-      return null;
-    case 'session/start':
-      creationRequests.push(structuredClone(call.params));
-      if (createOutcome === 'Conflict') {
+const publishSession = (view = session) => {
+  for (const { socket } of subscriptions.values()) fixtureMetadata(socket).sessions.set(view.id, view);
+  publish({ kind: 'session_changed', session_id: view.id });
+};
+await mockTurnRpc(
+  page,
+  async (call, socket, rpcState) => {
+    switch (call.method) {
+      case 'model/list':
+        await firstModels.promise;
+        return {
+          current: currentModel,
+          choices: [
+            {
+              id: currentModel,
+              name: 'A very long provider and model display name',
+              provider: 'fixture',
+              current: true,
+              recent: true,
+            },
+          ],
+        };
+      case 'subscription/subscribe': {
+        const scope = call.params.scope,
+          scopeKey = JSON.stringify(scope);
+        subscriptions.set(scopeKey, { socket, scope });
+        const fixture = turnFixture(scope, [project], [session, ...(createdSession ? [createdSession] : [])]);
+        if (scope.kind === 'session' && scope.session_id === session.id) fixture.branches = branches;
+        rpcState.seed(fixture);
+        return null;
+      }
+      case 'subscription/unsubscribe':
+        subscriptions.delete(JSON.stringify(call.params.scope));
+        return null;
+      case 'session/queue':
+        return {
+          branch_id: call.params.branch_id,
+          after: call.params.after ?? null,
+          turns: queued.map(({ turn }) => turn),
+          items: queued.map(({ item }) => item),
+          next: null,
+        };
+      case 'session/start':
+        creationRequests.push(structuredClone(call.params));
+        if (createOutcome === 'Conflict') {
+          createStarted.resolve();
+          await createReply.promise;
+          throw Object.assign(new Error('Creation rejected'), { kind: 'Conflict' });
+        }
+        createdSession = makeTurnSession(call.params.session_id, project.id);
+        const branchId = createdSession.selected_branch_id;
+        publishSession(createdSession);
         createStarted.resolve();
         await createReply.promise;
-        throw Object.assign(new Error('Creation rejected'), { kind: 'Conflict' });
-      }
-      createdSession = makeTurnSession(call.params.session_id, project.id);
-      const branchId = createdSession.selected_branch_id;
-      publish({ kind: 'session', view: createdSession });
-      createStarted.resolve();
-      await createReply.promise;
-      if (createOutcome) throw Object.assign(new Error('Creation outcome unknown'), { kind: createOutcome });
-      if (observeLateReply) {
-        const send = socket.send.bind(socket);
-        socket.send = (raw) => {
-          send(raw);
-          if (JSON.parse(raw).id === call.id) {
-            socket.send = send;
-            lateReply.resolve();
-          }
+        if (createOutcome)
+          throw Object.assign(new Error('Creation outcome unknown'), { kind: createOutcome });
+        if (observeLateReply) {
+          const send = socket.send.bind(socket);
+          socket.send = (raw) => {
+            send(raw);
+            if (JSON.parse(raw).id === call.id) {
+              socket.send = send;
+              lateReply.resolve();
+            }
+          };
+        }
+        createdSendStarted.resolve();
+        return {
+          session_id: call.params.session_id,
+          branch_id: branchId,
+          input_item_id: call.params.input_item_id,
         };
-      }
-      createdSendStarted.resolve();
-      return {
-        session_id: call.params.session_id,
-        branch_id: branchId,
-        input_item_id: call.params.input_item_id,
-      };
-    case 'session/send':
-      sends++;
-      await new Promise((resolve) => {
-        finishSend = resolve;
-      });
-      session = {
-        ...session,
-        revision: '2',
-        active_turn_id: 'active',
-        dispatch_enabled: true,
-      };
-      publish();
-      return null;
-    case 'session/cancel':
-      stops++;
-      await new Promise((resolve) => {
-        finishStop = resolve;
-      });
-      session = { ...session, revision: '3', active_turn_id: null };
-      publish();
-      return null;
-    default:
-      throw new Error(`Unexpected composer RPC: ${call.method}`);
-  }
-});
+      case 'session/send':
+        sends++;
+        await new Promise((resolve) => {
+          finishSend = resolve;
+        });
+        session = {
+          ...session,
+          revision: '2',
+          active_turn_id: 'active',
+          dispatch_enabled: true,
+        };
+        publishSession();
+        return null;
+      case 'session/cancel':
+        stops++;
+        await new Promise((resolve) => {
+          finishStop = resolve;
+        });
+        session = { ...session, revision: '3', active_turn_id: null };
+        publishSession();
+        return null;
+      default:
+        throw new Error(`Unexpected composer RPC: ${call.method}`);
+    }
+  },
+  { queue: true },
+);
 await page.addInitScript(
   ({ session }) => localStorage.setItem('ash.last-session', JSON.stringify({ id: session.id })),
   { session },
@@ -167,7 +167,7 @@ try {
   await options.first().focus();
   for (let wave = 1; wave <= 3; wave++) {
     session = { ...session, title: `Composer update ${wave}` };
-    publish();
+    publishSession();
     await page.locator('#session-title').getByText(session.title, { exact: true }).waitFor();
     assert.equal(
       await branchMenu.getAttribute('aria-expanded'),
@@ -323,8 +323,8 @@ try {
     state: { kind: 'pending', first_item: messageId },
     has_output: false,
   };
-  publish({ kind: 'item_baseline', range_id: 'fixture-live', item: accepted });
-  publish({ kind: 'turn_baseline', range_id: 'fixture-live', turn: acceptedTurn });
+  queued = [{ item: accepted, turn: acceptedTurn }];
+  publish({ kind: 'queue_changed', session_id: session.id });
   await page.getByText('Start working', { exact: true }).first().waitFor();
   assert.equal(
     await page.locator('#message-input').inputValue(),
@@ -352,9 +352,9 @@ try {
     'Opening a new-session input does not allocate a session id',
   );
   await page.locator('[data-sidebar-projects] .session-row[data-session="composer-session"]').click();
-  publish({ kind: 'item_baseline', range_id: 'fixture-live', item: accepted });
+  publish({ kind: 'queue_changed', session_id: session.id });
   session = { ...session, title: 'Confirmation replay observed' };
-  publish();
+  publishSession();
   await page.locator('#session-title').getByText(session.title, { exact: true }).waitFor();
   await page.waitForFunction(
     () =>
@@ -415,18 +415,15 @@ try {
       submission: { ...accepted.body.submission, queue_order: '2' },
     },
   };
-  publish({ kind: 'item_baseline', range_id: 'fixture-live', item: paused });
-  publish({
-    kind: 'turn_baseline',
-    range_id: 'fixture-live',
-    turn: {
-      ...acceptedTurn,
-      id: 'paused-turn',
-      state: { kind: 'pending', first_item: paused.id },
+  queued = [
+    {
+      item: paused,
+      turn: { ...acceptedTurn, id: 'paused-turn', state: { kind: 'pending', first_item: paused.id } },
     },
-  });
+  ];
+  publish({ kind: 'queue_changed', session_id: session.id });
   session = { ...session, revision: '4', queued: 1, dispatch_enabled: false };
-  publish();
+  publishSession();
   await page.getByRole('region', { name: '待执行消息', exact: true }).waitFor();
   assert.equal(await groupActions.count(), 0, 'Paused queues have no group stop or resume controls');
   assert.equal(await page.locator('#message-input').inputValue(), 'Keep this draft');
@@ -680,6 +677,7 @@ try {
   );
   const deletedStartId = createdSession.id;
   createdSession = undefined;
+  for (const { socket } of subscriptions.values()) fixtureMetadata(socket).sessions.delete(deletedStartId);
   publish({ kind: 'session_deleted', session_id: deletedStartId });
   await waitForRecoveryValue(page, 'ash.create.composer-project', (value) => value === null);
   await page.waitForFunction(() => document.querySelector('#send')?.disabled === false);

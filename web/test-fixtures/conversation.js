@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
-import { mockTurnRpc, notify } from './rpc.js';
-import { makeTurnSession, turnSnapshot, zeroUsage } from './turn.js';
+import { notifyChange, mockTurnRpc } from './rpc.js';
+import { makeTurnSession, turnFixture, zeroUsage } from './turn.js';
 
 export const renderSessionId = 'render-session';
 const started = '2026-10-16T00:00:00.000000000Z';
@@ -135,156 +135,226 @@ export async function mockTurnConversation(
   }, id);
   const turnItems = (turnId) =>
     items.filter((item) => item.turn_id === turnId).sort((a, b) => a.position - b.position);
-  let serial = 0;
-  const snapshot = (scope, rangeId) => {
-    const value = turnSnapshot(scope, [project], [session, ...relatedSessions]);
-    if (scope.kind !== 'session' || scope.session_id !== id || !turns.length) return value;
+  const snapshot = (scope) => {
+    const metadata = turnFixture(scope, [project], [session, ...relatedSessions]);
+    if (scope.kind === 'session' && scope.session_id === id && turns.length) {
+      const last = turns.at(-1);
+      metadata.branches[0].head =
+        last.state.kind === 'running'
+          ? { kind: 'running', turn_id: last.id }
+          : { kind: 'fixed', cursor: endOf(last) };
+    }
+    return metadata;
+  };
+  const history = (position) => {
     const last = turns.at(-1);
-    const visible = endOf(last);
-    value.branches[0].head =
-      last.state.kind === 'running'
-        ? { kind: 'running', turn_id: last.id }
-        : { kind: 'fixed', cursor: visible };
-    value.turns = turns.map((turn) => ({ stats: stats(turnItems(turn.id)), ...turn }));
-    value.items = items.filter((item) => !isProcess(item));
-    value.history = {
-      range_id: rangeId,
-      branch_id: session.selected_branch_id,
-      visible_cursor: visible,
-      visible_ends: turns.map((turn) => (turn.state.kind === 'running' ? null : endOf(turn))),
-      messages_complete: true,
-      turn_ids: turns.map((turn) => turn.id),
-      before: null,
-      after: null,
-      copy_items: Object.fromEntries(
-        turns.flatMap((turn) => {
-          const last = turnItems(turn.id).at(-1);
-          return last?.body.kind === 'message' &&
-            last.body.source.kind === 'assistant' &&
-            last.body.content.some((part) => part.text?.trim())
-            ? [[turn.id, last.id]]
-            : [];
-        }),
-      ),
+    const visible = last ? endOf(last) : null;
+    const index = position.kind === 'anchor' ? turns.findIndex((turn) => turn.id === position.turn_id) : -1;
+    if (position.kind === 'anchor')
+      assert.notEqual(index, -1, `Unexpected history anchor: ${position.turn_id}`);
+    const selected = index < 0 ? turns : turns.slice(index, index + 1);
+    const selectedIds = new Set(selected.map((turn) => turn.id));
+    return {
+      turns: selected.map((turn) => ({ stats: stats(turnItems(turn.id)), ...turn })),
+      items: items.filter((item) => selectedIds.has(item.turn_id) && !isProcess(item)),
+      range: {
+        branch_id: session.selected_branch_id,
+        visible_cursor: visible,
+        visible_ends: selected.map((turn) => (turn.state.kind === 'running' ? null : endOf(turn))),
+        messages_complete: true,
+        turn_ids: selected.map((turn) => turn.id),
+        before: index > 0 ? selected[0].id : null,
+        after: index >= 0 && index + 1 < turns.length ? selected[0].id : null,
+        copy_items: Object.fromEntries(
+          selected.flatMap((turn) => {
+            const last = turnItems(turn.id).findLast(
+              (item) => item.body.kind === 'message' && item.body.source.kind === 'assistant',
+            );
+            return last?.body.content.some((part) => part.text?.trim()) ? [[turn.id, last.id]] : [];
+          }),
+        ),
+      },
     };
-    return value;
   };
   const terminals = [];
   const observations = new Map();
-  const sockets = await mockTurnRpc(page, async (call, socket) => {
-    const { method, params } = call;
-    if (handle) {
-      const response = await handle(call, socket);
-      if (response !== undefined) return response;
-    }
-    const sendPage = (page) => {
-      notify(socket, 'page', {
-        request_id: params.request_id,
-        subscription_id: params.subscription_id,
-        page,
+  const sockets = await mockTurnRpc(
+    page,
+    async (call, socket, rpcState) => {
+      const { method, params } = call;
+      if (handle) {
+        const response = await handle(call, socket, rpcState);
+        if (response !== undefined) return response;
+      }
+      const range = (values) => ({
+        session_id: id,
+        turn_id: params.turn_id,
+        start: values[0]?.position ?? 0,
+        end: (values.at(-1)?.position ?? -1) + 1,
+        before: null,
+        after: null,
       });
-      return null;
-    };
-    const range = (values) => ({
-      range_id: `page-${++serial}`,
-      session_id: id,
-      turn_id: params.turn_id,
-      start: values[0]?.position ?? 0,
-      end: (values.at(-1)?.position ?? -1) + 1,
-      before: null,
-      after: null,
-    });
-    switch (method) {
-      case 'terminal/list':
-        return terminals;
-      case 'terminal/create': {
-        const terminal = {
-          id: params.terminal_id,
-          project_id: params.project_id,
-          title: `终端 ${terminals.length + 1}`,
-        };
-        terminals.push(terminal);
-        return terminal;
-      }
-      case 'terminal/stop': {
-        const index = terminals.findIndex((terminal) => terminal.id === params.terminal_id);
-        if (index >= 0) terminals.splice(index, 1);
-        return null;
-      }
-      case 'model/defaults':
-        return { model: session.model, child_model: null };
-      case 'model/list':
-        return {
-          current: session.model,
-          choices: [{ id: session.model, name: 'Fixture', provider: 'fixture', current: true, recent: true }],
-        };
-      case 'subscription/unsubscribe':
-        observations.delete(params.subscription_id);
-        return null;
-      case 'subscription/subscribe': {
-        const subscription_id = String(++serial);
-        observations.set(subscription_id, { socket, scope: params.scope });
-        return { subscription_id, snapshot: snapshot(params.scope, `history-${subscription_id}`) };
-      }
-      case 'session/timeline': {
-        const values = turnItems(params.turn_id);
-        const rows = [];
-        let group = [];
-        const flush = () => {
-          if (!group.length) return;
-          rows.push({
-            kind: 'group',
-            start: cursor(group[0]),
-            end: cursor(group.at(-1)),
-            item_count: group.length,
-            stats: stats(group),
-            active: group.some((item) => item.durability === 'temporary'),
-            failed: group.some((item) => item.body.phase === 'failed'),
-          });
-          group = [];
-        };
-        for (const item of values) {
-          if (isProcess(item)) group.push(item);
-          else {
-            flush();
-            rows.push({ kind: 'item', item });
+      switch (method) {
+        case 'terminal/list':
+          return terminals;
+        case 'terminal/create': {
+          const terminal = {
+            id: params.terminal_id,
+            project_id: params.project_id,
+            title: `终端 ${terminals.length + 1}`,
+          };
+          terminals.push(terminal);
+          return terminal;
+        }
+        case 'terminal/stop': {
+          const index = terminals.findIndex((terminal) => terminal.id === params.terminal_id);
+          if (index >= 0) terminals.splice(index, 1);
+          return null;
+        }
+        case 'model/defaults':
+          return { model: session.model, child_model: null };
+        case 'model/list':
+          return {
+            current: session.model,
+            choices: [
+              { id: session.model, name: 'Fixture', provider: 'fixture', current: true, recent: true },
+            ],
+          };
+        case 'subscription/unsubscribe':
+          observations.delete(JSON.stringify(params.scope));
+          return null;
+        case 'subscription/subscribe': {
+          const scopeKey = JSON.stringify(params.scope);
+          observations.set(scopeKey, { socket, scope: params.scope });
+          rpcState.seed(snapshot(params.scope));
+          return null;
+        }
+        case 'session/history': {
+          const target = [session, ...relatedSessions].find((value) => value.id === params.session_id);
+          assert.ok(target, `Unexpected history session: ${params.session_id}`);
+          assert.equal(params.branch_id, target.selected_branch_id);
+          assert.ok(['latest', 'anchor'].includes(params.position.kind));
+          if (params.position.kind === 'anchor') assert.equal(params.limit, 1);
+          if (target.id !== id)
+            return {
+              range: {
+                branch_id: params.branch_id,
+                visible_cursor: null,
+                visible_ends: [],
+                messages_complete: true,
+                turn_ids: [],
+                before: null,
+                after: null,
+              },
+              turns: [],
+              items: [],
+            };
+          return history(params.position);
+        }
+        case 'session/itemOverviews': {
+          assert.deepEqual(Object.keys(params).sort(), [
+            'branch_id',
+            'item_ids',
+            'observed_session_id',
+            'session_id',
+            'turn_id',
+          ]);
+          assert.equal(params.observed_session_id, id);
+          assert.equal(params.session_id, id);
+          assert.equal(params.branch_id, session.selected_branch_id);
+          assert.ok(params.item_ids.length > 0 && params.item_ids.length <= 32);
+          return turnItems(params.turn_id).filter((item) => params.item_ids.includes(item.id));
+        }
+        case 'session/timeline': {
+          assert.deepEqual(Object.keys(params).sort(), [
+            'branch_id',
+            'observed_session_id',
+            'position',
+            'session_id',
+            'turn_id',
+          ]);
+          assert.equal(params.observed_session_id, id);
+          assert.equal(params.session_id, id);
+          assert.equal(params.branch_id, session.selected_branch_id);
+          const values = turnItems(params.turn_id);
+          const rows = [];
+          let group = [];
+          const flush = () => {
+            if (!group.length) return;
+            rows.push({
+              kind: 'group',
+              start: cursor(group[0]),
+              end: cursor(group.at(-1)),
+              item_count: group.length,
+              stats: stats(group),
+              active: group.some((item) => item.durability === 'temporary'),
+              failed: group.some((item) => item.body.phase === 'failed'),
+            });
+            group = [];
+          };
+          for (const item of values) {
+            if (isProcess(item)) group.push(item);
+            else {
+              flush();
+              rows.push({ kind: 'item', item });
+            }
           }
+          flush();
+          return { range: range(values), rows };
         }
-        flush();
-        return sendPage({ kind: 'timeline', page: { range: range(values), rows } });
-      }
-      case 'session/groupItems': {
-        const { start, end } = params.group;
-        const values = turnItems(params.turn_id).filter(
-          (item) => item.position >= start.position && item.position <= end.position,
-        );
-        return sendPage({ kind: 'items', page: { range: range(values), items: values } });
-      }
-      case 'session/itemDetail': {
-        let detail = details.find((item) => item.id === params.item_id);
-        const item = items.find((item) => item.id === params.item_id);
-        if (!detail && item?.body.kind === 'message' && !item.body.has_detail) {
-          const { has_detail: _preview, ...body } = item.body;
-          detail = { ...item, body };
+        case 'session/groupItems': {
+          assert.deepEqual(Object.keys(params).sort(), [
+            'branch_id',
+            'group',
+            'observed_session_id',
+            'position',
+            'session_id',
+            'turn_id',
+          ]);
+          assert.equal(params.observed_session_id, id);
+          assert.equal(params.session_id, id);
+          assert.equal(params.branch_id, session.selected_branch_id);
+          const { start, end } = params.group;
+          const values = turnItems(params.turn_id).filter(
+            (item) => item.position >= start.position && item.position <= end.position,
+          );
+          return { range: range(values), items: values };
         }
-        if (!detail && item?.body.kind === 'reasoning') {
-          const { finished: _preview, ...body } = item.body;
-          detail = { ...item, body };
+        case 'session/itemDetail': {
+          assert.deepEqual(Object.keys(params).sort(), [
+            'branch_id',
+            'item_id',
+            'observed_session_id',
+            'session_id',
+          ]);
+          assert.equal(params.observed_session_id, id);
+          assert.equal(params.session_id, id);
+          assert.equal(params.branch_id, session.selected_branch_id);
+          let detail = details.find((item) => item.id === params.item_id);
+          const item = items.find((item) => item.id === params.item_id);
+          if (!detail && item?.body.kind === 'message' && !item.body.has_detail) {
+            const { has_detail: _preview, ...body } = item.body;
+            detail = { ...item, body };
+          }
+          if (!detail && item?.body.kind === 'reasoning') {
+            const { finished: _preview, ...body } = item.body;
+            detail = { ...item, body };
+          }
+          assert.ok(detail, `Unexpected detail: ${params.item_id}`);
+          return detail;
         }
-        assert.ok(detail, `Unexpected detail: ${params.item_id}`);
-        return sendPage({ kind: 'item_detail', range_id: `detail-${++serial}`, detail });
+        default:
+          throw new Error(`Unexpected fixture RPC: ${method}`);
       }
-      default:
-        throw new Error(`Unexpected fixture RPC: ${method}`);
-    }
-  });
+    },
+    { history: true },
+  );
   return {
     sockets,
     session,
     event(event, scopeKind = 'session') {
-      for (const [subscription_id, { socket, scope }] of observations)
-        if (scope.kind === scopeKind && sockets.has(socket))
-          notify(socket, 'event', { subscription_id, event });
+      for (const [scopeKey, { socket, scope }] of observations)
+        if (scope.kind === scopeKind && sockets.has(socket)) notifyChange(socket, scopeKey, event);
     },
   };
 }

@@ -2,7 +2,7 @@
 import { chromium } from 'playwright';
 import assert from 'node:assert/strict';
 import { EventEmitter, once } from 'node:events';
-import { rpcCall, waitForApp } from './test-helpers.js';
+import { rpcCall, readSessionHistory, waitForApp, waitForRecoveryValue } from './test-helpers.js';
 
 const base = process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:5299';
 const browser = await chromium.launch({
@@ -25,8 +25,8 @@ async function wire(page) {
     calls: [],
     replies: [],
     held: [],
-    snapshots: [],
     holdSession: null,
+    holdHistory: null,
     offline: false,
     disconnect: null,
     flush: null,
@@ -45,6 +45,7 @@ async function wire(page) {
       await server.close();
     };
     const subscriptions = new Map();
+    const historyReads = new Map();
     state.flush = () => {
       for (const packet of state.held.splice(0)) route.send(JSON.stringify(packet));
     };
@@ -53,6 +54,7 @@ async function wire(page) {
       for (const call of Array.isArray(parsed) ? parsed : [parsed]) {
         state.calls.push(call);
         if (call.method === 'subscription/subscribe') subscriptions.set(call.id, call.params.scope);
+        if (call.method === 'session/history') historyReads.set(call.id, call.params.session_id);
       }
       server.send(raw);
       events.emit('packet');
@@ -61,9 +63,11 @@ async function wire(page) {
       const parsed = JSON.parse(String(raw));
       for (const packet of Array.isArray(parsed) ? parsed : [parsed]) {
         state.replies.push(packet);
-        if (packet.method === 'snapshot') state.snapshots.push(packet.params);
-        const scope = subscriptions.get(packet.id) ?? packet.params?.snapshot?.scope;
-        if (state.holdSession && scope?.kind === 'session' && scope.session_id === state.holdSession)
+        const scope = subscriptions.get(packet.id) ?? packet.params?.scope;
+        if (
+          (state.holdSession && scope?.kind === 'session' && scope.session_id === state.holdSession) ||
+          (state.holdHistory && historyReads.get(packet.id) === state.holdHistory)
+        )
           state.held.push(packet);
         else route.send(JSON.stringify(packet));
       }
@@ -75,20 +79,21 @@ async function wire(page) {
   });
   return state;
 }
-const view = (snapshot, id) => snapshot.sessions.find((session) => session.id === id);
 const read = (id) => rpcCall(base, 'session/read', { session_id: id });
-function facts(snapshot) {
-  // Read ranges are fresh host observation resources, not persisted Agent facts.
-  const { queue_range_id: _queueRange, history, ...rest } = snapshot;
-  if (!history) return { ...rest, history };
-  const { range_id: _historyRange, ...path } = history;
-  return { ...rest, history: path };
+async function facts(id) {
+  const metadata = await read(id);
+  const branch_id = metadata.selected_branch_id;
+  return {
+    metadata,
+    history: await readSessionHistory(base, id, branch_id),
+    queue: await rpcCall(base, 'session/queue', { session_id: id, branch_id }),
+  };
 }
 async function create(project, text) {
   const id = crypto.randomUUID();
   owned.push(id);
   await rpcCall(base, 'session/create', { session_id: id, project_id: project });
-  const branch = view(await read(id), id).selected_branch_id;
+  const branch = (await read(id)).selected_branch_id;
   await rpcCall(base, 'session/send', {
     branch_id: branch,
     input_item_id: crypto.randomUUID(),
@@ -100,7 +105,7 @@ async function create(project, text) {
 async function send(id, text) {
   const message = crypto.randomUUID();
   await rpcCall(base, 'session/send', {
-    branch_id: view(await read(id), id).selected_branch_id,
+    branch_id: (await read(id)).selected_branch_id,
     input_item_id: message,
     mode: 'followup',
     input: { content: [{ kind: 'text', text }] },
@@ -198,9 +203,108 @@ async function visibility(page, hidden) {
   }, hidden);
 }
 
+async function checkSendingAcrossBranchReads(project) {
+  const id = crypto.randomUUID();
+  owned.push(id);
+  await rpcCall(base, 'session/create', { session_id: id, project_id: project });
+  const oldBranch = (await read(id)).selected_branch_id;
+  const client = await page();
+  const traffic = await wire(client);
+  await client.addInitScript(() => {
+    const original = Object.getOwnPropertyDescriptor(IDBDatabase.prototype, 'transaction').value;
+    IDBDatabase.prototype.transaction = function (names, mode, options) {
+      const tx = original.call(this, names, mode, options);
+      if (this.name !== 'ash-recovery' || mode !== 'readwrite' || !window.holdSendPersistence) return tx;
+      window.holdSendPersistence = false;
+      const gate = Promise.withResolvers();
+      window.releaseSendPersistence = gate.resolve;
+      const listen = tx.addEventListener.bind(tx);
+      tx.addEventListener = (type, listener, options) => {
+        if (type !== 'complete') return listen(type, listener, options);
+        listen(
+          type,
+          (event) => {
+            window.sendPersistenceHeld = true;
+            void gate.promise.then(() => listener(event));
+          },
+          options,
+        );
+      };
+      return tx;
+    };
+  });
+  traffic.holdHistory = id;
+  await client.goto(`${base}/sessions/${id}`);
+  await waitForApp(client);
+  await traffic.wait(() => traffic.held.some((packet) => packet.result?.range?.branch_id === oldBranch));
+  const input = client.locator('#message-input');
+  const sendButton = client.getByRole('button', { name: '发送消息', exact: true });
+  const sends = () => traffic.calls.filter((call) => call.method === 'session/send');
+  await input.fill('Send while history is held');
+  await sendButton.click();
+  await traffic.wait(() => sends().some(({ id }) => traffic.replies.some((packet) => packet.id === id)));
+  assert.equal(sends().length, 1);
+  assert.equal(sends()[0].params.branch_id, oldBranch);
+  assert.ok(traffic.replies.some((packet) => packet.id === sends()[0].id && packet.result === null));
+  assert.ok(traffic.held.length > 0, 'The history reply is still held after commit ACK');
+  traffic.holdHistory = null;
+  traffic.flush();
+  await client
+    .locator('.conversation-entry[aria-busy="false"]')
+    .getByText('Fixture reply:', { exact: false })
+    .waitFor();
+  await client.locator('#composer[data-phase="idle"]').waitFor();
+
+  const nextDraft = 'Keep this draft on a branch change';
+  await input.fill(nextDraft);
+  await waitForRecoveryValue(client, `ash.input.${project}/${id}`, (value) => value?.text === nextDraft);
+  await client.evaluate(() => {
+    window.holdSendPersistence = true;
+  });
+  await sendButton.click();
+  await client.waitForFunction(() => window.sendPersistenceHeld === true);
+  assert.equal(sends().length, 1, 'A durable send identity has not yet been published to the submitter');
+
+  const branch = crypto.randomUUID();
+  await rpcCall(base, 'session/fork', {
+    session_id: id,
+    branch_id: branch,
+    after_cursor: null,
+    expected_revision: (await read(id)).revision,
+  });
+  await traffic.wait(() =>
+    traffic.calls.some((call) => call.method === 'session/history' && call.params.branch_id === branch),
+  );
+  await client.evaluate(() => window.releaseSendPersistence());
+  await client.getByText('分支已变化，请确认目标后重试。', { exact: true }).waitFor();
+  assert.equal(sends().length, 1, 'Switching branches during persistence must not send the stale request');
+  assert.equal(await input.inputValue(), nextDraft);
+  await assert.rejects(
+    rpcCall(base, 'session/send', {
+      branch_id: oldBranch,
+      input_item_id: crypto.randomUUID(),
+      mode: 'followup',
+      input: { content: [{ kind: 'text', text: 'Reject this stale branch' }] },
+    }),
+    /conflict/i,
+  );
+  await sendButton.click();
+  await traffic.wait(() => sends().length === 2);
+  assert.equal(sends()[1].params.branch_id, branch);
+  await client
+    .locator('.conversation-entry[aria-busy="false"]')
+    .getByText('Fixture reply:', { exact: false })
+    .waitFor();
+  console.log(
+    'History does not block a committed send; a branch change during persistence preserves the draft and rejects stale targets',
+  );
+  await client.context().close();
+}
+
 try {
   const projects = await rpcCall(base, 'project/list');
   const project = projects[0].id;
+  await checkSendingAcrossBranchReads(project);
   const a = await create(
     project,
     Array.from({ length: 38 }, (_, index) => `Reading anchor ${index}: confirmed evidence.`).join('\n\n'),
@@ -213,12 +317,12 @@ try {
   await first.locator('#composer[data-phase="idle"]').waitFor({ timeout: 90_000 });
   firstWire.holdSession = b;
   await first.locator(`.session-row[data-session="${b}"]`).first().click();
-  await firstWire.wait(
-    () =>
-      firstWire.held.some((packet) => packet.result?.subscription_id) &&
-      firstWire.held.some((packet) => packet.method === 'snapshot'),
-  );
-  const lateId = firstWire.held.find((packet) => packet.result?.subscription_id).result.subscription_id;
+  await firstWire.wait(() => firstWire.held.some((packet) => packet.result === null));
+  const lateScope = { kind: 'session', session_id: b };
+  const isLateUnsubscribe = (call) =>
+    call.method === 'subscription/unsubscribe' &&
+    call.params.scope.kind === lateScope.kind &&
+    call.params.scope.session_id === b;
   assert.equal(await first.locator(`.conversation-pane[data-session="${b}"]`).count(), 1);
   await first.locator(`.session-row[data-session="${a}"]`).first().click();
   await first.locator(`.conversation-pane[data-session="${b}"]`).waitFor({ state: 'detached' });
@@ -227,20 +331,13 @@ try {
   const beforeLate = firstWire.calls.length;
   firstWire.holdSession = null;
   firstWire.flush();
-  await firstWire.wait(() =>
-    firstWire.calls.some(
-      (call) => call.method === 'subscription/unsubscribe' && call.params.subscription_id === lateId,
-    ),
-  );
-  const unsubscribe = firstWire.calls.find(
-    (call) => call.method === 'subscription/unsubscribe' && call.params.subscription_id === lateId,
-  );
+  await firstWire.wait(() => firstWire.calls.some(isLateUnsubscribe));
+  const unsubscribe = firstWire.calls.find(isLateUnsubscribe);
   await firstWire.wait(() =>
     firstWire.replies.some((packet) => packet.id === unsubscribe.id && packet.result === null),
   );
   await intact(first, 'draft retained while late B packets arrive');
-  const reconnectAt = firstWire.calls.length,
-    snapshotAt = firstWire.snapshots.length;
+  const reconnectAt = firstWire.calls.length;
   firstWire.offline = true;
   await visibility(first, true);
   await firstWire.disconnect();
@@ -248,12 +345,10 @@ try {
   firstWire.offline = false;
   await visibility(first, false);
   await firstWire.wait(() =>
-    firstWire.snapshots
-      .slice(snapshotAt)
-      .some((packet) => packet.snapshot.scope.kind === 'session' && packet.snapshot.scope.session_id === a),
+    firstWire.calls
+      .slice(reconnectAt)
+      .some((call) => call.method === 'session/history' && call.params.session_id === a),
   );
-  // Composer writable uses viewReady -> subscriptions.isReady, which is set
-  // only after RpcClient.subscribe has installed the initial snapshot.
   await first.waitForFunction(
     () => document.querySelector('#composer button[type=submit]')?.disabled === false,
   );
@@ -271,7 +366,7 @@ try {
   );
   assert.deepEqual(forbidden(firstWire.calls.slice(beforeLate)), []);
   console.log(
-    'Late real subscribe response/snapshot after B disposal is ignored and unsubscribed; reconnect restores A only',
+    'Late real subscribe ACK after B disposal is ignored and unsubscribed; reconnect restores A only',
   );
 
   const second = await page(),
@@ -310,19 +405,19 @@ try {
     { id: a, input: queued },
   );
   await second.locator(`[data-pending-entry="${queued}"]`).waitFor({ state: 'detached' });
-  const stopped = await read(a),
-    stoppedView = view(stopped, a);
+  const stopped = await facts(a),
+    stoppedView = stopped.metadata;
   assert.equal(stoppedView.active_turn_id, null);
   assert.equal(stoppedView.dispatch_enabled, false);
   assert.equal(stoppedView.queued, 1);
-  const pending = stopped.turns.filter((turn) => turn.state.kind === 'pending');
+  const pending = stopped.queue.turns;
   assert.deepEqual(
     pending.map((turn) => turn.state.first_item),
     [retained],
   );
-  assert.ok(stopped.items.some((item) => item.id === retained && item.turn_id === pending[0].id));
+  assert.ok(stopped.queue.items.some((item) => item.id === retained && item.turn_id === pending[0].id));
   const firstQueue = first.locator('[data-pending-entry]');
-  assert.equal(await firstQueue.count(), 0, 'Offline A releases the unverified queue range');
+  assert.equal(await firstQueue.count(), 0, 'Offline A clears the unverified queue');
   firstWire.offline = false;
   await visibility(first, false);
   await first.locator(`[data-pending-entry="${retained}"]`).waitFor();
@@ -337,18 +432,18 @@ try {
   );
   assert.deepEqual(forbidden(firstWire.calls.slice(firstAt)), []);
   assert.deepEqual(forbidden(secondWire.calls.slice(secondAt)), []);
-  const confirmedBeforeClose = await read(a);
+  const confirmedBeforeClose = await facts(a);
   assert.deepEqual(
-    facts(confirmedBeforeClose),
-    facts(stopped),
+    confirmedBeforeClose,
+    stopped,
     'recovery changes observation only, not confirmed execution/queue facts',
   );
   assert.deepEqual(await rpcCall(base, 'goal/read', { session_id: a }), goal);
   assert.equal(await rpcCall(base, 'goal/continuation', { session_id: a }), null);
   await second.context().close();
   assert.deepEqual(
-    facts(await read(a)),
-    facts(confirmedBeforeClose),
+    await facts(a),
+    confirmedBeforeClose,
     'destroying another client does not cancel, submit, resume or consume work',
   );
   await first.screenshot({ path: '/tmp/ash-observation-lifecycle.png' });

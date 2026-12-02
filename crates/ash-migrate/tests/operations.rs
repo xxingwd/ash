@@ -146,12 +146,33 @@ async fn offline_schema_twenty_two_migrates_in_order_before_the_real_host_reopen
                 .unwrap(),
             version
         );
-        if version < 27 {
-            assert!(App::open(config(dir.path()), models(gate.clone()))
-                .await
-                .is_err());
-        }
     }
+    let database = dir.path().join("ash.sqlite3");
+    let before = std::fs::read(&database).unwrap();
+    assert!(App::open(config(dir.path()), models(gate.clone()))
+        .await
+        .is_err());
+    assert_eq!(std::fs::read(&database).unwrap(), before);
+    let migration_dir = dir.path().to_owned();
+    let backup = original.path().join("schema-27.sqlite3");
+    let backup_path = backup.clone();
+    tokio::task::spawn_blocking(move || ash_migrate::apply(&migration_dir, &backup_path))
+        .await
+        .unwrap()
+        .unwrap();
+    let backup = rusqlite::Connection::open(backup).unwrap();
+    assert_eq!(
+        backup
+            .query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
+            .unwrap(),
+        27
+    );
+    assert_eq!(
+        db(dir.path())
+            .query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
+            .unwrap(),
+        ash_migrate::CURRENT_SCHEMA_VERSION
+    );
     let app = App::open(config(dir.path()), models(gate)).await.unwrap();
     assert_eq!(
         app.workspace(owner).await.unwrap().id,

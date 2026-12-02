@@ -9,29 +9,41 @@ import { subscriptions } from './subscriptions';
 
 // Exercise effects with Solid's browser runtime, without mounting a DOM.
 vi.mock('solid-js', () => vi.importActual('solid-js/dist/solid.js'));
-vi.mock('./rpc', () => ({
-  rpc: {
-    connected: true,
-    instanceId: 'debug-test',
-    subscribe: vi.fn(),
-    unsubscribe: vi.fn().mockResolvedValue(undefined),
-    call: vi.fn(),
-  },
-  RpcError: class extends Error {},
-}));
+vi.mock('./rpc', async () => {
+  const { createSignal } = await import('solid-js');
+  const [identity, setIdentity] = createSignal<number | undefined>(1);
+  return {
+    rpc: {
+      identity,
+      setIdentity,
+      connected: true,
+      instanceId: 'debug-test',
+      subscribe: vi.fn(),
+      unsubscribe: vi.fn().mockResolvedValue(undefined),
+      call: vi.fn(),
+    },
+    RpcError: class extends Error {},
+  };
+});
 const sessionRows = vi.hoisted(() => new Map<string, Session>());
 vi.mock('./store', async () => {
   const { createSignal } = await import('solid-js');
   const [version, publish] = createSignal(0);
+  const content = { turns: new Map(), reader: () => ({ use: vi.fn(), release: vi.fn() }) };
   return {
     agents: { version, publish: () => publish((value) => value + 1) },
-    facts: { sessions: sessionRows, turns: new Map(), reader: () => ({ use: vi.fn(), release: vi.fn() }) },
+    facts: {
+      sessions: sessionRows,
+      content: () => content,
+      reader: () => ({ use: vi.fn(), release: vi.fn() }),
+    },
   };
 });
 
 let dispose: (() => void) | undefined;
 beforeEach(() => {
   vi.clearAllMocks();
+  (rpc as typeof rpc & { setIdentity: (value: number | undefined) => void }).setIdentity(1);
   sessionRows.set('s', {
     id: 's',
     project_id: 'p',
@@ -59,8 +71,9 @@ beforeEach(() => {
     current_step: null,
   });
   vi.spyOn(subscriptions, 'debugTurns').mockResolvedValue({
-    kind: 'debug_turns',
-    page: { branch_id: null, turns: [], before: null },
+    branch_id: null,
+    turns: [],
+    before: null,
   });
 });
 afterEach(() => {
@@ -68,7 +81,7 @@ afterEach(() => {
   dispose = undefined;
   subscriptions.reset();
   sessionRows.clear();
-  facts.turns.clear();
+  facts.content('s').turns.clear();
 });
 
 function reader() {
@@ -87,33 +100,30 @@ function reader() {
   });
 }
 
-function page(ids: string[], before: string | null): { kind: 'debug_turns'; page: DebugTurnPage } {
+function page(ids: string[], before: string | null): DebugTurnPage {
   return {
-    kind: 'debug_turns',
-    page: {
-      branch_id: null,
-      turns: ids.map((id) => ({
-        turn: {
-          id,
-          session_id: 's',
-          branch_id: 'b',
-          created_at: id,
-          state: { kind: 'pending', first_item: `item-${id}` },
-          has_output: false,
-        },
-        stats: { coverage: 'complete', tool_calls: 0, edited_files: 0 },
-        input: null,
-        visible_end: null,
-        item_count: 1,
-      })),
-      before,
-    },
+    branch_id: null,
+    turns: ids.map((id) => ({
+      turn: {
+        id,
+        session_id: 's',
+        branch_id: 'b',
+        created_at: id,
+        state: { kind: 'pending', first_item: `item-${id}` },
+        has_output: false,
+      },
+      stats: { coverage: 'complete', tool_calls: 0, edited_files: 0 },
+      input: null,
+      visible_end: null,
+      item_count: 1,
+    })),
+    before,
   };
 }
 
 describe('debug reader recovery', () => {
   it('bridges a refresh gap in server order and retains the oldest loaded cursor', async () => {
-    vi.mocked(rpc.subscribe).mockResolvedValue('pages');
+    vi.mocked(rpc.subscribe).mockResolvedValue(undefined);
     vi.mocked(subscriptions.debugTurns)
       .mockResolvedValueOnce(page(['b', 'z'], 'z'))
       .mockResolvedValueOnce(page(['a', 'y'], 'y'))
@@ -133,7 +143,7 @@ describe('debug reader recovery', () => {
   });
 
   it('keeps the old index and cursor if a refresh bridge fails, and retries', async () => {
-    vi.mocked(rpc.subscribe).mockResolvedValue('bridge-error');
+    vi.mocked(rpc.subscribe).mockResolvedValue(undefined);
     vi.mocked(subscriptions.debugTurns)
       .mockResolvedValueOnce(page(['b'], null))
       .mockResolvedValueOnce(page(['d'], 'd'))
@@ -153,7 +163,7 @@ describe('debug reader recovery', () => {
   });
 
   it('replaces a disconnected old range only after reaching the new end', async () => {
-    vi.mocked(rpc.subscribe).mockResolvedValue('disconnected');
+    vi.mocked(rpc.subscribe).mockResolvedValue(undefined);
     vi.mocked(subscriptions.debugTurns)
       .mockResolvedValueOnce(page(['old'], 'old'))
       .mockResolvedValueOnce(page(['new'], 'new'))
@@ -166,7 +176,7 @@ describe('debug reader recovery', () => {
   });
 
   it('discards a late bridge response after switching scope', async () => {
-    vi.mocked(rpc.subscribe).mockResolvedValue('bridge-scope');
+    vi.mocked(rpc.subscribe).mockResolvedValue(undefined);
     let respond!: (value: ReturnType<typeof page>) => void;
     vi.mocked(subscriptions.debugTurns)
       .mockResolvedValueOnce(page(['old'], null))
@@ -174,7 +184,7 @@ describe('debug reader recovery', () => {
       .mockReturnValueOnce(new Promise((resolve) => (respond = resolve)))
       .mockResolvedValueOnce({
         ...page(['branch'], null),
-        page: { ...page(['branch'], null).page, branch_id: 'b' },
+        branch_id: 'b',
       });
     const view = reader();
     await vi.waitFor(() => expect(view.index()?.entries.has('old')).toBe(true));
@@ -189,33 +199,34 @@ describe('debug reader recovery', () => {
 
   it('refreshes a withdrawn Turn even when the live projection still has its pending state', async () => {
     const pending = page(['queued'], null);
-    const initial = pending.page.turns[0];
+    const initial = pending.turns[0];
     const withdrawn: TurnView = {
       ...initial.turn,
       state: { kind: 'withdrawn', first_item: 'item-queued', at: 'withdrawn-at' },
     };
-    facts.turns.set('queued', initial.turn);
-    vi.mocked(rpc.subscribe).mockResolvedValue('withdrawal');
+    facts.content('s').turns.set('queued', initial.turn);
+    vi.mocked(rpc.subscribe).mockResolvedValue(undefined);
     vi.mocked(subscriptions.debugTurns)
       .mockResolvedValueOnce(pending)
       .mockResolvedValueOnce({
         ...pending,
-        page: { ...pending.page, turns: [{ ...initial, turn: withdrawn }] },
+        turns: [{ ...initial, turn: withdrawn }],
       });
     const view = reader();
-    const shown = () => debugTurnMetadata(facts.turns.get('queued'), view.index()!.entries.get('queued')!);
+    const shown = () =>
+      debugTurnMetadata(facts.content('s').turns.get('queued'), view.index()!.entries.get('queued')!);
     await vi.waitFor(() => expect(view.index()?.entries.has('queued')).toBe(true));
     expect(shown().turn?.state.kind).toBe('pending');
 
     await view.load('latest');
 
     expect(shown().turn?.state).toEqual(withdrawn.state);
-    expect(facts.turns.get('queued')?.state.kind).toBe('pending');
+    expect(facts.content('s').turns.get('queued')?.state.kind).toBe('pending');
   });
 
   it('keeps live execution state over delayed fixed pages without replacing scoped metadata', async () => {
     const fixed = page(['turn'], null);
-    const entry = fixed.page.turns[0];
+    const entry = fixed.turns[0];
     entry.visible_end = { kind: 'through_item', turn_id: 'turn', item_id: 'item-turn' };
     entry.stats = { coverage: 'loaded', tool_calls: 1, edited_files: 0 };
     const running = {
@@ -242,21 +253,22 @@ describe('debug reader recovery', () => {
     };
     const runningPage = {
       ...fixed,
-      page: { ...fixed.page, turns: [{ ...entry, turn: { ...entry.turn, state: running.state } }] },
+      turns: [{ ...entry, turn: { ...entry.turn, state: running.state } }],
     };
     let respond!: (value: typeof fixed) => void;
-    vi.mocked(rpc.subscribe).mockResolvedValue('live-execution');
+    vi.mocked(rpc.subscribe).mockResolvedValue(undefined);
     vi.mocked(subscriptions.debugTurns)
       .mockResolvedValueOnce(fixed)
       .mockReturnValueOnce(new Promise((resolve) => (respond = resolve)));
     const view = reader();
-    const shown = () => debugTurnMetadata(facts.turns.get('turn'), view.index()!.entries.get('turn')!);
+    const shown = () =>
+      debugTurnMetadata(facts.content('s').turns.get('turn'), view.index()!.entries.get('turn')!);
     await vi.waitFor(() => expect(view.index()?.entries.has('turn')).toBe(true));
     const refresh = view.load('latest');
     await vi.waitFor(() => expect(subscriptions.debugTurns).toHaveBeenCalledTimes(2));
-    facts.turns.set('turn', running);
+    facts.content('s').turns.set('turn', running);
     expect(shown().turn.state).toBe(running.state);
-    facts.turns.set('turn', finished);
+    facts.content('s').turns.set('turn', finished);
     respond(runningPage);
     await refresh;
 
@@ -266,7 +278,7 @@ describe('debug reader recovery', () => {
       visible_end: entry.visible_end,
       item_count: entry.item_count,
     });
-    expect(facts.turns.get('turn')).toBe(finished);
+    expect(facts.content('s').turns.get('turn')).toBe(finished);
   });
 
   it('uses stats from the requested debug scope without changing the canonical partial turn', async () => {
@@ -289,26 +301,23 @@ describe('debug reader recovery', () => {
     };
     const full = { ...partial };
     const stats = { coverage: 'complete' as const, tool_calls: 120, edited_files: 0 };
-    facts.turns.set(partial.id, partial);
-    vi.mocked(rpc.subscribe).mockResolvedValue('scope-stats');
+    facts.content('s').turns.set(partial.id, partial);
+    vi.mocked(rpc.subscribe).mockResolvedValue(undefined);
     vi.mocked(subscriptions.debugTurns).mockResolvedValueOnce({
-      kind: 'debug_turns',
-      page: {
-        branch_id: null,
-        turns: [{ turn: full, stats, input: null, visible_end: null, item_count: 148 }],
-        before: null,
-      },
+      branch_id: null,
+      turns: [{ turn: full, stats, input: null, visible_end: null, item_count: 148 }],
+      before: null,
     });
     const view = reader();
     await vi.waitFor(() => expect(view.index()?.entries.has('turn')).toBe(true));
     const entry = view.index()!.entries.get('turn')!;
-    expect(debugTurnMetadata(facts.turns.get('turn'), entry).stats).toEqual(stats);
-    expect(facts.turns.get('turn')).toBe(partial);
-    expect(facts.turns.get('turn')).not.toHaveProperty('stats');
-    expect(facts.turns.get('turn')?.has_output).toBe(true);
+    expect(debugTurnMetadata(facts.content('s').turns.get('turn'), entry).stats).toEqual(stats);
+    expect(facts.content('s').turns.get('turn')).toBe(partial);
+    expect(facts.content('s').turns.get('turn')).not.toHaveProperty('stats');
+    expect(facts.content('s').turns.get('turn')?.has_output).toBe(true);
   });
   it('detects revision changes without depending on the submission timestamp', async () => {
-    vi.mocked(rpc.subscribe).mockResolvedValue('revision');
+    vi.mocked(rpc.subscribe).mockResolvedValue(undefined);
     const view = reader();
     await vi.waitFor(() => expect(view.index()?.revision).toBe('0'));
     expect(view.changed()).toBe(false);
@@ -330,51 +339,35 @@ describe('debug reader recovery', () => {
     expect(subscriptions.debugTurns).toHaveBeenCalledTimes(2);
   });
 
-  it('retries a failed observation on the same connection before loading the index', async () => {
-    vi.mocked(rpc.subscribe)
-      .mockRejectedValueOnce(new Error('Subscription failed'))
-      .mockResolvedValueOnce('retry');
+  it('retains cached pages and offers refresh after reconnect without observing the session', async () => {
     const view = reader();
-    await vi.waitFor(() =>
-      expect(view.request()).toMatchObject({ kind: 'failed', error: 'Error: Subscription failed' }),
-    );
-    expect(subscriptions.debugTurns).not.toHaveBeenCalled();
-    view.retry();
-    view.retry();
-    await vi.waitFor(() => expect(view.index()?.observation).toContain('/retry'));
-    expect(rpc.subscribe).toHaveBeenCalledTimes(2);
+    await vi.waitFor(() => expect(view.index()).toBeDefined());
+    expect(rpc.subscribe).not.toHaveBeenCalled();
+    (rpc as typeof rpc & { setIdentity: (value: number | undefined) => void }).setIdentity(undefined);
+    (rpc as typeof rpc & { setIdentity: (value: number | undefined) => void }).setIdentity(2);
+    expect(view.changed()).toBe(true);
     expect(subscriptions.debugTurns).toHaveBeenCalledTimes(1);
-    expect(view.request()).toEqual({ kind: 'idle' });
-  });
-
-  it('refresh also reestablishes an observation after failure', async () => {
-    vi.mocked(rpc.subscribe)
-      .mockRejectedValueOnce(new Error('Subscription failed'))
-      .mockResolvedValueOnce('refresh');
-    const view = reader();
-    await vi.waitFor(() => expect(view.request().kind).toBe('failed'));
     await view.load('latest');
-    await vi.waitFor(() => expect(view.index()?.observation).toContain('/refresh'));
-    expect(rpc.subscribe).toHaveBeenCalledTimes(2);
+    expect(view.changed()).toBe(false);
   });
 
   it('retries an index failure without creating another observation', async () => {
-    vi.mocked(rpc.subscribe).mockResolvedValue('index');
+    vi.mocked(rpc.subscribe).mockResolvedValue(undefined);
     vi.mocked(subscriptions.debugTurns)
       .mockRejectedValueOnce(new Error('Index failed'))
-      .mockResolvedValueOnce({ kind: 'debug_turns', page: { branch_id: null, turns: [], before: null } });
+      .mockResolvedValueOnce({ branch_id: null, turns: [], before: null });
     const view = reader();
     await vi.waitFor(() =>
       expect(view.request()).toMatchObject({ kind: 'failed', error: 'Error: Index failed' }),
     );
     view.retry();
     await vi.waitFor(() => expect(view.request()).toEqual({ kind: 'idle' }));
-    expect(rpc.subscribe).toHaveBeenCalledTimes(1);
+    expect(rpc.subscribe).not.toHaveBeenCalled();
     expect(subscriptions.debugTurns).toHaveBeenCalledTimes(2);
   });
 
   it('does not apply an older all-branches response after switching to the selected branch', async () => {
-    vi.mocked(rpc.subscribe).mockResolvedValue('scope');
+    vi.mocked(rpc.subscribe).mockResolvedValue(undefined);
     let respond!: (value: Awaited<ReturnType<typeof subscriptions.debugTurns>>) => void;
     vi.mocked(subscriptions.debugTurns)
       .mockReturnValueOnce(
@@ -382,32 +375,29 @@ describe('debug reader recovery', () => {
           respond = resolve;
         }),
       )
-      .mockResolvedValueOnce({ kind: 'debug_turns', page: { branch_id: 'b', turns: [], before: null } });
+      .mockResolvedValueOnce({ branch_id: 'b', turns: [], before: null });
     const view = reader();
     await vi.waitFor(() => expect(subscriptions.debugTurns).toHaveBeenCalledTimes(1));
     view.state.scope[1]('branch');
     await vi.waitFor(() => expect(view.index()?.branchId).toBe('b'));
-    respond({ kind: 'debug_turns', page: { branch_id: null, turns: [], before: 'old' } });
+    respond({ branch_id: null, turns: [], before: 'old' });
     await Promise.resolve();
     expect(view.index()?.branchId).toBe('b');
     expect(view.index()?.before).toBeNull();
     expect(subscriptions.debugTurns).toHaveBeenLastCalledWith('s', 'b', null);
   });
 
-  it('does not apply a late observation error after the panel is deactivated', async () => {
+  it('does not apply a late read error after the panel is deactivated', async () => {
     let reject!: (error: Error) => void;
-    vi.mocked(rpc.subscribe).mockReturnValueOnce(
+    vi.mocked(subscriptions.debugTurns).mockReturnValueOnce(
       new Promise((_, fail) => {
         reject = fail;
       }),
     );
     const view = reader();
     view.setActive(false);
-    reject(new Error('Late subscription failure'));
-    await Promise.resolve();
-    await Promise.resolve();
+    reject(new Error('Late read failure'));
     await Promise.resolve();
     expect(view.request()).toEqual({ kind: 'idle' });
-    expect(subscriptions.debugTurns).not.toHaveBeenCalled();
   });
 });

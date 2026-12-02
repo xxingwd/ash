@@ -92,27 +92,8 @@ impl TurnView {
     }
 }
 
-/// Keep completed live publication and the SQLite history projection on the same whitespace rule.
+/// Whitespace ignored when selecting the copyable assistant message.
 pub(crate) const COPY_WHITESPACE: &str = "\t\n\u{b}\u{c}\r \u{a0}\u{1680}\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}\u{2005}\u{2006}\u{2007}\u{2008}\u{2009}\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}\u{feff}";
-
-pub(crate) fn confirmed_copy_item(items: &[ash_core::Item]) -> Option<ItemId> {
-    use ash_core::{ItemBody, MessageContent};
-    let (id, text) = items.iter().rev().find_map(|item| match &item.body {
-        ItemBody::Message {
-            source: MessageSource::Assistant,
-            content,
-            ..
-        } => content.iter().rev().find_map(|part| match part {
-            MessageContent::Text { text } => Some((item.id, text)),
-            MessageContent::Image { .. } => None,
-        }),
-        _ => None,
-    })?;
-    (!text
-        .trim_matches(|c| COPY_WHITESPACE.contains(c))
-        .is_empty())
-    .then_some(id)
-}
 
 /// A path is normalized lexically within its execution workspace; no filesystem lookup is made.
 fn normalized_path(path: &Path) -> PathBuf {
@@ -171,24 +152,6 @@ impl StatsAccumulator {
             ));
         } else {
             self.unknown = true;
-        }
-    }
-    pub fn confirmed_item(&mut self, item: &ash_core::Item) {
-        if let ash_core::ItemBody::Tool {
-            name,
-            preview,
-            progress,
-            ..
-        } = &item.body
-        {
-            self.tool(
-                name,
-                preview.resource.as_ref(),
-                matches!(
-                    progress,
-                    ash_core::ToolProgress::Finished { result: Ok(_), .. }
-                ),
-            );
         }
     }
     pub fn snapshot(&self, coverage: StatsCoverage) -> TurnStats {
@@ -649,8 +612,7 @@ pub enum HistoryPosition {
     },
 }
 #[derive(Debug, Clone, Serialize)]
-pub struct TurnHistoryRange {
-    pub range_id: String,
+pub struct HistoryWindow {
     pub branch_id: BranchId,
     pub visible_cursor: Option<TurnCursor>,
     /// Exact endpoint of each selected turn, in `turn_ids` order.
@@ -682,7 +644,7 @@ pub struct DebugTurnPage {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct TurnHistoryPage {
-    pub range: TurnHistoryRange,
+    pub range: HistoryWindow,
     pub turns: Vec<Arc<TurnView>>,
     pub items: Vec<ItemOverview>,
 }
@@ -705,12 +667,16 @@ pub enum ItemPosition {
     Anchor { cursor: ItemCursor },
     After { cursor: ItemCursor },
 }
-#[derive(Debug, Clone, Serialize)]
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Copy, Serialize)]
 pub struct ItemRange {
-    pub range_id: String,
+    #[cfg_attr(feature = "typescript", ts(type = "string"))]
     pub session_id: SessionId,
+    #[cfg_attr(feature = "typescript", ts(type = "string"))]
     pub turn_id: TurnId,
+    #[cfg_attr(feature = "typescript", ts(type = "number"))]
     pub start: u64,
+    #[cfg_attr(feature = "typescript", ts(type = "number"))]
     pub end: u64,
     pub before: Option<ItemCursor>,
     pub after: Option<ItemCursor>,
@@ -722,16 +688,7 @@ pub struct ItemGroup {
     pub start: ItemCursor,
     pub end: ItemCursor,
 }
-#[derive(Debug, Clone, Serialize)]
-pub struct TimelineRange {
-    pub range_id: String,
-    pub session_id: SessionId,
-    pub turn_id: TurnId,
-    pub start: u64,
-    pub end: u64,
-    pub before: Option<ItemCursor>,
-    pub after: Option<ItemCursor>,
-}
+pub type TimelineRange = ItemRange;
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TimelineRow {
@@ -765,123 +722,6 @@ pub struct QueuePage {
     pub items: Vec<ItemOverview>,
     pub next: Option<QueueOrder>,
 }
-#[derive(Debug, Clone, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum ReadRequest {
-    DebugTurns {
-        session_id: SessionId,
-        branch_id: Option<BranchId>,
-        before: Option<TurnId>,
-    },
-    DebugItems {
-        session_id: SessionId,
-        branch_id: Option<BranchId>,
-        turn_id: TurnId,
-        position: ItemPosition,
-    },
-    DebugItemDetail {
-        session_id: SessionId,
-        branch_id: Option<BranchId>,
-        item_id: ItemId,
-    },
-    History {
-        branch_id: BranchId,
-        position: HistoryPosition,
-        #[serde(default)]
-        limit: HistoryLimit,
-    },
-    Timeline {
-        session_id: SessionId,
-        turn_id: TurnId,
-        position: ItemPosition,
-    },
-    GroupItems {
-        session_id: SessionId,
-        turn_id: TurnId,
-        group: ItemGroup,
-        position: ItemPosition,
-    },
-    ItemDetail {
-        session_id: SessionId,
-        item_id: ItemId,
-    },
-    Queue {
-        branch_id: BranchId,
-        after: Option<QueueOrder>,
-    },
-}
-#[derive(Debug, Clone, Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum ReadPage {
-    DebugTurns {
-        page: DebugTurnPage,
-    },
-    DebugItems {
-        page: ItemPage,
-    },
-    DebugItemDetail {
-        detail: ItemDetail,
-    },
-    History {
-        page: TurnHistoryPage,
-    },
-    Timeline {
-        page: TimelinePage,
-    },
-    Items {
-        page: ItemPage,
-    },
-    ItemDetail {
-        range_id: String,
-        detail: ItemDetail,
-    },
-    Queue {
-        range_id: String,
-        page: QueuePage,
-    },
-    Error {
-        error: ReadError,
-    },
-}
-#[derive(Debug, Clone, Serialize)]
-pub struct ReadError {
-    pub kind: ash_core::AppError,
-    pub message: String,
-}
-#[derive(Debug, Clone, PartialEq, Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum ItemDetailOperation {
-    TextAppend {
-        content_index: u64,
-        utf16_offset: u64,
-        text: String,
-    },
-    ReasoningAppend {
-        utf16_offset: u64,
-        text: String,
-    },
-    Replace {
-        detail: Box<ItemDetail>,
-    },
-}
-#[derive(Debug, Clone, Serialize)]
-pub struct TurnUpdate {
-    pub session_id: SessionId,
-    pub turn_id: TurnId,
-    pub state: Option<TurnState>,
-    pub has_output: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub stats: Option<TurnStats>,
-    /// Set only at live completion for the full, confirmed execution.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub copy_item_id: Option<ItemId>,
-}
-#[derive(Debug, Clone, Serialize)]
-pub struct ItemUpdate {
-    pub session_id: SessionId,
-    pub turn_id: TurnId,
-    pub item: ItemOverview,
-}
 #[derive(Debug, Clone)]
 pub struct Attachment {
     pub media_type: String,
@@ -890,16 +730,6 @@ pub struct Attachment {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn flat_items_read_request_is_rejected() {
-        let request = serde_json::json!({
-            "kind": "items",
-            "session_id": SessionId::new(),
-            "turn_id": TurnId::new(),
-            "position": { "kind": "latest" },
-        });
-        assert!(serde_json::from_value::<ReadRequest>(request).is_err());
-    }
     #[test]
     fn tool_overview_exposes_only_bounded_preview_not_input_or_result() {
         let item = ash_core::Item {

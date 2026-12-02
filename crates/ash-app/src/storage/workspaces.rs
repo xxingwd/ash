@@ -71,16 +71,12 @@ impl Store {
         .await
     }
 
-    pub async fn workspace_sessions(&self, project: ProjectId) -> Result<Vec<Session>> {
-        self.call(move |c| super::query(c, "SELECT s.* FROM sessions s JOIN session_workspaces w ON w.session_id=s.id WHERE w.project_id=?1 ORDER BY s.id LIMIT 200", [project.to_string()], super::session)).await
-    }
-
     pub async fn prepare_creation_workspace(
         &self,
         value: Session,
         workspace: ProjectId,
     ) -> Result<Option<Project>> {
-        self.call(move |c| match super::get_session(c, value.id) {
+        self.read(move |c| match super::get_session(c, value.id) {
             Ok(existing) if same_creation(c, &existing, &value, workspace)? => Ok(None),
             Ok(_) => Err(AppError::Conflict.into()),
             Err(AshError::App(AppError::NotFound)) => get_project(c, workspace).map(Some),
@@ -90,23 +86,25 @@ impl Store {
     }
 
     /// Internal metadata read for an already loaded Session.
+    #[cfg(test)]
     pub async fn workspace_id(&self, session: SessionId) -> Result<ProjectId> {
         self.call(move |c| project_in(c, session)).await
     }
 
     pub async fn workspace(&self, session: SessionId) -> Result<Project> {
-        self.call(move |c| {
-            c.query_row(
-                "SELECT p.* FROM session_workspaces w JOIN projects p ON p.id=w.project_id WHERE w.session_id=?1",
-                [session.to_string()],
-                project,
-            )
-            .optional()
-            .map_err(db)?
-            .ok_or(AppError::NotFound.into())
-        })
-        .await
+        self.call(move |c| workspace_in(c, session)).await
     }
+
+    pub(crate) async fn read_workspace(&self, session: SessionId) -> Result<Project> {
+        self.read(move |c| workspace_in(c, session)).await
+    }
+}
+
+pub(super) fn workspace_in(c: &rusqlite::Connection, session: SessionId) -> Result<Project> {
+    c.query_row(
+        "SELECT p.* FROM session_workspaces w JOIN projects p ON p.id=w.project_id WHERE w.session_id=?1",
+        [session.to_string()], project,
+    ).optional().map_err(db)?.ok_or(AppError::NotFound.into())
 }
 
 #[cfg(test)]
@@ -123,7 +121,7 @@ mod tests {
         proposed.root_id = proposed.id;
         proposed.selected_branch_id = ash_core::BranchId::new();
         let workspace = store
-            .register_project(directory.path().join("resource"), None)
+            .register_project(directory.path().join("resource"), None, None)
             .await
             .unwrap();
         store

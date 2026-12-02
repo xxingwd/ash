@@ -17,6 +17,7 @@ ash-protocol.workspace = true
 ash-tools.workspace = true
 anyhow.workspace = true
 futures.workspace = true
+parking_lot = "0.12"
 tokio.workspace = true
 schemars.workspace = true
 serde.workspace = true

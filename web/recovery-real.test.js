@@ -3,7 +3,7 @@ import { chromium } from 'playwright';
 import {
   clickNewSession,
   readRecoveryValue,
-  rpcCall,
+  readSessionHistory,
   waitForApp,
   waitForRecoveryValue,
 } from './test-helpers.js';
@@ -106,7 +106,7 @@ try {
   assert.equal(await recovered.locator('#message-input').inputValue(), '');
   assert.ok(confirmations.length > 0, 'Recovery verifies the persisted request against the real backend');
   for (const request of confirmations) assert.deepEqual(request, sent.params);
-  const snapshot = await rpcCall(base, 'session/read', { session_id: creation.session_id });
+  const snapshot = await readSessionHistory(base, creation.session_id);
   const users = snapshot.items.filter(
     (item) => item.body.kind === 'message' && item.body.source.kind === 'user',
   );

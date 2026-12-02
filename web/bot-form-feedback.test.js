@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { mkdir } from 'node:fs/promises';
 import { chromium } from 'playwright';
-import { botRestView, makeTurnSession, mockTurnRpc, turnSnapshot, waitForApp } from './test-helpers.js';
+import { botRestView, makeTurnSession, mockTurnRpc, turnFixture, waitForApp } from './test-helpers.js';
 
 // Every HTTP request is intercepted. Saves exercise real handlers but can never reach a backend.
 const base = process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:5301';
@@ -151,8 +151,7 @@ try {
       const page = await context.newPage();
       page.on('pageerror', (error) => errors.push(error.message));
       const writes = [];
-      let subscription = 0;
-      await mockTurnRpc(page, (call) => {
+      await mockTurnRpc(page, (call, _socket, rpcState) => {
         switch (call.method) {
           case 'model/list':
             return { current: session.model, choices: [] };
@@ -162,10 +161,8 @@ try {
             return null;
           case 'subscription/subscribe': {
             const scope = call.params.scope;
-            return {
-              subscription_id: String(++subscription),
-              snapshot: turnSnapshot(scope, [bot.workspace], [session]),
-            };
+            rpcState.seed(turnFixture(scope, [bot.workspace], [session]));
+            return null;
           }
           default:
             throw new Error(`Unexpected feedback RPC: ${call.method}`);

@@ -6,7 +6,7 @@ import {
   mockTurnRpc,
   openSettings,
   selectField,
-  turnSnapshot,
+  turnFixture,
   waitForApp,
   waitForRecoveryValue,
 } from './test-helpers.js';
@@ -50,7 +50,6 @@ let bot = {
   workspace: project,
 };
 let defaults = { model: 'fixture/ordinary', child_model: null };
-let serial = 0;
 let pendingDefaults;
 let failDefaults = false;
 let saveReply;
@@ -66,9 +65,9 @@ const snapshot = (scope) => {
     model: bot.session.config.model,
     profile: profile.name,
   };
-  return turnSnapshot(scope, [project], [existing, child, botSession]);
+  return turnFixture(scope, [project], [existing, child, botSession]);
 };
-const sockets = await mockTurnRpc(page, async (call) => {
+const sockets = await mockTurnRpc(page, async (call, _socket, rpcState) => {
   switch (call.method) {
     case 'model/defaults':
       readsStarted.resolve();
@@ -101,7 +100,8 @@ const sockets = await mockTurnRpc(page, async (call) => {
       return null;
     case 'subscription/subscribe': {
       const scope = call.params.scope;
-      return { subscription_id: String(++serial), snapshot: snapshot(scope) };
+      rpcState.seed(snapshot(scope));
+      return null;
     }
     default:
       throw new Error(`Unexpected model fixture RPC: ${call.method}`);

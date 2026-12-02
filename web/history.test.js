@@ -1,3 +1,4 @@
+import { notifyChange, fixtureMetadata, setFixtureBranch } from './test-fixtures/rpc.js';
 import assert from 'node:assert/strict';
 import { chromium } from 'playwright';
 import {
@@ -5,7 +6,7 @@ import {
   makeTurnSession,
   messageItem,
   mockTurnRpc,
-  turnSnapshot,
+  turnFixture,
   waitForApp,
 } from './test-helpers.js';
 
@@ -31,8 +32,7 @@ const items = turns.map((turn, i) =>
     Array.from({ length: 8 }, () => `历史 ${i} ${'阅读位置。'.repeat(30)}`).join('\n\n'),
   ),
 );
-let serial = 0,
-  detailId;
+let detailId;
 const calls = [],
   errors = [];
 page.on('pageerror', (error) => errors.push(error.message));
@@ -40,7 +40,6 @@ function historyPage(values) {
   const start = turns.indexOf(values[0]);
   return {
     range: {
-      range_id: `history-${++serial}`,
       branch_id: session.selected_branch_id,
       visible_cursor: cursor(turns.at(-1).id),
       visible_ends: values.map((turn) => cursor(turn.id)),
@@ -57,46 +56,41 @@ await page.addInitScript(
   ({ session }) => localStorage.setItem('ash.last-session', JSON.stringify({ id: session.id })),
   { session },
 );
-const sockets = await mockTurnRpc(page, (call, socket) => {
-  calls.push(call);
-  switch (call.method) {
-    case 'model/list':
-      return { current: '', choices: [] };
-    case 'subscription/unsubscribe':
-    case 'subscription/releaseRange':
-      return null;
-    case 'subscription/subscribe': {
-      const scope = call.params.scope;
-      const snapshot = turnSnapshot(scope, [project], [session]);
-      if (scope.kind === 'session') {
-        const page = historyPage(turns.slice(-5));
-        snapshot.branches[0].head = { kind: 'fixed', cursor: cursor(turns.at(-1).id) };
-        Object.assign(snapshot, { turns: page.turns, items: page.items, history: page.range });
+const sockets = await mockTurnRpc(
+  page,
+  (call, _socket, rpcState) => {
+    calls.push(call);
+    switch (call.method) {
+      case 'model/list':
+        return { current: '', choices: [] };
+      case 'subscription/unsubscribe':
+        return null;
+      case 'subscription/subscribe': {
+        const scope = call.params.scope;
+        const snapshot = turnFixture(scope, [project], [session]);
+        if (scope.kind === 'session') {
+          const page = historyPage(turns.slice(-5));
+          snapshot.branches[0].head = { kind: 'fixed', cursor: cursor(turns.at(-1).id) };
+          snapshot.history = page;
+        }
+        const scopeKey = JSON.stringify(scope);
+        if (scope.kind === 'session') detailId = scopeKey;
+        rpcState.seed(snapshot);
+        return null;
       }
-      const subscription_id = String(++serial);
-      if (scope.kind === 'session') detailId = subscription_id;
-      return { subscription_id, snapshot };
+      case 'session/history': {
+        const end =
+          call.params.position.kind === 'latest'
+            ? turns.length
+            : turns.findIndex((turn) => turn.id === call.params.position.turn_id);
+        return historyPage(turns.slice(Math.max(0, end - (call.params.limit ?? 5)), end));
+      }
+      default:
+        throw new Error(`Unexpected ${call.method}`);
     }
-    case 'session/history': {
-      const end = turns.findIndex((turn) => turn.id === call.params.position.turn_id);
-      const page = historyPage(turns.slice(Math.max(0, end - call.params.limit), end));
-      socket.send(
-        JSON.stringify({
-          jsonrpc: '2.0',
-          method: 'page',
-          params: {
-            subscription_id: call.params.subscription_id,
-            request_id: call.params.request_id,
-            page: { kind: 'history', page },
-          },
-        }),
-      );
-      return null;
-    }
-    default:
-      throw new Error(`Unexpected ${call.method}`);
-  }
-});
+  },
+  { history: true },
+);
 const frames = () =>
   page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
 try {
@@ -122,27 +116,21 @@ try {
     running: true,
   });
   const liveItem = messageItem(live.id, 'item-live', 0, '新回复 '.repeat(200));
+  turns.push({ ...live, stats: { tool_calls: 0, edited_files: 0, coverage: 'complete' } });
+  items.push(liveItem);
   for (const socket of sockets) {
+    const branch = {
+      id: session.selected_branch_id,
+      session_id: session.id,
+      fork: null,
+      head: { kind: 'running', turn_id: live.id },
+    };
+    setFixtureBranch(fixtureMetadata(socket), branch);
     for (const event of [
-      {
-        kind: 'branch',
-        branch: {
-          id: session.selected_branch_id,
-          session_id: session.id,
-          fork: null,
-          head: { kind: 'running', turn_id: live.id },
-        },
-      },
-      {
-        kind: 'turn_baseline',
-        range_id: 'live-range',
-        turn: { ...live, stats: { tool_calls: 0, edited_files: 0, coverage: 'complete' } },
-      },
-      { kind: 'item_baseline', range_id: 'live-range', item: liveItem },
+      { kind: 'branches_changed', session_id: session.id },
+      { kind: 'history_changed', session_id: session.id },
     ])
-      socket.send(
-        JSON.stringify({ jsonrpc: '2.0', method: 'event', params: { subscription_id: detailId, event } }),
-      );
+      notifyChange(socket, detailId, event);
   }
   await page.waitForFunction(
     () => Number(document.querySelector('.conversation-list')?.dataset.messageCount) === 6,
@@ -156,7 +144,8 @@ try {
   await page.mouse.move(box.x + box.width / 2, viewport.y + box.height / 2);
   await frames();
   assert.equal(
-    calls.filter((call) => call.method === 'session/history').length,
+    calls.filter((call) => call.method === 'session/history' && call.params.position.kind === 'before')
+      .length,
     0,
     'Dragging at the older boundary defers fetching until release',
   );
@@ -165,7 +154,8 @@ try {
     () => Number(document.querySelector('.conversation-list')?.dataset.messageCount) > 6,
   );
   assert.equal(
-    calls.filter((call) => call.method === 'session/history').length,
+    calls.filter((call) => call.method === 'session/history' && call.params.position.kind === 'before')
+      .length,
     1,
     'Releasing the thumb starts one older page',
   );

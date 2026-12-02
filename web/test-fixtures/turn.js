@@ -28,8 +28,8 @@ export function makeTurnSession(id, projectId, values = {}) {
     ...values,
   };
 }
-export function turnSnapshot(scope, projects, sessions, text) {
-  const snapshot = {
+export function turnFixture(scope, projects, sessions, text) {
+  const fixture = {
     scope,
     projects: projects.filter(
       (project) =>
@@ -44,18 +44,13 @@ export function turnSnapshot(scope, projects, sessions, text) {
           session.root_id === sessions.find((view) => view.id === scope.session_id)?.root_id,
     ),
     branches: [],
-    turns: [],
-    items: [],
-    history: null,
-    queue_next: null,
-    queue_range_id: null,
   };
-  if (scope.kind !== 'session') return snapshot;
+  if (scope.kind !== 'session') return fixture;
   const session = sessions.find((view) => view.id === scope.session_id);
-  if (!session) return snapshot;
+  if (!session) return fixture;
   const branch = { id: session.selected_branch_id, session_id: session.id, fork: null, head: null };
-  snapshot.branches.push(branch);
-  if (text === undefined) return snapshot;
+  fixture.branches.push(branch);
+  if (text === undefined) return fixture;
   const turnId = `${session.id}-turn`;
   const cursor = { kind: 'end_of_turn', turn_id: turnId };
   const output = `${session.id}-output`;
@@ -70,7 +65,7 @@ export function turnSnapshot(scope, projects, sessions, text) {
     consumed_through: null,
   };
   branch.head = { kind: 'fixed', cursor };
-  snapshot.turns.push({
+  const turn = {
     id: turnId,
     session_id: session.id,
     branch_id: branch.id,
@@ -78,8 +73,8 @@ export function turnSnapshot(scope, projects, sessions, text) {
     state,
     has_output: true,
     stats: { tool_calls: 0, edited_files: 0, coverage: 'complete' },
-  });
-  snapshot.items.push({
+  };
+  const item = {
     id: output,
     turn_id: turnId,
     position: 0,
@@ -92,9 +87,8 @@ export function turnSnapshot(scope, projects, sessions, text) {
       reply_to: null,
       has_detail: false,
     },
-  });
-  snapshot.history = {
-    range_id: `${turnId}-history`,
+  };
+  const range = {
     branch_id: branch.id,
     visible_cursor: cursor,
     visible_ends: [cursor],
@@ -103,5 +97,5 @@ export function turnSnapshot(scope, projects, sessions, text) {
     before: null,
     after: null,
   };
-  return snapshot;
+  return { ...fixture, history: { range, turns: [turn], items: [item] } };
 }

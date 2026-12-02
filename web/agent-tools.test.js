@@ -12,24 +12,28 @@ import {
 
 const ok = (text = '') => ({ Ok: { text, attachments: [] } });
 const agentMessage = '**Raw agent instruction**\n' + 'unbroken-agent-message-'.repeat(30) + ' end';
+const childResource = { kind: 'session', session_id: 'child' };
 const tools = [
   {
     name: 'spawn_agent',
     description: agentMessage.slice(0, 160),
+    resource: childResource,
     input: { name: 'reviewer', message: agentMessage, profile: 'review' },
-    result: ok('{"agent_id":"child","message_id":"task"}'),
+    result: ok('{"agent_id":"child","input_item_id":"task"}'),
   },
   {
     name: 'send_message',
     description: '**Raw message**',
+    resource: childResource,
     input: { agent_id: 'child', message: '**Raw message**' },
-    result: ok(),
+    result: ok('{"agent_id":"child","input_item_id":"message"}'),
   },
   {
     name: 'followup_task',
     description: 'Continue the review',
+    resource: childResource,
     input: { agent_id: 'child', message: 'Continue the review' },
-    result: ok('{"agent_id":"child","message_id":"followup"}'),
+    result: ok('{"agent_id":"child","input_item_id":"followup"}'),
   },
   {
     name: 'list_agents',
@@ -45,7 +49,7 @@ const tools = [
   },
   {
     name: 'interrupt_agent',
-    description: 'child',
+    resource: childResource,
     input: { agent_id: 'child' },
     phase: 'failed',
     result: { Err: 'Cannot interrupt child' },
@@ -64,6 +68,13 @@ try {
       page.on('pageerror', (error) => errors.push(error.message));
       const turn = conversationTurn('agent-tools');
       const entries = tools.map((tool, position) => toolItem(turn.id, tool.id, position, tool));
+      entries.push(
+        toolItem(turn.id, 'failed-spawn', entries.length, {
+          name: 'spawn_agent',
+          description: agentMessage.slice(0, 160),
+          phase: 'failed',
+        }),
+      );
       const answer = messageItem(turn.id, 'agent-tools-answer', entries.length, 'Agent tools');
       const fixture = await mockTurnConversation(page, {
         turns: [turn],
@@ -93,9 +104,15 @@ try {
           profile: 'review',
           revision: name === 'reviewer' ? '1' : '2',
         });
-        fixture.event({ kind: 'session', view }, 'project');
-        fixture.event({ kind: 'session', view });
+        fixture.sockets.metadata.sessions.set(view.id, view);
+        fixture.event({ kind: 'session_changed', session_id: view.id }, 'project');
+        fixture.event({ kind: 'session_changed', session_id: view.id });
       };
+      const spawnCard = page.locator('.tool-card[data-tool="spawn_agent"]:not(.failed)');
+      const spawnLink = spawnCard.locator('a.tool-file');
+      await spawnCard.getByRole('link', { name: 'child', exact: true }).waitFor();
+      assert.equal(await spawnLink.getAttribute('href'), '/sessions/child');
+      const originalLink = await spawnLink.elementHandle();
       publishChild('reviewer');
       const childToggle = page
         .locator('.session-node')
@@ -107,7 +124,9 @@ try {
       await childToggle.evaluate((node) => node.click());
       const childRow = page.locator('.session-row[data-session="child"]');
       await childRow.getByText('reviewer', { exact: true }).waitFor({ state: 'attached' });
-      const preview = page.locator('.tool-card[data-tool="spawn_agent"] .tool-hint');
+      await spawnCard.getByRole('link', { name: 'reviewer', exact: true }).waitFor();
+      assert.ok(await originalLink.evaluate((node) => node.isConnected));
+      const preview = page.locator('.tool-card[data-tool="spawn_agent"].failed .tool-hint');
       await preview.waitFor();
       assert.equal(
         await preview.textContent(),
@@ -143,7 +162,17 @@ try {
       );
 
       for (const tool of tools) {
-        const card = page.locator(`.tool-card[data-tool="${tool.name}"]`);
+        const card =
+          tool.name === 'spawn_agent' ? spawnCard : page.locator(`.tool-card[data-tool="${tool.name}"]`);
+        if (tool.resource) {
+          const target = card.locator('.tool-file');
+          const label = tool.name === 'spawn_agent' ? 'reviewer' : 'renamed-reviewer';
+          await target.and(card.getByText(label, { exact: true })).waitFor();
+          if (tool.phase === 'failed') {
+            assert.equal(await target.getAttribute('aria-disabled'), 'true');
+            assert.equal(await target.getAttribute('href'), null);
+          } else assert.equal(await target.getAttribute('href'), '/sessions/child');
+        }
         const control = card.locator('button.tool-name');
         await control.waitFor();
         await control.focus();
@@ -170,13 +199,15 @@ try {
         assert.equal(await page.evaluate(() => window.copiedAgentTool), JSON.stringify(tool.input, null, 2));
         if (tool.name === 'spawn_agent') {
           const originalBody = await body.elementHandle();
+          await spawnLink.focus();
           publishChild('renamed-reviewer');
           await childRow.getByText('renamed-reviewer', { exact: true }).waitFor({ state: 'attached' });
-          assert.equal(
-            await preview.textContent(),
-            agentMessage.slice(0, 160),
-            'Agent summary stays on the sent message when the child title changes',
+          await spawnCard.getByRole('link', { name: 'renamed-reviewer', exact: true }).waitFor();
+          assert.ok(
+            await originalLink.evaluate((node) => node.isConnected && document.activeElement === node),
+            'Renaming retains the focused session link',
           );
+          assert.equal(await spawnLink.getAttribute('href'), '/sessions/child');
           assert.ok(
             await originalBody.evaluate((node) => node.isConnected),
             'Session updates retain raw expanded details',

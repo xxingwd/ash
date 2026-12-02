@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { chromium } from 'playwright';
-import { makeTurnSession, mockTurnRpc, turnSnapshot, waitForApp, zeroUsage } from './test-helpers.js';
+import { makeTurnSession, mockTurnRpc, turnFixture, waitForApp, zeroUsage } from './test-helpers.js';
 
 const browser = await chromium.launch({
   executablePath: process.env.ASH_WEB_BROWSER_PATH,
@@ -54,15 +54,12 @@ try {
       has_detail: false,
     },
   }));
-  let serial = 0;
-  let rangeSerial = 0;
   const gate = Promise.withResolvers();
   const requested = Promise.withResolvers();
   function historyPage(pageTurns) {
     const start = turns.indexOf(pageTurns[0]);
     return {
       range: {
-        range_id: `range-${++rangeSerial}`,
         branch_id: session.selected_branch_id,
         visible_cursor: cursor(turns.at(-1).id),
         visible_ends: pageTurns.map((turn) => cursor(turn.id)),
@@ -79,44 +76,36 @@ try {
     ({ session }) => localStorage.setItem('ash.last-session', JSON.stringify({ id: session.id })),
     { session },
   );
-  await mockTurnRpc(page, async (call, socket) => {
+  await mockTurnRpc(page, async (call, _socket, rpcState) => {
     calls.push(call);
     switch (call.method) {
       case 'model/list':
         return { current: '', choices: [] };
       case 'subscription/unsubscribe':
-      case 'subscription/releaseRange':
         return null;
       case 'subscription/subscribe': {
         const scope = call.params.scope;
-        const snapshot = turnSnapshot(scope, [project], [session]);
+        const snapshot = turnFixture(scope, [project], [session]);
         if (scope.kind === 'session') {
-          const history = historyPage(turns.slice(-(call.params.history_limit ?? 20)));
-          Object.assign(snapshot, { turns: history.turns, items: history.items, history: history.range });
+          const history = historyPage(turns.slice(-5));
+          snapshot.history = history;
           snapshot.branches[0].head = { kind: 'fixed', cursor: cursor(turns.at(-1).id) };
         }
-        return { subscription_id: String(++serial), snapshot };
+        rpcState.seed(snapshot);
+        return null;
       }
       case 'session/history': {
+        assert.deepEqual(Object.keys(call.params).sort(), ['branch_id', 'limit', 'position', 'session_id']);
+        assert.equal(call.params.session_id, session.id);
+        assert.equal(call.params.branch_id, session.selected_branch_id);
         assert.equal(call.params.position.kind, 'before');
         const end = turns.findIndex((turn) => turn.id === call.params.position.turn_id);
         assert.ok(end > 0);
-        // The byte-bounded fixture page contains five turns, delivered before acceptance.
+        // The byte-bounded fixture page contains five turns, returned directly after the gate.
         const history = historyPage(turns.slice(Math.max(0, end - 5), end));
         requested.resolve();
         await gate.promise;
-        socket.send(
-          JSON.stringify({
-            jsonrpc: '2.0',
-            method: 'page',
-            params: {
-              subscription_id: call.params.subscription_id,
-              request_id: call.params.request_id,
-              page: { kind: 'history', page: history },
-            },
-          }),
-        );
-        return null;
+        return history;
       }
       default:
         throw new Error(`Unexpected ${call.method}`);
@@ -129,11 +118,18 @@ try {
     () => document.querySelector('#conversation .conversation-list')?.dataset.messageCount === '5',
   );
   assert.equal(await page.locator('[data-turn="m-0"]').count(), 0);
-  assert.equal(calls.filter((call) => call.method === 'session/history').length, 0);
   assert.equal(
-    calls.find((call) => call.method === 'subscription/subscribe' && call.params.scope.kind === 'session')
-      .params.history_limit,
-    5,
+    calls.filter((call) => call.method === 'session/history' && call.params.position.kind === 'before')
+      .length,
+    0,
+  );
+  assert.equal(
+    Object.hasOwn(
+      calls.find((call) => call.method === 'subscription/subscribe' && call.params.scope.kind === 'session')
+        .params,
+      'history_limit',
+    ),
+    false,
   );
   const paragraph = page.locator('[data-turn="m-84"] .markdown p').first();
   const node = await paragraph.elementHandle();
@@ -156,7 +152,11 @@ try {
     window.pagedSelection = selection.toString();
     window.pagedAnchor = selection.anchorNode;
   });
-  assert.equal(calls.filter((call) => call.method === 'session/history').length, 1);
+  assert.equal(
+    calls.filter((call) => call.method === 'session/history' && call.params.position.kind === 'before')
+      .length,
+    1,
+  );
   gate.resolve();
   await page.waitForFunction(
     () => document.querySelector('#conversation .conversation-list')?.dataset.messageCount === '10',
@@ -170,10 +170,14 @@ try {
         getSelection().toString() === window.pagedSelection,
     ),
   );
-  assert.equal(calls.filter((call) => call.method === 'session/history').length, 1);
+  assert.equal(
+    calls.filter((call) => call.method === 'session/history' && call.params.position.kind === 'before')
+      .length,
+    1,
+  );
   assert.deepEqual(errors, []);
   console.log(
-    'PASS pagination: initial 5, adjacent previous page, page before acceptance, stable nodes and selection',
+    'PASS pagination: initial 5, adjacent previous page, delayed direct response, stable nodes and selection',
   );
 } finally {
   await browser.close();

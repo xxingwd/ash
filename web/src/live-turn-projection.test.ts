@@ -1,9 +1,9 @@
+import type { ScopeFacts } from './state';
 import { expect, it } from 'vite-plus/test';
-import { Projection } from './state';
-import type { Change, ItemOverview, Snapshot, TurnHistoryRange, TurnView } from './protocol';
+import { SessionDirectory as Projection } from './state';
+import type { ItemOverview, HistoryWindow, TurnView } from './protocol';
 
-// The live wire delivers a new turn lease and a distinct input baseline lease,
-// followed by item updates, rather than appending them to the snapshot range.
+// A direct window introduces the running Turn before its live previews arrive.
 it('keeps a started turn and its streamed items visible on the selected branch', () => {
   const facts = new Projection();
   const usage = { input_tokens: 0, output_tokens: 0, generation_ms: 0 };
@@ -37,8 +37,7 @@ it('keeps a started turn and its streamed items visible on the selected branch',
       consumed_through: null,
     },
   };
-  const range: TurnHistoryRange = {
-    range_id: 'history',
+  const range: HistoryWindow = {
     branch_id: 'b',
     visible_cursor: { kind: 'end_of_turn', turn_id: 'previous' },
     visible_ends: [{ kind: 'end_of_turn', turn_id: 'previous' }],
@@ -75,7 +74,7 @@ it('keeps a started turn and its streamed items visible on the selected branch',
       content: [{ kind: 'text', text: 'Held prefix 😀', truncated: false }],
     },
   };
-  facts.install({
+  facts.installMetadata({
     scope: { kind: 'session', session_id: 's' },
     projects: [],
     sessions: [
@@ -107,38 +106,64 @@ it('keeps a started turn and its streamed items visible on the selected branch',
       },
     ],
     branches: [],
-    turns: [previous],
-    items: [],
-    history: range,
-    queue_next: null,
-    queue_range_id: null,
-  } satisfies Snapshot);
-  const events: Change[] = [
-    { kind: 'turn_baseline', range_id: 'new-turn-range', turn: running },
-    { kind: 'item_baseline', range_id: 'separate-input-range', item: input },
-    { kind: 'item_update', update: { session_id: 's', turn_id: 'live', item: output } },
-  ];
-  for (const event of events) facts.apply(event);
-  expect(facts.history('s').map((turn) => turn.id)).toEqual(['previous', 'live']);
-  expect(facts.visibleItemsFor('s', 'b', 'live').map((item) => item.id)).toEqual(['input', 'output']);
-  facts.trim();
-  expect(facts.visibleItemsFor('s', 'b', 'live').map((item) => item.id)).toEqual(['input', 'output']);
-  const current = facts.sessions.get('s')!;
-  facts.apply({ kind: 'session', view: { ...current, selected_branch_id: 'other' } });
-  expect(facts.history('s')).toEqual([]);
-  expect(facts.visibleItemsFor('s', 'other', 'live')).toEqual([]);
-  facts.apply({ kind: 'session', view: current });
-  facts.apply({
-    kind: 'turn_update',
-    update: {
-      session_id: 's',
-      turn_id: 'live',
-      state: { ...previous.state, parent: { kind: 'end_of_turn', turn_id: 'previous' } } as TurnView['state'],
-      has_output: null,
-    },
+  } satisfies ScopeFacts);
+  facts.content('s').observe();
+  facts.content('s').installHistory({ range, turns: [previous], items: [] });
+  facts.content('s').installHistory({
+    range: { ...range, turn_ids: [running.id], visible_ends: [null] },
+    turns: [running],
+    items: [input],
   });
-  expect(facts.history('s').map((turn) => turn.id)).toEqual(['previous', 'live']);
-  expect(facts.visibleItemsFor('s', 'b', 'live').map((item) => item.id)).toEqual(['input', 'output']);
-  facts.releaseObservation('s');
-  expect(facts.history('s')).toEqual([]);
+  facts.content('s').installItemOverviews([output]);
+  expect(
+    facts
+      .content('s')
+      .history()
+      .map((turn) => turn.id),
+  ).toEqual(['previous', 'live']);
+  expect(
+    facts
+      .content('s')
+      .visibleItemsFor('b', 'live')
+      .map((item) => item.id),
+  ).toEqual(['input', 'output']);
+  facts.content('s').trim();
+  expect(
+    facts
+      .content('s')
+      .visibleItemsFor('b', 'live')
+      .map((item) => item.id),
+  ).toEqual(['input', 'output']);
+  const current = facts.sessions.get('s')!;
+  facts.putSession({ ...current, selected_branch_id: 'other' });
+  expect(facts.content('s').history()).toEqual([]);
+  expect(facts.content('s').visibleItemsFor('other', 'live')).toEqual([]);
+  facts.putSession(current);
+  facts.content('s').installHistoryTurn({
+    range: { ...range, turn_ids: [running.id], visible_ends: [{ kind: 'end_of_turn', turn_id: 'live' }] },
+    turns: [
+      {
+        ...running,
+        state: {
+          ...previous.state,
+          parent: { kind: 'end_of_turn', turn_id: 'previous' },
+        } as TurnView['state'],
+      },
+    ],
+    items: [],
+  });
+  expect(
+    facts
+      .content('s')
+      .history()
+      .map((turn) => turn.id),
+  ).toEqual(['previous', 'live']);
+  expect(
+    facts
+      .content('s')
+      .visibleItemsFor('b', 'live')
+      .map((item) => item.id),
+  ).toEqual(['input', 'output']);
+  facts.releaseObservation('s', false);
+  expect(facts.content('s').history()).toEqual([]);
 });

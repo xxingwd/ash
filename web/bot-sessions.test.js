@@ -84,69 +84,112 @@ try {
   let rejectEnable = true;
   let deleted = false;
   page.on('pageerror', (error) => errors.push(error.message));
-  const snapshot = (scope) => {
-    const sessions =
-      scope.kind === 'project'
-        ? deleted
-          ? [web, automatic]
-          : report.threads.some((thread) => thread.session_id === automatic.id)
-            ? [web, external, automatic]
-            : [web, external]
-        : scope.kind === 'session'
-          ? [scope.session_id === web.id ? web : scope.session_id === automatic.id ? automatic : external]
-          : [];
-    return {
-      scope,
-      sessions,
-      projects: [], // Bot workspaces are hidden from observation project lists.
-      branches: sessions.map((session) => ({
-        id: session.selected_branch_id,
-        session_id: session.id,
-        fork: null,
-        head: null,
-      })),
-      turns: [],
-      items: [],
-      history: null,
-      queue_next: null,
-      queue_range_id: null,
-    };
+  const sessions = () =>
+    deleted
+      ? [web, automatic]
+      : report.threads.some((thread) => thread.session_id === automatic.id)
+        ? [web, external, automatic]
+        : [web, external];
+  const readMetadata = (method, params) => {
+    switch (method) {
+      case 'project/list':
+        return [];
+      case 'project/sessions':
+        return sessions();
+      case 'session/read':
+        return sessions().find((session) => session.id === params.session_id);
+      case 'session/collaboration':
+        return sessions().filter((session) => session.id === params.session_id);
+      case 'session/branches': {
+        const session = sessions().find((value) => value.id === params.session_id);
+        return [{ id: session.selected_branch_id, session_id: session.id, fork: null, head: null }];
+      }
+    }
   };
   await page.routeWebSocket('**/rpc', (socket) => {
-    let serial = 0;
     const scopes = new Map();
     const send = (value) => socket.send(JSON.stringify({ jsonrpc: '2.0', ...value }));
     publishAutomatic = () => {
       report.threads.push(automaticThread);
       channels.push(channel(automaticThread.channel_id, automatic.id, 'private-chat'));
-      for (const [subscription_id, scope] of scopes)
+      for (const scope of scopes.values())
         if (scope.kind === 'project')
-          send({ method: 'event', params: { subscription_id, event: { kind: 'session', view: automatic } } });
+          send({
+            method: 'event',
+            params: { scope, event: { kind: 'sessions_changed', project_id: workspace.id } },
+          });
     };
     socket.onMessage((message) => {
       const { id, method, params } = JSON.parse(String(message));
-      if (method === 'subscription/subscribe') {
-        const subscription_id = String(++serial);
-        scopes.set(subscription_id, params.scope);
-        send({ id, result: { subscription_id } });
-        send({ method: 'snapshot', params: { subscription_id, snapshot: snapshot(params.scope) } });
+      if (method === 'session/history') {
+        send({
+          id,
+          result: {
+            range: {
+              branch_id: params.branch_id,
+              visible_cursor: null,
+              visible_ends: [],
+              messages_complete: true,
+              turn_ids: [],
+              before: null,
+              after: null,
+            },
+            turns: [],
+            items: [],
+          },
+        });
         return;
       }
-      if (method === 'subscription/unsubscribe') scopes.delete(params.subscription_id);
+      if (method === 'session/queue') {
+        send({
+          id,
+          result: {
+            branch_id: params.branch_id,
+            after: params.after ?? null,
+            turns: [],
+            items: [],
+            next: null,
+          },
+        });
+        return;
+      }
+      if (method === 'subscription/subscribe') {
+        scopes.set(JSON.stringify(params.scope), params.scope);
+        send({ id, result: null });
+        return;
+      }
+      if (method === 'subscription/unsubscribe') scopes.delete(JSON.stringify(params.scope));
+      if (method === 'project/read') {
+        send({ id, error: { code: -32000, message: 'Project is hidden', data: { kind: 'NotFound' } } });
+        return;
+      }
+      if (
+        [
+          'project/list',
+          'project/read',
+          'project/sessions',
+          'session/read',
+          'session/collaboration',
+          'session/branches',
+        ].includes(method)
+      ) {
+        send({ id, result: readMetadata(method, params) });
+        return;
+      }
       if (method === 'session/delete') {
         assert.deepEqual(params, { session_id: external.id, expected_revision: external.revision });
         deleted = true;
         report.threads = report.threads.filter((thread) => thread.session_id !== external.id);
-        for (const [subscription_id, scope] of scopes)
+        for (const scope of scopes.values())
           if (scope.kind === 'project' || (scope.kind === 'session' && scope.session_id === external.id))
             send({
               method: 'event',
-              params: { subscription_id, event: { kind: 'session_deleted', session_id: external.id } },
+              params: { scope, event: { kind: 'session_deleted', session_id: external.id } },
             });
       }
       const result =
         method === 'initialize'
-          ? { instance_id: 'bot-sessions', protocol_version: 19 }
+          ? { instance_id: 'bot-sessions', protocol_version: 20 }
           : method === 'terminal/list'
             ? []
             : method === 'model/list'
@@ -242,14 +285,14 @@ try {
 
   await page.goto(`${server.resolvedUrls.local[0]}sessions/${external.id}`);
   await page.getByRole('heading', { name: external.title }).waitFor();
-  assert.ok(calls.some(([, path]) => path === `/api/bot-sessions/${external.id}/bot`));
-  assert.equal(await page.locator('.composer').count(), 0);
   const externalRow = page.locator(`[data-bot-session="${external.id}"]`);
   await externalRow.getByText(external.title, { exact: true }).waitFor();
-  assert.equal(await externalRow.getAttribute('aria-current'), 'true');
   await page.getByRole('tab', { name: '信息', exact: true }).click();
   const externalInfo = page.getByRole('region', { name: '外部会话详情', exact: true });
   await externalInfo.getByRole('heading', { name: external.title, exact: true }).waitFor();
+  assert.ok(calls.some(([, path]) => path === `/api/bot-sessions/${external.id}/bot`));
+  assert.equal(await page.locator('.composer').count(), 0);
+  assert.equal(await externalRow.getAttribute('aria-current'), 'true');
   await externalInfo.getByText('c2c:fixture-existing-user', { exact: true }).waitFor();
   await externalInfo.getByText('Correct external delivery', { exact: true }).waitFor();
   await externalInfo.getByText('尚未收到', { exact: true }).waitFor();

@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test'
 import { createRoot, createSignal } from 'solid-js';
 import { createGroupReader, createTimelineReader } from './timeline-reader';
 import { conversation, facts } from './store';
-import type { ItemCursor, ReadPage, Session } from './protocol';
+import type { ItemCursor, TimelinePage, Session } from './protocol';
 import type { DirectoryRow } from './timeline';
 
 vi.mock('solid-js', () => vi.importActual('solid-js/dist/solid.js'));
@@ -11,25 +11,25 @@ vi.mock('./store', async () => {
   const { createSignal } = await import('solid-js');
   const [version, setVersion] = createSignal(0);
   const pages = new Map();
+  const content = {
+    timelineVersions: new Map(),
+    itemRanges: new Map(),
+    historyRecovering: mockRecovering,
+    pages,
+    timelinePages: (turn: string) => pages.get(turn) ?? [],
+    timelineRows: (turn: string) =>
+      (pages.get(turn) ?? []).flatMap((page: { rows: DirectoryRow[] }) => page.rows),
+  };
   return {
     conversation: { version, publish: () => setVersion((value) => value + 1) },
-    facts: {
-      sessions: sessionRows,
-      timelineVersions: new Map(),
-      itemRanges: new Map(),
-      historyRecovering: mockRecovering,
-      pages,
-      timelinePages: (_session: string, turn: string) => pages.get(turn) ?? [],
-      timelineRows: (_session: string, turn: string) =>
-        (pages.get(turn) ?? []).flatMap((page: { rows: DirectoryRow[] }) => page.rows),
-    },
+    facts: { sessions: sessionRows, content: () => content, existingContent: () => content },
   };
 });
 const { mockIdentity, mockTimeline, mockGroupItems, mockRecovering } = vi.hoisted(() => ({
   mockIdentity: vi.fn<() => string | undefined>(),
   mockRecovering: vi.fn<() => boolean>(),
-  mockTimeline: vi.fn<(...args: unknown[]) => Promise<ReadPage>>(),
-  mockGroupItems: vi.fn<(...args: unknown[]) => Promise<ReadPage>>(),
+  mockTimeline: vi.fn<(...args: unknown[]) => Promise<TimelinePage>>(),
+  mockGroupItems: vi.fn<(...args: unknown[]) => Promise<TimelinePage>>(),
 }));
 vi.mock('./subscriptions', () => ({
   subscriptions: { identity: mockIdentity, timeline: mockTimeline, groupItems: mockGroupItems },
@@ -46,16 +46,13 @@ const row: Extract<DirectoryRow, { kind: 'group' }> = {
   stats: { coverage: 'complete', tool_calls: 1, edited_files: 0 },
 };
 const result = {
-  kind: 'timeline',
-  page: {
-    range: { range_id: 'r', session_id: 's', turn_id: 't', start: 10, end: 11, before: cursor, after: null },
-    rows: [row],
-  },
-} as ReadPage;
+  range: { session_id: 's', turn_id: 't', start: 10, end: 11, before: cursor, after: null },
+  rows: [row],
+} as TimelinePage;
 const pending = () => {
-  let resolve!: (value: ReadPage) => void;
+  let resolve!: (value: TimelinePage) => void;
   let reject!: (error: Error) => void;
-  const promise = new Promise<ReadPage>((yes, no) => {
+  const promise = new Promise<TimelinePage>((yes, no) => {
     resolve = yes;
     reject = no;
   });
@@ -79,9 +76,7 @@ function setup(open = true, running = true) {
   });
 }
 function setPage() {
-  (facts as unknown as { pages: Map<string, unknown[]> }).pages.set('t', [
-    (result as Extract<ReadPage, { kind: 'timeline' }>).page,
-  ]);
+  (facts.content('s') as unknown as { pages: Map<string, unknown[]> }).pages.set('t', [result]);
 }
 beforeEach(() => {
   vi.clearAllMocks();
@@ -95,9 +90,9 @@ afterEach(() => {
   dispose?.();
   dispose = undefined;
   sessionRows.clear();
-  facts.timelineVersions.clear();
-  facts.itemRanges.clear();
-  (facts as unknown as { pages: Map<string, unknown[]> }).pages.clear();
+  facts.content('s').timelineVersions.clear();
+  facts.content('s').itemRanges.clear();
+  (facts.content('s') as unknown as { pages: Map<string, unknown[]> }).pages.clear();
 });
 
 describe('timeline reader', () => {
@@ -170,7 +165,7 @@ describe('timeline reader', () => {
     mockTimeline.mockRejectedValueOnce(new Error('completion failed'));
     view.setRunning(false);
     view.setOpen(false);
-    facts.timelineVersions.set('t', 1);
+    facts.content('s').timelineVersions.set('t', 1);
     conversation.publish();
     await vi.waitFor(() => expect(view.error()).toBe('completion failed'));
     expect(mockTimeline).toHaveBeenCalledTimes(3);
@@ -211,7 +206,7 @@ describe('timeline reader', () => {
   }
   it('group failures remain visible until explicit retry', async () => {
     mockGroupItems.mockRejectedValueOnce(new Error('group failed')).mockImplementationOnce(async () => {
-      facts.itemRanges.set('group', {
+      facts.content('s').itemRanges.set('group', {
         sessionId: 's',
         branchId: 'branch-1',
         range: { turn_id: 't', start: 10, end: 11, before: null, after: null },

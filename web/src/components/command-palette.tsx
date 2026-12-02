@@ -11,18 +11,9 @@ import {
   openSettings,
   openProjectDialog,
 } from '../overlays';
-import {
-  header,
-  interactionLocked,
-  openedProject,
-  openedReady,
-  openedSession,
-  projects,
-  projectName,
-  sessionsFor,
-  ui,
-} from '../store';
+import { header, openedProject, openedSession, projects, projectName, sessionsFor, ui } from '../store';
 import { actions } from '../actions';
+import { compactReady } from '../pane-target';
 import { toggleSide } from '../layout';
 import { toggleTerminal, newTerminal } from '../terminal-state';
 import { shortcutLabel } from '../shortcuts';
@@ -53,8 +44,7 @@ export function CommandPalette() {
     const project = openedProject();
     const hasProject = !!project;
     const session = openedSession();
-    const canAct =
-      !!session && openedReady() && !session.active_turn_id && !session.queued && !interactionLocked();
+    const canCompact = compactReady(ui.opened, session);
     return [
       {
         id: 'new-session',
@@ -124,7 +114,7 @@ export function CommandPalette() {
         id: 'compact',
         label: '压缩会话历史',
         detail: '整理当前会话上下文',
-        disabled: !canAct,
+        disabled: !canCompact,
         run: () => {
           const view = ui.opened;
           if (view) void actions.sessionAction('compact', { paneId: 'primary', view });

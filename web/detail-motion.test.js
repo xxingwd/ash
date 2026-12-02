@@ -234,8 +234,10 @@ try {
       const updated = { ...last, body: { ...last.body, description: 'echo 29 updated' } };
       items[29] = updated;
       fixture.event({
-        kind: 'item_update',
-        update: { session_id: 'render-session', turn_id: turn.id, item: updated },
+        kind: 'items_changed',
+        session_id: 'render-session',
+        turn_id: turn.id,
+        item_ids: [updated.id],
       });
       await entry.getByText('echo 29 updated', { exact: true }).waitFor();
       await frames(page);

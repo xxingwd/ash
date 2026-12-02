@@ -91,7 +91,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         fixture(dir.path());
         let backup = dir.path().join("backup.sqlite");
-        assert_eq!(crate::apply(dir.path(), &backup).unwrap().steps, [43]);
+        assert_eq!(
+            crate::apply(dir.path(), &backup).unwrap().steps,
+            [43, 44, 45]
+        );
         let old = Connection::open(&backup).unwrap();
         assert_eq!(database::version(&old).unwrap(), 42);
         assert_eq!(
@@ -106,7 +109,10 @@ mod tests {
         assert!(crate::inspect(dir.path()).unwrap().steps.is_empty());
         let lock = crate::LockedDirectory::acquire(dir.path()).unwrap();
         let db = lock.open_database().unwrap();
-        assert_eq!(database::version(&db).unwrap(), 43);
+        assert_eq!(
+            database::version(&db).unwrap(),
+            crate::CURRENT_SCHEMA_VERSION
+        );
         assert_eq!(
             db.query_row(
                 "SELECT value FROM preferences WHERE key='fixture'",
@@ -174,10 +180,12 @@ mod tests {
             "ALTER TABLE bot_schedules ADD COLUMN extra TEXT",
             "DROP TABLE preferences",
         ] {
-            let mut db = Connection::open_in_memory().unwrap();
-            let tx = db.transaction().unwrap();
-            crate::initialize_schema(&tx).unwrap();
-            tx.commit().unwrap();
+            let db = Connection::open_in_memory().unwrap();
+            db.execute_batch(to_v35::SCHEMA).unwrap();
+            db.execute_batch(to_v41::SCHEMA).unwrap();
+            db.execute_batch(to_v42::SCHEMA).unwrap();
+            db.execute_batch(SCHEMA).unwrap();
+            db.pragma_update(None, "user_version", 43).unwrap();
             verify_layout(&db).unwrap();
             db.execute_batch(sql).unwrap();
             assert!(verify_layout(&db).is_err());

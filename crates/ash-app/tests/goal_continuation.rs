@@ -237,7 +237,6 @@ async fn wait_idle(app: &App, session: SessionId) {
     let mut observer = app.observer().await.unwrap();
     app.subscribe(
         observer.id(),
-        1,
         Scope::Session {
             session_id: session,
         },

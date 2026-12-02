@@ -3,7 +3,7 @@ import type { DebugTurn, TurnView } from './protocol';
 type DebugIndex = {
   sessionId: string;
   branchId: string | null;
-  observation: string;
+  connection: number;
   instance: string;
   revision: string;
   entries: ReadonlyMap<string, DebugTurn>;

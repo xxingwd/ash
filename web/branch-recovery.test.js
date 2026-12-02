@@ -43,52 +43,48 @@ function snapshot(scope) {
     branches: reading
       ? [{ id: branch, session_id: session.id, fork: null, head: { kind: 'fixed', cursor: end } }]
       : [],
-    turns: reading
-      ? [
-          {
-            id: turnId,
-            session_id: session.id,
-            branch_id: branch,
-            created_at: session.created_at,
-            state: {
-              kind: 'finished',
-              execution: 'conversation',
-              parent: null,
-              started_at: session.created_at,
-              finished_at: session.updated_at,
-              result: { kind: 'stopped', reason: 'end_turn' },
-              usage: session.usage,
-              consumed_through: null,
-            },
-            has_output: true,
-          },
-        ]
-      : [],
-    items: reading
-      ? [
-          message(inputId, 0, 'Input at the branch boundary', {
-            original_branch_id: branch,
-            original_mode: 'followup',
-            queue_order: '1',
-            created_at: session.created_at,
-          }),
-          message(replyId, 1, replyText, null),
-        ]
-      : [],
+
     history: reading
       ? {
-          range_id: 'branch-recovery-history',
-          branch_id: branch,
-          visible_cursor: end,
-          visible_ends: [end],
-          turn_ids: [turnId],
-          messages_complete: true,
-          before: null,
-          after: null,
+          range: {
+            branch_id: branch,
+            visible_cursor: end,
+            visible_ends: [end],
+            turn_ids: [turnId],
+            messages_complete: true,
+            before: null,
+            after: null,
+          },
+          turns: [
+            {
+              id: turnId,
+              session_id: session.id,
+              branch_id: branch,
+              created_at: session.created_at,
+              state: {
+                kind: 'finished',
+                execution: 'conversation',
+                parent: null,
+                started_at: session.created_at,
+                finished_at: session.updated_at,
+                result: { kind: 'stopped', reason: 'end_turn' },
+                usage: session.usage,
+                consumed_through: null,
+              },
+              has_output: true,
+            },
+          ],
+          items: [
+            message(inputId, 0, 'Input at the branch boundary', {
+              original_branch_id: branch,
+              original_mode: 'followup',
+              queue_order: '1',
+              created_at: session.created_at,
+            }),
+            message(replyId, 1, replyText, null),
+          ],
         }
       : null,
-    queue_range_id: null,
-    queue_next: null,
   };
 }
 
@@ -135,14 +131,14 @@ async function check(action, target, actionParams) {
     { kind: 'Conflict', message: 'Branch recovery revision conflict', gate: Promise.withResolvers() },
   ];
   const writes = [];
-  let serial = 0;
   try {
-    await mockTurnRpc(page, async ({ method, params }) => {
+    await mockTurnRpc(page, async ({ method, params }, _socket, rpcState) => {
       switch (method) {
         case 'model/list':
           return { current: session.model, choices: [] };
         case 'subscription/subscribe':
-          return { subscription_id: String(++serial), snapshot: snapshot(params.scope) };
+          rpcState.seed(snapshot(params.scope));
+          return null;
         case 'subscription/unsubscribe':
           return null;
         case 'terminal/list':

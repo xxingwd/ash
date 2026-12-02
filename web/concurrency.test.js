@@ -17,16 +17,43 @@ async function connect() {
     notifications = 0;
   const pending = new Map(),
     completed = new Map(),
-    waiters = new Map();
+    settled = new Map(),
+    waiters = new Map(),
+    branches = new Map();
   socket.onmessage = ({ data }) => {
     const message = JSON.parse(data);
     if (message.method === 'event') {
       notifications++;
       const event = message.params.event;
-      if (event.kind === 'turn_update' && event.update.state?.kind === 'finished') {
-        const { session_id, state } = event.update;
-        completed.set(session_id, state);
-        waiters.get(session_id)?.(state);
+      if (event.kind === 'session_changed') {
+        const session_id = event.session_id;
+        const idle = settled.get(session_id);
+        if (idle)
+          void call('session/read', { session_id })
+            .then(({ active_turn_id, dispatch_enabled, queued }) => {
+              if (!active_turn_id && !dispatch_enabled && queued === 0) idle.resolve();
+            })
+            .catch(idle.reject);
+      }
+      if (event.kind === 'turn_changed') {
+        const { session_id, turn_id } = event;
+        const branch_id = branches.get(session_id);
+        if (branch_id)
+          void call('session/history', {
+            session_id,
+            branch_id,
+            position: { kind: 'anchor', turn_id },
+            limit: 1,
+          })
+            .then(({ turns }) => {
+              const turn = turns.find((value) => value.id === turn_id);
+              assert.ok(turn, `missing changed turn ${turn_id}`);
+              if (turn.state.kind === 'finished') {
+                completed.set(session_id, turn.state);
+                waiters.get(session_id)?.resolve(turn.state);
+              }
+            })
+            .catch((error) => waiters.get(session_id)?.reject(error));
       }
     } else {
       const promise = pending.get(message.id);
@@ -41,13 +68,19 @@ async function connect() {
       pending.set(id, { resolve, reject });
       socket.send(JSON.stringify({ jsonrpc: '2.0', id, method, params }));
     });
-  await call('initialize', { protocol_version: 19 });
+  await call('initialize', { protocol_version: 20 });
   return {
     call,
     end: (id) =>
       completed.has(id)
         ? Promise.resolve(completed.get(id))
-        : new Promise((resolve) => waiters.set(id, resolve)),
+        : new Promise((resolve, reject) => waiters.set(id, { resolve, reject })),
+    setBranch: (session, branch) => branches.set(session, branch),
+    waitForIdle: (session) => {
+      const idle = Promise.withResolvers();
+      settled.set(session, idle);
+      return idle.promise;
+    },
     notifications: () => notifications,
     close: () => socket.close(),
   };
@@ -84,10 +117,13 @@ try {
           await peer.call('subscription/subscribe', { scope: { kind: 'session', session_id } });
           const started = performance.now();
           const ended = peer.end(session_id);
-          const snapshot = await peer.call('session/read', { session_id });
+          const metadata = await peer.call('session/read', { session_id });
+          const branch_id = metadata.selected_branch_id;
+          peer.setBranch(session_id, branch_id);
+          const idle = peer.waitForIdle(session_id);
           await peer.call('session/send', {
             mode: 'followup',
-            branch_id: snapshot.sessions.find((s) => s.id === session_id).selected_branch_id,
+            branch_id,
             input_item_id: randomUUID(),
             input: { content: [{ kind: 'text', text: 'concurrency' }] },
           });
@@ -95,11 +131,16 @@ try {
           const turn = await ended;
           terminal.push(performance.now() - started);
           assert.equal(turn.result.kind, 'stopped');
-          const page = await peer.call('session/read', { session_id });
+          const page = await peer.call('session/history', {
+            session_id,
+            branch_id,
+            position: { kind: 'latest' },
+          });
           assert.deepEqual(
             page.items.filter((item) => item.body.kind === 'message').map((item) => item.body.source.kind),
             ['user', 'assistant'],
           );
+          await idle;
         }),
       );
       const settled = await processUsage();

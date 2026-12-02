@@ -2,7 +2,7 @@
 use ash_agent::{AgentConfig, Profile};
 use ash_app::{
     App, AppConfig, BotConfiguration, BotProfile, CreateAgent, CreateBot, GoalAction, HistoryLimit,
-    Models, Observed, OperationId, Scope, Snapshot,
+    Models, Observed, OperationId, Scope,
 };
 use ash_core::{
     AppError, BranchId, ItemBody, ItemId, MessageContent, MessageSource, ModelClient, ModelEvent,
@@ -101,14 +101,42 @@ async fn submit(app: &App, session: SessionId) -> ItemId {
         .unwrap();
     input
 }
-async fn snapshot(app: &App, scope: Scope) -> Snapshot {
-    let mut observer = app.observer().await.unwrap();
-    app.subscribe(observer.id(), 1, scope).await.unwrap();
-    let Some(Observed::Snapshot { snapshot, .. }) = within(observer.recv()).await else {
-        panic!("expected subscription snapshot");
+struct ReadSnapshot {
+    projects: Vec<ash_app::Project>,
+    sessions: Vec<ash_app::SessionView>,
+}
+async fn snapshot(app: &App, scope: Scope) -> ReadSnapshot {
+    let observer = app.observer().await.unwrap();
+    app.subscribe(observer.id(), scope.clone()).await.unwrap();
+    let (projects, sessions) = match scope {
+        Scope::Projects => (app.projects().await.unwrap(), Vec::new()),
+        Scope::Project { project_id } => (
+            app.projects()
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|p| p.id == project_id)
+                .collect(),
+            app.sessions(Some(project_id), None).await.unwrap(),
+        ),
+        Scope::Session { session_id } => {
+            let session = app.session(session_id).await.unwrap();
+            let projects = app
+                .projects()
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|p| p.id == session.session.project_id)
+                .collect();
+            let sessions = app
+                .sessions(None, Some(session.session.root_id))
+                .await
+                .unwrap();
+            (projects, sessions)
+        }
     };
     app.release_observer(observer.id()).await.unwrap();
-    snapshot
+    ReadSnapshot { projects, sessions }
 }
 async fn states(app: &App, root: SessionId, child: SessionId) -> serde_json::Value {
     serde_json::json!([
@@ -177,11 +205,15 @@ async fn branch_replacement_preserves_history_limits_and_the_selected_queue() {
     let old_branch = session.selected_branch_id;
     let new_branch = BranchId::new();
     let end = app
-        .read_session(session_id)
+        .history_page(
+            session_id,
+            old_branch,
+            ash_app::HistoryPosition::Latest,
+            HistoryLimit::default(),
+        )
         .await
         .unwrap()
-        .history
-        .unwrap()
+        .range
         .visible_cursor;
     app.fork(session_id, new_branch, end, session.revision)
         .await
@@ -197,89 +229,113 @@ async fn branch_replacement_preserves_history_limits_and_the_selected_queue() {
 
     let mut observer = app.observer().await.unwrap();
     let scope = Scope::Session { session_id };
-    for (registration, limit) in [(1, 1), (2, 2), (3, 20)] {
-        app.subscribe_with_limit(
-            observer.id(),
-            registration,
-            scope.clone(),
-            HistoryLimit::new(limit).unwrap(),
-        )
-        .await
-        .unwrap();
-        let Some(Observed::Snapshot { snapshot, .. }) = within(observer.recv()).await else {
-            panic!("expected subscription baseline");
-        };
-        assert_eq!(snapshot.history.unwrap().branch_id, old_branch);
-        assert!(snapshot.items.iter().all(|item| item.id != queued));
-    }
+    app.subscribe(observer.id(), scope.clone()).await.unwrap();
+    assert!(matches!(
+        app.subscribe(observer.id(), scope.clone()).await,
+        Err(ash_core::AshError::App(AppError::Conflict))
+    ));
+    assert_eq!(
+        app.session(session_id)
+            .await
+            .unwrap()
+            .session
+            .selected_branch_id,
+        old_branch
+    );
     let revision = app.session(session_id).await.unwrap().session.revision;
     let change = app
         .select_branch(session_id, new_branch, revision)
         .await
         .unwrap();
-    let full_history = change.snapshot.history.as_ref().unwrap();
-    assert_eq!(full_history.turn_ids.len(), 3);
-    let mut range_ids = std::collections::HashSet::new();
-    for (id, count) in [(1, 1), (2, 2), (3, 3)] {
-        let snapshot = within(async {
-            while let Some(event) = observer.recv().await {
-                if let Observed::Snapshot {
-                    registration,
-                    snapshot,
-                    ..
-                } = event
-                {
-                    assert_eq!(registration, id);
-                    return snapshot;
+    assert_eq!(change.session.session.selected_branch_id, new_branch);
+    let full_history = app
+        .history_page(
+            session_id,
+            new_branch,
+            ash_app::HistoryPosition::Latest,
+            HistoryLimit::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(full_history.range.turn_ids.len(), 3);
+    within(async {
+        while let Some(event) = observer.recv().await {
+            if let Observed::Change { scopes, change, .. } = event {
+                if matches!(change.as_ref(), ash_app::Change::BranchesChanged { session_id: id } if *id == session_id) {
+                    assert_eq!(scopes.as_slice(), std::slice::from_ref(&scope));
+                    return;
                 }
             }
-            panic!("expected branch replacement for registration {id}");
-        })
-        .await;
-        let history = snapshot.history.as_ref().unwrap();
-        assert_eq!(history.branch_id, new_branch);
-        assert_eq!(history.turn_ids, full_history.turn_ids[3 - count..]);
-        assert_eq!(history.before, (count < 3).then_some(history.turn_ids[0]));
-        assert!(range_ids.insert(history.range_id.clone()));
-        assert!(range_ids.insert(snapshot.queue_range_id.unwrap()));
-        assert_eq!(snapshot.projects, change.snapshot.projects);
-        assert!(snapshot.turns.iter().any(
-            |turn| matches!(turn.state, TurnState::Pending { first_item } if first_item == queued)
-        ));
-        assert!(snapshot.items.iter().any(|item| item.id == queued));
-        if id == 3 {
-            assert_eq!(history.range_id, full_history.range_id);
         }
+        panic!("expected branch invalidation");
+    }).await;
+    assert_eq!(
+        app.session(session_id)
+            .await
+            .unwrap()
+            .session
+            .selected_branch_id,
+        new_branch
+    );
+    for count in [1, 2, 3] {
+        let page = app
+            .history_page(
+                session_id,
+                new_branch,
+                ash_app::HistoryPosition::Latest,
+                HistoryLimit::new(count).unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(page.range.branch_id, new_branch);
+        assert_eq!(
+            page.range.turn_ids,
+            full_history.range.turn_ids[3 - usize::from(count)..]
+        );
+        assert_eq!(
+            page.range.before,
+            (count < 3).then_some(page.range.turn_ids[0])
+        );
+        assert!(page
+            .turns
+            .iter()
+            .all(|turn| !matches!(turn.state, TurnState::Pending { .. })));
+        assert!(page.items.iter().all(|item| item.id != queued));
     }
+    let queue = app.queue_page(session_id, new_branch, None).await.unwrap();
+    assert!(queue.turns.iter().any(
+        |turn| matches!(turn.state, TurnState::Pending { first_item } if first_item == queued)
+    ));
+    assert!(queue.items.iter().any(|item| item.id == queued));
     assert_eq!(model.calls(), 3);
     within(app.shutdown()).await.unwrap();
 }
 
 #[tokio::test]
-async fn settling_stop_publishes_the_root_once() {
+async fn settling_stop_invalidates_the_root_and_exposes_the_final_state() {
     let directory = tempfile::tempdir().unwrap();
     let app = open(&directory.path().join("data"), Arc::new(Model::default())).await;
     let session_id = root(&app, directory.path()).await;
     let mut observer = app.observer().await.unwrap();
-    app.subscribe(observer.id(), 1, Scope::Session { session_id })
+    app.subscribe(observer.id(), Scope::Session { session_id })
         .await
         .unwrap();
-    assert!(matches!(
-        within(observer.recv()).await,
-        Some(Observed::Snapshot { .. })
-    ));
 
     within(app.stop(session_id)).await.unwrap();
     app.release_observer(observer.id()).await.unwrap();
     let mut stopped = Vec::new();
     while let Some(event) = within(observer.recv()).await {
         if let Observed::Change { change, .. } = event {
-            if let ash_app::Change::Session { view } = change.as_ref() {
+            if let ash_app::Change::SessionChanged { session_id: id } = change.as_ref() {
+                let view = app.session(*id).await.unwrap();
                 stopped.push((view.session.id, view.stopping, view.dispatch_enabled));
             }
         }
     }
-    assert_eq!(stopped, [(session_id, false, false)]);
+    assert!(!stopped.is_empty(), "Stop must invalidate the root");
+    assert!(stopped
+        .into_iter()
+        .all(|state| state == (session_id, false, false)));
     within(app.shutdown()).await.unwrap();
 }
 
@@ -297,9 +353,9 @@ async fn an_unread_overloaded_observer_does_not_cancel_execution_or_lose_confirm
         session_id: session,
     };
     let mut slow = app.observer().await.unwrap();
-    app.subscribe(slow.id(), 1, scope.clone()).await.unwrap();
-    // Never read the initial snapshot or any update. Each successful metadata
-    // transaction emits a real Session change; 131 changes exceed the 128-item queue.
+    app.subscribe(slow.id(), scope.clone()).await.unwrap();
+    // Never read the observer. Drive distinct committed invalidations past its
+    // 128-item queue without relying on exact frame counts for the UI.
     for index in 0..131 {
         let before = app.session(session).await.unwrap().session;
         let title = format!("committed metadata {index}");
@@ -311,16 +367,9 @@ async fn an_unread_overloaded_observer_does_not_cancel_execution_or_lose_confirm
         assert_eq!(after.session.revision, before.revision + 1);
         assert_eq!(after.active_turn_id, Some(execution));
     }
-    let metadata = app.read_session(session).await.unwrap();
+    let metadata = app.session(session).await.unwrap();
     assert_eq!(
-        metadata
-            .sessions
-            .iter()
-            .find(|view| view.session.id == session)
-            .unwrap()
-            .session
-            .title
-            .as_deref(),
+        metadata.session.title.as_deref(),
         Some("committed metadata 130")
     );
     assert_eq!(model.calls(), 1);
@@ -342,6 +391,22 @@ async fn an_unread_overloaded_observer_does_not_cancel_execution_or_lose_confirm
         if content.iter().any(|part| matches!(part, MessageContent::Text { text } if text == "confirmed observer-independent answer")))).unwrap();
     assert_eq!(app.session(session).await.unwrap().active_turn_id, None);
     let fresh = snapshot(&app, scope).await;
+    let branch = fresh
+        .sessions
+        .iter()
+        .find(|view| view.session.id == session)
+        .unwrap()
+        .session
+        .selected_branch_id;
+    let fresh = app
+        .history_page(
+            session,
+            branch,
+            ash_app::HistoryPosition::Latest,
+            HistoryLimit::default(),
+        )
+        .await
+        .unwrap();
     let observed = fresh
         .turns
         .iter()
@@ -421,7 +486,6 @@ async fn observer_drop_release_unsubscribe_and_reconnect_preserve_active_then_st
     let dropped_id = dropped.id();
     app.subscribe(
         dropped_id,
-        1,
         Scope::Session {
             session_id: session,
         },
@@ -434,14 +498,20 @@ async fn observer_drop_release_unsubscribe_and_reconnect_preserve_active_then_st
     let observer = app.observer().await.unwrap();
     app.subscribe(
         observer.id(),
-        1,
         Scope::Session {
             session_id: session,
         },
     )
     .await
     .unwrap();
-    app.unsubscribe(observer.id(), 1).await.unwrap();
+    app.unsubscribe(
+        observer.id(),
+        Scope::Session {
+            session_id: session,
+        },
+    )
+    .await
+    .unwrap();
     app.release_observer(observer.id()).await.unwrap();
     assert_eq!(states(&app, session, child).await, active);
     assert_eq!(model.calls(), 2);

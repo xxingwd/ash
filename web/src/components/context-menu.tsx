@@ -2,7 +2,7 @@ import { createEffect, onCleanup, Show, type JSX } from 'solid-js';
 import { ContextMenu, useContextMenuContext } from '@kobalte/core/context-menu';
 import { useMenuContext } from '@kobalte/core/menu';
 import { actions } from '../actions';
-import { facts, header, sessionInteractionLocked, projectOrderBusy, projects, ui } from '../store';
+import { facts, header, directoryMutationBlocked, projectOrderBusy, projects, ui } from '../store';
 import type { Project } from '../protocol';
 import { modalOpen, setDeleteSessionTarget, setRenameSessionTarget } from '../overlays';
 
@@ -85,7 +85,7 @@ export function RowMenu(props: {
   const focusTarget = () => trigger.querySelector<HTMLElement>('button');
   const busy = () => {
     header.version();
-    return props.session !== undefined && sessionInteractionLocked(props.session);
+    return props.session !== undefined && directoryMutationBlocked(props.session);
   };
   const projectIndex = () => {
     projects.version();

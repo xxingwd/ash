@@ -40,6 +40,8 @@ mod to_v40;
 mod to_v41;
 mod to_v42;
 mod to_v43;
+mod to_v44;
+mod to_v45;
 
 #[cfg(test)]
 mod to_v40_tests;
@@ -53,24 +55,21 @@ use serde::Serialize;
 use std::path::Path;
 
 /// The only schema accepted by the runtime after startup preparation.
-pub const CURRENT_SCHEMA_VERSION: i64 = to_v43::TARGET_VERSION;
+pub const CURRENT_SCHEMA_VERSION: i64 = to_v45::TARGET_VERSION;
 
 /// Install the current schema in the caller's transaction on an empty database.
 pub fn initialize_schema(tx: &Transaction<'_>) -> rusqlite::Result<()> {
-    tx.execute_batch(to_v35::SCHEMA)?;
-    tx.execute_batch(to_v41::SCHEMA)?;
-    tx.execute_batch(to_v42::SCHEMA)?;
-    tx.execute_batch(to_v43::SCHEMA)?;
+    tx.execute_batch(to_v45::SCHEMA)?;
     tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)
 }
 
 fn verify_startup(connection: &Connection) -> Result<(), InspectionError> {
-    to_v43::verify_layout(connection).map_err(|_| InspectionError::CurrentSchema)
+    to_v45::verify_layout(connection).map_err(|_| InspectionError::CurrentSchema)
 }
 
 fn require_migration_source(version: i64) -> Result<(), InspectionError> {
     match version {
-        27..=to_v42::TARGET_VERSION => Ok(()),
+        27..=to_v44::TARGET_VERSION => Ok(()),
         _ => Err(InspectionError::UnsupportedVersion(version)),
     }
 }
@@ -98,10 +97,6 @@ pub fn inspect(directory: &Path) -> Result<Report, InspectionError> {
 /// Verify the conversion, publish a new backup, then replace the stopped database.
 pub fn apply(directory: &Path, backup: &Path) -> Result<Report, InspectionError> {
     database::apply(directory, backup, prepare_apply)
-}
-
-fn apply_locked(directory: &LockedDirectory, backup: &Path) -> Result<Report, InspectionError> {
-    database::apply_locked(directory, backup, prepare_apply)
 }
 
 fn prepare_apply(
@@ -145,8 +140,16 @@ fn prepare(
             to_v42::upgrade(target)?;
             steps.push(to_v42::TARGET_VERSION);
         }
-        to_v43::upgrade(target)?;
-        steps.push(target_schema);
+        if source_schema < to_v43::TARGET_VERSION {
+            to_v43::upgrade(target)?;
+            steps.push(to_v43::TARGET_VERSION);
+        }
+        if source_schema < to_v44::TARGET_VERSION {
+            to_v44::upgrade(target)?;
+            steps.push(to_v44::TARGET_VERSION);
+        }
+        to_v45::upgrade(target)?;
+        steps.push(to_v45::TARGET_VERSION);
         (steps, conversion)
     };
     let removed_acp_sessions = if (36..=39).contains(&source_schema) {

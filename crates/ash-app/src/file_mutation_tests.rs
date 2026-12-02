@@ -186,7 +186,7 @@ async fn cancellation_preserves_written_files_and_recovery_marks_interrupted_exe
         .await
         .unwrap();
     let project_row = store
-        .register_project(project.path().into(), None)
+        .register_project(project.path().into(), None, None)
         .await
         .unwrap();
     let session_id = SessionId::new();

@@ -171,10 +171,9 @@ async function runningStatus(page) {
     finished_at: '2026-10-16T00:00:12.000Z',
     result: { kind: 'stopped', reason: 'end_turn' },
   };
-  fixture.event({
-    kind: 'turn_update',
-    update: { session_id: turn.session_id, turn_id: turn.id, state: finished, has_output: false },
-  });
+  turn.state = finished;
+  turn.has_output = false;
+  fixture.event({ kind: 'turn_changed', session_id: turn.session_id, turn_id: turn.id });
   await phase.getByText('Worked', { exact: true }).waitFor();
   assert.ok(
     await node.evaluate((element) => element.isConnected),

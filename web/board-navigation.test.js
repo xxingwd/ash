@@ -1,6 +1,7 @@
+import { notifyChange, fixtureMetadata } from './test-fixtures/rpc.js';
 import assert from 'node:assert/strict';
 import { chromium } from 'playwright';
-import { turnSnapshot, makeTurnSession, mockTurnRpc } from './test-helpers.js';
+import { turnFixture, makeTurnSession, mockTurnRpc } from './test-helpers.js';
 
 const base = process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:8092';
 const browser = await chromium.launch({
@@ -28,21 +29,17 @@ async function fixture(viewport = { width: 1440, height: 960 }) {
   const create = { started: Promise.withResolvers(), release: Promise.withResolvers() };
   const copy = { started: Promise.withResolvers(), release: Promise.withResolvers() };
   const sendStarted = Promise.withResolvers();
-  let serial = 0;
   function publish(session) {
     sessions.push(session);
-    for (const [subscription_id, { socket, scope }] of subscriptions) {
+    for (const [scopeKey, { socket, scope }] of subscriptions) {
       if (scope.kind === 'projects') continue;
-      socket.send(
-        JSON.stringify({
-          jsonrpc: '2.0',
-          method: 'event',
-          params: { subscription_id, event: { kind: 'session', view: session } },
-        }),
-      );
+      {
+        fixtureMetadata(socket).sessions.set(session.id, session);
+        notifyChange(socket, scopeKey, { kind: 'session_changed', session_id: session.id });
+      }
     }
   }
-  await mockTurnRpc(page, async (call, socket) => {
+  await mockTurnRpc(page, async (call, socket, rpcState) => {
     calls.push(call);
     switch (call.method) {
       case 'model/list':
@@ -60,15 +57,13 @@ async function fixture(viewport = { width: 1440, height: 960 }) {
         };
       case 'subscription/subscribe': {
         const scope = call.params.scope;
-        const subscription_id = String(++serial);
-        subscriptions.set(subscription_id, { socket, scope });
-        return {
-          subscription_id,
-          snapshot: turnSnapshot(scope, [project], sessions),
-        };
+        const scopeKey = JSON.stringify(scope);
+        subscriptions.set(scopeKey, { socket, scope });
+        rpcState.seed(turnFixture(scope, [project], sessions));
+        return null;
       }
       case 'subscription/unsubscribe':
-        subscriptions.delete(call.params.subscription_id);
+        subscriptions.delete(JSON.stringify(call.params.scope));
         return null;
       case 'session/start':
         create.started.resolve(call.params);

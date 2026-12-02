@@ -1,7 +1,19 @@
 import assert from 'node:assert/strict';
 
+import { rpcCall } from './test-fixtures/rpc.js';
+
 export { mockTurnRpc, rpcCall } from './test-fixtures/rpc.js';
-export { makeTurnSession, turnSnapshot, zeroUsage } from './test-fixtures/turn.js';
+
+export async function readSessionHistory(base, session_id, branch_id) {
+  if (!branch_id) {
+    const target = await rpcCall(base, 'session/read', { session_id });
+    assert.ok(target, `Missing session ${session_id}`);
+    branch_id = target.selected_branch_id;
+  }
+  return rpcCall(base, 'session/history', { session_id, branch_id, position: { kind: 'latest' } });
+}
+
+export { makeTurnSession, turnFixture, zeroUsage } from './test-fixtures/turn.js';
 export {
   conversationItem,
   conversationTurn,

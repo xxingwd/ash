@@ -12,10 +12,10 @@ import {
   untrack,
 } from 'solid-js';
 import { Button } from '@kobalte/core/button';
-import { facts, conversation, itemContent, header, interactionLocked, ui } from '../store';
+import { facts, conversation, itemContent, header, directoryMutationBlocked, ui } from '../store';
 import { usePane } from '../session-context';
 import { disclosureKey } from '../pane-state';
-import { sessionIdOf, directoryOf, projectOf, sessionOf, targetReady, viewOf } from '../pane-target';
+import { sessionIdOf, directoryOf, projectOf, sessionOf, branchReady, viewOf } from '../pane-target';
 import { subscriptions } from '../subscriptions';
 import { actions } from '../actions';
 import { openCommandPalette, openProjectDialog } from '../overlays';
@@ -41,6 +41,7 @@ import styles from './conversation.module.css';
 
 export function Conversation() {
   const pane = usePane();
+  const ownerId = () => sessionIdOf(pane.target());
   const botMode = createMemo(() => {
     header.version();
     return ui.surface.kind === 'bots';
@@ -50,11 +51,16 @@ export function Conversation() {
   const ids = createMemo(() => {
     conversation.version();
     const session = sessionIdOf(pane.target());
-    return session ? facts.history(session).map((turn) => turn.id) : [];
+    return session
+      ? facts
+          .content(session)
+          .history()
+          .map((turn) => turn.id)
+      : [];
   });
   type HistoryRead =
     | { kind: 'loading'; release?: (restore: boolean) => void }
-    | { kind: 'failed'; message: string };
+    | { kind: 'failed'; message: string; direction: 'before' | 'after' };
   const [historyRead, setHistoryRead] = createSignal<HistoryRead>();
   const loading = () => historyRead()?.kind === 'loading';
   const error = () => {
@@ -63,7 +69,7 @@ export function Conversation() {
   };
   const sessionLoadError = createMemo(() => {
     const id = sessionIdOf(pane.target());
-    return id ? subscriptions.sessionFailure(id) : undefined;
+    return id ? (subscriptions.sessionFailure(id) ?? actions.history.error(id)) : undefined;
   });
   const historyTarget = createMemo(() => {
     conversation.version();
@@ -83,11 +89,11 @@ export function Conversation() {
     restoreAnchor: (target, offset) => list?.restore(target, offset) ?? false,
     onScrollAway: () => scheduleHistory(),
   });
-  const loadEarlier = async () => {
+  const loadHistory = async (direction: 'before' | 'after') => {
     const target = historyTarget();
     const session = sessionOf(pane.target());
-    const before = session && facts.before(session.id);
-    if (!target || !session || !before || loading()) return;
+    const cursor = session && facts.content(session.id)[direction]();
+    if (!target || !session || !cursor || loading()) return;
     const anchor = [...viewport.querySelectorAll<HTMLElement>('.conversation-slot')].find(
       (node) => node.getBoundingClientRect().bottom > viewport.getBoundingClientRect().top,
     );
@@ -99,9 +105,9 @@ export function Conversation() {
     read.release = list?.hold(anchor);
     let failure: string | undefined;
     try {
-      await subscriptions.history(session.id, session.selected_branch_id, {
-        kind: 'before',
-        turn_id: before,
+      await actions.history.loadPage(session.id, session.selected_branch_id, {
+        kind: direction,
+        turn_id: cursor,
       });
       if (historyRead() === read && historyTarget() === target) conversation.publish();
     } catch (error) {
@@ -111,7 +117,7 @@ export function Conversation() {
         requestAnimationFrame(() => {
           if (historyRead() !== read) return;
           const current = historyTarget() === target;
-          setHistoryRead(current && failure ? { kind: 'failed', message: failure } : undefined);
+          setHistoryRead(current && failure ? { kind: 'failed', message: failure, direction } : undefined);
           read.release?.(current);
           scheduleHistory();
         });
@@ -129,16 +135,23 @@ export function Conversation() {
         error() ||
         scroll.dragging() ||
         window.getSelection()?.toString() ||
-        !facts.before(session) ||
+        (!facts.content(session).before() && !facts.content(session).after()) ||
         !historyTarget()
       )
         return;
       const reading = pane.reading();
       if (
-        (reading.following && viewport.scrollHeight <= viewport.clientHeight + 1) ||
-        (!reading.following && viewport.scrollTop <= Math.min(480, viewport.clientHeight / 2))
+        facts.content(session).before() &&
+        ((reading.following && viewport.scrollHeight <= viewport.clientHeight + 1) ||
+          (!reading.following && viewport.scrollTop <= Math.min(480, viewport.clientHeight / 2)))
       )
-        void loadEarlier();
+        void loadHistory('before');
+      else if (
+        facts.content(session).after() &&
+        viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight <=
+          Math.min(480, viewport.clientHeight / 2)
+      )
+        void loadHistory('after');
     });
   }
   createEffect(() => {
@@ -152,7 +165,9 @@ export function Conversation() {
       scheduleHistory();
     }),
   );
+  document.addEventListener('selectionchange', scheduleHistory);
   onCleanup(() => {
+    document.removeEventListener('selectionchange', scheduleHistory);
     cancelAnimationFrame(frame);
     clearHistoryRead();
   });
@@ -193,7 +208,7 @@ export function Conversation() {
           } else if (event.deltaY > 0) scroll.interrupt();
         }}
       >
-        <Show when={viewOf(pane.target())?.pendingCopy && !interactionLocked(viewOf(pane.target()))}>
+        <Show when={ownerId() && viewOf(pane.target())?.pendingCopy && !directoryMutationBlocked(ownerId()!)}>
           <Button
             class="secondary-button"
             onClick={() => {
@@ -204,7 +219,12 @@ export function Conversation() {
             确认上次复制结果
           </Button>
         </Show>
-        <Show when={viewOf(pane.target())?.pendingBranch && !interactionLocked(viewOf(pane.target()))}>
+        <Show
+          when={
+            viewOf(pane.target())?.pendingBranch &&
+            branchReady(viewOf(pane.target()), sessionOf(pane.target()))
+          }
+        >
           <Button
             class="secondary-button"
             onClick={() => {
@@ -265,7 +285,13 @@ export function Conversation() {
           <Show when={error()}>
             <div class="read-error" role="alert">
               {error()}{' '}
-              <Button class="text-button" onClick={() => void loadEarlier()}>
+              <Button
+                class="text-button"
+                onClick={() => {
+                  const read = historyRead();
+                  if (read?.kind === 'failed') void loadHistory(read.direction);
+                }}
+              >
                 重试
               </Button>
             </div>
@@ -281,7 +307,10 @@ export function Conversation() {
                   class="text-button"
                   onClick={() => {
                     const id = sessionIdOf(pane.target());
-                    if (id) subscriptions.retrySession(id);
+                    if (id) {
+                      if (subscriptions.sessionFailure(id)) subscriptions.retrySession(id);
+                      else void actions.history.invalidate(id);
+                    }
                   }}
                 >
                   重试
@@ -353,13 +382,13 @@ function TurnRow(props: { id: string; latest: boolean }) {
   const pane = usePane();
   const turn = createMemo(() => {
     conversation.version();
-    return facts.turns.get(props.id);
+    return viewOf(pane.target())?.content?.turns.get(props.id);
   });
   const items = createMemo(() => {
     conversation.version();
     const session = sessionIdOf(pane.target());
     const branch = session && facts.sessions.get(session)?.selected_branch_id;
-    return session && branch ? facts.visibleItemsFor(session, branch, props.id) : [];
+    return session && branch ? facts.content(session).visibleItemsFor(branch, props.id) : [];
   });
   const running = () => turn()?.state.kind === 'running';
   const outerKey = () => disclosureKey(props.id, running());
@@ -420,7 +449,7 @@ function TurnRow(props: { id: string; latest: boolean }) {
   const regenerateDisabled = () => {
     header.version();
     const view = viewOf(pane.target());
-    return interactionLocked(view) || !!view?.pendingBranch || !targetReady(pane.target());
+    return !!view?.pendingBranch || !branchReady(view, sessionOf(pane.target()));
   };
   const finalItem = createMemo(() => {
     if (running()) return undefined;
@@ -432,9 +461,9 @@ function TurnRow(props: { id: string; latest: boolean }) {
       return item && isAssistantText(item) ? item.id : undefined;
     }
     const session = observed();
-    const histories = [...facts.ranges.values()].filter(
-      ({ sessionId, range }) => sessionId === session && range.turn_ids.includes(props.id),
-    );
+    const histories = session
+      ? [...facts.content(session).ranges.values()].filter(({ range }) => range.turn_ids.includes(props.id))
+      : [];
     const item = visible.findLast(({ id }) => histories.some(({ ids }) => ids.has(id)));
     return item && isAssistantText(item) ? item.id : undefined;
   });
@@ -446,7 +475,7 @@ function TurnRow(props: { id: string; latest: boolean }) {
   const copyItem = createMemo(() => {
     conversation.version();
     const session = observed();
-    return session ? facts.copyItemFor(session, props.id) : undefined;
+    return session ? facts.content(session).copyItemFor(props.id) : undefined;
   });
   const copyReply = createMemo(() => {
     const session = observed();
@@ -554,7 +583,7 @@ function TurnRow(props: { id: string; latest: boolean }) {
       const overview = createMemo(() => {
         conversation.version();
         itemContent.version();
-        return facts.items.get(id);
+        return viewOf(pane.target())?.content?.items.get(id);
       });
       const content = children(() => (
         <Show when={turn() && !!observed() && overview()}>
@@ -730,7 +759,7 @@ function InputActions(props: { id: string; turnId: string }) {
   const busy = () => {
     header.version();
     const view = viewOf(pane.target());
-    return interactionLocked(view) || !!view?.pendingBranch || !targetReady(pane.target());
+    return !!view?.pendingBranch || !branchReady(view, sessionOf(pane.target()));
   };
   return (
     <>
@@ -756,7 +785,7 @@ function InputActions(props: { id: string; turnId: string }) {
       <StepCopyButton
         text={() => {
           const session = sessionIdOf(pane.target());
-          const turn = facts.turns.get(props.turnId);
+          const turn = viewOf(pane.target())?.content?.turns.get(props.turnId);
           return session && turn
             ? copyInputText(session, turn.session_id, props.id)
             : Promise.reject(new Error('复制目标不可用'));
@@ -766,15 +795,14 @@ function InputActions(props: { id: string; turnId: string }) {
   );
 }
 async function readReplyText(session: string, branch: string, turnId: string, id: string) {
-  const owner = facts.turns.get(turnId)?.session_id;
+  const owner = facts.content(session).turns.get(turnId)?.session_id;
   if (!owner) throw new Error('复制目标不可用');
   const lease = subscriptions.retainDetail(session, owner, id);
   try {
-    await lease.load();
-    const detail = facts.details.get(id);
+    const detail = await lease.load();
     if (
       facts.sessions.get(session)?.selected_branch_id !== branch ||
-      facts.copyItemFor(session, turnId) !== id ||
+      facts.content(session).copyItemFor(turnId) !== id ||
       detail?.turn_id !== turnId ||
       detail.durability !== 'confirmed' ||
       detail.body.kind !== 'message' ||
@@ -790,12 +818,11 @@ async function readReplyText(session: string, branch: string, turnId: string, id
 }
 
 async function copyInputText(observed: string, session: string, id: string) {
-  const preview = facts.items.get(id)?.body;
+  const preview = facts.content(observed).items.get(id)?.body;
   if (!preview || preview.kind !== 'message') throw new Error('复制目标不可用');
   const lease = preview.has_detail ? subscriptions.retainDetail(observed, session, id) : undefined;
   try {
-    if (lease) await lease.load();
-    const detail = facts.details.get(id)?.body;
+    const detail = (await lease?.load())?.body;
     const content = detail?.kind === 'message' ? detail.content : preview.content;
     const texts = content.flatMap((part) => (part.kind === 'text' ? [part.text] : []));
     if (lease && detail?.kind !== 'message') throw new Error('复制目标不可用');

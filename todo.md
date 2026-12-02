@@ -2,7 +2,7 @@
 
 更新：2026-11-17。本文是仓库唯一任务清单。**模块是主目录，实施顺序是独立视图**：先说明 Agent 有哪些稳定职责，再列 Harness／SDK 如何装配交付、Workflow 如何组织、Bot／Git／Web 如何使用。
 
-当前行为以 [DESIGN](DESIGN.md)、[PROTOCOL](PROTOCOL.md)、[COLLABORATION](COLLABORATION.md)、[MIGRATING](MIGRATING.md) 及领域文档为准；[Agent SDK／Harness 目标规范](docs/agent-sdk-harness.md) 定义迁移目标。本文未勾选项仍待交付，既有实现保留为基线。当前已交付 DATA、MODEL、SDK／RESULT-01／02／06、OPS、FILE、ASM、POL、ENGINE-01—04、进程内 MULTI-01—05、通用 BOT-01—15（目录回收为显式离线、空目录限定），以及已有 Project 工作区 ENV-01／03—06／08／11／12、Goal 状态、有限续跑与压缩竞态 GOAL-01—10；当前使用 **schema 40／RPC 19**，TURN-01—07 已完成事实模型、默认 Store／Runtime、分层读取和 Web 的联合替换。已勾选的兼容项仅对应实际交付范围，跨层预算及 Workflow／Git 不因有限续跑或兼容勾选而成为已交付产品。实际验证与限制见[迭代记录](docs/iteration-baseline.md)。
+当前行为以 [DESIGN](DESIGN.md)、[PROTOCOL](PROTOCOL.md)、[COLLABORATION](COLLABORATION.md)、[MIGRATING](MIGRATING.md) 及领域文档为准；[Agent SDK／Harness 目标规范](docs/agent-sdk-harness.md) 定义迁移目标。本文未勾选项仍待交付，既有实现保留为基线。当前已交付 DATA、MODEL、SDK／RESULT-01／02／06、OPS、FILE、ASM、POL、ENGINE-01—04、进程内 MULTI-01—05、通用 BOT-01—15（目录回收为显式离线、空目录限定），以及已有 Project 工作区 ENV-01／03—06／08／11／12、Goal 状态、有限续跑与压缩竞态 GOAL-01—10；当前使用 **schema 45／RPC 20**，TURN-01—07 已完成事实模型、默认 Store／Runtime、分层读取和 Web 的联合替换。已勾选的兼容项仅对应实际交付范围，跨层预算及 Workflow／Git 不因有限续跑或兼容勾选而成为已交付产品。实际验证与限制见[迭代记录](docs/iteration-baseline.md)。
 
 **排期更新（2026-11-17，覆盖此前继续实施的安排）**：以下五类统一保留为**后续待办，暂不推进、暂无排期**；待用户明确重新安排后再启动，不因依赖就绪或任务未完成自动实施。
 
@@ -20,7 +20,7 @@
 
 原任务编号保留以便追踪；SDK／ASM／POL 等前缀是任务族，不能再当作同一层级的架构模块。每条复选任务只在一个主归属出现，跨模块依赖通过引用表达。模块划分不预定 crate、trait 或独立模型调用数量。
 
-**模型收敛（已交付）**：[TURN-01—07](#turn-model) 已将默认 App 收敛为 Session／Branch → Turn → Item，复用原 Store actor、Runtime、Scheduler 和 engine。输入与助手正文使用消息 Item；原输入同事务移动，统计查询时派生，过程分组仅为 UI 投影。默认新库为 schema 40，RPC 19 明确拒绝旧客户端。支持的旧库由启动流程持锁备份、迁移并校验，也可显式离线预检或应用迁移，详见[迁移指南](MIGRATING.md)。旧持久类型仅在 `ash-migrate` 的私有迁移模块解码，旧在线 Message／Part 存储及过程接口已删除。联合切换的历史验收和限制见[迭代记录第39节](docs/iteration-baseline.md#turn-cutover-acceptance)。
+**模型收敛（已交付）**：[TURN-01—07](#turn-model) 已将默认 App 收敛为 Session／Branch → Turn → Item，复用原 Store actor、Runtime、Scheduler 和 engine。输入与助手正文使用消息 Item；原输入同事务移动，统计查询时派生，过程分组仅为 UI 投影。默认新库为 schema 45，RPC 20 明确拒绝旧客户端。启动拒绝旧库；受支持的旧库须停服并显式离线预检、备份和迁移，详见[迁移指南](MIGRATING.md)。旧持久类型仅在 `ash-migrate` 的私有迁移模块解码，旧在线 Message／Part 存储及过程接口已删除。联合切换的历史验收和限制见[迭代记录第39节](docs/iteration-baseline.md#turn-cutover-acceptance)。
 
 架构简化实施进度另见[代码简化 TODO](docs/code-simplification-todo.md)。
 
@@ -51,7 +51,7 @@
 | [K04 上下文与 Prompt](#module-context) | 当前工作上下文、冻结基线、来源投影 | ModelContext／ContextRecord／Extension | 保持与开放投影 |
 | [K05 压缩](#module-compaction) | 触发、范围、摘要、候选变换与收益验证 | compaction／Summary／baseline | 已实现；按需替换策略 |
 | [K06 Skills／MCP／能力](#module-capabilities) | 能力选择、加载、刷新、连接与生命周期 | Capabilities／Skill／McpManager | 去产品耦合，保留 typed 契约 |
-| [K07 会话、输入与确认](#module-session) | 历史记忆、队列事实、收据、持久确认 | Session／Branch／Message／Part／Store | 保持已交付保证；按 TURN 替换事实模型 |
+| [K07 会话、输入与确认](#module-session) | 历史记忆、队列事实、收据、持久确认 | Session／Branch／Turn／Item／Store | 保持已交付保证；以 TURN 事实模型为准 |
 | [K08 Runtime 调度与控制](#module-runtime) | 准入、许可、停止、预留与推进资格 | Runtime／Scheduler／ActiveExecution | 集中策略，权威不复制 |
 | [K09 可信操作与协作](#module-collaboration) | 创建、投递、等待、查询、取消及权限 | collaboration／waiting／requests | 向程序开放相同能力 |
 | [K10 执行环境](#module-environment) | 目录／资源绑定与生命周期 | Project.directory／PromptContext／工具 cwd | 解耦产品归属与位置 |
@@ -690,7 +690,7 @@ BASE 是实施准备；兼容、验证和证据随各模块变更完成，不是
 ### 7.2 跨模块兼容与产品验收
 
 - [x] COMPAT-01：每阶段列出新增／改变的 API、schema、来源、权限和默认行为；内部提取无需 RPC 时不扩协议，公开变化同步 DTO／错误／生成类型。
-- [x] COMPAT-02：新增环境／Bot／流程／目标数据定义版本、离线预览／备份／apply／事务回滚和拒旧路径；旧代码不直接读新 schema。当前启动会持锁迁移受支持的旧库；离线操作与拒绝条件见[迁移指南](MIGRATING.md)。
+- [x] COMPAT-02：新增环境／Bot／流程／目标数据定义版本、离线预览／备份／apply／事务回滚和拒旧路径；旧代码不直接读新 schema。当前启动持锁检查并拒绝旧库，不自动迁移；离线操作与拒绝条件见[迁移指南](MIGRATING.md)。
 - [x] COMPAT-03：核对 Message／Part／Branch、Delivery、Usage、baseline 和摘要游标，不改历史用量，不重放工具或扫描旧历史补发新通知。
 - [ ] COMPAT-04：明确 Fork／Copy／Edit／Regenerate／分支切换对环境、Goal、Workflow 与证据的影响，不复制控制权、独占资源或自动续跑资格。
 - [ ] COMPAT-05：删除 Session／Bot／Goal／Workflow 的取消、等待、事实保留与资源释放一致，不误删共享或用户资源。

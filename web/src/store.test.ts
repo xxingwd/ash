@@ -1,6 +1,5 @@
 import 'fake-indexeddb/auto';
-import { deleteDB } from 'idb';
-import { closeRecovery } from './recovery';
+import { openDB } from 'idb';
 import { afterEach, beforeEach, describe, it, expect, vi } from 'vite-plus/test';
 import {
   facts,
@@ -34,15 +33,20 @@ import {
 } from './session-view';
 import type { Session } from './protocol';
 
-const putSession = (view: Session) => facts.apply({ kind: 'session', view });
+const putSession = (view: Session) => facts.putSession(view);
 
 beforeEach(() => {
   vi.stubGlobal('localStorage', { getItem: () => null, removeItem: vi.fn() });
 });
 afterEach(() => vi.unstubAllGlobals());
 afterEach(async () => {
-  await closeRecovery();
-  await deleteDB('ash-recovery');
+  const db = await openDB('ash-recovery', 1, {
+    upgrade(database) {
+      database.createObjectStore('recovery');
+    },
+  });
+  await db.clear('recovery');
+  db.close();
   projectViews.clear();
   sessionViews.clear();
 });
@@ -162,10 +166,10 @@ describe('session activity ordering', () => {
     expect(sessionChildren('root')).toBe(members);
     expect(sessionDescendantCounts().get('root')).toEqual({ total: 2, running: 1 });
 
-    facts.apply({ kind: 'sessions_archived', sessions: [{ session_id: 'child', revision: '1' }] });
+    putSession({ ...child, archived: true, revision: '1' });
     expect(sessionDescendantCounts().has('root')).toBe(false);
 
-    putSession(child);
+    putSession({ ...child, revision: '2' });
     facts.apply({ kind: 'session_deleted', session_id: 'grandchild' });
     expect(sessionDescendantCounts().get('root')).toEqual({ total: 1, running: 1 });
     expect(sessionDescendantCounts().has('child')).toBe(false);
@@ -286,7 +290,7 @@ describe('session activity ordering', () => {
     const tied = session('a', newest.updated_at);
     for (const s of [oldest, newest, tied]) putSession(s);
     expect(order()).toEqual(['a', 'b', 'old']);
-    facts.apply({ kind: 'session', view: { ...oldest, updated_at: '2026-10-23T00:00:00.000000000Z' } });
+    facts.putSession({ ...oldest, updated_at: '2026-10-23T00:00:00.000000000Z' });
     expect(order()).toEqual(['old', 'a', 'b']);
   });
 
@@ -297,16 +301,11 @@ describe('session activity ordering', () => {
     putSession(recent);
     const expected = order();
     facts.resetInstance();
-    facts.install({
-      history: null,
-      queue_next: null,
-      queue_range_id: null,
+    facts.installMetadata({
       scope: { kind: 'project', project_id: project.id },
       projects: [project],
       sessions: [recent, old],
       branches: [],
-      turns: [],
-      items: [],
     });
     expect(order()).toEqual(expected);
     expect(order()).toEqual(['recent', 'old']);
@@ -404,17 +403,13 @@ describe('single canonical session state', () => {
     expect(sessionsFor(project)[0].title).toBe('updated');
     putSession({ ...session, archived: true });
     expect(sessionsFor(project)).toEqual([]);
-    facts.install({
-      history: null,
-      queue_next: null,
-      queue_range_id: null,
+    facts.installMetadata({
       scope: { kind: 'project', project_id: project.id },
       projects: [project],
       sessions: [],
-      turns: [],
-      items: [],
       branches: [],
     });
+    facts.apply({ kind: 'session_deleted', session_id: 's' });
     expect(openedSession()).toBeNull();
     ui.opened = null;
     expect(openedProject()).toBeNull();

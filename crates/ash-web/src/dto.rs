@@ -2,17 +2,19 @@
 mod goal_driver;
 mod goals;
 mod read;
+pub use ash_app::{
+    ModelDefaults, ModelList as Models, ModelOption, StepPhase, StepPreview, StepPreviewBody,
+};
 use ash_core as core;
 use base64::Engine;
 pub use goal_driver::{GoalContinuation, GoalContinuationStatus, GoalDisarmReason, GoalPolicy};
 pub use goals::{Goal, GoalRecord, GoalState};
 pub use read::{
-    DebugTurn, DebugTurnPage, InvocationRef, ItemDetail, ItemDetailBody, ItemDetailOperation,
-    ItemDurability, ItemOverview, ItemPage, ItemPhase, ItemPreview, ItemRange, ItemRef,
-    ItemSummary, ItemUpdate, MessageContentView, MessageSource, MessageSourcePreview, QueuePage,
+    DebugTurn, DebugTurnPage, HistoryPage, HistoryWindow, InvocationRef, ItemDetail,
+    ItemDetailBody, ItemDurability, ItemOverview, ItemPage, ItemPhase, ItemPreview, ItemRange,
+    ItemRef, ItemSummary, MessageContentView, MessageSource, MessageSourcePreview, QueuePage,
     Reference, ReferencePreview, StatsCoverage, StopReasonPreview, Submission, TimelinePage,
-    TimelineRow, TurnHistoryPage, TurnHistoryRange, TurnKind, TurnRef, TurnResultPreview,
-    TurnState, TurnStats, TurnUpdate, TurnView,
+    TimelineRow, TurnKind, TurnRef, TurnResultPreview, TurnState, TurnStats, TurnView,
 };
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -133,43 +135,6 @@ impl From<&core::TurnResult> for TurnResult {
         }
     }
 }
-#[derive(Serialize, TS)]
-pub struct ModelOption {
-    pub id: String,
-    pub name: String,
-    pub provider: String,
-    pub current: bool,
-    pub recent: bool,
-}
-impl From<ash_app::ModelOption> for ModelOption {
-    fn from(value: ash_app::ModelOption) -> Self {
-        Self {
-            id: value.id,
-            name: value.name,
-            provider: value.provider,
-            current: value.current,
-            recent: value.recent,
-        }
-    }
-}
-#[derive(Serialize, TS)]
-pub struct ModelDefaults {
-    pub model: String,
-    pub child_model: Option<String>,
-}
-impl From<ash_app::ModelDefaults> for ModelDefaults {
-    fn from(value: ash_app::ModelDefaults) -> Self {
-        Self {
-            model: value.model,
-            child_model: value.child_model,
-        }
-    }
-}
-#[derive(Serialize, TS)]
-pub struct Models {
-    pub current: String,
-    pub choices: Vec<ModelOption>,
-}
 #[derive(Clone, Serialize, TS)]
 pub struct Project {
     pub id: String,
@@ -212,80 +177,22 @@ impl TryFrom<Scope> for ash_app::Scope {
         })
     }
 }
-#[derive(Clone, Serialize, TS)]
-pub struct Origin {
-    pub session_id: String,
-}
-#[derive(Clone, Serialize, TS)]
-pub struct StepPreview {
-    pub id: String,
-    pub body: StepPreviewBody,
-}
-#[derive(Clone, Serialize, TS)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum StepPreviewBody {
-    Text {
-        text: String,
-    },
-    Reasoning {
-        text: String,
-    },
-    Image {
-        alt: Option<String>,
-    },
-    Tool {
-        name: String,
-        phase: StepPhase,
-        waiting_for_agent: bool,
-    },
-    Summary {
-        phase: StepPhase,
-    },
-}
-#[derive(Clone, Serialize, TS)]
-#[serde(rename_all = "snake_case")]
-pub enum StepPhase {
-    Preparing,
-    Running,
-    Finished,
-    Failed,
-    Cancelled,
-}
-impl From<ash_app::StepPhase> for StepPhase {
-    fn from(v: ash_app::StepPhase) -> Self {
-        match v {
-            ash_app::StepPhase::Preparing => Self::Preparing,
-            ash_app::StepPhase::Running => Self::Running,
-            ash_app::StepPhase::Finished => Self::Finished,
-            ash_app::StepPhase::Failed => Self::Failed,
-            ash_app::StepPhase::Cancelled => Self::Cancelled,
-        }
-    }
-}
-impl From<&ash_app::StepPreview> for StepPreview {
-    fn from(v: &ash_app::StepPreview) -> Self {
-        use ash_app::StepPreviewBody as Body;
-        Self {
-            id: v.id.to_string(),
-            body: match &v.body {
-                Body::Text { text } => StepPreviewBody::Text { text: text.clone() },
-                Body::Reasoning { text } => StepPreviewBody::Reasoning { text: text.clone() },
-                Body::Image { alt } => StepPreviewBody::Image { alt: alt.clone() },
-                Body::Tool {
-                    name,
-                    phase,
-                    waiting_for_agent,
-                } => StepPreviewBody::Tool {
-                    name: name.clone(),
-                    phase: (*phase).into(),
-                    waiting_for_agent: *waiting_for_agent,
-                },
-                Body::Summary { phase } => StepPreviewBody::Summary {
-                    phase: (*phase).into(),
-                },
+impl From<&ash_app::Scope> for Scope {
+    fn from(scope: &ash_app::Scope) -> Self {
+        match scope {
+            ash_app::Scope::Projects => Self::Projects,
+            ash_app::Scope::Project { project_id } => Self::Project {
+                project_id: project_id.to_string(),
+            },
+            ash_app::Scope::Session { session_id } => Self::Session {
+                session_id: session_id.to_string(),
             },
         }
     }
+}
+#[derive(Clone, Serialize, TS)]
+pub struct Origin {
+    pub session_id: String,
 }
 #[derive(Clone, Serialize, TS)]
 pub struct Session {
@@ -343,7 +250,7 @@ impl From<&ash_app::SessionView> for Session {
             bot_enabled: v.bot_enabled,
             stopping: v.stopping,
             usage: v.usage.into(),
-            current_step: v.current_step.as_ref().map(Into::into),
+            current_step: v.current_step.clone(),
         }
     }
 }
@@ -570,173 +477,57 @@ impl From<core::InputMode> for InputMode {
     }
 }
 #[derive(Clone, Serialize, TS)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum ReadPage {
-    DebugTurns {
-        page: DebugTurnPage,
-    },
-    DebugItems {
-        page: ItemPage,
-    },
-    DebugItemDetail {
-        detail: ItemDetail,
-    },
-    History {
-        page: TurnHistoryPage,
-    },
-    Timeline {
-        page: TimelinePage,
-    },
-    Items {
-        page: ItemPage,
-    },
-    ItemDetail {
-        range_id: String,
-        detail: ItemDetail,
-    },
-    Queue {
-        range_id: String,
-        page: QueuePage,
-    },
-    Error {
-        error: ReadError,
-    },
-}
-#[derive(Clone, Serialize, TS)]
-pub struct ReadError {
-    pub kind: String,
-    pub message: String,
-    pub item_id: Option<String>,
-}
-impl From<&ash_app::ReadPage> for ReadPage {
-    fn from(value: &ash_app::ReadPage) -> Self {
-        match value {
-            ash_app::ReadPage::DebugTurns { page } => Self::DebugTurns { page: page.into() },
-            ash_app::ReadPage::DebugItems { page } => Self::DebugItems { page: page.into() },
-            ash_app::ReadPage::DebugItemDetail { detail } => Self::DebugItemDetail {
-                detail: detail.into(),
-            },
-            ash_app::ReadPage::History { page } => Self::History { page: page.into() },
-            ash_app::ReadPage::Timeline { page } => Self::Timeline { page: page.into() },
-            ash_app::ReadPage::Items { page } => Self::Items { page: page.into() },
-            ash_app::ReadPage::ItemDetail { range_id, detail } => Self::ItemDetail {
-                range_id: range_id.clone(),
-                detail: detail.into(),
-            },
-            ash_app::ReadPage::Queue { range_id, page } => Self::Queue {
-                range_id: range_id.clone(),
-                page: page.into(),
-            },
-            ash_app::ReadPage::Error { error } => Self::Error {
-                error: ReadError {
-                    kind: crate::rpc::app_error_kind(error.kind).into(),
-                    message: error.message.clone(),
-                    item_id: match error.kind {
-                        core::AppError::ItemTooLarge { item_id } => Some(item_id.to_string()),
-                        _ => None,
-                    },
-                },
-            },
-        }
-    }
-}
-#[derive(Clone, Serialize, TS)]
-pub struct Snapshot {
-    pub scope: Scope,
-    pub projects: Vec<Project>,
-    pub sessions: Vec<Session>,
-    pub branches: Vec<Branch>,
-    pub turns: Vec<TurnView>,
-    pub items: Vec<ItemOverview>,
-    pub history: Option<TurnHistoryRange>,
-    pub queue_next: Option<String>,
-    pub queue_range_id: Option<String>,
-}
-impl From<&ash_app::Snapshot> for Snapshot {
-    fn from(s: &ash_app::Snapshot) -> Self {
-        Self {
-            scope: match &s.scope {
-                ash_app::Scope::Projects => Scope::Projects,
-                ash_app::Scope::Project { project_id } => Scope::Project {
-                    project_id: project_id.to_string(),
-                },
-                ash_app::Scope::Session { session_id } => Scope::Session {
-                    session_id: session_id.to_string(),
-                },
-            },
-            projects: s.projects.iter().map(Into::into).collect(),
-            sessions: s.sessions.iter().map(Into::into).collect(),
-            branches: s.branches.iter().map(Into::into).collect(),
-            turns: s.turns.iter().map(|turn| turn.as_ref().into()).collect(),
-            items: s.items.iter().map(Into::into).collect(),
-            history: s.history.as_ref().map(Into::into),
-            queue_next: s.queue_next.map(|order| order.0.to_string()),
-            queue_range_id: s.queue_range_id.clone(),
-        }
-    }
-}
-#[derive(Clone, Serialize, TS)]
 pub struct BranchChange {
-    pub snapshot: Snapshot,
+    pub session: Session,
+    pub branches: Vec<Branch>,
     pub draft: Option<Input>,
 }
 impl From<&ash_app::BranchChange> for BranchChange {
     fn from(c: &ash_app::BranchChange) -> Self {
         Self {
-            snapshot: (&c.snapshot).into(),
+            session: (&c.session).into(),
+            branches: c.branches.iter().map(Into::into).collect(),
             draft: c.draft.as_ref().map(Into::into),
         }
     }
 }
 #[derive(Clone, Serialize, TS)]
-pub struct ArchivedSession {
-    pub session_id: String,
-    pub revision: String,
-}
-#[derive(Clone, Serialize, TS)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Change {
-    Project {
-        project: Project,
+    ProjectChanged {
+        project_id: String,
     },
-    Session {
-        view: Box<Session>,
+    ProjectsChanged,
+    SessionChanged {
+        session_id: String,
     },
-    SessionsArchived {
-        sessions: Vec<ArchivedSession>,
+    SessionsChanged {
+        project_id: String,
     },
     SessionDeleted {
         session_id: String,
     },
-    Branch {
-        branch: Branch,
+    BranchesChanged {
+        session_id: String,
     },
-    TurnBaseline {
-        range_id: String,
-        turn: TurnView,
-    },
-    ItemBaseline {
-        range_id: String,
-        item: ItemOverview,
+    HistoryChanged {
+        session_id: String,
     },
     QueueChanged {
         session_id: String,
     },
-    TurnUpdate {
-        update: TurnUpdate,
+    TurnChanged {
+        session_id: String,
+        turn_id: String,
     },
     TimelineChanged {
         session_id: String,
         turn_id: String,
     },
-    ItemUpdate {
-        update: ItemUpdate,
-    },
-    ItemDetailUpdate {
+    ItemsChanged {
         session_id: String,
         turn_id: String,
-        item_id: String,
-        operation: ItemDetailOperation,
+        item_ids: Vec<String>,
     },
     ItemsRemoved {
         session_id: String,
@@ -747,40 +538,34 @@ pub enum Change {
 impl From<&ash_app::Change> for Change {
     fn from(value: &ash_app::Change) -> Self {
         match value {
-            ash_app::Change::Project { project } => Self::Project {
-                project: project.into(),
+            ash_app::Change::ProjectChanged { project_id } => Self::ProjectChanged {
+                project_id: project_id.to_string(),
             },
-            ash_app::Change::Session { view } => Self::Session {
-                view: Box::new(view.as_ref().into()),
+            ash_app::Change::ProjectsChanged => Self::ProjectsChanged,
+            ash_app::Change::SessionChanged { session_id } => Self::SessionChanged {
+                session_id: session_id.to_string(),
             },
-            ash_app::Change::SessionsArchived { sessions } => Self::SessionsArchived {
-                sessions: sessions
-                    .iter()
-                    .map(|session| ArchivedSession {
-                        session_id: session.session_id.to_string(),
-                        revision: session.revision.to_string(),
-                    })
-                    .collect(),
+            ash_app::Change::SessionsChanged { project_id } => Self::SessionsChanged {
+                project_id: project_id.to_string(),
             },
             ash_app::Change::SessionDeleted { session_id } => Self::SessionDeleted {
                 session_id: session_id.to_string(),
             },
-            ash_app::Change::Branch { branch } => Self::Branch {
-                branch: branch.into(),
+            ash_app::Change::BranchesChanged { session_id } => Self::BranchesChanged {
+                session_id: session_id.to_string(),
             },
-            ash_app::Change::TurnBaseline { range_id, turn } => Self::TurnBaseline {
-                range_id: range_id.clone(),
-                turn: turn.as_ref().into(),
-            },
-            ash_app::Change::ItemBaseline { range_id, item } => Self::ItemBaseline {
-                range_id: range_id.clone(),
-                item: item.into(),
+            ash_app::Change::HistoryChanged { session_id } => Self::HistoryChanged {
+                session_id: session_id.to_string(),
             },
             ash_app::Change::QueueChanged { session_id } => Self::QueueChanged {
                 session_id: session_id.to_string(),
             },
-            ash_app::Change::TurnUpdate { update } => Self::TurnUpdate {
-                update: update.into(),
+            ash_app::Change::TurnChanged {
+                session_id,
+                turn_id,
+            } => Self::TurnChanged {
+                session_id: session_id.to_string(),
+                turn_id: turn_id.to_string(),
             },
             ash_app::Change::TimelineChanged {
                 session_id,
@@ -789,19 +574,14 @@ impl From<&ash_app::Change> for Change {
                 session_id: session_id.to_string(),
                 turn_id: turn_id.to_string(),
             },
-            ash_app::Change::ItemUpdate { update } => Self::ItemUpdate {
-                update: update.into(),
-            },
-            ash_app::Change::ItemDetailUpdate {
+            ash_app::Change::ItemsChanged {
                 session_id,
                 turn_id,
-                item_id,
-                operation,
-            } => Self::ItemDetailUpdate {
+                item_ids,
+            } => Self::ItemsChanged {
                 session_id: session_id.to_string(),
                 turn_id: turn_id.to_string(),
-                item_id: item_id.to_string(),
-                operation: operation.into(),
+                item_ids: item_ids.iter().map(ToString::to_string).collect(),
             },
             ash_app::Change::ItemsRemoved {
                 session_id,
@@ -818,7 +598,7 @@ impl From<&ash_app::Change> for Change {
 pub(crate) fn typescript() -> String {
     use crate::rpc::{
         DebugItemDetailParams, DebugItemsParams, DebugTurnsParams, GroupItemsParams, HistoryParams,
-        ItemDetailParams, QueueParams, TimelineParams,
+        ItemDetailParams, ItemOverviewsParams, QueueParams, TimelineParams,
     };
     let mut result=String::from("// Generated by cargo run -p ash-web --no-default-features --example export_protocol. Do not edit.\nexport type Json = null | boolean | number | string | Json[] | { [key: string]: Json };\n");
     let config = ts_rs::Config::default();
@@ -866,22 +646,19 @@ pub(crate) fn typescript() -> String {
         StatsCoverage::decl(&config),
         TurnStats::decl(&config),
         TurnView::decl(&config),
-        TurnHistoryRange::decl(&config),
         ash_app::ItemCursor::decl(&config),
         ItemRange::decl(&config),
-        // A different App lease, but the same wire range.
+        // Directory and group queries expose the same cursor range.
         "type TimelineRange = ItemRange;".into(),
         TimelineRow::decl(&config),
         TimelinePage::decl(&config),
-        TurnUpdate::decl(&config),
-        ItemUpdate::decl(&config),
         ItemSummary::decl(&config),
         ItemDetailBody::decl(&config),
         ItemDetail::decl(&config),
-        ItemDetailOperation::decl(&config),
         DebugTurn::decl(&config),
         DebugTurnPage::decl(&config),
-        TurnHistoryPage::decl(&config),
+        HistoryWindow::decl(&config),
+        HistoryPage::decl(&config),
         ItemPage::decl(&config),
         QueuePage::decl(&config),
         ash_app::HistoryPosition::decl(&config),
@@ -895,10 +672,9 @@ pub(crate) fn typescript() -> String {
         TimelineParams::decl(&config),
         GroupItemsParams::decl(&config),
         ItemDetailParams::decl(&config),
+        ItemOverviewsParams::decl(&config),
         Branch::decl(&config),
         ToolResource::decl(&config),
-        ReadPage::decl(&config),
-        ReadError::decl(&config),
         InstructionFile::decl(&config),
         CatalogEntry::decl(&config),
         SkillEntry::decl(&config),
@@ -907,9 +683,7 @@ pub(crate) fn typescript() -> String {
         EnvironmentContext::decl(&config),
         ContextUpdate::decl(&config),
         Terminal::decl(&config),
-        Snapshot::decl(&config),
         BranchChange::decl(&config),
-        ArchivedSession::decl(&config),
         Change::decl(&config),
         InputMode::decl(&config),
     ] {
@@ -1207,22 +981,5 @@ mod tests {
         );
         assert!(!json.to_string().contains("data"));
         assert!(json.get("provider").is_none());
-    }
-
-    #[test]
-    fn item_detail_append_offsets_are_utf16_units() {
-        let update = ash_app::ItemDetailOperation::TextAppend {
-            content_index: 2,
-            utf16_offset: "a😀".encode_utf16().count() as u64,
-            text: "界".into(),
-        };
-        insta::assert_json_snapshot!(super::ItemDetailOperation::from(&update), @r#"
-        {
-          "kind": "text_append",
-          "content_index": 2,
-          "utf16_offset": 3,
-          "text": "界"
-        }
-        "#);
     }
 }

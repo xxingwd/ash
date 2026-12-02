@@ -352,6 +352,46 @@ impl ModelContext {
     pub fn history(&self) -> &[(Arc<Input>, Vec<Arc<ModelItem>>)] {
         &self.history
     }
+    /// Replace items in completed exchanges of a derived model projection.
+    pub fn replace_history_items(
+        &mut self,
+        mut replace: impl FnMut(&ModelItem) -> Option<ModelItem>,
+    ) -> usize {
+        let mut replaced = 0;
+        for (_, items) in &mut self.history {
+            for item in items {
+                if let Some(next) = replace(item) {
+                    *item = Arc::new(next);
+                    replaced += 1;
+                }
+            }
+        }
+        replaced
+    }
+    /// Replace items in the current exchange of a derived model projection.
+    pub fn replace_current_items(
+        &mut self,
+        mut replace: impl FnMut(&ModelItem) -> Option<ModelItem>,
+    ) {
+        if let Some((_, items)) = &mut self.current {
+            for item in items {
+                if let Some(next) = replace(item) {
+                    *item = Arc::new(next);
+                }
+            }
+        }
+    }
+    /// Discard private continuations that depend on an edited prompt suffix.
+    pub fn discard_continuations_from(&mut self, from: usize) {
+        let mut index = 0;
+        for (_, items) in self.history.iter_mut().chain(self.current.iter_mut()) {
+            items.retain(|item| {
+                let keep = index < from || !matches!(item.as_ref(), ModelItem::Continuation(_));
+                index += 1;
+                keep
+            });
+        }
+    }
     pub fn current(&self) -> Option<(&Input, &[Arc<ModelItem>])> {
         self.current
             .as_ref()

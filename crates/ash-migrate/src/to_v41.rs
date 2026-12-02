@@ -51,7 +51,7 @@ mod tests {
         let report = crate::apply(dir.path(), &backup).unwrap();
         assert_eq!(
             report.steps,
-            [TARGET_VERSION, 42, crate::CURRENT_SCHEMA_VERSION]
+            [TARGET_VERSION, 42, 43, 44, crate::CURRENT_SCHEMA_VERSION]
         );
         let backup_db = Connection::open(&backup).unwrap();
         assert_eq!(
@@ -71,8 +71,7 @@ mod tests {
         drop(reopened);
         drop(lock);
         let db = Connection::open(&path).unwrap();
-        db.execute_batch("DROP TABLE session_start_tombstones;")
-            .unwrap();
+        db.execute_batch("DROP TABLE session_starts;").unwrap();
         db.pragma_update(None, "user_version", 40).unwrap();
         drop(db);
         let second_backup = dir.path().join("failed.sqlite");

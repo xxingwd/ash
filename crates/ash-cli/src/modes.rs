@@ -1,11 +1,14 @@
 use crate::Command;
 use anyhow::Result;
-use ash_app::{
-    App, AppConfig, Change, ItemDurability, ItemPreview, ItemUpdate, MessageSourcePreview,
-    Observed, Scope,
+use ash_app::{App, AppConfig, Change, Observed, Scope};
+use ash_core::{
+    Item, ItemBody, ItemId, MessageContent, MessageSource, SessionId, TurnId, TurnResult,
 };
-use ash_core::{Item, ItemBody, ItemId, MessageContent, MessageSource, SessionId, TurnResult};
-use std::{collections::HashSet, io::Write, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    io::Write,
+    sync::Arc,
+};
 use tokio::io::AsyncBufReadExt;
 
 pub async fn run(command: Command, config: AppConfig) -> Result<()> {
@@ -53,11 +56,15 @@ async fn run_print(app: Arc<App>, prompt: Option<String>) -> Result<()> {
     app.start_session(id, project.id, model, ItemId::new(), input)
         .await?;
     let mut observer = app.observer().await?;
-    app.subscribe(observer.id(), 1, Scope::Session { session_id: id })
+    app.subscribe(observer.id(), Scope::Session { session_id: id })
         .await?;
+    let mut printer = Printer::new(std::io::stdout());
+    let mut cursors = HashMap::new();
+    // Register first, then establish an ordered baseline. Hints arriving during
+    // the read remain queued and are deduplicated against this baseline.
+    print_history(&app, id, &mut cursors, &mut printer).await?;
     let completion = app.drain(id);
     tokio::pin!(completion);
-    let mut printer = Printer::new(std::io::stdout());
     let mut observing = true;
     loop {
         tokio::select! {
@@ -71,24 +78,18 @@ async fn run_print(app: Arc<App>, prompt: Option<String>) -> Result<()> {
             },
             event = observer.recv(), if observing => match event {
                 Some(Observed::Change { change, .. }) => {
-                    if let Change::ItemUpdate { update } = change.as_ref() {
-                        if let Some(item) = confirmed_item(update, &printer.printed) {
-                            let text = app.confirmed_text(update.turn_id, vec![item]).await?;
-                            printer.text(text.iter().map(|(id, text)| (*id, text.as_str())))?;
+                    if let Change::ItemsChanged { session_id, turn_id, .. } = change.as_ref() {
+                        if *session_id == id {
+                            print_confirmed(&app, id, *turn_id, &mut cursors, &mut printer).await?;
                         }
                     }
                 },
-                Some(Observed::Snapshot { .. } | Observed::Page { .. }) => {},
                 Some(Observed::Closed { .. }) => observing = false,
                 None => observing = false,
             },
         }
     }
-    for (_, items) in app.export_history(id).await? {
-        for item in &items {
-            printer.item(item)?;
-        }
-    }
+    print_history(&app, id, &mut cursors, &mut printer).await?;
     writeln!(printer.output)?;
     let view = app.session(id).await?;
     match view.last_result {
@@ -104,20 +105,55 @@ async fn run_print(app: Arc<App>, prompt: Option<String>) -> Result<()> {
     );
     Ok(())
 }
-fn confirmed_item(update: &ItemUpdate, printed: &HashSet<ItemId>) -> Option<ItemId> {
-    let item = &update.item;
-    (item.durability == ItemDurability::Confirmed
-        && matches!(
-            &item.body,
-            ItemPreview::Message {
-                source: MessageSourcePreview::Assistant,
-                ..
+async fn print_history<W: Write>(
+    app: &App,
+    session: SessionId,
+    cursors: &mut HashMap<TurnId, u64>,
+    printer: &mut Printer<W>,
+) -> Result<()> {
+    for (_, items) in app.export_history(session).await? {
+        for item in &items {
+            printer.item(item)?;
+            if matches!(
+                &item.body,
+                ItemBody::Message {
+                    source: MessageSource::Assistant,
+                    ..
+                }
+            ) {
+                cursors
+                    .entry(item.turn_id)
+                    .and_modify(|position| *position = (*position).max(item.position))
+                    .or_insert(item.position);
             }
-        )
-        && !printed.contains(&item.id))
-    .then_some(item.id)
+        }
+    }
+    Ok(())
 }
 
+async fn print_confirmed<W: Write>(
+    app: &App,
+    session: SessionId,
+    turn: TurnId,
+    cursors: &mut HashMap<TurnId, u64>,
+    printer: &mut Printer<W>,
+) -> Result<()> {
+    loop {
+        let text = app
+            .confirmed_text_since(session, turn, cursors.get(&turn).copied())
+            .await?;
+        if text.is_empty() {
+            return Ok(());
+        }
+        printer.text(text.iter().map(|(_, id, text)| (*id, text.as_str())))?;
+        if let Some((last, _, _)) = text.last() {
+            cursors.insert(turn, *last);
+        }
+        if text.len() < 256 {
+            return Ok(());
+        }
+    }
+}
 struct Printer<W> {
     output: W,
     printed: HashSet<ItemId>,
@@ -164,8 +200,6 @@ impl<W: Write> Printer<W> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ash_app::{ItemOverview, MessageContentView};
-    use ash_core::TurnId;
 
     fn item(source: MessageSource, text: &str) -> Item {
         Item {
@@ -184,39 +218,6 @@ mod tests {
     }
 
     #[test]
-    fn only_confirmed_unprinted_assistant_items_trigger_text_reads() {
-        let item = item(MessageSource::Assistant, "answer");
-        let mut update = ItemUpdate {
-            session_id: item.session_id,
-            turn_id: item.turn_id,
-            item: ItemOverview {
-                id: item.id,
-                turn_id: item.turn_id,
-                position: 0,
-                durability: ItemDurability::Temporary,
-                body: ItemPreview::Message {
-                    source: MessageSourcePreview::Assistant,
-                    content: vec![MessageContentView::Text {
-                        text: "answer".into(),
-                        truncated: false,
-                    }],
-                    submission: None,
-                    reply_to: None,
-                    has_detail: false,
-                },
-            },
-        };
-        assert_eq!(confirmed_item(&update, &HashSet::new()), None);
-        update.item.durability = ItemDurability::Confirmed;
-        assert_eq!(confirmed_item(&update, &HashSet::new()), Some(item.id));
-        assert_eq!(confirmed_item(&update, &HashSet::from([item.id])), None);
-        if let ItemPreview::Message { source, .. } = &mut update.item.body {
-            *source = MessageSourcePreview::User;
-        }
-        assert_eq!(confirmed_item(&update, &HashSet::new()), None);
-    }
-
-    #[test]
     fn incremental_confirmation_prints_each_item_once() {
         let first = ItemId::new();
         let next = ItemId::new();
@@ -224,6 +225,22 @@ mod tests {
         printer.text([(first, "answer")]).unwrap();
         printer.text([(first, "answer"), (next, "\n")]).unwrap();
         assert_eq!(printer.output, b"answer\n");
+    }
+
+    #[test]
+    fn baseline_and_late_hints_preserve_confirmed_order() {
+        let first = item(MessageSource::Assistant, "first");
+        let second = item(MessageSource::Assistant, " second");
+        let mut printer = Printer::new(Vec::new());
+        // The first hint was missed before subscription; the ordered baseline
+        // sees it before a later hint asks for all confirmed positions.
+        printer.item(&first).unwrap();
+        printer
+            .text([(first.id, "first"), (second.id, " second")])
+            .unwrap();
+        printer.item(&first).unwrap();
+        printer.item(&second).unwrap();
+        assert_eq!(printer.output, b"first second");
     }
 
     #[test]

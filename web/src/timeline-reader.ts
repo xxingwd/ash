@@ -1,5 +1,5 @@
 import { batch, createEffect, createMemo, createSignal, onCleanup, untrack, type Accessor } from 'solid-js';
-import type { ItemCursor, ItemPosition, ReadPage } from './protocol';
+import type { ItemCursor, ItemPosition } from './protocol';
 import { facts, conversation } from './store';
 import { subscriptions } from './subscriptions';
 import { sameTimeline, timelineStart } from './timeline';
@@ -13,7 +13,7 @@ type ReadOutcome = 'loaded' | 'failed' | 'skipped';
 
 function createPageRead(
   target: Accessor<Target | undefined>,
-  request: (target: Target, position: ItemPosition) => Promise<ReadPage>,
+  request: (target: Target, position: ItemPosition, current: () => boolean) => Promise<unknown>,
 ) {
   const [state, setState] = createSignal<ReadState>({ kind: 'idle' });
   let serial = 0;
@@ -29,7 +29,11 @@ function createPageRead(
   const ready = createMemo(() => {
     conversation.version();
     const value = target();
-    return !!value && !!subscriptions.identity(value.observed) && !facts.historyRecovering(value.observed);
+    return (
+      !!value &&
+      !!subscriptions.identity(value.observed) &&
+      !facts.existingContent(value.observed)?.historyRecovering()
+    );
   });
   createEffect(() => {
     key();
@@ -48,7 +52,7 @@ function createPageRead(
     const current = () => serial === ticket && key() === identity;
     setState({ kind: 'loading', position });
     try {
-      await request(value, position);
+      await request(value, position, current);
       if (!current()) return 'skipped';
       // Publish the installed page and unlock its reader together; otherwise an open
       // group can observe idle with a stale empty range and request latest again.
@@ -86,19 +90,19 @@ export function createTimelineReader(options: {
   open: Accessor<boolean>;
   running: Accessor<boolean>;
 }) {
-  const read = createPageRead(options.target, (target, position) =>
-    subscriptions.timeline(target.observed, target.session, target.turn, position),
+  const read = createPageRead(options.target, (target, position, current) =>
+    subscriptions.timeline(target.observed, target.session, target.turn, position, current),
   );
   const pages = createMemo(() => {
     conversation.version();
     const target = options.target();
-    return target ? facts.timelinePages(target.observed, target.turn) : [];
+    return target ? facts.content(target.observed).timelinePages(target.turn) : [];
   });
   const rows = createMemo(
     () => {
       conversation.version();
       const target = options.target();
-      return target ? facts.timelineRows(target.observed, target.turn) : [];
+      return target ? facts.content(target.observed).timelineRows(target.turn) : [];
     },
     [],
     { equals: sameTimeline },
@@ -107,7 +111,7 @@ export function createTimelineReader(options: {
   const revision = () => {
     conversation.version();
     const target = options.target();
-    return `${read.key()}/${target && (facts.timelineVersions.get(target.turn) ?? 0)}`;
+    return `${read.key()}/${target && (facts.content(target.observed).timelineVersions.get(target.turn) ?? 0)}`;
   };
   const refresh = async () => {
     attempted = revision();
@@ -154,25 +158,37 @@ export function createGroupReader(options: {
   open: Accessor<boolean>;
   active: Accessor<boolean>;
 }) {
-  const read = createPageRead(options.target, (target, position) =>
-    subscriptions.groupItems(target.observed, target.session, target.turn, options.group(), position),
-  );
+  const read = createPageRead(options.target, (target, position, current) => {
+    const group = options.group();
+    return subscriptions.groupItems(target.observed, target.session, target.turn, group, position, () => {
+      const next = options.group();
+      return (
+        current() &&
+        options.open() &&
+        options.active() &&
+        next.start.item_id === group.start.item_id &&
+        next.end.item_id === group.end.item_id
+      );
+    });
+  });
   const ranges = createMemo(() => {
     conversation.version();
     const target = options.target();
     const group = options.group();
-    const branch = target && facts.sessions.get(target.observed)?.selected_branch_id;
-    return [...facts.itemRanges.values()]
-      .filter(
-        (entry) =>
-          target &&
-          entry.sessionId === target.observed &&
-          entry.branchId === branch &&
-          entry.range.turn_id === target.turn &&
-          entry.range.start <= group.end.position &&
-          entry.range.end > group.start.position,
-      )
-      .sort((a, b) => a.range.start - b.range.start);
+    const branch = target && facts.sessions.get(target.session)?.selected_branch_id;
+    return target
+      ? [...facts.content(target.observed).itemRanges.values()]
+          .filter(
+            (entry) =>
+              target &&
+              entry.sessionId === target.observed &&
+              entry.branchId === branch &&
+              entry.range.turn_id === target.turn &&
+              entry.range.start <= group.end.position &&
+              entry.range.end > group.start.position,
+          )
+          .sort((a, b) => a.range.start - b.range.start)
+      : [];
   });
   let attempted = '';
   createEffect(() => {

@@ -5,6 +5,7 @@ import { mkdir } from 'node:fs/promises';
 import { chromium } from 'playwright';
 import { createServer } from 'vite-plus';
 import { waitForApp } from './test-helpers.js';
+import { FixtureMetadata } from './test-fixtures/rpc.js';
 
 const session = 'timeline-session',
   branch = 'timeline-branch',
@@ -120,8 +121,7 @@ const rows = (running) => [
   groups(running)[2],
   ...(running ? [] : [itemRow(finalAnswer)]),
 ];
-const range = (id, start, end) => ({
-  range_id: id,
+const range = (_id, start, end) => ({
   session_id: session,
   turn_id: turnId,
   start,
@@ -174,23 +174,23 @@ function snapshot(scope, running, turnStats) {
             },
           ]
         : [],
-    turns: scope.kind === 'session' ? [turn(running, turnStats)] : [],
-    items: scope.kind === 'session' ? (running ? [input] : [input, finalAnswer]) : [],
+
     history:
       scope.kind === 'session'
         ? {
-            range_id: 'history',
-            branch_id: branch,
-            visible_cursor: { kind: 'end_of_turn', turn_id: turnId },
-            visible_ends: [{ kind: 'end_of_turn', turn_id: turnId }],
-            messages_complete: true,
-            turn_ids: [turnId],
-            before: null,
-            after: null,
+            range: {
+              branch_id: branch,
+              visible_cursor: { kind: 'end_of_turn', turn_id: turnId },
+              visible_ends: [{ kind: 'end_of_turn', turn_id: turnId }],
+              messages_complete: true,
+              turn_ids: [turnId],
+              before: null,
+              after: null,
+            },
+            turns: [turn(running, turnStats)],
+            items: running ? [input] : [input, finalAnswer],
           }
         : null,
-    queue_next: null,
-    queue_range_id: null,
   };
 }
 
@@ -206,6 +206,7 @@ async function fixture(page, running, scenario = '') {
     failNext = false,
     copyResponse;
   let copyCount = 0;
+  let currentStats = scenario === 'plain' ? stats(0) : stats(running ? 6 : 7, 3);
   const delayedMembers = new Map();
   const historyFailures = new Map();
   const direct = {
@@ -217,7 +218,7 @@ async function fixture(page, running, scenario = '') {
     durability: 'temporary',
     body: { ...text.body, has_detail: true, content: [{ ...text.body.content[0], truncated: true }] },
   };
-  const detailText = `${text.body.content[0].text}, updated preview, with leased detail`;
+  let detailText = `${text.body.content[0].text}, updated preview, with direct detail`;
   let deliverDetail;
   const collaboratorId = 'timeline-collaborator';
   const collaboratorSource = {
@@ -257,6 +258,35 @@ async function fixture(page, running, scenario = '') {
       ];
     return rows(running);
   };
+  const histories = new Map();
+  const metadata = new FixtureMetadata();
+  const seedFixture = (value) => {
+    if (value.history) histories.set(value.history.range.branch_id, value.history);
+    metadata.seed(value);
+  };
+  const initial = snapshot({ kind: 'session', session_id: session }, running, currentStats);
+  if (scenario === 'group-reading') initial.history.items = [input, readingAnswer];
+  if (scenario === 'collaborator-inputs') {
+    const root = initial.sessions[0];
+    root.queued = 1;
+    initial.sessions.push({
+      ...root,
+      id: collaboratorId,
+      name: 'Collaborator',
+      parent_id: session,
+      selected_branch_id: 'collaborator-branch',
+      queued: 0,
+    });
+    initial.history.items = [received, finalAnswer];
+  }
+  if (scenario === 'stream-body' && running) initial.history.items = [input, streamPreview];
+  if (scenario === 'history-target') initial.history.range.before = turnId;
+  if (scenario.startsWith('turn-copy')) {
+    initial.history.items = [input];
+    initial.history.range.messages_complete = false;
+    if (scenario === 'turn-copy') initial.history.range.copy_items = { [turnId]: text.id };
+  }
+  seedFixture(initial);
   const send = (packet) => socket.send(JSON.stringify({ jsonrpc: '2.0', ...packet }));
   const notify = (method, params) => send({ method, params });
   await page.routeWebSocket('**/rpc', (route) => {
@@ -267,111 +297,119 @@ async function fixture(page, running, scenario = '') {
         : [JSON.parse(String(raw))]) {
         calls.push(call);
         const { method, params = {}, id } = call;
-        let result = null,
-          post;
+        let result = null;
         if (method === 'initialize')
           result = { protocol_version: params.protocol_version, instance_id: 'timeline-fixture' };
         else if (method === 'subscription/subscribe') {
-          const subscription_id = String(++serial);
-          subscriptions.set(subscription_id, params.scope);
-          result = { subscription_id };
-          post = () => {
-            const confirmed = scenario === 'plain' ? stats(0) : stats(running ? 6 : 7, 3);
-            const value = snapshot(params.scope, running, confirmed);
-            if (scenario === 'group-reading' && params.scope.kind === 'session')
-              value.items = [input, readingAnswer];
-            if (scenario === 'collaborator-inputs' && value.sessions.length) {
-              const root = value.sessions[0];
-              root.queued = 1;
-              value.sessions.push({
-                ...root,
-                id: collaboratorId,
-                name: 'Collaborator',
-                parent_id: session,
-                selected_branch_id: 'collaborator-branch',
-                queued: 0,
-              });
-            }
-            if (scenario === 'collaborator-inputs' && value.history) {
-              value.items = [received, finalAnswer, pending];
-              value.turns.push({
-                ...turn(false, stats(0)),
-                id: pending.turn_id,
-                state: { kind: 'pending', first_item: pending.id },
-                has_output: false,
-              });
-              value.queue_range_id = 'collaborator-queue';
-            }
-            if (scenario === 'stream-body' && running && value.history) value.items = [input, streamPreview];
-            if (scenario === 'history-target' && value.history) value.history.before = turnId;
-            if (scenario.startsWith('turn-copy') && value.history) {
-              value.items = [input];
-              value.history.messages_complete = false;
-              if (scenario === 'turn-copy') value.history.copy_items = { [turnId]: text.id };
-            }
-            notify('snapshot', { subscription_id, snapshot: value });
+          subscriptions.set(JSON.stringify(params.scope), params.scope);
+        } else if (method === 'subscription/unsubscribe') {
+          subscriptions.delete(JSON.stringify(params.scope));
+        } else if (
+          [
+            'project/list',
+            'project/read',
+            'project/sessions',
+            'session/read',
+            'session/collaboration',
+            'session/branches',
+          ].includes(method)
+        ) {
+          result = metadata.read(method, params);
+        } else if (method === 'session/history' && params.position.kind === 'anchor') {
+          assert.equal(params.limit, 1);
+          assert.equal(params.position.turn_id, turnId);
+          const page = histories.get(params.branch_id);
+          assert.ok(page, `missing history for ${params.branch_id}`);
+          result = {
+            ...page,
+            turns: [{ ...turn(running, currentStats), branch_id: params.branch_id }],
+            range: {
+              ...page.range,
+              visible_ends: [running ? null : { kind: 'end_of_turn', turn_id: turnId }],
+              copy_items: !running ? { [turnId]: finalAnswer.id } : {},
+            },
           };
+        } else if (method === 'session/history' && params.position.kind === 'latest') {
+          result = histories.get(params.branch_id);
+          assert.ok(result, `missing history for ${params.branch_id}`);
         } else if (method === 'session/history' && scenario === 'history-target') {
-          post = () =>
-            historyFailures.set(params.branch_id, (message) =>
-              notify('page', {
-                subscription_id: params.subscription_id,
-                request_id: params.request_id,
-                page: { kind: 'error', error: { kind: 'Conflict', message, item_id: null } },
-              }),
-            );
+          historyFailures.set(params.branch_id, (message) =>
+            send({ id, error: { code: -32000, message, data: { kind: 'Conflict' } } }),
+          );
+          continue;
+        } else if (method === 'session/itemOverviews') {
+          assert.deepEqual(Object.keys(params).sort(), [
+            'branch_id',
+            'item_ids',
+            'observed_session_id',
+            'session_id',
+            'turn_id',
+          ]);
+          assert.equal(params.observed_session_id, session);
+          assert.equal(params.session_id, session);
+          assert.equal(params.turn_id, turnId);
+          assert.equal(params.branch_id, prefixSelected ? 'fork' : branch);
+          assert.ok(params.item_ids.length && params.item_ids.length <= 32);
+          const visible = prefixSelected
+            ? [input]
+            : [
+                ...currentRows()
+                  .filter((row) => row.kind === 'item')
+                  .map((row) => row.item),
+                ...first,
+                ...second,
+                ...third,
+                ...virtualGroup,
+                ...readingGroup,
+              ];
+          result = visible.filter((item) => params.item_ids.includes(item.id));
         } else if (method === 'session/itemDetail' && scenario === 'stream-body') {
           assert.equal(params.item_id, text.id);
           const detail = message(text.id, text.position, detailText, 'assistant');
           const { has_detail: _hasDetail, ...body } = detail.body;
-          post = () => {
-            deliverDetail = () =>
-              notify('page', {
-                subscription_id: params.subscription_id,
-                request_id: params.request_id,
-                page: {
-                  kind: 'item_detail',
-                  range_id: 'stream-detail',
-                  detail: { ...detail, durability: streamPreview.durability, body },
-                },
-              });
-          };
+          const response = { ...detail, durability: streamPreview.durability, body };
+          if (!deliverDetail) {
+            deliverDetail = () => send({ id, result: response });
+            continue;
+          }
+          result = response;
         } else if (method === 'session/itemDetail' && scenario === 'turn-copy') {
           assert.equal(params.item_id, text.id);
           const attempt = ++copyCount;
-          const deliver = () =>
-            notify('page', {
-              subscription_id: params.subscription_id,
-              request_id: params.request_id,
-              page: {
-                kind: 'item_detail',
-                range_id: `copy-detail-${attempt}`,
-                detail: message(
-                  text.id,
-                  text.position,
-                  attempt === 1 ? copyText : 'Stale clipboard text',
-                  'assistant',
-                ),
-              },
-            });
-          post =
-            attempt === 1
-              ? deliver
-              : () => {
-                  copyResponse = deliver;
-                };
+          const detail = message(
+            text.id,
+            text.position,
+            attempt === 1 ? copyText : 'Stale clipboard text',
+            'assistant',
+          );
+          const { has_detail: _hasDetail, ...body } = detail.body;
+          if (attempt === 1) result = { ...detail, body };
+          else {
+            copyResponse = () => send({ id, result: { ...detail, body } });
+            continue;
+          }
+        } else if (method === 'session/queue') {
+          const pendingTurn = {
+            ...turn(false, stats(0)),
+            id: pending.turn_id,
+            state: { kind: 'pending', first_item: pending.id },
+            has_output: false,
+          };
+          result = {
+            branch_id: params.branch_id,
+            after: params.after ?? null,
+            turns: scenario === 'collaborator-inputs' ? [pendingTurn] : [],
+            items: scenario === 'collaborator-inputs' ? [pending] : [],
+            next: null,
+          };
         } else if (method === 'session/timeline') {
           if (failNext && params.position.kind === 'latest') {
             failNext = false;
-            post = () =>
-              notify('page', {
-                subscription_id: params.subscription_id,
-                request_id: params.request_id,
-                page: {
-                  kind: 'error',
-                  error: { kind: 'Conflict', message: 'Injected latest failure', item_id: null },
-                },
-              });
+            send({
+              id,
+              error: { code: -32000, message: 'Injected latest failure', data: { kind: 'Conflict' } },
+            });
+            continue;
           } else {
             const partial = scenario === 'partial';
             const anchored = scenario === 'refresh-failure';
@@ -388,12 +426,7 @@ async function fixture(page, running, scenario = '') {
               },
               rows: partial ? [itemRow(input), groups(false)[0], itemRow(text)] : selected,
             };
-            post = () =>
-              notify('page', {
-                subscription_id: params.subscription_id,
-                request_id: params.request_id,
-                page: { kind: 'timeline', page },
-              });
+            result = page;
           }
         } else if (method === 'session/groupItems') {
           const all = [
@@ -414,7 +447,7 @@ async function fixture(page, running, scenario = '') {
             { start: current.start, end: current.end },
             'read uses the exact directory group boundaries',
           );
-          const paging = scenario === 'group-tail';
+          const paging = scenario === 'group-tail' || scenario === 'group-stale';
           const position = params.position.kind;
           const tail = items.slice(5);
           const end = position === 'latest' ? items.length : params.position.cursor.position - 1;
@@ -436,17 +469,15 @@ async function fixture(page, running, scenario = '') {
             },
             items: selected,
           };
-          const deliver = () =>
-            notify('page', {
-              subscription_id: params.subscription_id,
-              request_id: params.request_id,
-              page: { kind: 'items', page },
-            });
-          post = paging ? () => delayedMembers.set(position, deliver) : deliver;
+          if (paging) {
+            delayedMembers.set(position, () => send({ id, result: page }));
+            continue;
+          }
+          result = page;
         } else if (method === 'model/list') result = { current: 'fixture/model', choices: [] };
         else if (method === 'model/defaults') result = { model: 'fixture/model', child_model: null };
         else if (method === 'terminal/list') result = [];
-        else if (!['subscription/unsubscribe', 'subscription/releaseRange'].includes(method)) {
+        else if (method !== 'subscription/unsubscribe') {
           send({
             id,
             error: { code: -32000, message: `Unexpected fixture RPC: ${method}`, data: { kind: 'Conflict' } },
@@ -454,39 +485,40 @@ async function fixture(page, running, scenario = '') {
           continue;
         }
         send({ id, result });
-        post?.();
       }
     });
   });
   const event = (change) => {
-    for (const [id, scope] of subscriptions)
-      if (scope.kind === 'session' && scope.session_id === session)
-        notify('event', { subscription_id: id, event: change });
+    for (const scope of subscriptions.values())
+      if (scope.kind === 'session' && scope.session_id === session) notify('event', { scope, event: change });
   };
   return {
     calls,
+    invalidateCopy() {
+      event({ kind: 'items_changed', session_id: session, turn_id: turnId, item_ids: [text.id] });
+    },
     streamPreview() {
       const part = streamPreview.body.content[0];
       const text = `${part.text}, updated preview`;
       streamPreview = { ...streamPreview, body: { ...streamPreview.body, content: [{ ...part, text }] } };
-      event({ kind: 'item_update', update: { session_id: session, turn_id: turnId, item: streamPreview } });
+      event({ kind: 'items_changed', session_id: session, turn_id: turnId, item_ids: [streamPreview.id] });
       return text;
     },
     deliverStreamDetail() {
-      assert.ok(deliverDetail, 'assistant has a pending detail lease');
+      assert.ok(deliverDetail, 'assistant has a pending detail read');
       deliverDetail();
       return detailText;
     },
     appendStreamDetail() {
       const suffix = ', then appended content';
+      detailText += suffix;
       event({
-        kind: 'item_detail_update',
+        kind: 'items_changed',
         session_id: session,
         turn_id: turnId,
-        item_id: text.id,
-        operation: { kind: 'text_append', content_index: 0, utf16_offset: detailText.length, text: suffix },
+        item_ids: [text.id],
       });
-      return detailText + suffix;
+      return detailText;
     },
     deliverCopy() {
       assert.ok(copyResponse, 'a copy read is pending');
@@ -500,17 +532,9 @@ async function fixture(page, running, scenario = '') {
     },
     confirmLiveTool() {
       third[0] = tool('live-tool', 41, 'finished');
-      event({ kind: 'item_update', update: { session_id: session, turn_id: turnId, item: third[0] } });
-      event({
-        kind: 'turn_update',
-        update: {
-          session_id: session,
-          turn_id: turnId,
-          state: null,
-          has_output: null,
-          stats: { ...stats(7, null), coverage: 'loaded' },
-        },
-      });
+      event({ kind: 'items_changed', session_id: session, turn_id: turnId, item_ids: [third[0].id] });
+      currentStats = { ...stats(7, null), coverage: 'loaded' };
+      event({ kind: 'turn_changed', session_id: session, turn_id: turnId });
     },
     failRefresh() {
       failNext = true;
@@ -522,32 +546,28 @@ async function fixture(page, running, scenario = '') {
     },
     finishAtomic() {
       running = false;
+      currentStats = stats(7, 3);
       const changes = [
-        { kind: 'item_update', update: { session_id: session, turn_id: turnId, item: finalAnswer } },
-        {
-          kind: 'turn_update',
-          update: { session_id: session, turn_id: turnId, state: state(false), has_output: true },
-        },
+        { kind: 'items_changed', session_id: session, turn_id: turnId, item_ids: [finalAnswer.id] },
+        { kind: 'turn_changed', session_id: session, turn_id: turnId },
         { kind: 'timeline_changed', session_id: session, turn_id: turnId },
       ];
-      for (const [id, scope] of subscriptions)
+      for (const scope of subscriptions.values())
         if (scope.kind === 'session' && scope.session_id === session)
           socket.send(
             JSON.stringify(
               changes.map((change) => ({
                 jsonrpc: '2.0',
                 method: 'event',
-                params: { subscription_id: id, event: change },
+                params: { scope, event: change },
               })),
             ),
           );
     },
     finishDirect() {
       running = false;
-      event({
-        kind: 'turn_update',
-        update: { session_id: session, turn_id: turnId, state: state(false), has_output: true },
-      });
+      currentStats = stats(7, 3);
+      event({ kind: 'turn_changed', session_id: session, turn_id: turnId });
       event({ kind: 'timeline_changed', session_id: session, turn_id: turnId });
     },
     failHistory(branchId, message) {
@@ -556,34 +576,31 @@ async function fixture(page, running, scenario = '') {
       historyFailures.delete(branchId);
     },
     switchHistory(branchId) {
-      for (const [id, scope] of subscriptions) {
-        if (scope.kind !== 'session') continue;
-        const next = snapshot(scope, false, stats(0));
-        next.sessions[0].selected_branch_id = branchId;
-        next.branches[0].id = branchId;
-        Object.assign(next.history, { range_id: `history-${branchId}`, branch_id: branchId, before: turnId });
-        notify('snapshot', { subscription_id: id, snapshot: next });
-      }
+      const scope = { kind: 'session', session_id: session };
+      const next = snapshot(scope, false, stats(0));
+      next.sessions[0].selected_branch_id = branchId;
+      next.branches[0].id = branchId;
+      Object.assign(next.history.range, { branch_id: branchId, before: turnId });
+      seedFixture(next);
+      event({ kind: 'session_changed', session_id: session });
+      event({ kind: 'branches_changed', session_id: session });
     },
     switchPrefix() {
       prefixSelected = true;
-      for (const [id, scope] of subscriptions) {
-        if (scope.kind !== 'session') continue;
-        const next = snapshot(scope, false, stats(0));
-        const end = { kind: 'through_item', turn_id: turnId, item_id: input.id };
-        next.sessions[0].selected_branch_id = 'fork';
-        next.branches = [
-          { id: 'fork', session_id: session, fork: end, head: { kind: 'fixed', cursor: end } },
-        ];
-        next.items = [input];
-        Object.assign(next.history, {
-          range_id: 'prefix-history',
-          branch_id: 'fork',
-          visible_cursor: end,
-          visible_ends: [end],
-        });
-        notify('snapshot', { subscription_id: id, snapshot: next });
-      }
+      const scope = { kind: 'session', session_id: session };
+      const next = snapshot(scope, false, stats(0));
+      const end = { kind: 'through_item', turn_id: turnId, item_id: input.id };
+      next.sessions[0].selected_branch_id = 'fork';
+      next.branches = [{ id: 'fork', session_id: session, fork: end, head: { kind: 'fixed', cursor: end } }];
+      next.history.items = [input];
+      Object.assign(next.history.range, {
+        branch_id: 'fork',
+        visible_cursor: end,
+        visible_ends: [end],
+      });
+      seedFixture(next);
+      event({ kind: 'session_changed', session_id: session });
+      event({ kind: 'branches_changed', session_id: session });
     },
     grow() {
       third.push(tool('live-added', 43, 'running'));
@@ -591,14 +608,12 @@ async function fixture(page, running, scenario = '') {
     },
     finish() {
       running = false;
+      currentStats = stats(7, 3);
       third[0] = tool('live-tool', 41, 'finished');
       third[2] = tool('live-added', 43, 'finished');
       for (const item of [third[0], third[2]])
-        event({ kind: 'item_update', update: { session_id: session, turn_id: turnId, item } });
-      event({
-        kind: 'turn_update',
-        update: { session_id: session, turn_id: turnId, state: state(false), has_output: true },
-      });
+        event({ kind: 'items_changed', session_id: session, turn_id: turnId, item_ids: [item.id] });
+      event({ kind: 'turn_changed', session_id: session, turn_id: turnId });
       event({ kind: 'timeline_changed', session_id: session, turn_id: turnId });
     },
   };
@@ -937,10 +952,11 @@ try {
                   .getEntriesByType('resource')
                   .find((entry) => new URL(entry.name).pathname === '/src/store.ts').name;
                 const { facts } = await import(url);
+                const content = facts.content('timeline-session');
                 let counts = { timelineRows: 0, visibleItemsFor: 0 };
                 for (const name of Object.keys(counts)) {
-                  const method = facts[name].bind(facts);
-                  facts[name] = (...args) => {
+                  const method = content[name].bind(content);
+                  content[name] = (...args) => {
                     counts[name]++;
                     return method(...args);
                   };
@@ -953,24 +969,31 @@ try {
               });
               const reads = () => [timelineCalls().length, groupCalls().length, detailCalls().length];
               const before = reads();
-              assert.equal(before[2], 1, 'assistant requests one detail lease');
+              assert.equal(before[2], 1, 'assistant requests one direct detail');
               await assistant.getByText(mock.streamPreview(), { exact: true }).waitFor();
               const preview = await takeComputations();
               assert.deepEqual(
                 reads(),
                 before,
-                'a preview change does not refetch directory, groups or detail',
+                'a preview hint keeps the in-flight detail request coalesced',
               );
               await check('assistant preview preserves protected Item DOM, selection, and focus');
 
               await assistant.getByText(mock.deliverStreamDetail(), { exact: true }).waitFor();
-              await takeComputations(); // Exclude the first detail page install from the append measurement.
+              for (let frame = 0; detailCalls().length < before[2] + 1 && frame < 120; frame++)
+                await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(resolve)));
+              assert.equal(
+                detailCalls().length,
+                before[2] + 1,
+                'invalidation replays after the held detail read',
+              );
+              await takeComputations(); // Exclude the first direct detail install from the change measurement.
               await assistant.getByText(mock.appendStreamDetail(), { exact: true }).waitFor();
               const append = await takeComputations();
               assert.deepEqual(
                 reads(),
-                before,
-                'a detail append does not refetch directory, groups or detail',
+                [before[0], before[1], before[2] + 2],
+                'each invalidation eventually re-reads detail without refetching directory or groups',
               );
               await check('assistant detail append preserves protected Item DOM, selection, and focus');
               const unchanged = { timelineRows: 0, visibleItemsFor: 0 };
@@ -1037,6 +1060,7 @@ try {
   for (const scenario of [
     'partial',
     'group-tail',
+    'group-stale',
     'group-reading',
     'virtual-tail',
     'merge',
@@ -1064,6 +1088,7 @@ try {
         'partial',
         'plain',
         'group-tail',
+        'group-stale',
         'group-reading',
         'virtual-tail',
         'history-target',
@@ -1114,20 +1139,7 @@ try {
           assert.equal(details().length, 1);
           assert.equal(processReads().length, 0);
           assert.equal(await entry.locator(`[data-item="${text.id}"]`).count(), 0);
-          const released = async (rangeId) => {
-            for (let frame = 0; frame < 120; frame++) {
-              if (
-                mock.calls.some(
-                  ({ method, params }) =>
-                    method === 'subscription/releaseRange' && params.range_id === rangeId,
-                )
-              )
-                return;
-              await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(resolve)));
-            }
-            assert.fail(`detail lease not released: ${rangeId}`);
-          };
-          await released('copy-detail-1');
+          mock.invalidateCopy();
           await copy.press('Enter');
           for (let frame = 0; details().length < 2 && frame < 120; frame++)
             await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(resolve)));
@@ -1135,7 +1147,9 @@ try {
           mock.switchPrefix();
           await copy.waitFor({ state: 'detached' });
           mock.deliverCopy();
-          await released('copy-detail-2');
+          await page.evaluate(
+            () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
+          );
           assert.equal(await page.evaluate(() => window.copiedTurnText), copyText);
         } else {
           assert.equal(await copy.count(), 0);
@@ -1146,7 +1160,10 @@ try {
           for (let attempt = 0; attempt < 100; attempt++) {
             if (
               mock.calls.some(
-                ({ method, params }) => method === 'session/history' && params.branch_id === branchId,
+                ({ method, params }) =>
+                  method === 'session/history' &&
+                  params.branch_id === branchId &&
+                  params.position.kind === 'before',
               )
             )
               return;
@@ -1318,6 +1335,28 @@ try {
           node.scrollTop = node.scrollHeight;
         });
         await viewport.locator('[data-item="virtual-149"]').waitFor({ state: 'attached' });
+      } else if (scenario === 'group-stale') {
+        await entry.getByRole('button', { name: '展开执行过程', exact: true }).click();
+        await entry.getByRole('button', { name: '展开过程分组', exact: true }).first().click();
+        await entry.locator('.process-window').getByRole('status').filter({ hasText: '正在加载' }).waitFor();
+        const request = mock.calls.find((call) => call.method === 'session/groupItems');
+        assert.equal(request.params.observed_session_id, session);
+        assert.equal(request.params.session_id, session);
+        assert.equal(request.params.branch_id, branch);
+        mock.switchPrefix();
+        await entry
+          .getByRole('button', { name: '展开过程分组', exact: true })
+          .first()
+          .waitFor({ state: 'detached' });
+        mock.deliverMembers('latest');
+        await page.evaluate(
+          () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
+        );
+        assert.equal(
+          await entry.locator('[data-item="first-thought-5"]').count(),
+          0,
+          'a late group response cannot install items after a branch switch',
+        );
       } else if (scenario === 'group-tail') {
         await entry.getByRole('button', { name: '展开执行过程', exact: true }).click();
         const group = entry.locator('[data-process-group]').first();

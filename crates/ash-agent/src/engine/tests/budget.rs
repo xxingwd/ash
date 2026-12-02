@@ -7,6 +7,7 @@ type Attempt = Vec<Result<ModelEvent, ProtocolError>>;
 /// output or quality claim is inferred from these synthetic budget fixtures.
 struct Measured {
     estimate: Box<dyn Fn(&ModelRequest) -> usize + Send + Sync>,
+    shared_head: Option<usize>,
     attempts: Mutex<VecDeque<Attempt>>,
     prepared: Mutex<Vec<ModelRequest>>,
     started: Mutex<Vec<ModelRequest>>,
@@ -19,10 +20,16 @@ impl Measured {
     ) -> Self {
         Self {
             estimate: Box::new(estimate),
+            shared_head: None,
             attempts: Mutex::new(attempts.into()),
             prepared: Mutex::new(Vec::new()),
             started: Mutex::new(Vec::new()),
         }
+    }
+
+    fn with_shared_head(mut self, tokens: usize) -> Self {
+        self.shared_head = Some(tokens);
+        self
     }
 }
 
@@ -34,7 +41,17 @@ impl ModelClient for Measured {
     fn prepare(&self, request: ModelRequest) -> Result<PreparedModelRequest<'_>, ProtocolError> {
         let input_tokens = (self.estimate)(&request);
         self.prepared.lock().unwrap().push(request.clone());
-        Ok(PreparedModelRequest::with_estimate(
+        let prefix = self.shared_head.map(|head| {
+            let head = head.min(input_tokens);
+            PromptPrefix::new(
+                "test".into(),
+                vec![
+                    (0, head * 4),
+                    (input_tokens as u64, (input_tokens - head) * 4),
+                ],
+            )
+        });
+        let mut prepared = PreparedModelRequest::with_estimate(
             RequestEstimate {
                 input_tokens,
                 output_reserve: None,
@@ -43,7 +60,11 @@ impl ModelClient for Measured {
             },
             move || self.stream(request.clone()),
         )
-        .with_budget_key("deterministic-budget-fixture".into()))
+        .with_budget_key("deterministic-budget-fixture".into());
+        if let Some(prefix) = prefix {
+            prepared = prepared.with_prompt_prefix(prefix);
+        }
+        Ok(prepared)
     }
 
     fn stream(&self, request: ModelRequest) -> Result<ModelStream, ProtocolError> {
@@ -104,6 +125,262 @@ async fn accept_commit(receiver: &mut TestReceiver) -> Vec<Part> {
     }
 }
 
+const OLD_RESULT_MIDDLE: &str = "unique diagnostic in the middle";
+
+fn long_tool_history() -> ModelContext {
+    let mut prefix = ModelContext::default().with_baseline(vec![], String::new());
+    prefix.push(
+        Input::user("previous task"),
+        vec![Arc::new(ModelItem::ToolCall(ToolCall {
+            id: ToolCallId::from_provider("historical-read"),
+            name: "read".into(),
+            arguments: serde_json::json!({"path": "diagnostics.txt"}),
+            result: Ok(format!(
+                "{}{}{}",
+                "a".repeat(4500),
+                OLD_RESULT_MIDDLE,
+                "z".repeat(4500)
+            )
+            .into()),
+        }))],
+    );
+    prefix
+}
+
+fn historical_tool_text(context: &ModelContext) -> &str {
+    &context.history()[0].1[0]
+        .tool_call()
+        .unwrap()
+        .result
+        .as_ref()
+        .unwrap()
+        .text
+}
+
+#[tokio::test]
+async fn tool_pruning_sends_one_request_and_calibrates_only_the_sent_projection() {
+    let mut answer = completed("continued without a summary");
+    answer.insert(
+        0,
+        Ok(ModelEvent::Usage(ModelUsage {
+            input_tokens: Some(4000),
+            output_tokens: Some(8),
+            complete: true,
+            ..ModelUsage::default()
+        })),
+    );
+    let model = Measured::new(
+        |request| {
+            if historical_tool_text(&request.context).contains(OLD_RESULT_MIDDLE) {
+                10_000
+            } else {
+                3900
+            }
+        },
+        vec![answer],
+    )
+    .with_shared_head(3800);
+    let prefix = long_tool_history();
+    let (mut runner, mut receiver) = confirmation_runner(
+        &model,
+        agent_with_budget(10_000),
+        prefix
+            .clone()
+            .with_current(Input::user("next task"), vec![]),
+    );
+    runner.state.compaction = Some(Arc::new(CompactionPlan {
+        covered: ash_core::TurnCursor::EndOfTurn {
+            turn_id: TurnId::new(),
+        },
+        execution: false,
+        prefix,
+    }));
+    let (result, parts) = tokio::join!(runner.run_loop(), accept_commit(&mut receiver));
+    assert_eq!(result.unwrap(), TurnResult::Stopped(StopReason::EndTurn));
+    assert_eq!(runner.stats.preparations, 2);
+    let started = model.started.lock().unwrap();
+    let [sent] = started.as_slice() else {
+        panic!("expected one normal request")
+    };
+    assert!(historical_tool_text(&sent.context).contains("omitted from historical tool result"));
+    assert!(historical_tool_text(&runner.state.context).contains(OLD_RESULT_MIDDLE));
+    assert!(runner.state.compaction.is_some());
+    let checkpoint = parts
+        .iter()
+        .find_map(|part| match &part.body {
+            PartBody::Output(ash_core::ItemBody::ResponseEnd { budget }) => budget.as_ref(),
+            _ => None,
+        })
+        .expect("observed input on the sent request");
+    assert_eq!(checkpoint.estimated_input, 3900);
+    assert_eq!(
+        checkpoint.scope,
+        RequestScope::capture(
+            sent.view(),
+            &runner.events.route,
+            Some("deterministic-budget-fixture")
+        )
+    );
+    let prepared = model.prepared.lock().unwrap();
+    let estimate = RequestEstimate {
+        input_tokens: 10_000,
+        output_reserve: None,
+        payload_bytes: None,
+        version: ash_core::REQUEST_ESTIMATE_VERSION,
+    };
+    assert_eq!(
+        checkpoint.calibrated_tokens(
+            prepared[0].view(),
+            &runner.events.route,
+            Some("deterministic-budget-fixture"),
+            estimate,
+        ),
+        None,
+        "usage for the pruned request must not calibrate the unpruned prefix",
+    );
+}
+
+#[tokio::test]
+async fn two_requests_can_reuse_the_same_light_projection_without_installing_a_summary() {
+    let model = Measured::new(
+        |request| {
+            if historical_tool_text(&request.context).contains(OLD_RESULT_MIDDLE) {
+                10_000
+            } else {
+                3900
+            }
+        },
+        vec![completed("first"), completed("second")],
+    )
+    .with_shared_head(3800);
+    let prefix = long_tool_history();
+    let (mut runner, mut receiver) = confirmation_runner(
+        &model,
+        agent_with_budget(10_000),
+        prefix.with_current(Input::user("next task"), vec![]),
+    );
+    let requests = async {
+        for _ in 0..2 {
+            let candidate = runner
+                .prepare_conversation(runner.request(runner.state.context.clone()))
+                .unwrap();
+            assert!(
+                candidate.tokens <= compaction::light_target(candidate.wire_input_budget(10_000))
+            );
+            let (response, _, _) = runner.conversation_response(candidate).await.unwrap();
+            assert!(matches!(response, ModelResponse::Stopped { .. }));
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::select! {
+            () = requests => {},
+            () = async { while receiver.recv().await.is_some() {} } => panic!("host closed early"),
+        }
+    })
+    .await
+    .unwrap();
+    let started = model.started.lock().unwrap();
+    let [first, second] = started.as_slice() else {
+        panic!("two ordinary requests")
+    };
+    assert_eq!(
+        historical_tool_text(&first.context),
+        historical_tool_text(&second.context)
+    );
+    assert!(historical_tool_text(&runner.state.context).contains(OLD_RESULT_MIDDLE));
+    assert!(runner.state.context.summary().is_none());
+}
+
+#[tokio::test]
+async fn soft_pressure_rejects_expensive_light_clip_and_keeps_the_safe_original() {
+    let model = Measured::new(
+        |request| {
+            if historical_tool_text(&request.context).contains(OLD_RESULT_MIDDLE) {
+                9000
+            } else {
+                3900
+            }
+        },
+        vec![completed("continued in the original window")],
+    )
+    .with_shared_head(100);
+    let prefix = long_tool_history();
+    let (mut runner, mut receiver) = confirmation_runner(
+        &model,
+        agent_with_budget(10_000),
+        prefix
+            .clone()
+            .with_current(Input::user("next task"), vec![]),
+    );
+    runner.state.compaction = Some(Arc::new(CompactionPlan {
+        covered: ash_core::TurnCursor::EndOfTurn {
+            turn_id: TurnId::new(),
+        },
+        execution: false,
+        prefix,
+    }));
+    let (result, _) = tokio::join!(runner.run_loop(), accept_commit(&mut receiver));
+    assert_eq!(result.unwrap(), TurnResult::Stopped(StopReason::EndTurn));
+    assert_eq!(runner.stats.preparations, 2);
+    let started = model.started.lock().unwrap();
+    let [sent] = started.as_slice() else {
+        panic!("expected a single ordinary request")
+    };
+    assert!(historical_tool_text(&sent.context).contains(OLD_RESULT_MIDDLE));
+}
+
+#[tokio::test]
+async fn near_capacity_light_clip_without_enough_headroom_falls_back_to_summary() {
+    let model = Measured::new(
+        |request| {
+            if is_summary(request) || request.context.summary().is_some() {
+                2000
+            } else if historical_tool_text(&request.context).contains(OLD_RESULT_MIDDLE) {
+                9700
+            } else {
+                7800
+            }
+        },
+        vec![completed("handoff"), completed("continued answer")],
+    )
+    .with_shared_head(7700);
+    let prefix = long_tool_history();
+    let (mut runner, mut receiver) = confirmation_runner(
+        &model,
+        agent_with_budget(10_000),
+        prefix
+            .clone()
+            .with_current(Input::user("next task"), vec![]),
+    );
+    runner.state.compaction = Some(Arc::new(CompactionPlan {
+        covered: ash_core::TurnCursor::EndOfTurn {
+            turn_id: TurnId::new(),
+        },
+        execution: false,
+        prefix,
+    }));
+    let serve = async {
+        accept_commit(&mut receiver).await;
+        accept_commit(&mut receiver).await;
+    };
+    let (result, ()) = tokio::join!(runner.run_loop(), serve);
+    assert_eq!(result.unwrap(), TurnResult::Stopped(StopReason::EndTurn));
+    assert_eq!(runner.stats.preparations, 4);
+    let started = model.started.lock().unwrap();
+    let [summary, sent] = started.as_slice() else {
+        panic!("expected summary then normal request")
+    };
+    assert!(is_summary(summary));
+    assert!(summary
+        .context
+        .current()
+        .unwrap()
+        .0
+        .text()
+        .contains(OLD_RESULT_MIDDLE));
+    assert_eq!(sent.context.summary(), Some("handoff"));
+}
+
 #[tokio::test]
 async fn overflowing_current_images_use_the_confirmed_execution_plan() {
     let model = Measured::new(
@@ -160,13 +437,13 @@ async fn overflowing_current_images_use_the_confirmed_execution_plan() {
 }
 
 #[tokio::test]
-async fn earliest_history_image_compacts_at_eighty_percent_and_continues() {
+async fn earliest_history_image_compacts_near_capacity_and_continues() {
     let model = Measured::new(
         |request| {
             if is_summary(request) || request.context.summary().is_some() {
                 20
             } else {
-                80
+                97
             }
         },
         vec![completed("visual handoff"), completed("continued answer")],
@@ -210,7 +487,11 @@ async fn earliest_history_image_compacts_at_eighty_percent_and_continues() {
         PartBody::Output(ash_core::ItemBody::Summary { progress: ash_core::ItemSummary::Finished { covered: ash_core::TurnCursor::EndOfTurn { turn_id }, .. } })
         if uuid::Uuid::from(*turn_id) == uuid::Uuid::from(covered)));
     let started = model.started.lock().unwrap();
-    assert_eq!(started.len(), 2, "summarize before sending the 80% request");
+    assert_eq!(
+        started.len(),
+        2,
+        "summarize before sending the near-capacity request"
+    );
     assert!(is_summary(&started[0]));
     let summary_input = started[0].context.current().unwrap().0;
     assert!(summary_input.content.contains(&original.content[1]));
@@ -721,6 +1002,39 @@ fn context_limit() -> Attempt {
 }
 
 #[tokio::test]
+async fn successful_light_retry_after_provider_limit_does_not_start_a_summary() {
+    let model = Measured::new(
+        |request| {
+            if historical_tool_text(&request.context).contains(OLD_RESULT_MIDDLE) {
+                7600
+            } else {
+                7000
+            }
+        },
+        vec![context_limit(), completed("continued")],
+    )
+    .with_shared_head(7000);
+    let prefix = long_tool_history();
+    let (mut runner, mut receiver) = confirmation_runner(
+        &model,
+        agent_with_budget(10_000),
+        prefix.with_current(Input::user("next task"), vec![]),
+    );
+    let (result, parts) = tokio::join!(runner.run_loop(), accept_commit(&mut receiver));
+    assert_eq!(result.unwrap(), TurnResult::Stopped(StopReason::EndTurn));
+    let started = model.started.lock().unwrap();
+    let [before, after] = started.as_slice() else {
+        panic!("one request and one lighter retry")
+    };
+    assert!(historical_tool_text(&before.context).contains(OLD_RESULT_MIDDLE));
+    assert!(!historical_tool_text(&after.context).contains(OLD_RESULT_MIDDLE));
+    assert!(!parts.iter().any(|part| matches!(
+        part.body,
+        PartBody::Output(ash_core::ItemBody::Summary { .. })
+    )));
+}
+
+#[tokio::test]
 async fn actual_context_rejection_allows_one_compaction_recovery_but_not_another() {
     for reject_again in [false, true] {
         let model = Measured::new(
@@ -1003,7 +1317,7 @@ async fn a_threshold_summary_releases_the_initial_conversation_permit_before_its
             } else if request.context.summary().is_some() {
                 100
             } else {
-                7000
+                7700
             }
         },
         vec![completed("handoff"), completed("answer")],

@@ -377,7 +377,7 @@ if (process.env.ASH_WEB_TEST_PHASE === 'prefix') {
 
     console.log('phase: long process complete');
     // The product exposes primary and board preview sequentially, not simultaneously.
-    // Observe real detail range leases as the primary pane unmounts and later resumes.
+    // Observe the direct detail response as the primary pane unmounts and later resumes.
     const tool = process
       .locator('[data-item]')
       .filter({ has: page.locator('.tool-card') })
@@ -393,27 +393,14 @@ if (process.env.ASH_WEB_TEST_PHASE === 'prefix') {
           .find((packet) => packet.method === 'session/itemDetail' && packet.params.item_id === detailId),
       'primary tool detail request',
     );
-    const detailPage = await until(
-      () =>
-        inbound.find(
-          (packet) =>
-            packet.method === 'page' &&
-            packet.params.request_id === detailRequest.params.request_id &&
-            packet.params.page.kind === 'item_detail',
-        ),
-      'primary tool detail page',
+    const detail = await until(
+      () => inbound.find((packet) => packet.id === detailRequest.id && packet.result?.id === detailId),
+      'primary tool detail response',
     );
-    const detailRange = detailPage.params.page.range_id;
+    assert.equal(detail.result.id, detailId);
     await page.getByRole('link', { name: '看板' }).click();
     await page.locator(`.agent-card[data-session="${session}"] .agent-card-title`).first().click();
     await page.locator('.conversation-pane[data-pane="preview"]').waitFor();
-    await until(
-      () =>
-        packets.find(
-          (packet) => packet.method === 'subscription/releaseRange' && packet.params.range_id === detailRange,
-        ),
-      'primary detail range release on pane switch',
-    );
     await screenshot('board-preview');
     await page.locator(`[data-sidebar-projects] .session-row[data-session="${session}"]`).click();
     await page.locator('.conversation-pane[data-pane="primary"]').waitFor();
@@ -482,12 +469,12 @@ async function checkPrefixMerge() {
     socket.onMessage((raw) => {
       const packet = JSON.parse(String(raw));
       if (packet.method === 'session/groupItems' && packet.params.position.kind === 'before')
-        beforeIds.add(packet.params.request_id);
+        beforeIds.add(packet.id);
       server.send(raw);
     });
     server.onMessage((raw) => {
       const packet = JSON.parse(String(raw));
-      if (packet.method === 'page' && beforeIds.has(packet.params.request_id) && !deferred) {
+      if (beforeIds.has(packet.id) && !deferred) {
         deferred = () => socket.send(raw);
         return;
       }
@@ -533,20 +520,11 @@ async function checkPrefixMerge() {
     'real latest group Item page request',
   );
   const latestPage = await until(
-    () =>
-      inbound.find(
-        (packet) =>
-          packet.method === 'page' &&
-          packet.params.request_id === latestRequest.params.request_id &&
-          packet.params.page.kind === 'items',
-      ),
+    () => inbound.find((packet) => packet.id === latestRequest.id && packet.result),
     'real latest Item page',
   );
-  const latestItems = latestPage.params.page.page.items;
-  assert.ok(
-    latestItems.length && latestPage.params.page.page.range.before,
-    'latest page must have an earlier cursor',
-  );
+  const latestItems = latestPage.result.items;
+  assert.ok(latestItems.length && latestPage.result.range.before, 'latest page must have an earlier cursor');
   const priorFirst = latestItems[0].id;
   const process = turn.locator('.process-window').first();
   await process.waitFor();
@@ -605,16 +583,10 @@ async function checkPrefixMerge() {
     'actual before-page request',
   );
   const beforePage = await until(
-    () =>
-      inbound.find(
-        (packet) =>
-          packet.method === 'page' &&
-          packet.params.request_id === beforeRequest.params.request_id &&
-          packet.params.page.kind === 'items',
-      ),
+    () => inbound.find((packet) => packet.id === beforeRequest.id && packet.result),
     'actual earlier Item page',
   );
-  const earlierItems = beforePage.params.page.page.items;
+  const earlierItems = beforePage.result.items;
   assert.ok(
     earlierItems.length && earlierItems[0].position < latestItems[0].position,
     'backend returned a real earlier page',

@@ -1,6 +1,7 @@
+import { notifyChange, fixtureMetadata } from './test-fixtures/rpc.js';
 import { chromium } from 'playwright';
 import assert from 'node:assert/strict';
-import { makeTurnSession, mockTurnRpc, turnSnapshot, waitForApp } from './test-helpers.js';
+import { makeTurnSession, mockTurnRpc, turnFixture, waitForApp } from './test-helpers.js';
 
 const browser = await chromium.launch({
   executablePath: process.env.ASH_WEB_BROWSER_PATH,
@@ -16,10 +17,9 @@ const sessions = Array.from({ length: 40 }, (_, index) =>
     updated_at: `2026-10-20T00:00:${String(59 - index).padStart(2, '0')}.000000000Z`,
   }),
 );
-let serial = 0;
 let projectSubscription;
 let sessionSubscriptions = 0;
-const sockets = await mockTurnRpc(page, (call) => {
+const sockets = await mockTurnRpc(page, (call, _socket, rpcState) => {
   if (call.method === 'model/defaults') return { model: 'fixture/coding', child_model: null };
   if (call.method === 'model/list')
     return {
@@ -29,13 +29,11 @@ const sockets = await mockTurnRpc(page, (call) => {
   if (call.method === 'subscription/unsubscribe') return null;
   if (call.method === 'subscription/subscribe') {
     const scope = call.params.scope;
-    const id = String(++serial);
+    const id = JSON.stringify(scope);
     if (scope.kind === 'project') projectSubscription = id;
     if (scope.kind === 'session') sessionSubscriptions++;
-    return {
-      subscription_id: id,
-      snapshot: turnSnapshot(scope, [project], sessions),
-    };
+    rpcState.seed(turnFixture(scope, [project], sessions));
+    return null;
   }
   throw new Error(`Unexpected command RPC: ${call.method}`);
 });
@@ -54,14 +52,10 @@ const open = async () => {
 };
 const emit = (session) => {
   session.revision = String(BigInt(session.revision) + 1n);
-  for (const socket of sockets)
-    socket.send(
-      JSON.stringify({
-        jsonrpc: '2.0',
-        method: 'event',
-        params: { subscription_id: projectSubscription, event: { kind: 'session', view: session } },
-      }),
-    );
+  for (const socket of sockets) {
+    fixtureMetadata(socket).sessions.set(session.id, session);
+    notifyChange(socket, projectSubscription, { kind: 'session_changed', session_id: session.id });
+  }
 };
 try {
   await page.goto(process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:5178');

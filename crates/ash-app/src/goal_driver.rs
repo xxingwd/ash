@@ -1,7 +1,7 @@
 //! Process-local, explicitly authorized Goal continuation. Runtime remains the only dispatcher.
 use crate::{
     harness::{ExecutionEnvironment, ExecutionRole},
-    runtime::{Command, Reply, Runtime},
+    runtime::Runtime,
     storage::Result,
     App, Change, GoalRecord, GoalState,
 };
@@ -150,6 +150,42 @@ impl GoalDrivers {
     pub(crate) fn armed(&self, root: SessionId) -> bool {
         self.grants.get(&root).is_some_and(Grant::armed)
     }
+    pub(crate) fn armed_roots(&self) -> Vec<SessionId> {
+        self.grants
+            .iter()
+            .filter_map(|(root, grant)| grant.armed().then_some(*root))
+            .collect()
+    }
+    pub(crate) fn arm(
+        &mut self,
+        root: SessionId,
+        revision: u64,
+        policy: GoalPolicy,
+        branch: BranchId,
+    ) -> Result<GoalContinuation> {
+        self.expire();
+        if let Some(previous) = self.grants.get(&root) {
+            if previous.round.is_some() {
+                return Err(AppError::Busy.into());
+            }
+            if previous.armed() {
+                return Err(AppError::Conflict.into());
+            }
+        }
+        let grant = Grant::new(revision, policy, branch);
+        let view = grant.view(root);
+        self.grants.insert(root, grant);
+        self.wake();
+        Ok(view)
+    }
+    pub(crate) fn candidate(&self, root: SessionId) -> Option<(u64, BranchId, Instant)> {
+        let grant = self.grants.get(&root)?;
+        (grant.armed() && grant.round.is_none()).then_some((
+            grant.goal_revision,
+            grant.branch,
+            grant.deadline,
+        ))
+    }
     pub(crate) fn next_deadline(&self) -> Option<Instant> {
         self.grants
             .values()
@@ -172,147 +208,6 @@ impl GoalDrivers {
             grant.disarm(reason);
         }
     }
-    pub(crate) fn clear(&mut self) {
-        self.grants.clear();
-        self.pending = false;
-    }
-    pub(crate) fn forget(&mut self, root: SessionId) {
-        self.grants.remove(&root);
-    }
-    fn view(&self, root: SessionId) -> Option<GoalContinuation> {
-        self.grants.get(&root).map(|grant| grant.view(root))
-    }
-}
-
-pub(crate) enum GoalContinuationCommand {
-    Arm(SessionId, u64, GoalPolicy, Reply<GoalContinuation>),
-    Read(SessionId, Reply<Option<GoalContinuation>>),
-    Disarm(SessionId, Reply<Option<GoalContinuation>>),
-}
-impl GoalContinuationCommand {
-    pub(crate) async fn process(self, rt: &mut Runtime) {
-        match self {
-            Self::Arm(root, revision, policy, reply) => {
-                let _ = reply.send(rt.arm_goal_continuation(root, revision, policy).await);
-            }
-            Self::Read(root, reply) => {
-                let _ = reply.send(rt.read_goal_continuation(root).await);
-            }
-            Self::Disarm(root, reply) => {
-                let result = async {
-                    rt.store.goal(root).await?;
-                    rt.goal_drivers.disarm(root, GoalDisarmReason::Explicit);
-                    Ok(rt.goal_drivers.view(root))
-                }
-                .await;
-                let _ = reply.send(result);
-            }
-        }
-    }
-}
-
-impl App {
-    /// Explicitly authorize bounded automatic rounds. Active state alone never authorizes work.
-    pub async fn arm_goal(
-        &self,
-        root: SessionId,
-        expected_revision: u64,
-        policy: GoalPolicy,
-    ) -> Result<GoalContinuation> {
-        policy.validate()?;
-        self.call(false, 0, |reply| {
-            Command::GoalContinuation(Box::new(GoalContinuationCommand::Arm(
-                root,
-                expected_revision,
-                policy,
-                reply,
-            )))
-        })
-        .await
-    }
-    /// Revoke future rounds without cancelling an already admitted execution.
-    pub async fn disarm_goal(&self, root: SessionId) -> Result<Option<GoalContinuation>> {
-        self.call(true, 0, |reply| {
-            Command::GoalContinuation(Box::new(GoalContinuationCommand::Disarm(root, reply)))
-        })
-        .await
-    }
-    pub async fn goal_continuation(&self, root: SessionId) -> Result<Option<GoalContinuation>> {
-        self.call(false, 0, |reply| {
-            Command::GoalContinuation(Box::new(GoalContinuationCommand::Read(root, reply)))
-        })
-        .await
-    }
-}
-
-impl Runtime {
-    async fn read_goal_continuation(
-        &mut self,
-        root: SessionId,
-    ) -> Result<Option<GoalContinuation>> {
-        self.store.goal(root).await?;
-        self.goal_drivers.expire();
-        Ok(self.goal_drivers.view(root))
-    }
-    async fn arm_goal_continuation(
-        &mut self,
-        root: SessionId,
-        revision: u64,
-        policy: GoalPolicy,
-    ) -> Result<GoalContinuation> {
-        policy.validate()?;
-        self.goal_drivers.expire();
-        let record = self.store.goal(root).await?;
-        let session = self.store.session(root).await?;
-        if self.store.bot_enabled(root).await?.is_some() {
-            return Err(AppError::Forbidden.into());
-        }
-        if record.revision != revision {
-            return Err(AppError::Conflict.into());
-        }
-        if !matches!(
-            record.goal.as_ref().map(|goal| &goal.state),
-            Some(GoalState::Active)
-        ) || session.archived
-            || self.store.project(session.project_id).await?.archived
-            || self.store.workspace(root).await?.archived
-        {
-            return Err(AppError::Conflict.into());
-        }
-        if self.is_stopping(&session) || self.scheduler.is_paused(&root) {
-            return Err(AppError::Busy.into());
-        }
-        if let Some(previous) = self.goal_drivers.grants.get(&root) {
-            if previous.round.is_some() {
-                return Err(AppError::Busy.into());
-            }
-            if previous.armed() {
-                return Err(AppError::Conflict.into());
-            }
-        }
-        let grant = Grant::new(revision, policy, session.selected_branch_id);
-        let view = grant.view(root);
-        self.goal_drivers.grants.insert(root, grant);
-        self.goal_drivers.wake();
-        Ok(view)
-    }
-
-    pub(crate) async fn disarm_project_goals(
-        &mut self,
-        project: ash_core::ProjectId,
-    ) -> Result<()> {
-        let roots = self.goal_drivers.grants.keys().copied().collect::<Vec<_>>();
-        for root in roots {
-            if self.goal_drivers.armed(root)
-                && (self.store.session(root).await?.project_id == project
-                    || self.store.workspace_id(root).await? == project)
-            {
-                self.goal_drivers.disarm(root, GoalDisarmReason::Inactive);
-            }
-        }
-        Ok(())
-    }
-
     /// Only progress from this exact admitted round may advance the grant's revision.
     pub(crate) fn goal_updated(
         &mut self,
@@ -320,7 +215,7 @@ impl Runtime {
         source: Option<TurnId>,
         progress: bool,
     ) {
-        if let Some(grant) = self.goal_drivers.grants.get_mut(&record.session_id) {
+        if let Some(grant) = self.grants.get_mut(&record.session_id) {
             if !grant.armed() {
                 return;
             }
@@ -338,28 +233,72 @@ impl Runtime {
         }
     }
 
+    pub(crate) fn clear(&mut self) {
+        self.grants.clear();
+        self.pending = false;
+    }
+    pub(crate) fn forget(&mut self, root: SessionId) {
+        self.grants.remove(&root);
+    }
+    pub(crate) fn view(&self, root: SessionId) -> Option<GoalContinuation> {
+        self.grants.get(&root).map(|grant| grant.view(root))
+    }
+}
+
+impl App {
+    /// Explicitly authorize bounded automatic rounds. Active state alone never authorizes work.
+    pub async fn arm_goal(
+        &self,
+        root: SessionId,
+        expected_revision: u64,
+        policy: GoalPolicy,
+    ) -> Result<GoalContinuation> {
+        self.ensure_open()?;
+        policy.validate()?;
+        self.store.arm_goal(root, expected_revision, policy).await
+    }
+    /// Revoke future rounds without cancelling an already admitted execution.
+    pub async fn disarm_goal(&self, root: SessionId) -> Result<Option<GoalContinuation>> {
+        self.ensure_open()?;
+        self.store.disarm_goal(root).await
+    }
+    pub async fn goal_continuation(&self, root: SessionId) -> Result<Option<GoalContinuation>> {
+        self.ensure_open()?;
+        self.store.read_goal_continuation(root).await
+    }
+}
+
+impl Runtime {
     pub(crate) async fn goal_round_finished(&mut self, turn: &Turn) -> Result<()> {
         let root = turn.session_id;
-        let Some(grant) = self.goal_drivers.grants.get_mut(&root) else {
-            return Ok(());
-        };
-        let Some(round) = grant.take_round(turn.id) else {
-            return Ok(());
-        };
-        if !grant.armed() {
-            return Ok(());
-        }
-        if !matches!(
-            &turn.state,
-            TurnState::Finished {
-                result: TurnResult::Stopped(StopReason::EndTurn) | TurnResult::Yielded,
-                ..
+        let round = {
+            let mut goals = self.store.goal_drivers.lock();
+            let Some(grant) = goals.grants.get_mut(&root) else {
+                return Ok(());
+            };
+            let Some(round) = grant.take_round(turn.id) else {
+                return Ok(());
+            };
+            if !grant.armed() {
+                return Ok(());
             }
-        ) {
-            grant.disarm(GoalDisarmReason::ExecutionEnded);
-            return Ok(());
-        }
+            if !matches!(
+                &turn.state,
+                TurnState::Finished {
+                    result: TurnResult::Stopped(StopReason::EndTurn) | TurnResult::Yielded,
+                    ..
+                }
+            ) {
+                grant.disarm(GoalDisarmReason::ExecutionEnded);
+                return Ok(());
+            }
+            round
+        };
         let record = self.store.goal(root).await?;
+        let mut goals = self.store.goal_drivers.lock();
+        let Some(grant) = goals.grants.get_mut(&root).filter(|grant| grant.armed()) else {
+            return Ok(());
+        };
         let Some(goal) = record.goal else {
             grant.disarm(GoalDisarmReason::Inactive);
             return Ok(());
@@ -378,7 +317,7 @@ impl Runtime {
         } else if grant.rounds_started >= grant.policy.max_rounds {
             grant.disarm(GoalDisarmReason::RoundLimit);
         }
-        self.goal_drivers.wake();
+        goals.wake();
         Ok(())
     }
 
@@ -387,34 +326,40 @@ impl Runtime {
         commands: &tokio::sync::mpsc::Receiver<crate::runtime::Queued>,
         controls: &tokio::sync::mpsc::Receiver<crate::runtime::Queued>,
     ) -> Result<()> {
-        self.goal_drivers.expire();
-        let roots = self.goal_drivers.grants.keys().copied().collect::<Vec<_>>();
+        self.store.goal_drivers.lock().expire();
+        let roots = self
+            .store
+            .goal_drivers
+            .lock()
+            .grants
+            .keys()
+            .copied()
+            .collect::<Vec<_>>();
         for root in roots {
             if !commands.is_empty() || !controls.is_empty() {
-                self.goal_drivers.wake();
+                self.store.goal_drivers.lock().wake();
                 break;
             }
             if self.at_capacity() {
                 break;
             }
-            let Some(grant) = self.goal_drivers.grants.get(&root) else {
+            let Some((revision, branch, deadline)) = self.store.goal_drivers.lock().candidate(root)
+            else {
                 continue;
             };
-            if !grant.armed()
-                || grant.round.is_some()
-                || self
-                    .active
-                    .values()
-                    .any(|active| active.session.root_id == root)
+            if self
+                .active
+                .values()
+                .any(|active| active.session.root_id == root)
             {
                 continue;
             }
-            let revision = grant.goal_revision;
-            let branch = grant.branch;
-            let deadline = grant.deadline;
             let session = self.store.session(root).await?;
-            if self.is_stopping(&session) || self.scheduler.is_paused(&root) {
-                self.goal_drivers.disarm(root, GoalDisarmReason::Stop);
+            if self.is_stopping(&session) || self.store.dispatch_state(root).await?.is_paused() {
+                self.store
+                    .goal_drivers
+                    .lock()
+                    .disarm(root, GoalDisarmReason::Stop);
                 continue;
             }
             let record = self.store.goal(root).await?;
@@ -422,37 +367,46 @@ impl Runtime {
                 .goal
                 .filter(|goal| record.revision == revision && goal.state == GoalState::Active)
             else {
-                self.goal_drivers
+                self.store
+                    .goal_drivers
+                    .lock()
                     .disarm(root, GoalDisarmReason::GoalChanged);
                 continue;
             };
-            self.resolve_model(session, false).await?;
+            let (session, models) = match self.resolve_model(session, false, None).await {
+                Ok(value) => value,
+                Err(AshError::App(AppError::Busy)) => continue,
+                Err(error) => return Err(error),
+            };
             let workspace = self.store.workspace(root).await?;
             if !commands.is_empty() || !controls.is_empty() {
-                self.goal_drivers.wake();
+                self.store.goal_drivers.lock().wake();
                 break;
             }
             let claimed = self
                 .store
-                .claim_goal(root, branch, revision, deadline)
+                .claim_goal(root, branch, revision, deadline, session.config.model)
                 .await;
-            self.goal_drivers.expire();
+            self.store.goal_drivers.lock().expire();
             let (session, input, turn) = match claimed {
                 Ok(Some(claimed)) => claimed,
                 Ok(None) => continue,
                 Err(AshError::App(AppError::Conflict | AppError::Forbidden)) => {
-                    self.goal_drivers
+                    self.store
+                        .goal_drivers
+                        .lock()
                         .disarm(root, GoalDisarmReason::GoalChanged);
                     continue;
                 }
                 Err(error) => return Err(error),
             };
-            let grant = self
+            self.store
                 .goal_drivers
+                .lock()
                 .grants
                 .get_mut(&root)
-                .ok_or(AppError::Conflict)?;
-            grant.start_round(turn.id, goal.progress);
+                .ok_or(AppError::Conflict)?
+                .start_round(turn.id, goal.progress);
             self.start(
                 &session,
                 &turn,
@@ -461,13 +415,13 @@ impl Runtime {
                     workspace,
                     role: ExecutionRole::Ordinary,
                 },
+                models,
                 None,
             );
-            self.publish_started_turn(&session, &turn);
-            self.publish_input_item(&session, &input)?;
+            self.publish_history_changed(&session);
             self.publish(
-                Change::Branch {
-                    branch: (&self.store.branch(session.selected_branch_id).await?).into(),
+                Change::BranchesChanged {
+                    session_id: session.id,
                 },
                 Some(&session),
             );

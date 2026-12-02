@@ -8,6 +8,7 @@ import { createDebugReader } from '../debug-reader';
 import type { DebugTurn, ItemCursor, ItemPosition } from '../protocol';
 import { conversation, facts, itemContent } from '../store';
 import { subscriptions } from '../subscriptions';
+import { rpc } from '../rpc';
 import { IconButton } from './icon-button';
 import { ResourceHeader } from './resource-header';
 import { ScrollArea } from './scroll-area';
@@ -133,7 +134,7 @@ function DebugTurnRow(props: {
   const open = () => props.state.isExpanded(`turn:${id()}`);
   const metadata = createMemo(() => {
     conversation.version();
-    return debugTurnMetadata(facts.turns.get(id()), props.entry);
+    return debugTurnMetadata(facts.content(props.sessionId).turns.get(id()), props.entry);
   });
   const turn = () => metadata().turn;
   const preview = () => {
@@ -202,14 +203,11 @@ function DebugItems(props: {
     setBusy(true);
     setError('');
     try {
-      const response = await subscriptions.debugItems(
-        props.sessionId,
-        props.branchId,
-        props.turnId,
-        position,
-      );
+      const page = await subscriptions.debugItems(props.sessionId, props.branchId, props.turnId, position);
       if (disposed || ticket !== generation) return;
-      const page = response.page;
+      facts.content(props.sessionId).debugItems(page);
+      conversation.publish();
+      requestAnimationFrame(() => facts.existingContent(props.sessionId)?.trim());
       const confirmed = page.items.filter((item) => item.durability === 'confirmed').map((item) => item.id);
       setIds((old) => [
         ...new Set(position.kind === 'before' ? [...confirmed, ...old] : [...old, ...confirmed]),
@@ -284,7 +282,7 @@ function DebugItem(props: { sessionId: string; branchId: string | null; itemId: 
   const item = createMemo(() => {
     conversation.version();
     itemContent.version();
-    const value = facts.items.get(props.itemId);
+    const value = facts.content(props.sessionId).items.get(props.itemId);
     return value?.durability === 'confirmed' ? value : undefined;
   });
   return (
@@ -312,50 +310,54 @@ function DebugItem(props: { sessionId: string; branchId: string | null; itemId: 
   );
 }
 function DebugDetail(props: { sessionId: string; branchId: string | null; itemId: string }) {
-  const [busy, setBusy] = createSignal(false),
-    [error, setError] = createSignal(''),
-    [loaded, setLoaded] = createSignal(false);
-  const release = facts.retainFixedDetail(props.itemId);
-  let disposed = false;
-  onCleanup(() => {
-    disposed = true;
-    release();
-  });
-  const load = async () => {
-    setBusy(true);
-    setError('');
-    try {
-      const response = await subscriptions.debugItemDetail(props.sessionId, props.branchId, props.itemId);
-      if (disposed) {
-        facts.discardUnheldDetail(props.itemId);
-        return;
-      }
-      if (response.detail.durability !== 'confirmed') throw new Error('调试详情响应类型错误');
-      setLoaded(true);
-    } catch (failure) {
-      if (!disposed) setError(errorText(failure));
-    } finally {
-      if (!disposed) setBusy(false);
-    }
+  const [busy, setBusy] = createSignal(false);
+  const [error, setError] = createSignal('');
+  const target = createMemo(() => ({ session: props.sessionId, branch: props.branchId, item: props.itemId }));
+  const detail = () => {
+    const { session, branch, item } = target();
+    return facts.content(session).details.get(branch, item, true);
   };
-  void load();
-  const detail = createMemo(() => {
-    conversation.version();
-    itemContent.version();
-    const value = facts.details.get(props.itemId);
-    return loaded() && value?.durability === 'confirmed' ? value : undefined;
+  const [attempt, setAttempt] = createSignal(0);
+  createEffect(() => {
+    attempt();
+    const { session, branch, item } = target();
+    const details = facts.content(session).details;
+    const unpin = details.retain(branch, item, true);
+    let current = true;
+    onCleanup(() => {
+      current = false;
+      unpin();
+    });
+    setError('');
+    const cached = details.fresh(branch, item, true);
+    setBusy(!cached);
+    if (cached) return;
+    const instance = rpc.instanceId;
+    void subscriptions
+      .debugItemDetail(session, branch, item)
+      .then((detail) => {
+        if (!current || instance !== rpc.instanceId || target().item !== item) return;
+        if (detail.id !== item || detail.durability !== 'confirmed') throw new Error('调试详情响应类型错误');
+        details.put(branch, detail, true);
+      })
+      .catch((error: unknown) => {
+        if (current) setError(errorText(error));
+      })
+      .finally(() => {
+        if (current) setBusy(false);
+      });
   });
   return (
     <>
       <Show when={error()}>
         <p class="debug-error" role="alert">
           {error()}{' '}
-          <Button class="text-button" onClick={() => void load()}>
+          <Button class="text-button" onClick={() => setAttempt((value) => value + 1)}>
             重试
           </Button>
         </p>
       </Show>
-      <Show when={busy()}>
+      <Show when={busy() && !detail()}>
         <p class="debug-meta">正在读取详情…</p>
       </Show>
       <Show when={detail()}>{(value) => <JsonView value={value()} label="Item 详情" />}</Show>

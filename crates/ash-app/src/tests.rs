@@ -28,6 +28,23 @@ use std::sync::{
 };
 use tokio::sync::Notify;
 
+async fn latest_history(app: &App, session: SessionId) -> crate::TurnHistoryPage {
+    let branch = app
+        .session(session)
+        .await
+        .unwrap()
+        .session
+        .selected_branch_id;
+    app.history_page(
+        session,
+        branch,
+        crate::HistoryPosition::Latest,
+        crate::HistoryLimit::default(),
+    )
+    .await
+    .unwrap()
+}
+
 #[test]
 fn generated_timestamps_are_fixed_width_utc_nanoseconds() {
     let value = crate::storage::now();
@@ -35,6 +52,27 @@ fn generated_timestamps_are_fixed_width_utc_nanoseconds() {
     assert_eq!(value.as_bytes()[19], b'.');
     assert!(value[20..29].bytes().all(|byte| byte.is_ascii_digit()));
     assert!(value.ends_with('Z'));
+}
+
+async fn anchored_turn(
+    app: &App,
+    session: SessionId,
+    turn: ash_core::TurnId,
+) -> crate::TurnHistoryPage {
+    let branch = app
+        .session(session)
+        .await
+        .unwrap()
+        .session
+        .selected_branch_id;
+    app.history_page(
+        session,
+        branch,
+        crate::HistoryPosition::Anchor { turn_id: turn },
+        crate::HistoryLimit::new(1).unwrap(),
+    )
+    .await
+    .unwrap()
 }
 
 #[tokio::test]
@@ -45,7 +83,6 @@ async fn completion_keeps_the_confirmed_answer_in_the_observed_overview() {
     let mut observer = app.observer().await.unwrap();
     app.subscribe(
         observer.id(),
-        1,
         Scope::Session {
             session_id: session,
         },
@@ -55,12 +92,13 @@ async fn completion_keeps_the_confirmed_answer_in_the_observed_overview() {
     send(&app, session, ItemId::new(), "answer".into(), None)
         .await
         .unwrap();
-    let update = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    let turn_id = tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
             if let Some(Observed::Change { change, .. }) = observer.recv().await {
-                if let Change::TurnUpdate { update } = change.as_ref() {
-                    if matches!(&update.state, Some(ash_core::TurnState::Finished { .. })) {
-                        break update.clone();
+                if let Change::TurnChanged { turn_id, .. } = change.as_ref() {
+                    let page = anchored_turn(&app, session, *turn_id).await;
+                    if matches!(page.turns[0].state, ash_core::TurnState::Finished { .. }) {
+                        break *turn_id;
                     }
                 }
             }
@@ -68,30 +106,18 @@ async fn completion_keeps_the_confirmed_answer_in_the_observed_overview() {
     })
     .await
     .unwrap();
-    let turn = app.turn(update.turn_id).await.unwrap();
-    assert_eq!(update.state, Some(turn.state));
+    let turn = app.turn(turn_id).await.unwrap();
+    assert!(matches!(turn.state, ash_core::TurnState::Finished { .. }));
     let history = app.export_history(session).await.unwrap();
-    let (_, items) = history
-        .iter()
-        .find(|(turn, _)| turn.id == update.turn_id)
-        .unwrap();
+    let (_, items) = history.iter().find(|(turn, _)| turn.id == turn_id).unwrap();
     let answer = items.iter().find(|item| matches!(
         &item.body,
         ItemBody::Message { source: ash_core::MessageSource::Assistant, content, .. }
             if content.iter().any(|part| matches!(part, ash_core::MessageContent::Text { text } if text == "answer"))
     )).unwrap();
-    assert_eq!(update.copy_item_id, Some(answer.id));
-    let snapshot = app.read_session(session).await.unwrap();
-    assert_eq!(
-        snapshot
-            .history
-            .as_ref()
-            .unwrap()
-            .copy_items
-            .get(&update.turn_id),
-        Some(&answer.id)
-    );
-    assert!(snapshot.items.iter().any(|item| item.turn_id == update.turn_id && matches!(
+    let snapshot = latest_history(&app, session).await;
+    assert_eq!(snapshot.range.copy_items.get(&turn_id), Some(&answer.id));
+    assert!(snapshot.items.iter().any(|item| item.turn_id == turn_id && matches!(
         &item.body,
         crate::ItemPreview::Message { source: crate::MessageSourcePreview::Assistant, content, .. }
             if content.iter().any(|part| matches!(part, crate::MessageContentView::Text { text, .. } if text == "answer"))
@@ -100,7 +126,7 @@ async fn completion_keeps_the_confirmed_answer_in_the_observed_overview() {
 }
 
 #[tokio::test]
-async fn history_pages_and_read_errors_are_delivered_only_on_the_requested_observation() {
+async fn history_pages_and_errors_are_returned_without_an_observation() {
     let dir = tempfile::tempdir().unwrap();
     let app = open(dir.path(), Fake::new(false)).await;
     let session = root(&app, dir.path()).await;
@@ -125,136 +151,102 @@ async fn history_pages_and_read_errors_are_delivered_only_on_the_requested_obser
     let mut observer = app.observer().await.unwrap();
     app.subscribe(
         observer.id(),
-        1,
         Scope::Session {
             session_id: session,
         },
     )
     .await
     .unwrap();
-    let Some(Observed::Snapshot { snapshot, .. }) = observer.recv().await else {
-        panic!("missing baseline")
-    };
-    let range = snapshot.history.unwrap();
+    assert_eq!(
+        app.session(session)
+            .await
+            .unwrap()
+            .session
+            .selected_branch_id,
+        branch
+    );
+    let latest = latest_history(&app, session).await;
+    let range = &latest.range;
     assert_eq!(range.turn_ids.len(), crate::HISTORY_LIMIT);
     let boundary = range.before.unwrap();
-    let mut other = app.observer().await.unwrap();
-    app.subscribe_with_limit(
-        other.id(),
-        1,
-        Scope::Session {
-            session_id: session,
-        },
-        crate::HistoryLimit::new(5).unwrap(),
-    )
-    .await
-    .unwrap();
-    let Some(Observed::Snapshot {
-        snapshot: smaller, ..
-    }) = other.recv().await
-    else {
-        panic!("missing smaller snapshot")
-    };
-    assert_eq!(smaller.history.as_ref().unwrap().turn_ids.len(), 5);
-    app.read(
-        observer.id(),
-        1,
-        "older".into(),
-        crate::ReadRequest::History {
-            limit: crate::HistoryLimit::default(),
-            branch_id: branch,
-            position: crate::HistoryPosition::Before { turn_id: boundary },
-        },
-    )
-    .await
-    .unwrap();
-    let Some(Observed::Page {
-        request_id,
-        page: crate::ReadPage::History { page },
-        ..
-    }) = observer.recv().await
-    else {
-        panic!("missing history page")
-    };
-    assert_eq!(request_id, "older");
+    let smaller = app
+        .history_page(
+            session,
+            branch,
+            crate::HistoryPosition::Latest,
+            crate::HistoryLimit::new(5).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(smaller.range.turn_ids.len(), 5);
+    let page = app
+        .history_page(
+            session,
+            branch,
+            crate::HistoryPosition::Before { turn_id: boundary },
+            crate::HistoryLimit::default(),
+        )
+        .await
+        .unwrap();
+    assert!(observer.receiver.try_recv().is_err());
     let range = page.range;
     assert_eq!(page.turns.len(), 4);
     assert_eq!(range.before, None);
     assert_eq!(range.after, page.turns.last().map(|turn| turn.id));
     assert!(matches!(
-        &snapshot.turns[0].state,
+        &latest.turns[0].state,
         ash_core::TurnState::Finished { parent: Some(ash_core::TurnCursor::EndOfTurn { turn_id }), .. }
             if Some(*turn_id) == page.turns.last().map(|turn| turn.id)
     ));
-    assert!(other.receiver.try_recv().is_err());
-    app.read(
-        other.id(),
-        1,
-        "single".into(),
-        crate::ReadRequest::History {
-            branch_id: branch,
-            position: crate::HistoryPosition::Before {
-                turn_id: smaller.history.as_ref().unwrap().before.unwrap(),
+    let one = app
+        .history_page(
+            session,
+            branch,
+            crate::HistoryPosition::Before {
+                turn_id: smaller.range.before.unwrap(),
             },
-            limit: crate::HistoryLimit::new(1).unwrap(),
-        },
-    )
-    .await
-    .unwrap();
-    let Some(Observed::Page {
-        page: crate::ReadPage::History { page: one },
-        ..
-    }) = other.recv().await
-    else {
-        panic!("missing single-message page")
-    };
+            crate::HistoryLimit::new(1).unwrap(),
+        )
+        .await
+        .unwrap();
     assert_eq!(one.turns.len(), 1);
     assert!(matches!(
         &smaller.turns[0].state,
         ash_core::TurnState::Finished { parent: Some(ash_core::TurnCursor::EndOfTurn { turn_id }), .. }
             if *turn_id == one.turns[0].id
     ));
-    app.release_range(observer.id(), 1, range.range_id.clone())
-        .await
-        .unwrap();
-    app.release_range(observer.id(), 1, range.range_id)
-        .await
-        .unwrap();
-    app.read(
-        observer.id(),
-        1,
-        "invalid".into(),
-        crate::ReadRequest::History {
-            limit: crate::HistoryLimit::default(),
-            branch_id: branch,
-            position: crate::HistoryPosition::Anchor {
-                turn_id: ash_core::TurnId::new(),
+    assert!(app
+        .history_page(
+            session,
+            branch,
+            crate::HistoryPosition::Anchor {
+                turn_id: ash_core::TurnId::new()
             },
+            crate::HistoryLimit::default()
+        )
+        .await
+        .is_err());
+    app.unsubscribe(
+        observer.id(),
+        Scope::Session {
+            session_id: session,
         },
     )
     .await
     .unwrap();
-    assert!(matches!(
-        observer.recv().await,
-        Some(Observed::Page {
-            page: crate::ReadPage::Error { .. },
-            ..
-        })
-    ));
-    app.unsubscribe(observer.id(), 1).await.unwrap();
-    assert!(matches!(
-        app.read(
-            observer.id(),
-            1,
-            "released".into(),
-            crate::ReadRequest::Queue {
-                branch_id: branch,
-                after: None
-            }
+    assert_eq!(
+        app.history_page(
+            session,
+            branch,
+            crate::HistoryPosition::Latest,
+            crate::HistoryLimit::default()
         )
-        .await,
-        Err(AshError::App(AppError::NotFound))
-    ));
+        .await
+        .unwrap()
+        .range
+        .branch_id,
+        branch
+    );
     app.shutdown().await.unwrap();
 }
 struct Fake {
@@ -438,44 +430,22 @@ async fn busy_followup_waits_while_steer_is_received_and_overview_survives_reloa
         session: SessionId,
         turn: ash_core::TurnId,
     ) -> Vec<crate::ItemOverview> {
-        let mut observer = app.observer().await.unwrap();
-        app.subscribe(
-            observer.id(),
-            1,
-            Scope::Session {
-                session_id: session,
-            },
-        )
-        .await
-        .unwrap();
-        app.read(
-            observer.id(),
-            1,
-            "timeline".into(),
-            crate::ReadRequest::Timeline {
-                session_id: session,
-                turn_id: turn,
-                position: crate::ItemPosition::Latest,
-            },
-        )
-        .await
-        .unwrap();
-        loop {
-            if let Some(Observed::Page {
-                page: crate::ReadPage::Timeline { page },
-                ..
-            }) = observer.recv().await
-            {
-                return page
-                    .rows
-                    .into_iter()
-                    .filter_map(|row| match row {
-                        crate::TimelineRow::Item { item } => Some(item),
-                        _ => None,
-                    })
-                    .collect();
-            }
-        }
+        let branch = app
+            .session(session)
+            .await
+            .unwrap()
+            .session
+            .selected_branch_id;
+        app.timeline_page(session, session, branch, turn, crate::ItemPosition::Latest)
+            .await
+            .unwrap()
+            .rows
+            .into_iter()
+            .filter_map(|row| match row {
+                crate::TimelineRow::Item { item } => Some(item),
+                _ => None,
+            })
+            .collect()
     }
     let dir = tempfile::tempdir().unwrap();
     let model = Arc::new(BoundaryModel {
@@ -673,7 +643,7 @@ async fn registering_a_project_requires_an_existing_directory_and_creates_nothin
 }
 
 #[tokio::test]
-async fn project_order_survives_restart_without_broadcasting_reorders() {
+async fn project_order_survives_restart_and_emits_list_invalidation() {
     let dir = tempfile::tempdir().unwrap();
     let app = open(dir.path(), Fake::new(false)).await;
     let mut ids = Vec::new();
@@ -692,17 +662,13 @@ async fn project_order_survives_restart_without_broadcasting_reorders() {
         ids
     );
     let mut observer = app.observer().await.unwrap();
-    app.subscribe(observer.id(), 1, Scope::Projects)
-        .await
-        .unwrap();
-    assert!(matches!(
-        observer.recv().await,
-        Some(Observed::Snapshot { .. })
-    ));
+    app.subscribe(observer.id(), Scope::Projects).await.unwrap();
     app.reorder_project(ids[2], Some(ids[0])).await.unwrap();
     app.reorder_project(ids[0], None).await.unwrap();
     app.reorder_project(ids[1], Some(ids[1])).await.unwrap();
-    assert!(observer.receiver.try_recv().is_err());
+    assert!(
+        matches!(observer.receiver.try_recv(), Ok(Observed::Change { change, .. }) if matches!(change.as_ref(), Change::ProjectsChanged))
+    );
     app.shutdown().await.unwrap();
     let app = open(dir.path(), Fake::new(false)).await;
     assert_eq!(
@@ -721,28 +687,50 @@ async fn project_order_survives_restart_without_broadcasting_reorders() {
 async fn project_registration_and_archive_restore_preserve_existing_positions() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path()).await.unwrap();
-    let first = store.register_project("z".into(), None).await.unwrap();
-    let second = store.register_project("a".into(), None).await.unwrap();
-    let third = store.register_project("m".into(), None).await.unwrap();
+    let first = store
+        .register_project("z".into(), None, None)
+        .await
+        .unwrap();
+    let second = store
+        .register_project("a".into(), None, None)
+        .await
+        .unwrap();
+    let third = store
+        .register_project("m".into(), None, None)
+        .await
+        .unwrap();
     store
         .reorder_project(third.id, Some(first.id))
         .await
         .unwrap();
-    store.update_project(first.id, None, true).await.unwrap();
     store
-        .update_project(first.id, Some("renamed".into()), false)
+        .update_project(first.id, None, true, None)
         .await
         .unwrap();
-    store.update_project(second.id, None, true).await.unwrap();
+    store
+        .update_project(first.id, Some("renamed".into()), false, None)
+        .await
+        .unwrap();
+    store
+        .update_project(second.id, None, true, None)
+        .await
+        .unwrap();
     assert_eq!(
-        store.register_project("a".into(), None).await.unwrap().id,
+        store
+            .register_project("a".into(), None, None)
+            .await
+            .unwrap()
+            .id,
         second.id
     );
     store
-        .register_project("m".into(), Some("existing".into()))
+        .register_project("m".into(), Some("existing".into()), None)
         .await
         .unwrap();
-    let fourth = store.register_project("0".into(), None).await.unwrap();
+    let fourth = store
+        .register_project("0".into(), None, None)
+        .await
+        .unwrap();
     assert_eq!(
         store
             .projects()
@@ -771,19 +759,28 @@ async fn project_registration_and_archive_restore_preserve_existing_positions() 
 async fn archived_projects_keep_their_place_while_other_projects_move() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path()).await.unwrap();
-    let first = store.register_project("first".into(), None).await.unwrap();
-    let archived = store
-        .register_project("archived".into(), None)
+    let first = store
+        .register_project("first".into(), None, None)
         .await
         .unwrap();
-    let last = store.register_project("last".into(), None).await.unwrap();
-    store.update_project(archived.id, None, true).await.unwrap();
+    let archived = store
+        .register_project("archived".into(), None, None)
+        .await
+        .unwrap();
+    let last = store
+        .register_project("last".into(), None, None)
+        .await
+        .unwrap();
+    store
+        .update_project(archived.id, None, true, None)
+        .await
+        .unwrap();
     store
         .reorder_project(last.id, Some(first.id))
         .await
         .unwrap();
     store
-        .update_project(archived.id, None, false)
+        .update_project(archived.id, None, false, None)
         .await
         .unwrap();
     assert_eq!(
@@ -803,13 +800,22 @@ async fn archived_projects_keep_their_place_while_other_projects_move() {
 async fn project_reordering_rejects_missing_and_archived_endpoints_atomically() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path()).await.unwrap();
-    let first = store.register_project("first".into(), None).await.unwrap();
-    let second = store.register_project("second".into(), None).await.unwrap();
-    let archived = store
-        .register_project("archived".into(), None)
+    let first = store
+        .register_project("first".into(), None, None)
         .await
         .unwrap();
-    store.update_project(archived.id, None, true).await.unwrap();
+    let second = store
+        .register_project("second".into(), None, None)
+        .await
+        .unwrap();
+    let archived = store
+        .register_project("archived".into(), None, None)
+        .await
+        .unwrap();
+    store
+        .update_project(archived.id, None, true, None)
+        .await
+        .unwrap();
     assert!(matches!(
         store
             .reorder_project(first.id, Some(ProjectId::new()))
@@ -866,10 +872,7 @@ async fn default_model_changes_persist_without_project_broadcasts() {
     };
     let app = App::open(config.clone(), models.clone()).await.unwrap();
     let mut observer = app.observer().await.unwrap();
-    app.subscribe(observer.id(), 1, Scope::Projects)
-        .await
-        .unwrap();
-    observer.recv().await.unwrap();
+    app.subscribe(observer.id(), Scope::Projects).await.unwrap();
     app.set_default_model("p/b".into()).await.unwrap();
     assert_eq!(app.models(None).await.unwrap().current, "p/b");
     assert!(observer.receiver.try_recv().is_err());
@@ -1009,7 +1012,7 @@ async fn project_overview_reports_a_new_step_without_loading_session_history() {
     let id = root(&app, dir.path()).await;
     let project_id = app.session(id).await.unwrap().session.project_id;
     let mut observer = app.observer().await.unwrap();
-    app.subscribe(observer.id(), 1, Scope::Project { project_id })
+    app.subscribe(observer.id(), Scope::Project { project_id })
         .await
         .unwrap();
     send(&app, id, ItemId::new(), "task".into(), None)
@@ -1018,11 +1021,9 @@ async fn project_overview_reports_a_new_step_without_loading_session_history() {
     let part = tokio::time::timeout(std::time::Duration::from_secs(5), async {
         while let Some(event) = observer.recv().await {
             if let Observed::Change { change, .. } = event {
-                assert!(!matches!(
-                    &*change,
-                    Change::TurnBaseline { .. } | Change::ItemBaseline { .. }
-                ));
-                if let Change::Session { view } = &*change {
+                assert!(!matches!(&*change, Change::HistoryChanged { .. }));
+                if let Change::SessionChanged { session_id } = &*change {
+                    let view = app.session(*session_id).await.unwrap();
                     if let Some(part) = &view.current_step {
                         return part.clone();
                     }
@@ -1068,10 +1069,10 @@ async fn session_overviews_report_step_boundaries_without_streaming_content() {
     let id = root(&app, dir.path()).await;
     let project_id = app.session(id).await.unwrap().session.project_id;
     let mut observer = app.observer().await.unwrap();
-    app.subscribe(observer.id(), 1, Scope::Project { project_id })
+    app.subscribe(observer.id(), Scope::Project { project_id })
         .await
         .unwrap();
-    app.subscribe(observer.id(), 2, Scope::Session { session_id: id })
+    app.subscribe(observer.id(), Scope::Session { session_id: id })
         .await
         .unwrap();
     send(&app, id, ItemId::new(), "task".into(), None)
@@ -1079,7 +1080,8 @@ async fn session_overviews_report_step_boundaries_without_streaming_content() {
         .unwrap();
     model.started.notified().await;
     while let Some(event) = observer.recv().await {
-        if matches!(event, Observed::Change { change, .. } if matches!(&*change, Change::Session { view } if view.active_turn_id.is_some()))
+        if matches!(event, Observed::Change { change, .. } if matches!(&*change, Change::SessionChanged { session_id } if *session_id == id))
+            && app.session(id).await.unwrap().active_turn_id.is_some()
         {
             break;
         }
@@ -1100,21 +1102,25 @@ async fn session_overviews_report_step_boundaries_without_streaming_content() {
             .unwrap();
         let mut steps = Vec::new();
         loop {
-            if let Observed::Change {
-                registrations,
-                change,
-                ..
-            } = observer.recv().await.unwrap()
-            {
+            if let Observed::Change { scopes, change, .. } = observer.recv().await.unwrap() {
                 match &*change {
-                    Change::Session { view } => {
-                        assert_eq!(registrations, vec![1, 2]);
-                        steps.push(view.current_step.clone());
+                    Change::SessionChanged { session_id } => {
+                        assert!(scopes.contains(&Scope::Project { project_id }));
+                        assert!(scopes.contains(&Scope::Session { session_id: id }));
+                        steps.push(app.session(*session_id).await.unwrap().current_step);
                     }
-                    Change::ItemUpdate { update } if matches!(&update.item.body, crate::ItemPreview::Message { source: crate::MessageSourcePreview::Assistant, content, .. } if content.iter().any(|part| matches!(part, crate::MessageContentView::Text { text, .. } if text == expected))) =>
-                    {
-                        assert_eq!(registrations, vec![2]);
-                        break;
+                    Change::ItemsChanged {
+                        turn_id, item_ids, ..
+                    } => {
+                        let branch = app.session(id).await.unwrap().session.selected_branch_id;
+                        let items = app
+                            .item_overviews(id, id, branch, *turn_id, item_ids.clone())
+                            .await
+                            .unwrap();
+                        if items.iter().any(|item| matches!(&item.body, crate::ItemPreview::Message { source: crate::MessageSourcePreview::Assistant, content, .. } if content.iter().any(|part| matches!(part, crate::MessageContentView::Text { text, .. } if text == expected)))) {
+                            assert_eq!(scopes, vec![Scope::Session { session_id: id }]);
+                            break;
+                        }
                     }
                     _ => {}
                 }
@@ -1137,7 +1143,7 @@ async fn session_overviews_report_step_boundaries_without_streaming_content() {
     app.session(id).await.unwrap();
     while let Ok(event) = observer.receiver.try_recv() {
         assert!(
-            !matches!(event, Observed::Change { change, .. } if matches!(&*change, Change::Session { .. }))
+            !matches!(event, Observed::Change { change, .. } if matches!(&*change, Change::SessionChanged { .. }))
         );
     }
     sender
@@ -1145,7 +1151,8 @@ async fn session_overviews_report_step_boundaries_without_streaming_content() {
         .unwrap();
     loop {
         if let Observed::Change { change, .. } = observer.recv().await.unwrap() {
-            if let Change::Session { view } = &*change {
+            if let Change::SessionChanged { session_id } = &*change {
+                let view = app.session(*session_id).await.unwrap();
                 assert!(
                     matches!(&view.current_step, Some(crate::StepPreview { body: crate::StepPreviewBody::Reasoning { text }, .. }) if text == "next step")
                 );
@@ -1159,7 +1166,8 @@ async fn session_overviews_report_step_boundaries_without_streaming_content() {
             sender.send(ModelEvent::Stop(StopReason::EndTurn)).unwrap();
             loop {
                 if let Observed::Change { change, .. } = observer.recv().await.unwrap() {
-                    if let Change::Session { view } = &*change {
+                    if let Change::SessionChanged { session_id } = &*change {
+                        let view = app.session(*session_id).await.unwrap();
                         if view.active_turn_id.is_none() && view.last_result.is_some() {
                             return;
                         }
@@ -1185,7 +1193,8 @@ async fn session_overviews_report_step_boundaries_without_streaming_content() {
     app.session(id).await.unwrap();
     while let Ok(event) = observer.receiver.try_recv() {
         if let Observed::Change { change, .. } = event {
-            if let Change::Session { view } = &*change {
+            if let Change::SessionChanged { session_id } = &*change {
+                let view = app.session(*session_id).await.unwrap();
                 assert!(
                     view.active_turn_id.is_none(),
                     "completion must not publish a stale active overview"
@@ -1197,7 +1206,7 @@ async fn session_overviews_report_step_boundaries_without_streaming_content() {
 }
 
 #[tokio::test]
-async fn project_overviews_report_current_tool_phases_without_republishing_other_tools() {
+async fn project_overviews_invalidate_for_tool_boundaries_and_preserve_completion() {
     struct Tools(AtomicUsize);
     impl ModelClient for Tools {
         fn stream(&self, _: ModelRequest) -> Result<ModelStream, ProtocolError> {
@@ -1223,44 +1232,21 @@ async fn project_overviews_report_current_tool_phases_without_republishing_other
     let id = root(&app, dir.path()).await;
     let project_id = app.session(id).await.unwrap().session.project_id;
     let mut observer = app.observer().await.unwrap();
-    app.subscribe(observer.id(), 1, Scope::Project { project_id })
+    app.subscribe(observer.id(), Scope::Project { project_id })
         .await
         .unwrap();
     send(&app, id, ItemId::new(), "tools".into(), None)
         .await
         .unwrap();
     app.drain(id).await.unwrap();
-    let mut phases = Vec::new();
-    let mut step_id = None;
-    while let Ok(event) = observer.receiver.try_recv() {
-        if let Observed::Change { change, .. } = event {
-            assert!(!matches!(
-                &*change,
-                Change::TurnBaseline { .. } | Change::ItemBaseline { .. }
-            ));
-            if let Change::Session { view } = &*change {
-                if let Some(crate::StepPreview {
-                    id,
-                    body: crate::StepPreviewBody::Tool { name, phase, .. },
-                    ..
-                }) = &view.current_step
-                {
-                    if name != "missing_last" {
-                        continue;
-                    }
-                    assert_eq!(*step_id.get_or_insert(*id), *id);
-                    phases.push(match phase {
-                        crate::StepPhase::Preparing => "preparing",
-                        crate::StepPhase::Running => "running",
-                        crate::StepPhase::Failed => "finished",
-                        phase => panic!("unexpected tool phase: {phase:?}"),
-                    });
-                }
-            }
-        }
-    }
-    // The last finished view is the content commit, not another tool's progress notification.
-    assert_eq!(phases, ["preparing", "running", "finished", "finished"]);
+    let hints = std::iter::from_fn(|| observer.receiver.try_recv().ok()).filter(|event| matches!(event, Observed::Change { change, .. } if matches!(change.as_ref(), Change::SessionChanged { session_id } if *session_id == id))).count();
+    assert!(
+        hints >= 4,
+        "tool phase and content boundaries must invalidate the overview"
+    );
+    let history = app.export_history(id).await.unwrap();
+    let tools = history.iter().flat_map(|(_, items)| items).filter(|item| matches!(&item.body, ItemBody::Tool { name, progress: ash_core::ToolProgress::Finished { .. }, .. } if name == "missing_last")).count();
+    assert_eq!(tools, 1, "the observed tool completes exactly once");
     app.shutdown().await.unwrap();
 }
 
@@ -1306,14 +1292,10 @@ async fn stop_preserves_pending_without_reviving_claimed_input_or_reactivating_o
     );
     send(&app, id, first, "one".into(), None).await.unwrap();
     assert!(!app.session(id).await.unwrap().dispatch_enabled);
-    let mut observer = app.observer().await.unwrap();
-    app.subscribe(observer.id(), 1, Scope::Session { session_id: id })
+    let observer = app.observer().await.unwrap();
+    app.subscribe(observer.id(), Scope::Session { session_id: id })
         .await
         .unwrap();
-    assert!(matches!(
-        observer.recv().await,
-        Some(Observed::Snapshot { .. })
-    ));
     assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
     app.shutdown().await.unwrap();
     let next = Fake::new(false);
@@ -1339,8 +1321,10 @@ async fn editing_forks_before_input_without_copying_or_mutating_the_source() {
     let branch = BranchId::new();
     let revision = app.session(id).await.unwrap().session.revision;
     let changed = app.edit(id, input, branch, revision).await.unwrap();
-    assert!(changed.snapshot.turns.is_empty());
-    assert!(changed.snapshot.items.is_empty());
+    assert_eq!(changed.session.session.selected_branch_id, branch);
+    let history = latest_history(&app, id).await;
+    assert!(history.turns.is_empty());
+    assert!(history.items.is_empty());
     assert_eq!(changed.draft.unwrap().text(), "question");
     assert!(matches!(
         input_state(&app, input).await,
@@ -1352,50 +1336,49 @@ async fn editing_forks_before_input_without_copying_or_mutating_the_source() {
     app.drain(id).await.unwrap();
     let revision = app.session(id).await.unwrap().session.revision;
     app.select_branch(id, original, revision).await.unwrap();
-    let snapshot = app.read_session(id).await.unwrap();
+    let snapshot = latest_history(&app, id).await;
     assert_eq!(snapshot.turns.len(), 1);
     assert!(snapshot.items.iter().any(|item| item.id == input));
     assert_eq!(app.session(id).await.unwrap().usage.input_tokens, 14);
     app.shutdown().await.unwrap();
 }
 #[tokio::test]
-async fn observation_routes_are_fixed_before_a_new_subscription_snapshot() {
+async fn duplicate_observation_scope_is_rejected_without_changing_routing() {
     let dir = tempfile::tempdir().unwrap();
-    let app = open(dir.path(), Fake::new(true)).await;
+    let model = Fake::new(true);
+    let app = open(dir.path(), model.clone()).await;
     let id = root(&app, dir.path()).await;
     let mut observer = app.observer().await.unwrap();
-    app.subscribe(observer.id(), 1, Scope::Session { session_id: id })
+    app.subscribe(observer.id(), Scope::Session { session_id: id })
         .await
         .unwrap();
-    observer.recv().await.unwrap();
     send(&app, id, ItemId::new(), "input".into(), None)
         .await
         .unwrap();
-    app.subscribe(observer.id(), 2, Scope::Session { session_id: id })
+    assert!(matches!(
+        app.subscribe(observer.id(), Scope::Session { session_id: id })
+            .await,
+        Err(AshError::App(AppError::Conflict))
+    ));
+    tokio::time::timeout(std::time::Duration::from_secs(5), model.started.notified())
         .await
         .unwrap();
-    let mut snapshot = false;
-    while !snapshot {
-        match observer.recv().await.unwrap() {
-            Observed::Snapshot {
-                registration: 2, ..
-            } => snapshot = true,
-            Observed::Change { registrations, .. } => assert!(!registrations.contains(&2)),
-            _ => {}
-        }
-    }
     app.stop(id).await.unwrap();
     let mut ended = false;
     while !ended {
-        if let Observed::Change {
-            registrations,
-            change,
-            ..
-        } = observer.recv().await.unwrap()
-        {
-            if matches!(change.as_ref(), Change::TurnUpdate { update } if matches!(&update.state, Some(ash_core::TurnState::Finished { .. })))
+        if let Observed::Change { scopes, change, .. } = observer.recv().await.unwrap() {
+            if let Change::TurnChanged {
+                session_id,
+                turn_id,
+            } = change.as_ref()
             {
-                assert_eq!(registrations, vec![1, 2]);
+                if !matches!(
+                    anchored_turn(&app, *session_id, *turn_id).await.turns[0].state,
+                    ash_core::TurnState::Finished { .. }
+                ) {
+                    continue;
+                }
+                assert_eq!(scopes, vec![Scope::Session { session_id: id }]);
                 ended = true;
             }
         }
@@ -1403,7 +1386,10 @@ async fn observation_routes_are_fixed_before_a_new_subscription_snapshot() {
     app.shutdown().await.unwrap();
 }
 pub(crate) async fn store_root(store: &Store, path: &std::path::Path) -> SessionId {
-    let project = store.register_project(path.into(), None).await.unwrap();
+    let project = store
+        .register_project(path.into(), None, None)
+        .await
+        .unwrap();
     let id = SessionId::new();
     let created_at = crate::storage::now();
     store
@@ -1575,14 +1561,12 @@ async fn deleting_a_running_root_removes_its_children_and_history_after_cancella
     let mut observer = app.observer().await.unwrap();
     app.subscribe(
         observer.id(),
-        1,
         Scope::Project {
             project_id: app.session(root).await.unwrap().session.project_id,
         },
     )
     .await
     .unwrap();
-    observer.recv().await.unwrap();
     for id in [root, child_id] {
         send(&app, id, ItemId::new(), "hold".into(), None)
             .await
@@ -1618,14 +1602,14 @@ async fn deleting_a_running_root_removes_its_children_and_history_after_cancella
     assert_eq!(app.sessions(None, None).await.unwrap().len(), 1);
     let mut removed = std::collections::HashSet::new();
     while removed.len() < 2 {
-        if let Observed::Change {
-            change,
-            registrations,
-            ..
-        } = observer.recv().await.unwrap()
-        {
+        if let Observed::Change { change, scopes, .. } = observer.recv().await.unwrap() {
             if let Change::SessionDeleted { session_id } = change.as_ref() {
-                assert_eq!(registrations, vec![1]);
+                assert_eq!(
+                    scopes,
+                    vec![Scope::Project {
+                        project_id: view.session.project_id
+                    }]
+                );
                 removed.insert(*session_id);
             }
         }
@@ -1634,6 +1618,21 @@ async fn deleting_a_running_root_removes_its_children_and_history_after_cancella
     app.shutdown().await.unwrap();
     let store = Store::open(dir.path()).await.unwrap();
     assert_eq!(store.sessions(None, None).await.unwrap()[0].id, independent);
+    for id in [root, child_id] {
+        assert!(matches!(
+            store.copy_session(independent, id).await,
+            Err(AshError::App(AppError::NotFound))
+        ));
+        let mut proposed = store.session(independent).await.unwrap();
+        proposed.id = id;
+        proposed.root_id = id;
+        proposed.parent_id = None;
+        proposed.selected_branch_id = BranchId::new();
+        assert!(matches!(
+            store.create_session(proposed).await,
+            Err(AshError::App(AppError::NotFound))
+        ));
+    }
     store
         .call(|c| {
             assert_eq!(
@@ -1689,7 +1688,7 @@ async fn deleting_a_source_keeps_independent_copies_and_delivered_messages_reada
     store.delete_session(source).await.unwrap();
     store.close().await.unwrap();
     let app = open(dir.path(), Fake::new(false)).await;
-    let copied = app.read_session(copy).await.unwrap();
+    let copied = latest_history(&app, copy).await;
     assert_eq!(copied.turns.len(), 1);
     assert!(copied.items.iter().any(|item| matches!(
         &item.body,
@@ -1705,11 +1704,25 @@ async fn deleting_a_source_keeps_independent_copies_and_delivered_messages_reada
             ..
         }
     )));
-    let snapshot = app.read_session(recipient).await.unwrap();
-    assert!(snapshot.items.iter().any(|item| item.id == delivered));
+    let branch = app
+        .session(recipient)
+        .await
+        .unwrap()
+        .session
+        .selected_branch_id;
+    let queue = app.queue_page(recipient, branch, None).await.unwrap();
+    assert!(queue.items.iter().any(|item| item.id == delivered));
     let next = SessionId::new();
     app.copy_session(recipient, next).await.unwrap();
-    assert_eq!(app.read_session(next).await.unwrap().items.len(), 1);
+    let branch = app.session(next).await.unwrap().session.selected_branch_id;
+    assert_eq!(
+        app.queue_page(next, branch, None)
+            .await
+            .unwrap()
+            .items
+            .len(),
+        1
+    );
     app.shutdown().await.unwrap();
 }
 #[tokio::test]
@@ -1880,7 +1893,7 @@ async fn database_lock_repair_and_summary_commit_are_atomic() {
     store.close().await.unwrap();
     let store = Store::open(dir.path()).await.unwrap();
     assert_eq!(store.session(id).await.unwrap().revision, revision);
-    let compact = store.compact(branch).await.unwrap();
+    let compact = store.compact(branch, None).await.unwrap();
     let usage = Usage {
         input_tokens: 5,
         ..Default::default()
@@ -2256,8 +2269,9 @@ async fn interrupting_a_child_preserves_its_session_and_history() {
         .await
         .unwrap()
         .unwrap();
-    let snapshot = app.read_session(id).await.unwrap();
-    assert_eq!(snapshot.sessions.len(), 3);
+    let sessions = app.session_collaboration(id).await.unwrap();
+    assert_eq!(sessions.len(), 3);
+    let snapshot = latest_history(&app, id).await;
     assert!(snapshot.items.iter().any(|item| matches!(
         &item.body,
         crate::ItemPreview::Message { source: crate::MessageSourcePreview::Assistant, content, .. }
@@ -2355,7 +2369,7 @@ async fn parallel_children_deliver_results_through_receipts_and_wait_returns_met
     let app = open(dir.path(), fake.clone()).await;
     let id = root(&app, dir.path()).await;
     let mut observer = app.observer().await.unwrap();
-    app.subscribe(observer.id(), 1, Scope::Session { session_id: id })
+    app.subscribe(observer.id(), Scope::Session { session_id: id })
         .await
         .unwrap();
     send(&app, id, ItemId::new(), "collaborate".into(), None)
@@ -2418,8 +2432,8 @@ async fn parallel_children_deliver_results_through_receipts_and_wait_returns_met
     let mut members = std::collections::HashSet::new();
     while let Some(event) = observer.recv().await {
         if let Observed::Change { change, .. } = event {
-            if let Change::Session { view } = change.as_ref() {
-                members.insert(view.session.id);
+            if let Change::SessionChanged { session_id } = change.as_ref() {
+                members.insert(*session_id);
             }
         }
     }
@@ -2541,7 +2555,7 @@ async fn an_overloaded_observer_closes_without_blocking_execution() {
     let app = open(dir.path(), Fake::new(false)).await;
     let id = root(&app, dir.path()).await;
     let mut observer = app.observer().await.unwrap();
-    app.subscribe(observer.id(), 1, Scope::Session { session_id: id })
+    app.subscribe(observer.id(), Scope::Session { session_id: id })
         .await
         .unwrap();
     for _ in 0..40 {
@@ -2589,7 +2603,7 @@ async fn manual_compaction_of_one_exchange_covers_the_answer_and_survives_reopen
         .await
         .unwrap();
     app.drain(id).await.unwrap();
-    let before = app.read_session(id).await.unwrap();
+    let before = latest_history(&app, id).await;
     let covered = before.turns.last().unwrap().id;
     app.compact(id, app.session(id).await.unwrap().session.revision)
         .await
@@ -2916,7 +2930,7 @@ async fn copy_preserves_all_facts_and_independent_identity_beyond_old_limits() {
     for i in 0..205 {
         let directory = dir.path().join(format!("project-{i}"));
         std::fs::create_dir(&directory).unwrap();
-        store.register_project(directory, None).await.unwrap();
+        store.register_project(directory, None, None).await.unwrap();
         let mut value = copied_view.clone();
         value.id = SessionId::new();
         value.root_id = value.id;
@@ -2935,8 +2949,8 @@ async fn copy_preserves_all_facts_and_independent_identity_beyond_old_limits() {
             .len(),
         207
     );
-    let snapshot = app.read_session(source).await.unwrap();
-    let history = snapshot.history.as_ref().unwrap();
+    let snapshot = latest_history(&app, source).await;
+    let history = &snapshot.range;
     assert_eq!(history.turn_ids.len(), crate::HISTORY_LIMIT);
     assert!(history.before.is_some());
     assert_eq!(
@@ -2947,15 +2961,32 @@ async fn copy_preserves_all_facts_and_independent_identity_beyond_old_limits() {
             .count(),
         crate::HISTORY_LIMIT
     );
-    assert_eq!(
-        snapshot
-            .turns
-            .iter()
-            .filter(|turn| matches!(turn.state, ash_core::TurnState::Pending { .. }))
-            .count(),
-        crate::HISTORY_LIMIT
-    );
-    assert!(snapshot.queue_next.is_some());
+    assert!(snapshot
+        .turns
+        .iter()
+        .all(|turn| !matches!(turn.state, ash_core::TurnState::Pending { .. })));
+    assert!(snapshot
+        .items
+        .iter()
+        .all(|item| history.turn_ids.contains(&item.turn_id)));
+    let first = app.queue_page(source, branch, None).await.unwrap();
+    assert_eq!(first.turns.len(), crate::HISTORY_LIMIT);
+    let mut cursor = first.next.unwrap();
+    let mut ids: std::collections::HashSet<_> = first.turns.iter().map(|turn| turn.id).collect();
+    for index in 0..2 {
+        let page = app.queue_page(source, branch, Some(cursor)).await.unwrap();
+        assert_eq!(page.after, Some(cursor));
+        assert_eq!(page.turns.len(), crate::HISTORY_LIMIT);
+        assert!(page.turns.iter().all(|turn| ids.insert(turn.id)));
+        if index == 0 {
+            let next = page.next.unwrap();
+            assert!(next.0 > cursor.0);
+            cursor = next;
+        } else {
+            assert_eq!(page.next, None);
+        }
+    }
+    assert_eq!(ids.len(), 60);
     assert_eq!(app.export_history(source).await.unwrap().len(), 261);
     assert_eq!(fake.calls.load(Ordering::SeqCst), 0);
     app.shutdown().await.unwrap();
@@ -3265,10 +3296,7 @@ async fn saving_models_updates_the_live_catalog_and_preserves_an_active_executio
     fake.started.notified().await;
     let active = app.session(session).await.unwrap().active_turn_id.unwrap();
     let mut observer = app.observer().await.unwrap();
-    app.subscribe(observer.id(), 1, Scope::Projects)
-        .await
-        .unwrap();
-    observer.recv().await.unwrap();
+    app.subscribe(observer.id(), Scope::Projects).await.unwrap();
     let config = serde_json::from_value(serde_json::json!({"providers":{"new":{"api_key":"test","models":{"model":{"protocol":"openai","name":"New model","context_window":32000}}}}})).unwrap();
     app.save_model_configuration(config).await.unwrap();
     assert!(observer.receiver.try_recv().is_err());
@@ -3521,7 +3549,7 @@ async fn stored_response(store: &Store, session: SessionId, text: &str) -> (Item
     (input, execution)
 }
 async fn summary(store: &Store, branch: BranchId, covered: ash_core::TurnCursor, text: &str) {
-    let turn = store.compact(branch).await.unwrap();
+    let turn = store.compact(branch, None).await.unwrap();
     store
         .confirm(
             turn.id,
@@ -3588,10 +3616,9 @@ async fn switching_an_active_branch_joins_cancellation_and_keeps_the_original_qu
     ));
     assert_eq!(app.session(id).await.unwrap().active_turn_id, Some(active));
     let mut observer = app.observer().await.unwrap();
-    app.subscribe(observer.id(), 1, Scope::Session { session_id: id })
+    app.subscribe(observer.id(), Scope::Session { session_id: id })
         .await
         .unwrap();
-    observer.recv().await.unwrap();
     let branch = BranchId::new();
     let changed = app
         .fork(
@@ -3605,9 +3632,10 @@ async fn switching_an_active_branch_joins_cancellation_and_keeps_the_original_qu
         )
         .await
         .unwrap();
-    assert_eq!(changed.snapshot.branches.len(), 2);
-    assert_eq!(changed.snapshot.turns.len(), 1);
-    assert!(changed.snapshot.items.iter().any(|item| item.id == first));
+    assert_eq!(changed.branches.len(), 2);
+    let history = latest_history(&app, id).await;
+    assert_eq!(history.turns.len(), 1);
+    assert!(history.items.iter().any(|item| item.id == first));
     assert_eq!(app.session(id).await.unwrap().active_turn_id, None);
     assert!(matches!(
         app.turn(active).await.unwrap().state,
@@ -3619,24 +3647,20 @@ async fn switching_an_active_branch_joins_cancellation_and_keeps_the_original_qu
     assert!(
         matches!(input_state(&app, queued).await, ash_core::TurnState::Pending { first_item } if first_item == queued)
     );
-    let mut switched = false;
-    while let Some(event) = observer.recv().await {
-        if let Observed::Snapshot { snapshot, .. } = event {
-            assert_eq!(
-                snapshot
-                    .sessions
-                    .iter()
-                    .find(|s| s.session.id == id)
-                    .unwrap()
-                    .session
-                    .selected_branch_id,
-                branch
-            );
-            switched = true;
-            break;
+    loop {
+        if let Some(Observed::Change { change, .. }) = observer.recv().await {
+            if matches!(change.as_ref(), Change::BranchesChanged { session_id } if *session_id == id)
+            {
+                break;
+            }
+        } else {
+            panic!("observer closed before branch invalidation");
         }
     }
-    assert!(switched);
+    assert_eq!(
+        app.session(id).await.unwrap().session.selected_branch_id,
+        branch
+    );
     app.select_branch(
         id,
         original,
@@ -3699,7 +3723,7 @@ async fn terminal_failure_pauses_later_queued_inputs_until_explicit_resume() {
     assert_eq!(view.queued, 1);
     assert!(!view.dispatch_enabled);
     assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
-    app.read_session(id).await.unwrap();
+    app.session(id).await.unwrap();
     assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
     app.resume(id).await.unwrap();
     app.drain(id).await.unwrap();
@@ -3755,7 +3779,7 @@ async fn cancellation_replaces_the_temporary_tail_with_confirmed_tool_parts() {
     let app = open(dir.path(), Arc::new(Streaming)).await;
     let id = root(&app, dir.path()).await;
     let mut observer = app.observer().await.unwrap();
-    app.subscribe(observer.id(), 1, Scope::Session { session_id: id })
+    app.subscribe(observer.id(), Scope::Session { session_id: id })
         .await
         .unwrap();
     let input = ItemId::new();
@@ -3765,7 +3789,7 @@ async fn cancellation_replaces_the_temporary_tail_with_confirmed_tool_parts() {
     let (turn_id, live_usage) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
             if let Some(Observed::Change { .. }) = observer.recv().await {
-                    let snapshot = app.read_session(id).await.unwrap();
+                    let snapshot = latest_history(&app, id).await;
                     let Some(turn) = snapshot.turns.iter().find(|turn| turn.is_running()) else { continue };
                     if let ash_core::TurnState::Running { usage, .. } = &turn.state {
                         if usage.output_tokens == 8 && snapshot.items.iter().any(|item| item.turn_id == turn.id && item.durability == crate::ItemDurability::Temporary && matches!(&item.body, crate::ItemPreview::Message { content, .. } if content.iter().any(|value| matches!(value, crate::MessageContentView::Text { text, .. } if text == "unconfirmed attempt")))) {
@@ -3776,7 +3800,7 @@ async fn cancellation_replaces_the_temporary_tail_with_confirmed_tool_parts() {
         }
     }).await.unwrap();
     assert_eq!(live_usage.input_tokens, 18);
-    let snapshot = app.read_session(id).await.unwrap();
+    let snapshot = latest_history(&app, id).await;
     assert_eq!(
         snapshot
             .items
@@ -3826,7 +3850,7 @@ async fn cancellation_replaces_the_temporary_tail_with_confirmed_tool_parts() {
         &after.iter().find(|(turn, _)| turn.id == turn_id).unwrap().1,
         confirmed
     );
-    let snapshot = app.read_session(id).await.unwrap();
+    let snapshot = latest_history(&app, id).await;
     assert!(
         !snapshot
             .items
@@ -3834,35 +3858,10 @@ async fn cancellation_replaces_the_temporary_tail_with_confirmed_tool_parts() {
             .any(|item| item.turn_id == turn_id
                 && item.durability == crate::ItemDurability::Temporary)
     );
-    app.read(
-        observer.id(),
-        1,
-        "confirmed-items".into(),
-        crate::ReadRequest::DebugItems {
-            session_id: id,
-            branch_id: None,
-            turn_id,
-            position: crate::ItemPosition::Latest,
-        },
-    )
-    .await
-    .unwrap();
-    let page = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        loop {
-            if let Some(Observed::Page {
-                request_id,
-                page: crate::ReadPage::DebugItems { page },
-                ..
-            }) = observer.recv().await
-            {
-                if request_id == "confirmed-items" {
-                    break page;
-                }
-            }
-        }
-    })
-    .await
-    .unwrap();
+    let page = app
+        .debug_items(id, None, turn_id, crate::ItemPosition::Latest)
+        .await
+        .unwrap();
     assert!(page.items.iter().any(|item| item.turn_id == turn_id
         && item.durability == crate::ItemDurability::Confirmed
         && matches!(
@@ -3906,7 +3905,7 @@ async fn usage_updates_are_visible_before_any_content_is_received() {
     let app = open(dir.path(), Arc::new(UsageOnly)).await;
     let id = root(&app, dir.path()).await;
     let mut observer = app.observer().await.unwrap();
-    app.subscribe(observer.id(), 1, Scope::Session { session_id: id })
+    app.subscribe(observer.id(), Scope::Session { session_id: id })
         .await
         .unwrap();
     let input = ItemId::new();
@@ -3916,10 +3915,15 @@ async fn usage_updates_are_visible_before_any_content_is_received() {
     let (turn_id, live_usage) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
             if let Some(Observed::Change { change, .. }) = observer.recv().await {
-                if let Change::TurnUpdate { update } = change.as_ref() {
-                    if let Some(ash_core::TurnState::Running { usage, .. }) = &update.state {
+                if let Change::TurnChanged {
+                    session_id,
+                    turn_id,
+                } = change.as_ref()
+                {
+                    let page = anchored_turn(&app, *session_id, *turn_id).await;
+                    if let ash_core::TurnState::Running { usage, .. } = page.turns[0].state {
                         if usage.input_tokens == 1200 {
-                            break (update.turn_id, *usage);
+                            break (*turn_id, usage);
                         }
                     }
                 }
@@ -3928,7 +3932,7 @@ async fn usage_updates_are_visible_before_any_content_is_received() {
     })
     .await
     .unwrap();
-    let snapshot = app.read_session(id).await.unwrap();
+    let snapshot = latest_history(&app, id).await;
     assert!(snapshot
         .items
         .iter()
@@ -4132,7 +4136,7 @@ async fn stop_keeps_pending_regeneration_paused_after_cancellation_finishes() {
         .await
         .unwrap();
     app.drain(id).await.unwrap();
-    let target = app.read_session(id).await.unwrap().turns.last().unwrap().id;
+    let target = latest_history(&app, id).await.turns.last().unwrap().id;
     send(&app, id, ItemId::new(), "second".into(), None)
         .await
         .unwrap();

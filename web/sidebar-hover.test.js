@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { chromium } from 'playwright';
-import { makeTurnSession, mockTurnRpc, turnSnapshot } from './test-helpers.js';
+import { makeTurnSession, mockTurnRpc, turnFixture } from './test-helpers.js';
 
 const base = process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:8092';
 const browser = await chromium.launch({
@@ -35,20 +35,15 @@ try {
     page.setDefaultTimeout(5000);
     const errors = [];
     page.on('pageerror', (error) => errors.push(error.message));
-    let serial = 0;
-    await mockTurnRpc(page, (call) => {
+    await mockTurnRpc(page, (call, _socket, rpcState) => {
       switch (call.method) {
         case 'model/list':
           return { current: null, choices: [] };
         case 'subscription/subscribe':
-          return {
-            subscription_id: String(++serial),
-            snapshot: turnSnapshot(
-              call.params.scope,
-              [project],
-              [makeTurnSession('hover-session', project.id)],
-            ),
-          };
+          rpcState.seed(
+            turnFixture(call.params.scope, [project], [makeTurnSession('hover-session', project.id)]),
+          );
+          return null;
         case 'subscription/unsubscribe':
           return null;
         default:

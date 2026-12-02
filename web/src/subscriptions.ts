@@ -3,107 +3,80 @@ import { rpc, RpcError, type RpcClient } from './rpc';
 import type {
   Change,
   Scope,
-  Snapshot,
   Project,
-  ReadPage,
-  HistoryPosition,
+  Session,
+  Branch,
   ItemPosition,
   ItemGroup,
   DebugTurnsParams,
   DebugItemsParams,
   DebugItemDetailParams,
-  HistoryParams,
-  QueueParams,
+  DebugTurnPage,
+  ItemPage,
+  ItemDetail,
   TimelineParams,
+  TimelinePage,
   GroupItemsParams,
   ItemDetailParams,
 } from './protocol';
-import { historyBatchSize } from './pane-state';
-
-type ReadParams = {
-  'session/debugTurns': DebugTurnsParams;
-  'session/debugItems': DebugItemsParams;
-  'session/debugItemDetail': DebugItemDetailParams;
-  'session/history': HistoryParams;
-  'session/queue': QueueParams;
-  'session/timeline': TimelineParams;
-  'session/groupItems': GroupItemsParams;
-  'session/itemDetail': ItemDetailParams;
-};
-type ReadMethod = keyof ReadParams;
-type ReadArgs<M extends ReadMethod> = Omit<ReadParams[M], 'subscription_id' | 'request_id'>;
-type SuccessPage = Exclude<ReadPage, { kind: 'error' }>;
-const pageKinds = {
-  'session/debugTurns': 'debug_turns',
-  'session/debugItems': 'debug_items',
-  'session/debugItemDetail': 'debug_item_detail',
-  'session/history': 'history',
-  'session/queue': 'queue',
-  'session/timeline': 'timeline',
-  'session/groupItems': 'items',
-  'session/itemDetail': 'item_detail',
-} as const satisfies Record<ReadMethod, SuccessPage['kind']>;
-type ResponsePage<M extends ReadMethod> = Extract<SuccessPage, { kind: (typeof pageKinds)[M] }>;
-
-// A Debug item page shares the range shape but never owns a server lease.
-function leasedRange(page: SuccessPage) {
-  switch (page.kind) {
-    case 'history':
-    case 'timeline':
-    case 'items':
-      return page.page.range.range_id;
-    case 'queue':
-    case 'item_detail':
-      return page.range_id;
-  }
-}
+import { facts, SessionDirectory, type ScopeFacts } from './state';
 
 type Observation = {
+  token: number;
   scope: Scope;
   users: number;
+  registered?: boolean;
   id?: string;
   pending?: Promise<void>;
   failure?: Error;
   projects?: Project[];
+  version: number;
+  metadata?: Promise<void>;
 };
-type DetailLease = {
-  readonly key: string;
-  readonly observed: string;
-  readonly sessionId: string;
-  readonly itemId: string;
+type DetailDemand = {
+  key: string;
+  observed: string;
+  sessionId: string;
+  itemId: string;
+  branch: string;
   users: number;
-  range?: string;
-  pending?: Promise<void>;
+  version: number;
+  pending?: {
+    identity: string;
+    scope: object | undefined;
+    targetScope: object | undefined;
+    result: Promise<ItemDetail | undefined>;
+  };
 };
 /** The controller and bound panels share scopes and restore the same desired observations. */
 export class Subscriptions {
   private readonly desired = new Map<string, Observation>();
   private generation = 0;
-  private readonly rangeReleases = new Map<Observation, Set<Promise<void>>>();
   private serial = 0;
-  private readonly detailLeases = new Map<string, DetailLease>();
-  detailReleased: (rangeId: string) => void = () => {};
-  private requests = new Map<
+  targetBranchScope: (sessionId: string) => object | undefined = () => undefined;
+  private readonly detailDemands = new Map<string, DetailDemand>();
+  detailError: (error: unknown) => void = () => {};
+  private readonly processReads = new Map<
     string,
     {
-      sessionId: string;
-      requestId: string;
-      generation: number;
-      timer: ReturnType<typeof setTimeout>;
-      resolve: (page: SuccessPage) => void;
-      reject: (error: Error) => void;
-      promise: Promise<SuccessPage>;
-      kind: SuccessPage['kind'];
-      branchId?: string;
+      scope: object | undefined;
+      targetScope: object | undefined;
+      readers: Set<() => boolean>;
+      promise: Promise<TimelinePage | ItemPage>;
     }
   >();
+  processVersion: (owner: string, turnId: string) => number = () => 0;
+  processStamp: (observed: string) => number = () => 0;
+  timelinePage: (sessionId: string, branchId: string, page: TimelinePage, stamp: number) => void = () => {};
+  groupPage: (sessionId: string, branchId: string, page: ItemPage, stamp: number) => void = () => {};
   private readonly status = createSignal(0);
   private publish() {
     this.status[1]((version) => version + 1);
   }
   isReady(scope: Scope) {
     this.status[0]();
-    return !!this.desired.get(JSON.stringify(scope))?.id;
+    const observation = this.desired.get(JSON.stringify(scope));
+    return !!observation?.id && !observation.pending && !observation.failure;
   }
   sessionFailure(sessionId: string) {
     this.status[0]();
@@ -119,18 +92,21 @@ export class Subscriptions {
     this.publish();
   }
   released: (sessionId: string, cache: boolean) => void = () => {};
+  opened: (sessionId: string) => void = () => {};
   ready: (sessionId: string) => void = () => {};
   interrupted: (sessionId: string) => void = () => {};
-  install: (snapshot: Snapshot) => void = () => {};
+  metadata: (value: ScopeFacts) => void = () => {};
   change: (event: Change) => void = () => {};
-  page: (sessionId: string, page: ReadPage, branchId?: string) => void = () => {};
   selectedBranch: (sessionId: string) => string | undefined = () => undefined;
-  constructor(private readonly client: RpcClient) {}
+  constructor(
+    private readonly client: RpcClient,
+    readonly directory = new SessionDirectory(),
+  ) {}
   retain(scope: Scope) {
     const key = JSON.stringify(scope);
     let observation = this.desired.get(key);
     if (!observation) {
-      observation = { scope, users: 0 };
+      observation = { scope, users: 0, version: 0, token: ++this.serial };
       this.desired.set(key, observation);
     }
     observation.users++;
@@ -155,41 +131,33 @@ export class Subscriptions {
     const key = JSON.stringify({ kind: 'session', session_id: id });
     const observation = this.desired.get(key);
     if (observation) this.retire(key, observation);
+    for (const demand of this.detailDemands.values())
+      if (demand.sessionId === id || demand.observed === id) this.detailDemands.delete(demand.key);
+    this.directory.existingContent(id)?.details.clear();
   }
   private retire(key: string, observation: Observation) {
     if (this.desired.get(key) !== observation) return;
     this.desired.delete(key);
     if (observation.scope.kind === 'session') {
-      this.cancelReads(observation.scope.session_id);
       this.released(observation.scope.session_id, true);
     }
     this.publish();
-    if (observation.id && this.client.connected) void this.client.unsubscribe(observation.id).catch(() => {});
-  }
-  private cancelReads(sessionId: string) {
-    for (const [key, request] of this.requests)
-      if (request.sessionId === sessionId) {
-        this.requests.delete(key);
-        clearTimeout(request.timer);
-        request.reject(new RpcError('会话观察已释放'));
-      }
+    if (observation.registered && this.client.connected)
+      void this.client.unsubscribe(observation.scope).catch(() => {});
   }
   reset(reason: 'disconnect' | 'dispose' = 'disconnect') {
     this.generation++;
-    for (const request of this.requests.values()) {
-      clearTimeout(request.timer);
-      request.reject(new RpcError('观察已变化'));
-    }
-    this.requests.clear();
-    this.rangeReleases.clear();
-    for (const lease of this.detailLeases.values()) {
-      if (lease.range) this.detailReleased(lease.range);
-      lease.range = undefined;
+    for (const lease of this.detailDemands.values()) {
+      lease.version++;
       lease.pending = undefined;
     }
+    this.directory.resetDetails(reason === 'dispose');
     for (const observation of this.desired.values()) {
       observation.id = undefined;
+      observation.registered = false;
       observation.pending = undefined;
+      observation.metadata = undefined;
+      observation.version++;
       observation.failure = undefined;
       observation.projects = undefined;
       if (observation.scope.kind === 'session') {
@@ -202,263 +170,222 @@ export class Subscriptions {
   }
   identity(sessionId: string) {
     this.status[0]();
-    const id = this.desired.get(JSON.stringify({ kind: 'session', session_id: sessionId }))?.id;
-    return id ? `${this.generation}/${id}` : undefined;
+    const observation = this.desired.get(JSON.stringify({ kind: 'session', session_id: sessionId }));
+    return this.client.connected && observation ? `${this.generation}/${observation.token}` : undefined;
   }
   debugTurns(sessionId: string, branchId: string | null, before: string | null) {
-    return this.read(sessionId, 'session/debugTurns', { session_id: sessionId, branch_id: branchId, before });
+    return this.client.call<DebugTurnPage>('session/debugTurns', {
+      session_id: sessionId,
+      branch_id: branchId,
+      before,
+    } satisfies DebugTurnsParams);
   }
   debugItems(sessionId: string, branchId: string | null, turnId: string, position: ItemPosition) {
-    return this.read(sessionId, 'session/debugItems', {
+    return this.client.call<ItemPage>('session/debugItems', {
       session_id: sessionId,
       branch_id: branchId,
       turn_id: turnId,
       position,
-    });
+    } satisfies DebugItemsParams);
   }
   debugItemDetail(sessionId: string, branchId: string | null, itemId: string) {
-    return this.read(sessionId, 'session/debugItemDetail', {
+    return this.client.call<ItemDetail>('session/debugItemDetail', {
       session_id: sessionId,
       branch_id: branchId,
       item_id: itemId,
-    });
-  }
-  history(sessionId: string, branchId: string, position: HistoryPosition, limit = historyBatchSize) {
-    return this.read(sessionId, 'session/history', { branch_id: branchId, position, limit });
-  }
-  queue(sessionId: string, branchId: string, after: string | null) {
-    return this.read(sessionId, 'session/queue', { branch_id: branchId, after });
+    } satisfies DebugItemDetailParams);
   }
   retainDetail(observed: string, sessionId: string, itemId: string) {
-    const key = JSON.stringify([observed, sessionId, itemId]);
-    let lease = this.detailLeases.get(key);
-    if (!lease) {
-      lease = { key, observed, sessionId, itemId, users: 0 };
-      this.detailLeases.set(key, lease);
+    const branch = this.selectedBranch(sessionId);
+    const key = JSON.stringify([observed, sessionId, branch, itemId]);
+    let demand = this.detailDemands.get(key);
+    if (!demand && branch) {
+      demand = { key, observed, sessionId, itemId, branch, users: 0, version: 0 };
+      this.detailDemands.set(key, demand);
     }
-    const current = lease;
-    current.users++;
+    const current = demand;
+    if (current) current.users++;
+    const unpin = branch ? this.directory.content(sessionId).details.retain(branch, itemId) : undefined;
     let released = false;
     return {
-      load: () => (released ? Promise.resolve() : this.loadDetail(current)),
+      load: () =>
+        released
+          ? Promise.resolve(undefined)
+          : current
+            ? this.loadDetail(current)
+            : Promise.reject(new RpcError('目标分支不可用')),
       release: () => {
         if (released) return;
         released = true;
-        if (--current.users || current.pending) return;
-        this.dropDetail(current);
+        unpin?.();
+        if (!current || --current.users) return;
+        if (this.detailDemands.get(key) === current) this.detailDemands.delete(key);
       },
     };
   }
-  private dropDetail(lease: DetailLease) {
-    if (this.detailLeases.get(lease.key) !== lease) return;
-    this.detailLeases.delete(lease.key);
-    if (lease.range) {
-      this.releaseDetailRange(lease.observed, lease.range);
-      lease.range = undefined;
+  detailChanged(sessionId: string, itemId: string) {
+    this.directory.existingContent(sessionId)?.details.invalidate(itemId);
+    for (const demand of this.detailDemands.values()) {
+      if (demand.sessionId !== sessionId || demand.itemId !== itemId) continue;
+      demand.version++;
+      void this.loadDetail(demand).catch(this.detailError);
     }
   }
-  private releaseDetailRange(observed: string, range: string) {
-    this.detailReleased(range);
-    void this.releaseRange(observed, range).catch(() => {});
+  detailRemoved(sessionId: string, itemId: string) {
+    for (const demand of this.detailDemands.values()) {
+      if (demand.sessionId !== sessionId || demand.itemId !== itemId) continue;
+      this.detailDemands.delete(demand.key);
+    }
+    this.directory.existingContent(sessionId)?.details.dropItem(itemId);
   }
-  refreshDetail(observed: string, sessionId: string, itemId: string) {
-    const lease = this.detailLeases.get(JSON.stringify([observed, sessionId, itemId]));
-    return lease ? this.loadDetail(lease, true) : Promise.resolve();
-  }
-  private loadDetail(lease: DetailLease, refresh = false) {
-    if (lease.pending) return lease.pending;
-    if (lease.range && !refresh) return Promise.resolve();
-    const pending = this.read(lease.observed, 'session/itemDetail', {
-      session_id: lease.sessionId,
-      item_id: lease.itemId,
-    })
-      .then((page) => {
-        if (this.detailLeases.get(lease.key) !== lease) {
-          this.releaseDetailRange(lease.observed, page.range_id);
-          return;
+  private loadDetail(demand: DetailDemand) {
+    const { observed, sessionId, branch, itemId } = demand;
+    if (!demand.users || this.detailDemands.get(demand.key) !== demand)
+      return Promise.reject(new RpcError('详情读取已撤销'));
+    if (this.selectedBranch(sessionId) !== branch) return Promise.reject(new RpcError('目标分支已变化'));
+    const identity = this.identity(observed);
+    if (!identity) return Promise.reject(new RpcError('会话观察尚未就绪'));
+    const scope = this.directory.existingContent(observed)?.sessionScope;
+    const targetScope = this.targetBranchScope(sessionId);
+    const previous = demand.pending;
+    if (previous?.identity === identity && previous.scope === scope && previous.targetScope === targetScope)
+      return previous.result;
+    const details = this.directory.content(sessionId).details;
+    const cached = details.fresh(branch, itemId);
+    if (cached) return Promise.resolve(cached);
+    const valid = () =>
+      this.detailDemands.get(demand.key) === demand &&
+      demand.users > 0 &&
+      this.identity(observed) === identity &&
+      this.directory.existingContent(observed)?.sessionScope === scope &&
+      this.targetBranchScope(sessionId) === targetScope &&
+      this.selectedBranch(sessionId) === branch;
+    const pending = (async () => {
+      for (;;) {
+        const version = demand.version;
+        let detail: ItemDetail;
+        try {
+          detail = await this.client.call<ItemDetail>('session/itemDetail', {
+            observed_session_id: observed,
+            session_id: sessionId,
+            branch_id: branch,
+            item_id: itemId,
+          } satisfies ItemDetailParams);
+        } catch (error) {
+          if (!valid()) {
+            if (!demand.users) return;
+            throw new RpcError('观察或分支已变化');
+          }
+          if (version !== demand.version) continue;
+          throw error;
         }
-        if (lease.range && lease.range !== page.range_id)
-          this.releaseDetailRange(lease.observed, lease.range);
-        lease.range = page.range_id;
-      })
-      .finally(() => {
-        if (lease.pending === pending) {
-          lease.pending = undefined;
-          if (!lease.users) this.dropDetail(lease);
+        if (!valid()) {
+          if (!demand.users) return;
+          throw new RpcError('观察或分支已变化');
         }
-      });
-    lease.pending = pending;
+        if (version !== demand.version) continue;
+        if (detail.id !== itemId) throw new RpcError('详情响应类型错误');
+        return details.put(branch, detail);
+      }
+    })().finally(() => {
+      if (demand.pending?.result === pending) demand.pending = undefined;
+    });
+    demand.pending = { identity, scope, targetScope, result: pending };
     return pending;
   }
-  timeline(sessionId: string, targetSession: string, turnId: string, position: ItemPosition) {
-    const branch = this.selectedBranch(targetSession);
-    if (!branch) return Promise.reject(new RpcError('目标分支不可用'));
-    return this.read(
-      sessionId,
-      'session/timeline',
-      { session_id: targetSession, turn_id: turnId, position },
-      branch,
-    );
+  timeline(
+    observed: string,
+    sessionId: string,
+    turnId: string,
+    position: ItemPosition,
+    current: () => boolean = () => true,
+  ) {
+    return this.processRead('session/timeline', observed, sessionId, turnId, position, undefined, current);
   }
   groupItems(
+    observed: string,
     sessionId: string,
-    targetSession: string,
     turnId: string,
     group: ItemGroup,
     position: ItemPosition,
+    current: () => boolean = () => true,
   ) {
-    const branch = this.selectedBranch(targetSession);
-    if (!branch) return Promise.reject(new RpcError('目标分支不可用'));
-    return this.read(
-      sessionId,
-      'session/groupItems',
-      { session_id: targetSession, turn_id: turnId, group, position },
-      branch,
-    );
+    return this.processRead('session/groupItems', observed, sessionId, turnId, position, group, current);
   }
-  releaseRange(sessionId: string, rangeId: string): Promise<void> {
-    const observation = this.desired.get(JSON.stringify({ kind: 'session', session_id: sessionId }));
-    const id = observation?.id;
-    if (!observation || !id || !this.client.connected) return Promise.resolve();
-    const generation = this.generation;
-    const current = () =>
-      generation === this.generation &&
-      this.client.connected &&
-      observation.id === id &&
-      this.desired.get(JSON.stringify(observation.scope)) === observation;
-    const release = async () => {
-      for (let attempt = 0; attempt < 2 && current(); attempt++) {
+  private processRead(
+    method: 'session/timeline' | 'session/groupItems',
+    observed: string,
+    sessionId: string,
+    turnId: string,
+    position: ItemPosition,
+    group: ItemGroup | undefined,
+    current: () => boolean,
+  ) {
+    const branch = this.selectedBranch(sessionId);
+    const identity = this.identity(observed);
+    if (!branch || !identity) return Promise.reject(new RpcError('观察或分支不可用'));
+    const scope = this.directory.existingContent(observed)?.sessionScope,
+      targetScope = this.targetBranchScope(sessionId);
+    const key = JSON.stringify([method, identity, observed, sessionId, branch, turnId, position, group]);
+    const existing = this.processReads.get(key);
+    if (existing && existing.scope === scope && existing.targetScope === targetScope) {
+      existing.readers.add(current);
+      return existing.promise;
+    }
+    const readers = new Set([current]);
+    const valid = () =>
+      this.identity(observed) === identity &&
+      this.directory.existingContent(observed)?.sessionScope === scope &&
+      this.targetBranchScope(sessionId) === targetScope &&
+      this.selectedBranch(sessionId) === branch;
+    const pending = (async () => {
+      for (;;) {
+        const version = this.processVersion(sessionId, turnId),
+          stamp = this.processStamp(observed);
+        let page: TimelinePage | ItemPage;
         try {
-          await this.client.call('subscription/releaseRange', { subscription_id: id, range_id: rangeId });
-          return;
-        } catch (error) {
-          if (!current()) return;
-          if (attempt === 1) {
-            // Recreate the observation rather than allocate against unreleased leases.
-            this.client.disconnectForRecovery();
-            throw error;
+          if (method === 'session/timeline')
+            page = await this.client.call<TimelinePage>(method, {
+              observed_session_id: observed,
+              session_id: sessionId,
+              branch_id: branch,
+              turn_id: turnId,
+              position,
+            } satisfies TimelineParams);
+          else {
+            if (!group) throw new RpcError('过程分组不可用');
+            page = await this.client.call<ItemPage>(method, {
+              observed_session_id: observed,
+              session_id: sessionId,
+              branch_id: branch,
+              turn_id: turnId,
+              group,
+              position,
+            } satisfies GroupItemsParams);
           }
+        } catch (error) {
+          if (!valid()) throw new RpcError('观察或分支已变化');
+          if (version !== this.processVersion(sessionId, turnId)) continue;
+          throw error;
         }
+        if (!valid()) throw new RpcError('观察或分支已变化');
+        if (![...readers].some((reader) => reader())) return page;
+        if (version !== this.processVersion(sessionId, turnId)) continue;
+        if (page.range.session_id !== sessionId || page.range.turn_id !== turnId)
+          throw new RpcError('过程页面目标错误');
+        if (method === 'session/timeline') this.timelinePage(observed, branch, page as TimelinePage, stamp);
+        else this.groupPage(observed, branch, page as ItemPage, stamp);
+        return page;
       }
-    };
-    const promise = release();
-    let pending = this.rangeReleases.get(observation);
-    if (!pending) this.rangeReleases.set(observation, (pending = new Set()));
-    pending.add(promise);
-    const clear = () => {
-      pending.delete(promise);
-      if (!pending.size && this.rangeReleases.get(observation) === pending)
-        this.rangeReleases.delete(observation);
-    };
-    void promise.then(clear, clear);
-    return promise;
+    })();
+    this.processReads.set(key, { scope, targetScope, readers, promise: pending });
+    void pending
+      .finally(() => {
+        if (this.processReads.get(key)?.promise === pending) this.processReads.delete(key);
+      })
+      .catch(() => {});
+    return pending;
   }
-  private read<M extends ReadMethod>(
-    sessionId: string,
-    method: M,
-    params: ReadArgs<NoInfer<M>>,
-    branchId?: string,
-  ): Promise<ResponsePage<M>>;
-  private async read(
-    sessionId: string,
-    method: ReadMethod,
-    params: { [M in ReadMethod]: ReadArgs<M> }[ReadMethod],
-    branchId?: string,
-  ): Promise<SuccessPage> {
-    const scope: Scope = { kind: 'session', session_id: sessionId };
-    const scopeKey = JSON.stringify(scope);
-    const observation = this.desired.get(scopeKey);
-    if (!observation) throw new RpcError('会话观察尚未建立');
-    const generation = this.generation;
-    const current = () => generation === this.generation && this.desired.get(scopeKey) === observation;
-    await this.ensure(scopeKey, observation);
-    if (!current()) throw new RpcError('观察已变化');
-    const identity = observation.id;
-    if (!identity) throw new RpcError('会话观察尚未就绪');
-    const pending = this.rangeReleases.get(observation);
-    if (pending?.size) await Promise.all(pending);
-    if (!current() || observation.id !== identity) throw new RpcError('观察已变化');
-    if (branchId && 'session_id' in params && this.selectedBranch(params.session_id) !== branchId)
-      throw new RpcError('分支已变化，请重新读取');
-    const key = `${this.generation}/${sessionId}/${method}/${JSON.stringify(params)}/${branchId ?? ''}`;
-    const old = this.requests.get(key);
-    if (old) return old.promise;
-    if (this.requests.size >= 64) throw new RpcError('读取请求过多', 'Overloaded');
-    let resolve!: (page: SuccessPage) => void, reject!: (error: Error) => void;
-    const promise = new Promise<SuccessPage>((yes, no) => {
-      resolve = yes;
-      reject = no;
-    });
-    const request = {
-      sessionId,
-      branchId,
-      kind: pageKinds[method],
-      requestId: String(++this.serial),
-      generation: this.generation,
-      resolve,
-      reject,
-      promise,
-      timer: setTimeout(() => {
-        if (this.requests.get(key) !== request) return;
-        this.requests.delete(key);
-        reject(new RpcError('读取页面超时，正在重新建立观察'));
-        this.client.disconnectForRecovery();
-      }, 120000),
-    };
-    this.requests.set(key, request);
-    void this.client
-      .call(method, { ...params, subscription_id: observation.id, request_id: request.requestId })
-      .catch((error) => {
-        if (this.requests.get(key) === request) {
-          this.requests.delete(key);
-          clearTimeout(request.timer);
-          reject(error);
-        }
-      });
-    return promise;
-  }
-  private receivePage(sessionId: string, requestId: string, page: ReadPage) {
-    const found = [...this.requests].find(
-      ([, request]) =>
-        request.generation === this.generation &&
-        request.sessionId === sessionId &&
-        request.requestId === requestId,
-    );
-    if (!found) return;
-    const [key, request] = found;
-    this.requests.delete(key);
-    clearTimeout(request.timer);
-    if (page.kind === 'error') {
-      request.reject(new RpcError(page.error.message, page.error.kind));
-      return;
-    }
-    const fail = (message: string) => {
-      const range = leasedRange(page);
-      if (range) void this.releaseRange(sessionId, range).catch(() => {});
-      request.reject(new RpcError(message));
-    };
-    if (page.kind !== request.kind) {
-      fail('读取响应类型错误');
-      return;
-    }
-    const branch =
-      page.kind === 'history'
-        ? page.page.range.branch_id
-        : page.kind === 'queue'
-          ? page.page.branch_id
-          : undefined;
-    if (
-      ((page.kind === 'items' || page.kind === 'timeline') &&
-        (!request.branchId || this.selectedBranch(page.page.range.session_id) !== request.branchId)) ||
-      (branch !== undefined && this.selectedBranch(sessionId) !== branch)
-    ) {
-      fail('分支已变化，请重新读取');
-      return;
-    }
-    this.page(sessionId, page, request.branchId);
-    request.resolve(page);
-  }
-
   async restore(group: 'all' | 'projects' | 'sessions' = 'all', sessionMissing?: (id: string) => void) {
     const generation = this.generation;
     const ordered = [...this.desired].sort(
@@ -480,56 +407,162 @@ export class Subscriptions {
           this.retire(key, observation);
           sessionMissing?.(observation.scope.session_id);
         }
-        // A failed session baseline is retryable without restarting the shared connection.
+        // A failed session observation is retryable without restarting the shared connection.
       }
     }
     if (generation === this.generation && group !== 'projects')
-      for (const lease of this.detailLeases.values())
+      for (const lease of this.detailDemands.values())
         if (lease.users && this.identity(lease.observed)) await this.loadDetail(lease);
   }
+  private invalidateMetadata(key: string, observation: Observation) {
+    observation.version++;
+    if (!observation.id || observation.metadata) return observation.metadata;
+    const generation = this.generation;
+    const valid = () =>
+      generation === this.generation && this.desired.get(key) === observation && !!observation.id;
+    const pending = (async () => {
+      while (valid()) {
+        const version = observation.version;
+        const scope = observation.scope;
+        let projects: Project[] = [],
+          sessions: Session[] = [],
+          branches: Branch[] = [];
+        let missing: Session[] = [];
+        const known =
+          scope.kind === 'project'
+            ? [...this.directory.sessions.values()].filter(
+                (session) => session.project_id === scope.project_id,
+              )
+            : [];
+        try {
+          if (scope.kind === 'projects') projects = await this.client.call<Project[]>('project/list');
+          else if (scope.kind === 'project') {
+            const [project, rows] = await Promise.all([
+              this.client.call<Project>('project/read', { project_id: scope.project_id }).catch((error) => {
+                if (error instanceof RpcError && error.kind === 'NotFound') return undefined;
+                throw error;
+              }),
+              this.client.call<Session[]>('project/sessions', { project_id: scope.project_id }),
+            ]);
+            projects = project ? [project] : [];
+            sessions = rows;
+            const present = new Set(rows.map((session) => session.id));
+            missing = (
+              await Promise.all(
+                known
+                  .filter((session) => !present.has(session.id))
+                  .map(async (session) => {
+                    try {
+                      await this.client.call<Session>('session/read', { session_id: session.id });
+                      return undefined;
+                    } catch (error) {
+                      if (error instanceof RpcError && error.kind === 'NotFound') return session;
+                      throw error;
+                    }
+                  }),
+              )
+            ).filter((session): session is Session => !!session);
+          } else {
+            const session = await this.client.call<Session>('session/read', { session_id: scope.session_id });
+            const [rows, paths] = await Promise.all([
+              this.client.call<Session[]>('session/collaboration', { session_id: scope.session_id }),
+              this.client.call<Branch[]>('session/branches', { session_id: scope.session_id }),
+            ]);
+            const verified = await this.client.call<Session>('session/read', {
+              session_id: scope.session_id,
+            });
+            if (session.revision !== verified.revision) continue;
+            sessions = [verified, ...rows.filter((row) => row.id !== verified.id)];
+            branches = paths;
+            try {
+              projects = [
+                await this.client.call<Project>('project/read', { project_id: session.project_id }),
+              ];
+            } catch (error) {
+              if (!(error instanceof RpcError) || error.kind !== 'NotFound') throw error;
+            }
+          }
+        } catch (error) {
+          if (!valid()) return;
+          if (version !== observation.version) continue;
+          throw error;
+        }
+        if (!valid()) return;
+        if (version !== observation.version) continue;
+        observation.projects = projects;
+        this.metadata({ scope, projects, sessions, branches });
+        for (const session of missing)
+          if (this.directory.sessions.get(session.id) === session)
+            this.change({ kind: 'session_deleted', session_id: session.id });
+        return;
+      }
+    })();
+    observation.metadata = pending;
+    void pending
+      .finally(() => {
+        if (observation.metadata === pending) observation.metadata = undefined;
+      })
+      .catch(() => {});
+    return pending;
+  }
   private ensure(key: string, observation: Observation): Promise<void> {
-    if (!this.client.connected || this.desired.get(key) !== observation || observation.id)
-      return Promise.resolve();
+    if (!this.client.connected || this.desired.get(key) !== observation) return Promise.resolve();
     if (observation.pending) return observation.pending;
     if (observation.failure) return Promise.reject(observation.failure);
+    if (observation.id) return Promise.resolve();
     const generation = this.generation;
     const valid = () => generation === this.generation && this.desired.get(key) === observation;
-    observation.pending = this.client
-      .subscribe(
-        observation.scope,
-        (snapshot) => {
-          if (valid()) {
-            if (snapshot.scope.kind === 'session') observation.projects = snapshot.projects;
-            this.install(snapshot);
-          }
-        },
-        (event) => {
-          if (valid()) this.change(event);
-        },
-        (requestId, page) => {
-          if (valid() && observation.scope.kind === 'session')
-            this.receivePage(observation.scope.session_id, requestId, page);
-        },
-      )
-      .then((id) => {
-        if (valid()) {
-          observation.id = id;
-          this.publish();
-          if (observation.scope.kind === 'session') this.ready(observation.scope.session_id);
-        } else if (generation === this.generation && this.client.connected)
-          void this.client.unsubscribe(id).catch(() => {});
-      })
+    observation.pending = (async () => {
+      const registering = this.client.subscribe(observation.scope, (event) => {
+        if (!valid()) return;
+        if (
+          [
+            'project_changed',
+            'projects_changed',
+            'session_changed',
+            'branches_changed',
+            'sessions_changed',
+          ].includes(event.kind)
+        ) {
+          void this.invalidateMetadata(key, observation)?.catch((error) => {
+            if (valid()) this.detailError(error);
+          });
+        } else {
+          if (event.kind === 'session_deleted')
+            void this.invalidateMetadata(key, observation)?.catch((error) => {
+              if (valid()) this.detailError(error);
+            });
+          this.change(event);
+        }
+      });
+      observation.registered = true;
+      if (observation.scope.kind === 'session') this.opened(observation.scope.session_id);
+      await registering;
+      if (!valid()) return;
+      observation.id = key;
+      await this.invalidateMetadata(key, observation);
+      if (!valid()) return;
+      this.publish();
+      if (observation.scope.kind === 'session') this.ready(observation.scope.session_id);
+    })()
       .catch((error: unknown) => {
-        if (valid() && this.client.connected && observation.scope.kind === 'session')
-          observation.failure = error instanceof Error ? error : new Error(String(error));
+        if (valid() && this.client.connected) {
+          if (observation.registered) {
+            observation.registered = false;
+            void this.client.unsubscribe(observation.scope).catch(() => {});
+          }
+          observation.id = undefined;
+          if (observation.scope.kind === 'session')
+            observation.failure = error instanceof Error ? error : new Error(String(error));
+        }
         throw error;
       })
       .finally(() => {
         if (!valid()) return;
         observation.pending = undefined;
-        if (observation.failure) this.publish();
+        this.publish();
       });
     return observation.pending;
   }
 }
-export const subscriptions = new Subscriptions(rpc);
+export const subscriptions = new Subscriptions(rpc, facts);

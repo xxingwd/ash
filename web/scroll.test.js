@@ -149,7 +149,7 @@ async function liveProcessAndVirtualization(browser) {
   const update = (seconds, item = items.at(-1)) => {
     item.body.elapsed_seconds = seconds;
     item.body.text = `过程更新 ${seconds} ` + '新增内容 '.repeat(seconds * 80);
-    fixture.event({ kind: 'item_update', update: { session_id: id, turn_id: live.id, item } });
+    fixture.event({ kind: 'items_changed', session_id: id, turn_id: live.id, item_ids: [item.id] });
   };
   try {
     await page.goto(process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:8092');

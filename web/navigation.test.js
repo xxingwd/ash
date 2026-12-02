@@ -1,6 +1,6 @@
 import { chromium } from 'playwright';
 import assert from 'node:assert/strict';
-import { makeTurnSession, turnSnapshot, mockTurnRpc, waitForApp, clickNewSession } from './test-helpers.js';
+import { makeTurnSession, turnFixture, mockTurnRpc, waitForApp, clickNewSession } from './test-helpers.js';
 
 const browser = await chromium.launch({
   executablePath: process.env.ASH_WEB_BROWSER_PATH,
@@ -25,74 +25,75 @@ const held = new Map(),
 const creationStarted = Promise.withResolvers(),
   creationReceipt = Promise.withResolvers(),
   creationObserved = Promise.withResolvers(),
-  creationSnapshot = Promise.withResolvers();
-let registration = 0,
-  hold = true,
+  creationHistory = Promise.withResolvers();
+let hold = true,
   finishModels;
-let projectSnapshotGate;
+let projectReadGate;
 await page.addInitScript(() => localStorage.setItem('ash.last-session', JSON.stringify({ id: 'a' })));
-await mockTurnRpc(page, async (call, socket) => {
-  calls.push(call);
-  switch (call.method) {
-    case 'model/list':
-      await new Promise((resolve) => {
-        finishModels = resolve;
-      });
-      return {
-        current: 'fixture/coding',
-        choices: [
-          { id: 'fixture/coding', name: 'Fixture', provider: 'fixture', current: true, recent: true },
-        ],
-      };
-    case 'subscription/unsubscribe':
-      observations.delete(call.params.subscription_id);
-      return null;
-    case 'subscription/subscribe': {
-      const scope = call.params.scope,
-        id = String(++registration);
-      observations.set(id, { scope, socket });
-      if (scope.kind === 'project' && projectSnapshotGate) {
-        projectSnapshotGate.started.resolve();
-        await projectSnapshotGate.snapshot.promise;
+await mockTurnRpc(
+  page,
+  async (call, socket, rpcState) => {
+    calls.push(call);
+    switch (call.method) {
+      case 'model/list':
+        await new Promise((resolve) => {
+          finishModels = resolve;
+        });
+        return {
+          current: 'fixture/coding',
+          choices: [
+            { id: 'fixture/coding', name: 'Fixture', provider: 'fixture', current: true, recent: true },
+          ],
+        };
+      case 'subscription/unsubscribe':
+        observations.delete(JSON.stringify(call.params.scope));
+        return null;
+      case 'subscription/subscribe': {
+        const scope = call.params.scope,
+          id = JSON.stringify(scope);
+        observations.set(id, { scope, socket });
+        rpcState.seed(turnFixture(scope, [project], sessions));
+        return null;
       }
-      if (scope.kind === 'session' && hold) {
-        try {
-          await new Promise((resolve, reject) => held.set(scope.session_id, { resolve, reject }));
-        } catch (error) {
-          observations.delete(id);
-          throw error;
+      case 'session/history': {
+        const { session_id } = call.params;
+        const selected = sessions.find((session) => session.id === session_id);
+        if (!selected) throw Object.assign(new Error('not found'), { kind: 'NotFound' });
+        if (hold) {
+          if (!held.has(session_id)) held.set(session_id, Promise.withResolvers());
+          await held.get(session_id).promise;
         }
+        if (selected.title === 'Created draft') {
+          creationObserved.resolve();
+          await creationHistory.promise;
+        }
+        const text = `${selected.title} content\n\nFile: \`note.md\`\n\nLine: \`note.md:120\`\n\nLine: \`note.md:180\``;
+        return turnFixture({ kind: 'session', session_id }, [project], sessions, text).history;
       }
-      const selected = sessions.find((session) => session.id === scope.session_id);
-      if (scope.kind === 'session' && selected?.title === 'Created draft') {
-        creationObserved.resolve();
-        await creationSnapshot.promise;
-      }
-      return {
-        subscription_id: id,
-        snapshot: turnSnapshot(
-          scope,
-          [project],
-          sessions,
-          selected
-            ? `${selected.title} content\n\nFile: \`note.md\`\n\nLine: \`note.md:120\`\n\nLine: \`note.md:180\``
-            : undefined,
-        ),
-      };
+      case 'session/start':
+        sessions.push(makeTurnSession(call.params.session_id, project.id, { title: 'Created draft' }));
+        creationStarted.resolve();
+        await creationReceipt.promise;
+        return {
+          session_id: call.params.session_id,
+          branch_id: `${call.params.session_id}-branch`,
+          input_item_id: call.params.input_item_id,
+        };
+      default:
+        throw new Error(`Unexpected navigation RPC ${call.method}`);
     }
-    case 'session/start':
-      sessions.push(makeTurnSession(call.params.session_id, project.id, { title: 'Created draft' }));
-      creationStarted.resolve();
-      await creationReceipt.promise;
-      return {
-        session_id: call.params.session_id,
-        branch_id: `${call.params.session_id}-branch`,
-        input_item_id: call.params.input_item_id,
-      };
-    default:
-      throw new Error(`Unexpected navigation RPC ${call.method}`);
-  }
-});
+  },
+  {
+    history: true,
+    async readMetadata(call, metadata) {
+      if (call.method === 'project/sessions' && projectReadGate) {
+        projectReadGate.started.resolve();
+        await projectReadGate.read.promise;
+      }
+      return metadata.read(call.method, call.params);
+    },
+  },
+);
 await page.route('**/api/workspace/**', async (route) => {
   const url = new URL(route.request().url());
   reads.push(url.pathname);
@@ -119,11 +120,16 @@ await page.route('**/api/workspace/**', async (route) => {
 const choose = (id) => page.locator(`[data-sidebar-projects] .session-row[data-session="${id}"]`).click();
 const selected = (id) =>
   page.locator(`[data-sidebar-projects] .session-row[data-session="${id}"].selected`).waitFor();
+const waitForHistory = async (id) => {
+  for (let frame = 0; frame < 150 && !held.has(id); frame++)
+    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(resolve)));
+  assert.ok(held.has(id), `History for ${id} started without waiting for previous reads`);
+};
 const content = (id) =>
   page.locator('#conversation').getByText(`Session ${id.toUpperCase()} content`, { exact: false }).waitFor();
 try {
   await page.goto(`${process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:5207'}/sessions/a`);
-  // The deep link remains loading until its intentionally held observation is released.
+  // The deep link remains loading until its intentionally held history read is released.
   await page.locator('[data-sidebar-projects] .session-row[data-session="a"]').waitFor();
   assert.equal(
     new URL(page.url()).pathname,
@@ -131,9 +137,10 @@ try {
     'The restored session has a canonical browser path',
   );
   await page.waitForFunction(() => document.querySelector('.session-row[data-session="a"]'));
-  assert.ok(held.has('a'), 'Initial detail loads in the background');
+  await waitForHistory('a');
   await choose('b');
   await selected('b');
+  await waitForHistory('b');
   assert.equal(new URL(page.url()).pathname, '/sessions/b');
   assert.equal(await page.locator('#message-input').getAttribute('placeholder'), '向 Ash 发送消息…');
   assert.equal(
@@ -143,7 +150,7 @@ try {
   );
   await choose('c');
   await selected('c');
-  assert.ok(held.has('b') && held.has('c'), 'The latest click starts without waiting for previous requests');
+  await waitForHistory('c');
   held.get('c').resolve();
   await content('c');
   held.get('b').reject(new Error('stale session B failure'));
@@ -185,15 +192,16 @@ try {
   );
   await page.locator('#message-input').fill('Draft A');
   hold = true;
+  held.clear();
   await choose('c');
   await selected('c');
-  // Cached transcript remains visible while its fresh subscription is pending.
+  // Cached transcript remains visible while its history refresh is pending.
   await content('c');
   assert.equal(await page.locator('#message-input').inputValue(), 'Draft C');
   assert.equal(
     await page.locator('.model-trigger').isEnabled(),
     true,
-    'A pending session subscription does not disable model selection',
+    'A pending history refresh does not disable model selection',
   );
   assert.equal(
     await page.getByRole('tab', { name: '文件', exact: true }).getAttribute('aria-selected'),
@@ -211,6 +219,7 @@ try {
     'false',
     'Each session retains its own browser visibility and selection',
   );
+  await waitForHistory('c');
   held.get('c').resolve();
   await page.locator('#message-input:not([disabled])').waitFor();
   await page.getByRole('tab', { name: '信息', exact: true }).click();
@@ -292,9 +301,9 @@ try {
   assert.equal(
     await composer.evaluate((node) => node === document.querySelector('#message-input')),
     true,
-    'The acknowledged start retains its composer while the snapshot is pending',
+    'The acknowledged start retains its composer while history is pending',
   );
-  creationSnapshot.resolve();
+  creationHistory.resolve();
   await page
     .locator('[data-sidebar-projects] .session-row.selected')
     .filter({ hasText: 'Created draft' })
@@ -341,15 +350,15 @@ try {
     'History and refresh never repeat the first send',
   );
 
-  projectSnapshotGate = { started: Promise.withResolvers(), snapshot: Promise.withResolvers() };
+  projectReadGate = { started: Promise.withResolvers(), read: Promise.withResolvers() };
   const base = new URL(page.url()).origin;
   await page.goto(`${base}/sessions/a`);
-  await projectSnapshotGate.started.promise;
+  await projectReadGate.started.promise;
   await page.evaluate((path) => {
     history.pushState(null, '', path);
     dispatchEvent(new PopStateEvent('popstate'));
   }, `/projects/${project.id}`);
-  projectSnapshotGate.snapshot.resolve();
+  projectReadGate.read.resolve();
   await waitForApp(page);
   await page.locator('#message-input').waitFor();
   assert.equal(
@@ -362,7 +371,7 @@ try {
     0,
     'An explicit project URL opens its draft instead of restoring the last session',
   );
-  projectSnapshotGate = null;
+  projectReadGate = null;
 
   await page.goto(`${base}/sessions/missing`);
   await waitForApp(page);
@@ -379,7 +388,7 @@ try {
   );
   assert.deepEqual(errors, []);
   console.log(
-    'Navigation: delayed and reversed responses, stale errors, shared leases, retained workspace, receipt-before-snapshot creation, history and refresh pass',
+    'Navigation: delayed and reversed responses, stale errors, released scopes, retained workspace, receipt-before-history creation, history and refresh pass',
   );
 } catch (error) {
   console.error(await page.locator('body').innerText());

@@ -27,11 +27,12 @@ import '/src/theme';
 import '/src/styles.css';
 const text = Array.from({length: 60}, (_, i) => 'Thinking line ' + i).join('\\n\\n');
 const [item, setItem] = createSignal({id:'thought',turn_id:'turn',position:0,durability:'temporary',body:{kind:'reasoning',text,elapsed_seconds:2,finished:false}});
+facts.sessions.set('session', {selected_branch_id:'branch'});
 subscriptions.identity = () => 'fixture';
 subscriptions.retainDetail = () => ({load: async () => {}, release: () => {}});
 const pane = {paneId:'primary', domId: id => id, itemDomId: id => id, target: () => ({kind:'empty'}), reading: () => ({}), readOnly: () => false, refs:{}};
 window.updateThought = (value) => setItem(old => ({...old, ...value, body:{...old.body,...value.body}}));
-window.publishThoughtDetail = (text) => {facts.details.set('thought',{...item(),body:{...item().body,text}}); itemContent.publish();};
+window.publishThoughtDetail = (text) => {facts.content('session').details.put('branch',{...item(),body:{...item().body,text}}); itemContent.publish();};
 function Fixture() { return <SessionPaneContext.Provider value={pane}><main class="conversation" id="conversation"><div class="process-window" id="process" style="height: 280px; overflow: auto"><ItemStep observed="session" sessionId="session" item={item()} running={true} expanded={new Set()} process={true} /></div></main></SessionPaneContext.Provider>; }
 render(() => <Router><Route path="*all" component={Fixture} /></Router>, document.getElementById('root'));
 `

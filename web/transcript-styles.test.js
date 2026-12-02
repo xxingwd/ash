@@ -10,7 +10,6 @@ import {
   mockTurnConversation,
   toolItem,
 } from './test-fixtures/conversation.js';
-import { notify } from './test-fixtures/rpc.js';
 
 const server = await createServer({
   root: fileURLToPath(new URL('.', import.meta.url)),
@@ -93,20 +92,12 @@ async function fixture(page) {
       messageItem(turn.id, 'answer', 6, markdown),
     ],
     details,
-    handle: (call, socket) => {
+    handle: (call) => {
       if (call.method !== 'session/itemDetail' || call.params.item_id !== 'raw') return undefined;
       const count = (attempts.get('raw') ?? 0) + 1;
       attempts.set('raw', count);
       if (attempts.get('allow')) return undefined;
-      notify(socket, 'page', {
-        subscription_id: call.params.subscription_id,
-        request_id: call.params.request_id,
-        page: {
-          kind: 'error',
-          error: { kind: 'Conflict', message: 'tool detail fixture failure', item_id: 'raw' },
-        },
-      });
-      return null;
+      throw Object.assign(new Error('tool detail fixture failure'), { kind: 'Conflict' });
     },
   });
   return attempts;

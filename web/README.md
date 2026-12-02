@@ -6,8 +6,11 @@ The experimental React client has been moved out of the repository.
 The client uses Turn/Item with shared Branch cursors.
 Architecture is in [DESIGN.md](../DESIGN.md). The breaking data boundary is in [MIGRATING.md](../MIGRATING.md).
 
-Project and session observations deliver flat session summaries. The sidebar, Agent tree, board
-and Bot overview share a parent-to-children index derived from those summaries. The index rebuilds
+Project and session subscriptions deliver change hints; directory and collaboration queries return
+flat session summaries. Absence from a project query is not a deletion: only a deletion hint or a
+`NotFound` for that session can clear its local draft and recovery records. A branch list is installed
+only for the session revision against which it was read. The sidebar, Agent tree, board and Bot
+overview share a parent-to-children index derived from the summaries. The index rebuilds
 only when a visible parent-child relation changes, and the board computes descendant counts once
 for all cards. Each view keeps its own order and disclosure state. Bot configuration and channel
 threads keep their separate API.
@@ -23,7 +26,7 @@ The transcript has three independent read levels, without changing Turn/Item sto
   user Steer/promoted Followup remain direct rows; other adjacent public content forms process groups.
   Private position gaps and directory page boundaries do not split a logical group. Group headings use
   server range statistics, not counts inferred from loaded members or copied from the whole Turn.
-- Opening a group reads only its bounded `session/groupItems` pages. Opening one tool leases its
+- Opening a group reads only its bounded `session/groupItems` pages. Opening one tool reads its
   `session/itemDetail`. All expanded groups use the same TanStack virtual list regardless of size or
   page count. Closing a group removes cold members; focused, selected and reading-anchor members
   retain their identity. The process viewport owns
@@ -31,23 +34,23 @@ The transcript has three independent read levels, without changing Turn/Item sto
 
 Transcript inputs use the same bubble as user messages, with a muted source label for non-user
 inputs. Only input from a verified direct child delivered into an existing Turn uses the compact
-source link and one-line excerpt. Expanding it shows original text and attachments and leases long
+source link and one-line excerpt. Expanding it shows original text and attachments and reads long
 detail only when needed. Turn starters, queue rows, and process grouping keep their existing placement.
 Context compaction shows one
 compact row: status text while running or cancelled, a collapsed `上下文摘要` with a trailing chevron
-when complete, and `上下文压缩失败` with expandable error details on failure. Expanding the row leases
+when complete, and `上下文压缩失败` with expandable error details on failure. Expanding the row reads
 its detail without changing the Turn or group disclosure.
 
 The completed Turn's copy action uses the selected history range's last assistant Text identity, even
 when a tool or image follows it. Blank final Text has no copy action. Clicking loads the target through
-the existing detail lease; a delayed result after a branch switch does not write to the clipboard.
+a direct detail query; a delayed result after a branch switch does not write to the clipboard.
 This does not change which rows render when the Turn is collapsed.
 
 The outer status shows the execution state, elapsed time, and available per-Turn statistics. The
 server supplies counts of confirmed tool calls and deduplicated files successfully edited or written
 through the selected branch's visible cutoff. The client omits zero counts, labels unknown file
-counts and marks partial statistics as Loaded (`已加载`). These statistics come from the Turn baseline
-and confirmed updates; opening or paging through the directory, group or Debug does not calculate
+counts and marks partial statistics as Loaded (`已加载`). These statistics come from the history page. A `turn_changed` hint refreshes the affected Turn
+through an anchored history query; opening or paging through the directory, group or Debug does not calculate
 the outer counts. Canonical token usage remains available for execution accounting, not in the status.
 
 The outer status remains one control with a small trailing chevron when its process can be opened.
@@ -64,9 +67,9 @@ Cold opens request `latest`. The directory supplies the exact group `start`/`end
 in the per-Turn statistics. A group places its tail after the async page mounts, before checking its
 paging edges. Upward reads prepend through the returned cursor and retain the visible Item and offset.
 
-Directory rows, member ranges and details have separate observation leases and share the existing
-cache budget. `timeline_changed` refreshes directory metadata. Body-only previews of existing
-assistant or reasoning Items and leased detail updates publish to Item readers, not to the directory
+Directory and group pages are direct results retained in bounded client windows; no read
+registers a server lease. `timeline_changed` refreshes directory metadata. `items_changed` carries only Item IDs; the client batches visible preview reads through `session/itemOverviews` and refreshes open details separately. Body-only previews of existing
+assistant or reasoning Items and direct detail refreshes publish to Item readers, not to the directory
 or visible-membership projection. New membership, placement, confirmation and display eligibility
 still invalidate the transcript structure. Overlapping groups inherit pane disclosure identity,
 while ItemId always owns member identity; connected host moves preserve focus and precise selection.
@@ -74,25 +77,27 @@ Each process group remembers its own reading anchor within the pane. The pane al
 manual disclosure choice per Turn or group and execution phase; defaults apply when no choice exists.
 A running group stays automatically open between tool batches rather than blinking shut whenever no
 member is active for a moment. After reconnect to the same instance and branch, completed transcript
-history stays visible while bounded reads bridge the fresh tail to the old window. Old ranges are
-read-only and never released against the new observation. If the bridge cannot be proven, the client
-reports the error and shows only newly verified history. Fully visible completed Turns can retain
-already-read directory and group pages as bounded fixed content, not live leases. Expanded confirmed
-details stay mounted while reacquiring their own lease. Active temporary facts are rebuilt from the
-new observation; truncated branch prefixes do not use the completed-process cache.
-`history-reconnect.ts` binds each pass to the observations present when it starts and bridges the gap
-serially (at most twelve reads of twenty Turns per session). The projection still owns page installation
-and retires the offline window only for the current observation and branch. In `web/`, run
-`node history-reconnect.test.js` for the delayed bridge or
-`ASH_WEB_TEST_PHASE=bridge-error node history-reconnect.test.js` for a failed bridge. Run
+history stays visible while ordinary reads revalidate the reading anchor and current tail. Disconnected
+windows are not displayed as adjacent: normal forward pagination at the reading boundary loads the
+intervening Turns, without a background gap traversal. Old reading windows are local and read-only
+while the new scope is verified. Fully visible completed Turns can retain
+already-read directory and group pages as bounded fixed content. Confirmed Item details belong to
+one session's detail store, keyed by branch and Item. Recent details survive closing a reader or
+switching sessions; reopening shows cached content immediately, with loading shown only when no
+content is available. Panes share data, not expansion, scroll, or focus. A change hint can trigger
+revalidation while the current detail remains visible. Temporary details are not retained after the
+last reader closes or across disconnects; a removed Item invalidates its cache entries.
+`history-reader.ts` owns `session/history` for initial load, reconnect, Turn refresh and paging.
+Panes requesting the same page share one read and install; each pane keeps its own reading anchor.
+In `web/`, run `node history-reconnect.test.js` to verify a disconnected tail, preserved selection,
+and forward paging; set `ASH_WEB_TEST_PHASE=forward-error` to exercise retry. Run
 `node tool-reconnect.test.js` with the isolated SQLite/RPC fixture for the tool and offline cancellation
 regression.
 
 `timeline-reader.ts` owns directory/member requests and explicit retries; a failed tail refresh
 never proceeds to its optional anchor read, and its error remains visible even after the Turn
 collapses. `item-placement.tsx` owns stable node moves; `process-viewport.ts` owns virtualization,
-read anchors and pagination, not subscriptions. A live observation whose range release fails twice
-is disconnected and rebuilt through the normal lifecycle rather than silently accumulating leases.
+read anchors and pagination, not subscriptions.
 Markdown details select the component's `detail` variant for compact, naturally sized code blocks;
 process/tool ancestors do not override code-block internals.
 
@@ -104,8 +109,7 @@ Details and verification receipts are in [the timeline rendering delivery record
 
 The session sidebar's Debug tab keeps its branch filter, disclosures and scroll position with the
 owning workspace. Its read-only `session/debugTurns` index covers all branches and detached
-inputs, in bounded pages. Expanding a Turn reads confirmed public Items through the shared
-observation; Item details load on disclosure. Provider continuation, context baselines
+inputs, in bounded pages. Expanding a Turn reads confirmed public Items using direct Debug RPC results; Item details load on disclosure. Provider continuation, context baselines
 and image bytes remain outside these public facts. New messages offer an explicit refresh without
 moving the current reader. Run `npm --prefix web run test:debug` against an isolated browser fixture
 seeded by `turn-cutover.test.js`; set `ASH_WEB_TEST_URL` and `ASH_WEB_TEST_SESSION` to that fixture.
@@ -113,7 +117,7 @@ seeded by `turn-cutover.test.js`; set `ASH_WEB_TEST_URL` and `ASH_WEB_TEST_SESSI
 Tool headers use the bounded `ItemOverview.body.description` (up to 160 Unicode characters) when
 there is no resource label, so commands, search patterns and MCP summaries remain visible without
 fetching full arguments. A file, edit, URL or session resource keeps its existing navigation target.
-Expanding a tool leases one `session/itemDetail` for both input and output; text, reasoning and tools
+Expanding a tool reads one `session/itemDetail` for both input and output; text, reasoning and tools
 share the same visible-detail lifecycle. Tool results use `{Ok:{text,attachments,...}}` or `{Err:string}`:
 the UI renders output/error text, webfetch Markdown and attachment resources, not the Result envelope.
 Run `npm --prefix web run test:tools` for the current Turn/Item real-component regression; it starts
@@ -271,14 +275,16 @@ responses and no configuration writes.
 
 Navigation uses Solid Router with resource paths: `/` is the workspace home, `/projects/:id`
 represents a project's local draft, and `/sessions/:id` identifies a durable conversation.
-The router owns browser history and direct page entry; the store and `SessionView` retain server
-facts and local interaction state across route changes. The Rust asset fallback serves the embedded
+The router owns browser history and direct page entry. The session directory addresses one content
+store per `SessionId`, available to direct reads before draft recovery. `SessionView` shares that
+store and draft/operation state across panes; scroll, disclosure and focus stay pane-local.
+Writes validate their own target and prerequisites without waiting for an observation snapshot. The Rust asset fallback serves the embedded
 application shell for these page paths while keeping API and asset errors as 404 responses.
-A direct conversation route uses its own observation baseline, including the listed owning project,
+A direct conversation route uses its own observation metadata, including the listed owning project,
 without waiting for the sidebar registry or other project session lists. The pane takes over the same
-subscription rather than fetching a second history snapshot. Missing sessions stay at their requested
+subscription and shares the target session's direct history queries. Missing sessions stay at their requested
 URL with an empty state; transport errors provide a retry. The board mounts before its saved preview
-is ready. Project session lists load independently, one snapshot at a time. The selected project is
+is ready. Project session lists load independently, as direct reads. The selected project is
 derived from the current `SessionView`; it has no separate selection state.
 Run `npm --prefix web run test:session-route` against an isolated Vite URL to check these boundaries.
 Sidebar preferences are browser-local: project collapse and manually expanded Agent trees use
@@ -394,20 +400,22 @@ so independent frontend builds cannot delete Rust compilation inputs. Runtime as
 revalidate HTML/bootstrap, and cache content-hashed chunks immutably.
 
 The source stays flat: `protocol.ts` is generated from the explicit Rust DTOs in
-`ash-web/src/dto.rs` and imported directly. `state.ts` owns canonical facts by identity,
-`rpc.ts` owns one JSON-RPC WebSocket. `subscriptions.ts` shares and releases scoped observations,
-rejects obsolete callbacks, and derives synchronization readiness. `controller.ts` owns selection and
+`ash-web/src/dto.rs` and imported directly. `state.ts` routes directory metadata; `SessionContent` owns each session’s content.
+`rpc.ts` owns one JSON-RPC WebSocket. `subscriptions.ts` shares and releases scoped invalidation subscriptions.
+History and draft can be used while a subscription retries; a ready subscription is not a read or send gate. `controller.ts` owns selection and
 business operations; selecting a conversation performs no network request itself. `actions.ts` connects components to those operations. There is no session REST/SSE fallback
 or periodic status query. Vite proxies both `/rpc` and resource `/api` requests, including PTYs.
 
 `npm run test:observation-lifecycle` checks real observation ownership against an isolated Vite/host
 fixture (set `ASH_WEB_TEST_URL`; the test uses Vite's `/src/rpc.ts` module for the second client's
-explicit actions). It delays real subscribe responses/snapshots until their pane is disposed, verifies
-late unsubscribe acknowledgement and mounted-scope-only restoration, then uses two independent browser
-contexts for Withdraw/Stop/offline recovery/page destruction. Confirmed DOM identity, selection endpoints,
+explicit actions). It withholds a real history reply through send acknowledgement, then switches the
+branch during IndexedDB submission persistence: the old target is rejected, the draft remains intact,
+and a new send commits to the selected branch. It also delays real subscribe acknowledgements until
+their pane is disposed, verifies late unsubscribe acknowledgement and mounted-scope-only restoration,
+then uses two independent browser contexts for Withdraw/Stop/offline recovery/page destruction. Confirmed DOM identity, selection endpoints,
 draft, reading anchor and server execution/queue/Goal facts must remain intact; a retained queued input
-cannot be consumed and Active alone cannot arm continuation. Snapshot comparisons exclude only fresh
-read-range identities, not business facts. UI readiness is awaited after snapshot installation.
+cannot be consumed and Active alone cannot arm continuation. Metadata, history, and queue are read
+separately; their business facts must not change as a result of reconnecting.
 
 This Linux desktop Chromium regression complements `test:reconnect`, `test:session`, App observer budget
 and cancellation tests, and real WebSocket teardown tests. `test:messages` separately exercises temporary
@@ -428,15 +436,15 @@ affected project input recovery, but does not prevent unrelated existing session
 the same view and workspace to the server session, clears the submitted draft if unchanged, and frees
 the project's new-session slot. If the destination was already opened, its separate draft remains intact.
 Each view owns its input and pending operations; reading position belongs to its pane, and
-server facts remain solely in `state.ts`. Returning to a cached session displays confirmed history from
+a single `SessionContent` owns server content for each SessionId. Returning to a cached session displays confirmed history from
 the same branch while a fresh subscription revalidates it. This cache shares the bounded history budget
-and does not hold an idle subscription; session and branch changes invalidate stale content. Sending
-waits for its current subscription, while drafting remains available offline. Model catalogs load
+and does not hold an idle subscription; session and branch changes invalidate stale content. Sending requires the connected, exact session and branch target, not a completed history refresh.
+Drafting remains available offline. Model catalogs load
 on connection and when opening the model selector; changing a session's selected model does not reload the catalog. Default-model and
 model-configuration changes do not broadcast to other clients; they read on their next load or selector open.
 Submissions keep their originating session when the user navigates away; navigation only controls
 which pane receives route and feedback updates.
-When the session target is known, its history subscription starts concurrently with local draft and
+When the session target is known, its scope registration and history reads start concurrently with local draft and
 pending-request restoration. The view is published after its local preparation; concurrent preparation
 of the same target shares the same view/workspace. Session mutations lock only their affected session IDs. Obsolete
 navigation cannot publish an older target, and deleted views reject pending restores and saves.
@@ -477,7 +485,7 @@ backup. Run `npm run test:recovery` for real-browser IndexedDB failure, multi-ta
 and local-model regressions. With an isolated `browser_fixture` backend and a Vite server proxying to
 it, run `npm run test:recovery-real` to verify lost-acknowledgement identity reuse and cross-tab
 conflicts against production RPC/SQLite. Run `node branch-recovery.test.js` with `ASH_WEB_TEST_URL`
-pointing to an isolated Vite server for real IndexedDB branch retries with mocked RPC v19: explicit
+pointing to an isolated Vite server for real IndexedDB branch retries with mocked RPC v20: explicit
 confirmation reuses the stored parameters, unknown outcomes retain them, and known conflicts unlock
 the composer without clearing the draft. `src/recovery.test.ts` and `src/session-recovery.test.ts`
 test the real request/transaction boundaries with fake-indexeddb.
@@ -699,28 +707,19 @@ A small Service Worker displays notifications and opens their session through th
 it does not intercept requests or cache resources. HTTPS (or localhost) and browser notification support
 are required. The page must remain open; server Web Push for closed pages is not implemented.
 
-The client subscribes to the project registry and complete project summaries. A Session snapshot
-contains a bounded recent-history page, the first queue page, branch cursors, lightweight active
-Turn and Agent summaries, and configuration/usage. Earlier history, additional queue items and
-process items load through scoped page requests. Full tool inputs and results load on disclosure.
-Snapshots, pages and later changes install through the same observation stream; project scopes do not
-load message bodies.
+The client registers project-directory, project, and session scopes. Registration replies contain no
+facts. The client loads session headers, branches, collaboration and project lists using ordinary
+RPC and combines invalidations received while queries are in flight. History and queue never depend
+on a subscription snapshot. The history query can include the
+visible active head; process and detail reads are separate. `history_changed` and `queue_changed`
+request revalidation, including when a read is already in flight.
 
-One client owner manages subscriptions for current and bound Agent panels, shares identical scopes
-and restores every still-used scope after reconnect. Components render state; they do not own model
-streams or separate recovery loops. Replacement snapshots and old-connection isolation restore
-observed ranges without business-command retries; confirmed history can be retained and needed
-ranges recovered by anchor rather than downloading the whole conversation.
-
-Message baselines carry public state, overview and the Parts required by their loaded ranges;
-MessageUpdate operations update those facts without replacing every Part on each event. The host
-keeps confirmed Parts durable and streams a temporary tail; retries and cancellation replace that
-tail with confirmed content. Stable MessageId/PartId identities preserve unchanged DOM and Markdown
-prefix nodes. Shared client facts and byte-bounded caches represent loaded content, not the complete
-server history. Releasing a range can evict unused cached content; expanding it reads it again while
-pane-local anchors and disclosures remain. Public attachment references are complete; image bytes,
-private provider continuation and credentials stay on the host. Queue order fields use decimal
-strings and BigInt.
+One client owner manages subscriptions for current and bound Agent panels and shares identical
+scopes. Reconnection uses ordinary latest and anchored queries; unchanged confirmed nodes keep
+their identities, and old connection or old branch responses cannot replace the current path.
+Live overview hints identify changed Items; bounded direct queries return current facts. Public attachment references are
+complete; image bytes, private provider continuation and credentials stay on the host. Queue order
+fields use decimal strings and BigInt.
 
 Running assistant messages show animated Working/Thinking text followed by elapsed time, input/output
 tokens, tool count and average generation speed, separated by dots. Metrics use compact k/m/b units; usage updates follow the
@@ -752,7 +751,7 @@ folded without moving the final Text or changing its height.
 
 During execution, loaded Steps and their process demand survive folds. Finished historical messages
 release folded process pages normally. A selection or focus in live process content temporarily retains
-its continuous suffix across folding and completion; clearing it releases the lease without requiring
+its continuous suffix across folding and completion; clearing it releases the local hold without requiring
 another stream update. Offscreen messages remain subject to MessageList's DOM window and shared cache
 limits; this is not an unbounded hidden history cache. Each pane keeps its window reading position and
 anchor; reader activity alone selects restoration anchors. Paging pauses window following. Reader
@@ -785,7 +784,7 @@ finish times are equal, so no duration is inferred). The receipt keeps only inpu
 edited one, and an empty prefix materializes no assistant message. The original input and its
 Delivery stay unchanged; editing restores only the text/image draft without sending.
 Original branch queues stay on their branch. Switching an active branch validates before cancelling,
-waits for execution to finish, then publishes a complete path snapshot to every observing client.
+waits for execution to finish, then publishes the selected branch metadata; observing clients read the new path.
 Saved destination SessionId/BranchId/MessageId identities make uncertain results retryable without
 duplicating work. Neither reads nor subscriptions activate execution.
 
@@ -1017,7 +1016,7 @@ or board-preview owner, without clearing drafts or replaying the request when re
 `test:notifications` uses full Chromium with browser notification permissions and a real Service Worker;
 it verifies delivery, quiet cases, duplicate scopes, click routing, snapshot recovery and settings.
 Chromium Headless Shell always denies notifications and cannot run this test.
-`test:reconnect` withdraws queued input through another client while offline and verifies snapshot recovery preserves the transcript, selection and draft.
+`test:reconnect` withdraws queued input through another client while offline and verifies ordinary re-reads preserve the transcript, selection and draft.
 `test:tool-input` checks complete preparing previews with a waiting-for-execution detail state, raw malformed input and copying, plus
 retained tool cards, input nodes, copy-button focus, selection and expansion through running/completion
 in both themes and viewport sizes.
@@ -1043,7 +1042,7 @@ grammar chunks; a lexer-call assertion verifies that frozen prose stays outside 
 `test:stability` checks retained DOM nodes, focus, selections and scroll positions during session
 status updates, input processing, tab reconnection, command search and streamed output.
 
-`test:branches` checks edit response/snapshot ordering, retained history nodes and reading position,
+`test:branches` checks branch receipt/invalidation ordering, retained history nodes and reading position,
 draft restoration, blocked concurrent submissions, deletion before a delayed reply, newer observed
 history, and failed or uncertain requests with mocked RPC.
 
@@ -1071,8 +1070,8 @@ URL directly. Run `test:settings` after suites that depend on the fixture model 
 intentionally edits that isolated catalog.
 
 New browser tests use `mockTurnRpc` from `test-fixtures/rpc.js` with Turn/Item data from
-`test-fixtures/turn.js`. Subscribe acknowledgements precede their snapshots; provide history, queue,
-process and detail pages in the current wire shape described by [PROTOCOL.md](../PROTOCOL.md).
+`test-fixtures/turn.js`. Subscription acknowledgements return `null`; provide identity invalidations
+and direct metadata, history, queue, process and detail results as described by [PROTOCOL.md](../PROTOCOL.md).
 For static transcript rendering, use `mockTextConversation` or pass native Turns, Items and details to
 `mockTurnConversation`. Stream and race scenarios send explicit events rather than diff fixture messages.
 

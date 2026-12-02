@@ -44,10 +44,7 @@ const fixture = await mockTurnConversation(page, {
   items,
 });
 const emitItem = (item) =>
-  fixture.event({
-    kind: 'item_update',
-    update: { session_id: sessionId, turn_id: turn.id, item },
-  });
+  fixture.event({ kind: 'items_changed', session_id: sessionId, turn_id: turn.id, item_ids: [item.id] });
 const refresh = () => fixture.event({ kind: 'timeline_changed', session_id: sessionId, turn_id: turn.id });
 const select = (locator) =>
   locator.evaluate((node) => {
@@ -137,19 +134,12 @@ try {
   tail.durability = 'confirmed';
   emitItem(tail);
   turn.state = conversationTurn(turn.id, { sessionId }).state;
-  fixture.event({
-    kind: 'turn_update',
-    update: {
-      session_id: sessionId,
-      turn_id: turn.id,
-      state: turn.state,
-      has_output: true,
-      copy_item_id: tail.id,
-    },
-  });
+  fixture.event({ kind: 'turn_changed', session_id: sessionId, turn_id: turn.id });
   refresh();
   await page.waitForFunction(
-    async () => (await import('/src/store.ts')).facts.turns.get('stream-turn')?.state.kind === 'finished',
+    async () =>
+      (await import('/src/store.ts')).facts.content('stream-receipt').turns.get('stream-turn')?.state.kind ===
+      'finished',
   );
   await assertSelection('用户补充内容');
   assert.ok(await savedBubble.evaluate((node) => node.isConnected));

@@ -318,12 +318,12 @@ async fn goal_changes_while_manual_summary_is_pending_are_reobserved_before_base
 async fn automatic_summary_reobserves_clear_and_manual_input_preempts_future_goal_rounds() {
     let directory = tempfile::tempdir().unwrap();
     let data = directory.path().join("data");
-    let model = Model::new(48_000, 14_000);
+    let model = Model::new(50_000, 14_000);
     let app = open(&data, model.clone()).await;
     let session = root(&app, directory.path()).await;
     submit(&app, session, &"confirmed historical task ".repeat(200)).await;
     drain(&app, session).await;
-    // The earlier 48 KiB prefix becomes compactable only after a second 14 KiB
+    // The earlier 50 KB prefix becomes compactable only after a second 14 KiB
     // exchange satisfies the raw recent-retention floor, without fake estimates.
     submit(&app, session, "recent confirmed task").await;
     drain(&app, session).await;
@@ -476,7 +476,7 @@ async fn summary_transport_stays_inside_one_goal_round_and_never_converts_failur
     for fail_summary in [false, true] {
         let directory = tempfile::tempdir().unwrap();
         let data = directory.path().join("data");
-        let model = Model::new(48_000, 14_000);
+        let model = Model::new(50_000, 14_000);
         let app = open(&data, model.clone()).await;
         let session = root(&app, directory.path()).await;
         submit(&app, session, &"confirmed historical task ".repeat(200)).await;

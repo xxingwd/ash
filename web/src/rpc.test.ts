@@ -1,6 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test';
 import { RpcClient } from './rpc';
-import type { Snapshot } from './protocol';
 import { bandwidth } from './bandwidth';
 import { Subscriptions } from './subscriptions';
 
@@ -28,26 +27,12 @@ class Socket {
     this.receive({ jsonrpc: '2.0', id: this.sent.at(-1)!.id, result });
   }
 }
-function snapshotFor(scope: Snapshot['scope']): Snapshot {
-  return {
-    scope,
-    history: null,
-    queue_next: null,
-    queue_range_id: null,
-    projects: [],
-    sessions: [],
-    branches: [],
-    turns: [],
-    items: [],
-  };
-}
-
 async function connect(client: RpcClient) {
   const connected = client.connect();
   const socket = Socket.instances.at(-1)!;
   socket.onopen?.();
   await Promise.resolve();
-  socket.respond({ protocol_version: 19, instance_id: 'test-instance' });
+  socket.respond({ protocol_version: 20, instance_id: 'test-instance' });
   await connected;
   return socket;
 }
@@ -62,35 +47,67 @@ afterEach(() => {
 });
 
 describe('RPC connection boundaries', () => {
-  it('requires protocol v19 and rejects obsolete versions', async () => {
-    for (const protocol_version of [18, 17, 16, 15, 14, 13, 12, 11, 10, 8]) {
+  it('requires protocol v20 and rejects obsolete versions', async () => {
+    for (const protocol_version of [19, 18, 17, 16, 15, 14, 13, 12, 11, 10, 8]) {
       const client = new RpcClient();
       const pending = client.connect();
       const rejected = expect(pending).rejects.toThrow('服务协议不匹配');
       const socket = Socket.instances.at(-1)!;
       socket.onopen?.();
       await Promise.resolve();
-      expect(socket.sent.at(-1)).toMatchObject({ method: 'initialize', params: { protocol_version: 19 } });
+      expect(socket.sent.at(-1)).toMatchObject({ method: 'initialize', params: { protocol_version: 20 } });
       socket.respond({ protocol_version, instance_id: 'old-instance' });
       await rejected;
       expect(socket.readyState).toBe(3);
     }
   });
 
-  it('requests five messages in the initial session subscription', async () => {
+  it('reads Debug pages directly without an observation and propagates RPC errors', async () => {
     const client = new RpcClient();
     const socket = await connect(client);
-    const pending = client.subscribe(
-      { kind: 'session', session_id: 's' },
-      () => {},
-      () => {},
-    );
+    const owner = new Subscriptions(client);
+    const turns = owner.debugTurns('s', null, 'cursor');
+    expect(socket.sent.at(-1)).toMatchObject({
+      method: 'session/debugTurns',
+      params: { session_id: 's', branch_id: null, before: 'cursor' },
+    });
+    const page = { branch_id: null, turns: [], before: null };
+    expect(socket.sent.at(-1)?.params).toEqual({ session_id: 's', branch_id: null, before: 'cursor' });
+    socket.respond(page);
+    await expect(turns).resolves.toEqual(page);
+    const position = { kind: 'latest' } as const;
+    const items = owner.debugItems('s', 'b', 't', position);
+    expect(socket.sent.at(-1)).toMatchObject({
+      method: 'session/debugItems',
+      params: { session_id: 's', branch_id: 'b', turn_id: 't', position },
+    });
+    expect(socket.sent.at(-1)?.params).toEqual({ session_id: 's', branch_id: 'b', turn_id: 't', position });
+    const itemPage = { range: {}, items: [] };
+    socket.respond(itemPage);
+    await expect(items).resolves.toEqual(itemPage);
+    const detail = owner.debugItemDetail('s', 'b', 'i');
+    expect(socket.sent.at(-1)).toMatchObject({
+      method: 'session/debugItemDetail',
+      params: { session_id: 's', branch_id: 'b', item_id: 'i' },
+    });
+    expect(socket.sent.at(-1)?.params).toEqual({ session_id: 's', branch_id: 'b', item_id: 'i' });
+    socket.receive({
+      jsonrpc: '2.0',
+      id: socket.sent.at(-1)!.id,
+      error: { code: -32602, message: 'not visible' },
+    });
+    await expect(detail).rejects.toThrow('not visible');
+    client.disconnect();
+  });
+
+  it('subscribes to a session without requesting a history snapshot', async () => {
+    const client = new RpcClient();
+    const socket = await connect(client);
+    const pending = client.subscribe({ kind: 'session', session_id: 's' }, () => {});
     expect(socket.sent.at(-1)?.params).toEqual({
       scope: { kind: 'session', session_id: 's' },
-      history_limit: 5,
     });
-    socket.respond({ subscription_id: '1' });
-    socket.receive({ jsonrpc: '2.0', method: 'snapshot', params: { subscription_id: '1', snapshot: {} } });
+    socket.respond(null);
     await pending;
     client.disconnect();
   });
@@ -112,46 +129,54 @@ describe('RPC connection boundaries', () => {
     expect(bandwidth.sample().received).toBe(after.received);
   });
 
-  it('rejects a subscription when installing its snapshot throws', async () => {
+  it('dispatches scope events even before subscribe resolves and unsubscribes by scope', async () => {
     const client = new RpcClient();
     const socket = await connect(client);
-    const subscription = client.subscribe(
-      { kind: 'projects' },
-      () => {
-        throw new Error('Invalid snapshot');
-      },
-      () => {},
-    );
-    const rejected = expect(subscription).rejects.toThrow('Invalid snapshot');
-    socket.respond({ subscription_id: '1' });
-    socket.receive({ jsonrpc: '2.0', method: 'snapshot', params: { subscription_id: '1', snapshot: {} } });
-    await rejected;
-    expect(socket.readyState).toBe(3);
-    client.disconnect();
-  });
-
-  it('installs the snapshot before the next notification can arrive', async () => {
-    const client = new RpcClient();
-    const socket = await connect(client);
+    const scope = { kind: 'projects' } as const;
     const seen: string[] = [];
-    const snapshot = snapshotFor({ kind: 'projects' });
-    const subscription = client.subscribe(
-      snapshot.scope,
-      () => seen.push('snapshot'),
-      () => seen.push('change'),
-    );
-    socket.respond({ subscription_id: '1' });
-    socket.receive({ jsonrpc: '2.0', method: 'snapshot', params: { subscription_id: '1', snapshot } });
+    const subscription = client.subscribe(scope, (event) => seen.push(event.kind));
     socket.receive({
       jsonrpc: '2.0',
       method: 'event',
-      params: { subscription_id: '1', event: { kind: 'session_deleted', session_id: 'removed' } },
+      params: { scope, event: { kind: 'projects_changed' } },
     });
-    expect(seen).toEqual(['snapshot', 'change']);
-    expect(await subscription).toBe('1');
+    expect(seen).toEqual(['projects_changed']);
+    socket.respond(null);
+    await subscription;
+    const release = client.unsubscribe(scope);
+    expect(socket.sent.at(-1)).toMatchObject({ method: 'subscription/unsubscribe', params: { scope } });
+    socket.respond(null);
+    await release;
     client.disconnect();
   });
 
+  it('orders release and re-subscribe of the same scope while ACK is delayed', async () => {
+    const client = new RpcClient();
+    const socket = await connect(client);
+    const scope = { kind: 'projects' } as const;
+    const first = client.subscribe(scope, () => {});
+    const release = client.unsubscribe(scope);
+    const seen: string[] = [];
+    const second = client.subscribe(scope, (event) => seen.push(event.kind));
+    expect(
+      socket.sent.filter((call) => call.method.startsWith('subscription/')).map((call) => call.method),
+    ).toEqual(['subscription/subscribe']);
+    socket.respond(null);
+    await first;
+    await vi.waitFor(() => expect(socket.sent.at(-1)?.method).toBe('subscription/unsubscribe'));
+    socket.respond(null);
+    await release;
+    await vi.waitFor(() => expect(socket.sent.at(-1)?.method).toBe('subscription/subscribe'));
+    socket.receive({
+      jsonrpc: '2.0',
+      method: 'event',
+      params: { scope, event: { kind: 'projects_changed' } },
+    });
+    expect(seen).toEqual(['projects_changed']);
+    socket.respond(null);
+    await second;
+    client.disconnect();
+  });
   it('preserves observation termination diagnostics when the socket closes', async () => {
     const client = new RpcClient();
     const socket = await connect(client);
@@ -175,46 +200,6 @@ describe('RPC connection boundaries', () => {
     });
     expect(socket.sent.map((call) => call.method)).toEqual(['initialize', 'model/list']);
     client.disconnect();
-  });
-
-  it.each(['initial snapshot', 'read page'])('recovers exactly once after a missing %s', async (missing) => {
-    vi.useFakeTimers();
-    const client = new RpcClient();
-    const socket = await connect(client);
-    const observations = new Subscriptions(client);
-    const disconnected = vi.fn(() => observations.reset());
-    client.onDisconnect = disconnected;
-    const scope = { kind: 'session', session_id: 'agent' } as const;
-    const lease = observations.retain(scope);
-    const ready = lease.ready;
-    let failed: Promise<unknown>;
-    if (missing === 'initial snapshot') {
-      failed = expect(ready).rejects.toThrow('初始页面超时');
-      socket.respond({ subscription_id: '1' });
-    } else {
-      socket.respond({ subscription_id: '1' });
-      const snapshot = snapshotFor(scope);
-      socket.receive({ jsonrpc: '2.0', method: 'snapshot', params: { subscription_id: '1', snapshot } });
-      await ready;
-      failed = expect(observations.queue('agent', 'branch', null)).rejects.toThrow('读取页面超时');
-      await vi.advanceTimersByTimeAsync(0);
-      expect(socket.sent.at(-1)?.method).toBe('session/queue');
-      socket.respond(null);
-    }
-    await vi.advanceTimersByTimeAsync(1);
-    const write = expect(client.call('session/send')).rejects.toMatchObject({ kind: 'OutcomeUnknown' });
-    await vi.advanceTimersByTimeAsync(119999);
-    await Promise.all([failed, write]);
-    expect(disconnected).toHaveBeenCalledTimes(1);
-    expect(client.connected).toBe(false);
-    socket.onclose?.();
-    expect(disconnected).toHaveBeenCalledTimes(1);
-    const replacement = await connect(client);
-    expect(replacement.sent.map((call) => call.method)).toEqual(['initialize']);
-    lease.release();
-    client.disconnect();
-    replacement.onclose?.();
-    expect(disconnected).toHaveBeenCalledTimes(1);
   });
 
   it('reports an unknown outcome on disconnect and ignores the replaced socket without retrying work', async () => {

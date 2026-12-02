@@ -3,7 +3,7 @@ import { chromium } from 'playwright';
 import {
   makeTurnSession,
   mockTurnRpc,
-  turnSnapshot,
+  turnFixture,
   waitForApp,
   readRecoveryValue,
   seedRecoveryAt,
@@ -57,16 +57,16 @@ async function scenario({
   const requests = [];
   let itemId = pending.id;
   const snapshot = (scope, includeItem) => {
-    const value = turnSnapshot(
+    const value = turnFixture(
       scope,
       [project],
       [session],
       includeItem && scope.kind === 'session' ? text : undefined,
     );
-    if (value.items.length) {
-      value.items[0].id = itemId;
-      value.items[0].body.source = { kind: 'user' };
-      value.items[0].body.submission = {
+    if (value.history?.items.length) {
+      value.history.items[0].id = itemId;
+      value.history.items[0].body.source = { kind: 'user' };
+      value.history.items[0].body.submission = {
         original_branch_id: branch,
         original_mode: storedMode,
         queue_order: '1',
@@ -77,12 +77,10 @@ async function scenario({
   };
   const publishBaseline = (sockets) => {
     const scope = { kind: 'session', session_id: session.id };
+    sockets.metadata.seed(snapshot(scope, true));
     for (const socket of sockets)
       for (let i = 0; i < 3; i++)
-        notify(socket, 'snapshot', {
-          subscription_id: JSON.stringify(scope),
-          snapshot: snapshot(scope, true),
-        });
+        notify(socket, 'event', { scope, event: { kind: 'history_changed', session_id: session.id } });
   };
   await page.addInitScript(
     ({ session }) => {
@@ -90,7 +88,7 @@ async function scenario({
     },
     { session },
   );
-  const sockets = await mockTurnRpc(page, async (call) => {
+  const sockets = await mockTurnRpc(page, async (call, _socket, rpcState) => {
     switch (call.method) {
       case 'model/list':
         return { current: '', choices: [] };
@@ -100,10 +98,8 @@ async function scenario({
         return null;
       case 'subscription/subscribe': {
         const scope = call.params.scope;
-        return {
-          subscription_id: JSON.stringify(scope),
-          snapshot: snapshot(scope, restored),
-        };
+        rpcState.seed(snapshot(scope, restored));
+        return null;
       }
       case 'session/send': {
         calls++;

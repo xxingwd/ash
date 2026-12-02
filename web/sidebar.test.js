@@ -1,7 +1,8 @@
+import { notifyChange, fixtureMetadata } from './test-fixtures/rpc.js';
 import { chromium } from 'playwright';
 import assert from 'node:assert/strict';
 import { mkdir } from 'node:fs/promises';
-import { makeTurnSession, mockTurnRpc, turnSnapshot, openSettings, setTheme } from './test-helpers.js';
+import { makeTurnSession, mockTurnRpc, turnFixture, openSettings, setTheme } from './test-helpers.js';
 
 const browser = await chromium.launch({
   executablePath: process.env.ASH_WEB_BROWSER_PATH,
@@ -50,10 +51,9 @@ const sessions = [
     updated_at: '2026-10-20T00:00:00.000000000Z',
   }),
 ];
-let registration = 0,
-  navigations = 0,
+let navigations = 0,
   projectSubscription;
-const sockets = await mockTurnRpc(page, (call) => {
+const sockets = await mockTurnRpc(page, (call, _socket, rpcState) => {
   if (call.method === 'model/defaults') return { model: 'fixture/coding', child_model: null };
   if (call.method === 'model/list')
     return {
@@ -78,13 +78,11 @@ const sockets = await mockTurnRpc(page, (call) => {
   if (call.method === 'subscription/unsubscribe') return null;
   if (call.method === 'subscription/subscribe') {
     const scope = call.params.scope,
-      id = String(++registration);
+      id = JSON.stringify(scope);
     if (scope.kind === 'project' && scope.project_id === project.id) projectSubscription = id;
     if (scope.kind === 'session') navigations++;
-    return {
-      subscription_id: id,
-      snapshot: turnSnapshot(scope, snapshotProjects, sessions),
-    };
+    rpcState.seed(turnFixture(scope, snapshotProjects, sessions));
+    return null;
   }
   throw new Error(`Unexpected sidebar RPC: ${call.method}`);
 });
@@ -177,14 +175,10 @@ async function checkLongCommandList() {
   sessions.push(...longList);
   const emit = (session) => {
     session.revision = String(BigInt(session.revision) + 1n);
-    for (const socket of sockets)
-      socket.send(
-        JSON.stringify({
-          jsonrpc: '2.0',
-          method: 'event',
-          params: { subscription_id: projectSubscription, event: { kind: 'session', view: session } },
-        }),
-      );
+    for (const socket of sockets) {
+      fixtureMetadata(socket).sessions.set(session.id, session);
+      notifyChange(socket, projectSubscription, { kind: 'session_changed', session_id: session.id });
+    }
   };
   longList.forEach(emit);
   await page.setViewportSize({ width: 1440, height: 960 });
@@ -551,14 +545,10 @@ async function checkProjectOrder() {
   const root = sessions.find((session) => session.id === 'root');
   root.revision = String(BigInt(root.revision) + 1n);
   root.updated_at = '2028-01-01T00:00:00.000000000Z';
-  for (const socket of sockets)
-    socket.send(
-      JSON.stringify({
-        jsonrpc: '2.0',
-        method: 'event',
-        params: { subscription_id: projectSubscription, event: { kind: 'session', view: root } },
-      }),
-    );
+  for (const socket of sockets) {
+    fixtureMetadata(socket).sessions.set(root.id, root);
+    notifyChange(socket, projectSubscription, { kind: 'session_changed', session_id: root.id });
+  }
   await page.waitForFunction(
     () =>
       document.querySelector('[data-sidebar-projects] .project-group .session-row')?.dataset.session ===
@@ -934,14 +924,10 @@ try {
   const selectedOption = await activeOption().elementHandle();
   const other = sessions.find((session) => session.id === 'other');
   other.updated_at = '2026-10-21T00:00:00.000000000Z';
-  for (const socket of sockets)
-    socket.send(
-      JSON.stringify({
-        jsonrpc: '2.0',
-        method: 'event',
-        params: { subscription_id: projectSubscription, event: { kind: 'session', view: other } },
-      }),
-    );
+  for (const socket of sockets) {
+    fixtureMetadata(socket).sessions.set(other.id, other);
+    notifyChange(socket, projectSubscription, { kind: 'session_changed', session_id: other.id });
+  }
   await page.waitForFunction(
     () =>
       document.querySelector(
@@ -1018,14 +1004,10 @@ try {
   const child = sessions.find((session) => session.id === 'child');
   child.updated_at = '2026-10-22T00:00:00.000000000Z';
   child.name = '活动更新';
-  for (const socket of sockets)
-    socket.send(
-      JSON.stringify({
-        jsonrpc: '2.0',
-        method: 'event',
-        params: { subscription_id: projectSubscription, event: { kind: 'session', view: child } },
-      }),
-    );
+  for (const socket of sockets) {
+    fixtureMetadata(socket).sessions.set(child.id, child);
+    notifyChange(socket, projectSubscription, { kind: 'session_changed', session_id: child.id });
+  }
   await page.waitForFunction(
     () =>
       document.querySelector('[data-sidebar-projects] .project-group .session-row[data-session="child"]')
@@ -1192,14 +1174,10 @@ try {
     title: '新增子任务',
   });
   sessions.push(late);
-  for (const socket of sockets)
-    socket.send(
-      JSON.stringify({
-        jsonrpc: '2.0',
-        method: 'event',
-        params: { subscription_id: projectSubscription, event: { kind: 'session', view: late } },
-      }),
-    );
+  for (const socket of sockets) {
+    fixtureMetadata(socket).sessions.set(late.id, late);
+    notifyChange(socket, projectSubscription, { kind: 'session_changed', session_id: late.id });
+  }
   await toggle('root').hover();
   await page.getByRole('tooltip').getByText('展开子 Agent（3）', { exact: true }).waitFor();
   await page.mouse.move(10, 10);

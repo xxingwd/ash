@@ -104,8 +104,10 @@ async fn oversized_completion_without_observers_keeps_running_queued_work() {
             )
         })
         .unwrap();
-    assert!(matches!(app.public_item(session, answer.id).await,
-        Err(AshError::App(AppError::ItemTooLarge { item_id })) if item_id == answer.id));
+    assert!(
+        matches!(app.item_detail(session, session, turn.branch_id, answer.id).await,
+        Err(AshError::App(AppError::ItemTooLarge { item_id })) if item_id == answer.id)
+    );
     let view = app.session(session).await.unwrap();
     assert_eq!(view.active_turn_id, None);
     assert_eq!(view.queued, 0);
@@ -118,7 +120,7 @@ async fn oversized_completion_without_observers_keeps_running_queued_work() {
 }
 
 #[tokio::test]
-async fn oversized_completion_only_closes_observers_leasing_that_item() {
+async fn oversized_detail_query_does_not_close_any_observer() {
     let dir = tempfile::tempdir().unwrap();
     // Quotes expand to two JSON bytes; the complete detail exceeds its byte limit.
     let model = OversizedAnswer::new("\"".repeat(crate::DETAIL_BYTES / 2));
@@ -132,36 +134,30 @@ async fn oversized_completion_only_closes_observers_leasing_that_item() {
     let mut affected = app.observer().await.unwrap();
     app.subscribe(
         affected.id(),
-        1,
         Scope::Session {
             session_id: session,
         },
     )
     .await
     .unwrap();
-    affected.recv().await.unwrap();
     let mut unaffected = app.observer().await.unwrap();
     app.subscribe(
         unaffected.id(),
-        1,
         Scope::Session {
             session_id: other_session,
         },
     )
     .await
     .unwrap();
-    unaffected.recv().await.unwrap();
-    let mut project_observer = app.observer().await.unwrap();
+    let project_observer = app.observer().await.unwrap();
     app.subscribe(
         project_observer.id(),
-        1,
         Scope::Project {
             project_id: project,
         },
     )
     .await
     .unwrap();
-    project_observer.recv().await.unwrap();
     send(&app, session, ItemId::new(), "large answer".into(), None)
         .await
         .unwrap();
@@ -173,72 +169,75 @@ async fn oversized_completion_only_closes_observers_leasing_that_item() {
         loop {
             match affected.recv().await {
                 Some(Observed::Change { change, .. }) => {
-                    if let Change::ItemUpdate { update } = change.as_ref() {
-                        if update.turn_id == execution
-                            && matches!(
-                                &update.item.body,
-                                crate::ItemPreview::Message {
-                                    source: crate::MessageSourcePreview::Assistant,
-                                    ..
-                                }
-                            )
-                        {
-                            break update.item.id;
+                    if let Change::ItemsChanged {
+                        turn_id, item_ids, ..
+                    } = change.as_ref()
+                    {
+                        if *turn_id == execution {
+                            let branch = app
+                                .session(session)
+                                .await
+                                .unwrap()
+                                .session
+                                .selected_branch_id;
+                            let items = app
+                                .item_overviews(
+                                    session,
+                                    session,
+                                    branch,
+                                    execution,
+                                    item_ids.clone(),
+                                )
+                                .await
+                                .unwrap();
+                            if let Some(item) = items.iter().find(|item| {
+                                matches!(
+                                    &item.body,
+                                    crate::ItemPreview::Message {
+                                        source: crate::MessageSourcePreview::Assistant,
+                                        ..
+                                    }
+                                )
+                            }) {
+                                break item.id;
+                            }
                         }
                     }
                 }
                 Some(Observed::Closed { reason }) => {
-                    panic!("observer closed before lease: {reason}")
+                    panic!("observer closed before detail read: {reason}")
                 }
-                None => panic!("observer ended before lease"),
-                _ => {}
+                None => panic!("observer ended before detail read"),
             }
         }
     })
     .await
     .unwrap();
-    app.read(
-        affected.id(),
-        1,
-        "detail".into(),
-        crate::ReadRequest::ItemDetail {
-            session_id: session,
-            item_id,
-        },
-    )
-    .await
-    .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            match affected.recv().await {
-                Some(Observed::Page {
-                    request_id,
-                    page: crate::ReadPage::ItemDetail { .. },
-                    ..
-                }) if request_id == "detail" => break,
-                Some(Observed::Closed { reason }) => {
-                    panic!("observer closed before completion: {reason}")
-                }
-                None => panic!("observer ended before detail lease"),
-                _ => {}
-            }
-        }
-    })
-    .await
-    .unwrap();
+    let branch = app
+        .session(session)
+        .await
+        .unwrap()
+        .session
+        .selected_branch_id;
+    let live = app
+        .item_detail(session, session, branch, item_id)
+        .await
+        .unwrap();
+    assert_eq!(live.durability, crate::ItemDurability::Temporary);
+    assert_eq!(live.turn_id, execution);
     model.release.notify_one();
-    let reason = tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             match affected.recv().await {
-                Some(Observed::Closed { reason }) => break reason,
-                Some(_) => {}
-                None => panic!("observer ended without an explicit size error"),
+                Some(Observed::Change { change, .. }) if matches!(change.as_ref(), Change::TurnChanged { turn_id, .. } if *turn_id == execution) => {
+                    if matches!(anchored_turn(&app, session, execution).await.turns[0].state, ash_core::TurnState::Finished { .. }) { break; }
+                },
+                Some(Observed::Closed { reason }) => panic!("detail change closed the observation: {reason}"),
+                None => panic!("observer ended before completion"),
+                _ => {}
             }
         }
-    })
-    .await
-    .unwrap();
-    assert_eq!(reason, AppError::ItemTooLarge { item_id });
+    }).await.unwrap();
     tokio::time::timeout(Duration::from_secs(10), app.drain(session))
         .await
         .unwrap()
@@ -251,7 +250,7 @@ async fn oversized_completion_only_closes_observers_leasing_that_item() {
         }
     ));
     assert!(
-        matches!(app.public_item(session, item_id).await, Err(AshError::App(AppError::ItemTooLarge { item_id: id })) if id == item_id)
+        matches!(app.item_detail(session, session, branch, item_id).await, Err(AshError::App(AppError::ItemTooLarge { item_id: id })) if id == item_id)
     );
     assert_eq!(*unaffected.closed.borrow(), None);
     assert_eq!(*project_observer.closed.borrow(), None);
@@ -267,13 +266,27 @@ async fn oversized_completion_only_closes_observers_leasing_that_item() {
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             match unaffected.recv().await {
-                Some(Observed::Change { change, .. }) if matches!(change.as_ref(), Change::TurnUpdate { update } if matches!(&update.state, Some(ash_core::TurnState::Finished { .. }))) => break,
+                Some(Observed::Change { change, .. }) => {
+                    if let Change::TurnChanged {
+                        session_id,
+                        turn_id,
+                    } = change.as_ref()
+                    {
+                        if matches!(
+                            anchored_turn(&app, *session_id, *turn_id).await.turns[0].state,
+                            ash_core::TurnState::Finished { .. }
+                        ) {
+                            break;
+                        }
+                    }
+                }
                 Some(Observed::Closed { reason }) => panic!("unrelated observer closed: {reason}"),
                 None => panic!("unrelated observer ended"),
-                _ => {}
             }
         }
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
     assert_eq!(*project_observer.closed.borrow(), None);
     app.shutdown().await.unwrap();
 }

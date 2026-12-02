@@ -3,7 +3,7 @@ import { Button } from '@kobalte/core/button';
 import { Collapsible } from '@kobalte/core/collapsible';
 import { useNavigate } from '@solidjs/router';
 import type { ItemOverview } from '../protocol';
-import { facts } from '../store';
+import { agents, facts } from '../store';
 import { createItemDetail } from '../item-detail';
 import { subscriptions } from '../subscriptions';
 import { useWorkspace } from '../workspace-context';
@@ -56,7 +56,15 @@ export function ToolDetail(props: {
     return value === undefined || value === null ? undefined : toolResult(value);
   });
   const resource = () => body()?.resource;
-  const resourceText = () => toolResourceText(resource() ?? null, props.directory);
+  const resourceText = () => {
+    const value = resource() ?? null;
+    if (value?.kind === 'session') {
+      agents.version();
+      const name = facts.sessions.get(value.session_id)?.name;
+      if (name) return name;
+    }
+    return toolResourceText(value, props.directory);
+  };
   const phase = () => body()?.phase;
   const running = () => phase() === 'preparing' || phase() === 'running';
   const failed = () => phase() === 'failed';
@@ -81,9 +89,10 @@ export function ToolDetail(props: {
       const signal = target.beginInspection();
       try {
         setInspectionError('');
-        await lease.load();
+        const detail = await lease.load();
         if (signal.aborted || !alive) return;
-        const input = facts.details.get(props.item.id)?.body;
+        const input = detail?.body;
+        if (input?.kind !== 'tool') throw new Error('工具详情不可用');
         const valueInput = input?.kind === 'tool' ? input.input : null;
         const edits = editsOf(
           valueInput && typeof valueInput === 'object' && !Array.isArray(valueInput)

@@ -1,8 +1,8 @@
-import { createEffect, createMemo, createSignal, onCleanup } from 'solid-js';
-import { conversation, facts, itemContent } from './store';
+import { createEffect, createMemo, createSignal, onCleanup, untrack } from 'solid-js';
+import { conversation, facts } from './store';
 import { subscriptions } from './subscriptions';
 
-/** Visible readers share one Item detail lease, with explicit retry after read failures. */
+/** A mounted reader owns demand and errors, not the lifetime of confirmed detail. */
 export function createItemDetail(props: {
   observed: string;
   sessionId: string;
@@ -10,51 +10,63 @@ export function createItemDetail(props: {
   needed: () => boolean;
 }) {
   const [error, setError] = createSignal('');
-  const [loading, setLoading] = createSignal(false);
+  const [pending, setPending] = createSignal(false);
   const [attempt, setAttempt] = createSignal(0);
   const demand = facts.reader();
-  // A confirmed detail may be displayed while the new observation proves the
-  // enclosing Turn. The fixed hold belongs only to this expanded reader.
-  const detail = createMemo(() => {
+  const branch = createMemo(() => {
     conversation.version();
-    itemContent.version();
-    return facts.details.get(props.itemId);
+    return facts.sessions.get(props.sessionId)?.selected_branch_id;
   });
-  const displayedConfirmed = createMemo(() => props.needed() && detail()?.durability === 'confirmed');
-  createEffect(() => {
-    if (displayedConfirmed()) onCleanup(facts.retainFixedDetail(props.itemId));
+  const scope = createMemo(() => {
+    conversation.version();
+    return facts.content(props.sessionId).branchScope;
   });
+  const detail = createMemo(() => {
+    const target = branch();
+    return target ? facts.content(props.sessionId).details.get(target, props.itemId) : undefined;
+  });
+  const needed = createMemo(() => props.needed());
   const recovering = createMemo(() => {
     conversation.version();
-    return facts.historyRecovering(props.observed);
+    return facts.existingContent(props.observed)?.historyRecovering();
+  });
+  const identity = createMemo(() => subscriptions.identity(props.observed));
+  const observedScope = createMemo(() => {
+    conversation.version();
+    return facts.existingContent(props.observed)?.sessionScope;
   });
   createEffect(() => {
     attempt();
-    if (!props.needed() || !subscriptions.identity(props.observed) || recovering()) return;
-    demand.use(props.sessionId, [props.itemId]);
-    const lease = subscriptions.retainDetail(props.observed, props.sessionId, props.itemId);
+    observedScope();
+    scope();
+    if (!needed() || !identity() || recovering()) {
+      setPending(false);
+      setError('');
+      return;
+    }
+    demand.use(props.observed, [props.itemId]);
+    const reader = subscriptions.retainDetail(props.observed, props.sessionId, props.itemId);
     let current = true;
     setError('');
-    setLoading(true);
-    void lease
-      .load()
+    setPending(true);
+    void untrack(reader.load)
       .catch((failure) => {
         if (current) setError(failure instanceof Error ? failure.message : String(failure));
       })
       .finally(() => {
-        if (current) setLoading(false);
+        if (current) setPending(false);
       });
     onCleanup(() => {
       current = false;
-      lease.release();
-      demand.use(props.sessionId, []);
+      reader.release();
+      demand.use(props.observed, []);
     });
   });
   onCleanup(demand.release);
   return {
     body: () => detail()?.body,
     error,
-    loading,
+    loading: () => pending() && !detail(),
     retry: () => setAttempt((value) => value + 1),
   };
 }

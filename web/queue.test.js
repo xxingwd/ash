@@ -1,8 +1,8 @@
 import { chromium } from 'playwright';
 import assert from 'node:assert/strict';
 import { mkdir } from 'node:fs/promises';
-import { makeTurnSession, mockTurnRpc, turnSnapshot, waitForApp, zeroUsage } from './test-helpers.js';
-import { notify } from './test-fixtures/rpc.js';
+import { makeTurnSession, mockTurnRpc, turnFixture, waitForApp, zeroUsage } from './test-helpers.js';
+import { fixtureMetadata, setFixtureBranch, notifyChange } from './test-fixtures/rpc.js';
 
 const browser = await chromium.launch({
   executablePath: process.env.ASH_WEB_BROWSER_PATH,
@@ -55,29 +55,32 @@ const entries = new Map(
     ];
   }).reverse(),
 );
-let registration = 0,
-  finishCancel,
+let finishCancel,
   finishPromote,
   finishMore,
   queueLoaded = false,
   cancelError = false;
+const claimedHistory = [];
 const subscriptions = new Map(),
   cancelled = [],
   promoted = [];
 const emit = (event) => {
-  for (const [subscription_id, { socket, scope }] of subscriptions)
-    if (scope.kind === 'session') notify(socket, 'event', { subscription_id, event });
+  for (const [scopeKey, { socket, scope }] of subscriptions)
+    if (scope.kind === 'session') notifyChange(socket, scopeKey, event);
+};
+const emitSession = (view) => {
+  for (const { socket } of subscriptions.values()) fixtureMetadata(socket).sessions.set(view.id, view);
+  emit({ kind: 'session_changed', session_id: view.id });
 };
 const snapshot = (scope) => {
-  const value = turnSnapshot(
+  const value = turnFixture(
     scope,
     [project],
     [session],
     scope.kind === 'session' ? '已有回复保持原位' : undefined,
   );
   if (scope.kind === 'session') {
-    const visible = [...entries.values()].filter(({ item }) => queueLoaded || item.id !== 'queued-44');
-    const history = value.turns[0];
+    const history = value.history?.turns[0];
     if (history) {
       history.state = {
         kind: 'running',
@@ -88,13 +91,17 @@ const snapshot = (scope) => {
         consumed_through: null,
       };
       value.branches[0].head = { kind: 'running', turn_id: history.id };
-      value.history.visible_cursor = null;
-      value.history.visible_ends = [null];
+      value.history.range.visible_cursor = null;
+      value.history.range.visible_ends = [null];
     }
-    value.turns.push(...visible.map(({ turn }) => turn));
-    value.items.push(...visible.map(({ item }) => item));
-    value.queue_range_id = 'queue-main';
-    value.queue_next = queueLoaded ? null : '9007199254741035';
+  }
+  if (scope.kind === 'session') {
+    for (const entry of claimedHistory) {
+      value.history.turns.push(entry.turn);
+      value.history.items.push(entry.item);
+      value.history.range.turn_ids.push(entry.turn.id);
+      value.history.range.visible_ends.push(null);
+    }
   }
   return value;
 };
@@ -102,124 +109,123 @@ await page.addInitScript(
   ({ session }) => localStorage.setItem('ash.last-session', JSON.stringify({ id: session.id })),
   { session },
 );
-await mockTurnRpc(page, async (call, socket) => {
-  switch (call.method) {
-    case 'model/list':
-      return {
-        current: 'fixture/coding',
-        choices: [
-          { id: 'fixture/coding', name: 'Fixture', provider: 'fixture', current: true, recent: true },
-        ],
-      };
-    case 'subscription/subscribe': {
-      const scope = call.params.scope,
-        subscription_id = String(++registration);
-      subscriptions.set(subscription_id, { socket, scope });
-      return { subscription_id, snapshot: snapshot(scope) };
-    }
-    case 'subscription/unsubscribe':
-      subscriptions.delete(call.params.subscription_id);
-      return null;
-    case 'session/queue': {
-      assert.equal(call.params.after, '9007199254741035');
-      await new Promise((resolve) => {
-        finishMore = resolve;
-      });
-      queueLoaded = true;
-      const entry = entries.get('queued-44');
-      notify(socket, 'page', {
-        subscription_id: call.params.subscription_id,
-        request_id: call.params.request_id,
-        page: {
-          kind: 'queue',
-          range_id: 'queue-more',
-          page: {
-            branch_id: session.selected_branch_id,
-            after: call.params.after,
-            turns: [entry.turn],
-            items: [entry.item],
-            next: null,
+await mockTurnRpc(
+  page,
+  async (call, socket, rpcState) => {
+    switch (call.method) {
+      case 'model/list':
+        return {
+          current: 'fixture/coding',
+          choices: [
+            { id: 'fixture/coding', name: 'Fixture', provider: 'fixture', current: true, recent: true },
+          ],
+        };
+      case 'subscription/subscribe': {
+        const scope = call.params.scope,
+          scopeKey = JSON.stringify(scope);
+        subscriptions.set(scopeKey, { socket, scope });
+        rpcState.seed(snapshot(scope));
+        return null;
+      }
+      case 'subscription/unsubscribe':
+        subscriptions.delete(JSON.stringify(call.params.scope));
+        return null;
+      case 'session/history':
+        return snapshot({ kind: 'session', session_id: session.id }).history;
+      case 'session/queue': {
+        assert.equal(call.params.session_id, session.id);
+        assert.equal(call.params.branch_id, session.selected_branch_id);
+        if (call.params.after != null && !queueLoaded) {
+          assert.equal(call.params.after, '9007199254741035');
+          await new Promise((resolve) => {
+            finishMore = resolve;
+          });
+          queueLoaded = true;
+        }
+        const visible = [...entries.values()].filter(
+          ({ item, turn }) =>
+            turn.state.kind === 'pending' &&
+            (call.params.after != null
+              ? BigInt(item.body.submission.queue_order) > 9007199254741035n
+              : BigInt(item.body.submission.queue_order) <= 9007199254741035n),
+        );
+        return {
+          branch_id: session.selected_branch_id,
+          after: call.params.after ?? null,
+          turns: visible.map(({ turn }) => turn),
+          items: visible.map(({ item }) => item),
+          next: call.params.after != null ? null : '9007199254741035',
+        };
+      }
+      case 'session/timeline': {
+        const entry =
+          [...entries.values()].find(({ turn }) => turn.id === call.params.turn_id) ??
+          (() => {
+            const value = turnFixture(
+              { kind: 'session', session_id: session.id },
+              [project],
+              [session],
+              '已有回复保持原位',
+            );
+            return value.history?.turns[0].id === call.params.turn_id
+              ? { turn: value.history?.turns[0], item: value.history.items[0] }
+              : undefined;
+          })();
+        assert.ok(entry);
+        return {
+          range: {
+            session_id: session.id,
+            turn_id: entry.turn.id,
+            start: 0,
+            end: 1,
+            before: null,
+            after: null,
           },
-        },
-      });
-      return null;
+          rows: [{ kind: 'item', item: entry.item }],
+        };
+      }
+      case 'session/send': {
+        assert.equal(call.params.mode, 'followup');
+        const entry = pending(
+          call.params.input_item_id,
+          '9007199254741037',
+          call.params.input.content[0].text,
+        );
+        entries.set(entry.item.id, entry);
+        emit({ kind: 'queue_changed', session_id: session.id });
+        session = { ...session, queued: session.queued + 1 };
+        emitSession(session);
+        return null;
+      }
+      case 'session/promote':
+        promoted.push(call.params);
+        await new Promise((resolve) => {
+          finishPromote = resolve;
+        });
+        return null;
+      case 'session/withdraw': {
+        cancelled.push(call.params.input_item_id);
+        assert.equal(call.params.session_id, session.id);
+        await new Promise((resolve) => {
+          finishCancel = resolve;
+        });
+        if (cancelError) throw new Error('取消失败，请重试');
+        const entry = entries.get(call.params.input_item_id);
+        entry.turn = {
+          ...entry.turn,
+          state: { kind: 'withdrawn', first_item: entry.item.id, at: session.created_at },
+        };
+        emit({ kind: 'queue_changed', session_id: session.id });
+        session = { ...session, queued: session.queued - 1 };
+        emitSession(session);
+        return null;
+      }
+      default:
+        throw new Error(`Unexpected queue RPC: ${call.method}`);
     }
-    case 'session/timeline': {
-      const entry =
-        [...entries.values()].find(({ turn }) => turn.id === call.params.turn_id) ??
-        (() => {
-          const value = turnSnapshot(
-            { kind: 'session', session_id: session.id },
-            [project],
-            [session],
-            '已有回复保持原位',
-          );
-          return value.turns[0].id === call.params.turn_id
-            ? { turn: value.turns[0], item: value.items[0] }
-            : undefined;
-        })();
-      assert.ok(entry);
-      notify(socket, 'page', {
-        subscription_id: call.params.subscription_id,
-        request_id: call.params.request_id,
-        page: {
-          kind: 'timeline',
-          page: {
-            range: {
-              range_id: `timeline-${entry.turn.id}`,
-              session_id: session.id,
-              turn_id: entry.turn.id,
-              start: 0,
-              end: 1,
-              before: null,
-              after: null,
-            },
-            rows: [{ kind: 'item', item: entry.item }],
-          },
-        },
-      });
-      return null;
-    }
-    case 'session/send': {
-      assert.equal(call.params.mode, 'followup');
-      const entry = pending(call.params.input_item_id, '9007199254741037', call.params.input.content[0].text);
-      entries.set(entry.item.id, entry);
-      emit({ kind: 'item_baseline', range_id: 'queue-main', item: entry.item });
-      emit({ kind: 'turn_baseline', range_id: 'queue-main', turn: entry.turn });
-      session = { ...session, queued: session.queued + 1 };
-      emit({ kind: 'session', view: session });
-      return null;
-    }
-    case 'session/promote':
-      promoted.push(call.params);
-      await new Promise((resolve) => {
-        finishPromote = resolve;
-      });
-      return null;
-    case 'session/withdraw': {
-      cancelled.push(call.params.input_item_id);
-      assert.equal(call.params.session_id, session.id);
-      await new Promise((resolve) => {
-        finishCancel = resolve;
-      });
-      if (cancelError) throw new Error('取消失败，请重试');
-      const entry = entries.get(call.params.input_item_id);
-      entry.turn = {
-        ...entry.turn,
-        state: { kind: 'withdrawn', first_item: entry.item.id, at: session.created_at },
-      };
-      emit({
-        kind: 'turn_update',
-        update: { session_id: session.id, turn_id: entry.turn.id, state: entry.turn.state, has_output: null },
-      });
-      session = { ...session, queued: session.queued - 1 };
-      emit({ kind: 'session', view: session });
-      return null;
-    }
-    default:
-      throw new Error(`Unexpected queue RPC: ${call.method}`);
-  }
-});
+  },
+  { queue: true, history: true },
+);
 try {
   await page.goto(process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:8092');
   await waitForApp(page);
@@ -429,17 +435,20 @@ try {
       consumed_through: null,
     },
   };
-  emit({
-    kind: 'branch',
-    branch: {
+  (() => {
+    const branch = {
       id: session.selected_branch_id,
       session_id: session.id,
       fork: null,
       head: { kind: 'running', turn_id: claimed.turn.id },
-    },
-  });
-  emit({ kind: 'turn_baseline', range_id: 'queue-session-turn-history', turn: claimed.turn });
-  emit({ kind: 'item_baseline', range_id: 'queue-session-turn-history', item: claimed.item });
+    };
+    for (const metadata of [...subscriptions.values()].map(({ socket }) => fixtureMetadata(socket)))
+      setFixtureBranch(metadata, branch);
+    return emit({ kind: 'branches_changed', session_id: branch.session_id });
+  })();
+  claimedHistory.push(claimed);
+  emit({ kind: 'history_changed', session_id: session.id });
+  emit({ kind: 'queue_changed', session_id: session.id });
   await second.waitFor({ state: 'detached' });
   await page.getByText('相同内容\n保留换行', { exact: true }).last().waitFor();
   assert.ok(
@@ -450,8 +459,15 @@ try {
 
   await page.reload();
   await waitForApp(page);
+  await queue.locator('li').nth(41).waitFor({ state: 'attached' });
+  assert.equal(await queue.locator('li').count(), 42, 'Reload reads only the first queue page');
+  await queue.getByRole('button', { name: '更多待执行消息' }).click();
   await queue.locator('li').nth(43).waitFor({ state: 'attached' });
-  assert.equal(await queue.locator('li').count(), 44, 'Snapshots restore the remaining queue');
+  assert.equal(
+    await queue.locator('li').count(),
+    44,
+    'Queue pages restore the remaining entries after reload',
+  );
   assert.equal(await page.locator('#message-input').inputValue(), '保留当前草稿');
   for (const entry of entries.values()) {
     if (entry.turn.state.kind !== 'pending') continue;
@@ -459,11 +475,8 @@ try {
       ...entry.turn,
       state: { kind: 'withdrawn', first_item: entry.item.id, at: session.created_at },
     };
-    emit({
-      kind: 'turn_update',
-      update: { session_id: session.id, turn_id: entry.turn.id, state: entry.turn.state, has_output: null },
-    });
   }
+  emit({ kind: 'queue_changed', session_id: session.id });
   await queue.waitFor({ state: 'detached' });
   assert.deepEqual(errors, []);
   console.log(

@@ -18,17 +18,16 @@ use jsonrpc_core::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    collections::HashMap,
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
         Arc,
     },
     time::Duration,
 };
-use tokio::sync::{mpsc, Mutex, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 use ts_rs::TS;
-const PROTOCOL_VERSION: u64 = 19;
+const PROTOCOL_VERSION: u64 = 20;
 const MAX_BATCH_CALLS: usize = 32;
 const MAX_IN_FLIGHT_REQUESTS: usize = 16;
 type RpcResult = Result<Value, Error>;
@@ -38,14 +37,6 @@ mod lifecycle_tests;
 #[cfg(test)]
 #[path = "rpc_read_params_tests.rs"]
 mod read_params_tests;
-#[derive(PartialEq, Eq, Hash)]
-enum ObservationKey {
-    Snapshot(u64),
-    Page {
-        registration: u64,
-        request_id: String,
-    },
-}
 struct Outbound {
     text: String,
     _budget: OwnedSemaphorePermit,
@@ -54,8 +45,6 @@ struct Connection {
     app: Arc<App>,
     observer: u64,
     initialized: AtomicBool,
-    registrations: AtomicU64,
-    pending_acks: Mutex<HashMap<ObservationKey, CancellationToken>>,
     out: mpsc::Sender<Outbound>,
     bytes: Arc<Semaphore>,
     closed: CancellationToken,
@@ -79,69 +68,6 @@ impl Connection {
             Err(reason) => self.stop(reason),
         }
     }
-    async fn register_ack(
-        &self,
-        key: ObservationKey,
-        ack: &CancellationToken,
-    ) -> Result<(), Error> {
-        let mut pending = self.pending_acks.lock().await;
-        match pending.entry(key) {
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                entry.insert(ack.clone());
-                Ok(())
-            }
-            std::collections::hash_map::Entry::Occupied(_) => {
-                Err(business(AppError::Conflict.into()))
-            }
-        }
-    }
-
-    async fn complete_ack(&self, ack: &CancellationToken) {
-        let mut pending = self.pending_acks.lock().await;
-        ack.cancel();
-        pending.retain(|_, pending_ack| !pending_ack.is_cancelled());
-    }
-
-    // Only the observer pump waits, keeping the Runtime's FIFO intact. The writer
-    // continues to send unrelated responses while an observation awaits admission.
-    async fn wait_for_ack(&self, key: &ObservationKey) -> bool {
-        let ack = self.pending_acks.lock().await.get(key).cloned();
-        if let Some(ack) = ack {
-            tokio::select! {
-                biased;
-                _ = self.closed.cancelled() => return false,
-                _ = ack.cancelled() => {},
-            }
-        }
-        true
-    }
-
-    async fn read(
-        &self,
-        subscription_id: &str,
-        request_id: String,
-        request: ash_app::ReadRequest,
-        ack: &CancellationToken,
-    ) -> RpcResult {
-        let registration = revision(subscription_id)?;
-        if request_id.is_empty() || request_id.len() > 128 {
-            return Err(business(AppError::Conflict.into()));
-        }
-        self.register_ack(
-            ObservationKey::Page {
-                registration,
-                request_id: request_id.clone(),
-            },
-            ack,
-        )
-        .await?;
-        self.app
-            .read(self.observer, registration, request_id, request)
-            .await
-            .map_err(business)?;
-        Ok(Value::Null)
-    }
-
     fn stop(&self, reason: AppError) {
         let _ = self.terminal.try_send(reason);
     }
@@ -181,8 +107,6 @@ async fn serve(socket: WebSocket, state: WebState) {
         app: state.app.clone(),
         observer: observer_id,
         initialized: AtomicBool::new(false),
-        registrations: AtomicU64::new(0),
-        pending_acks: Mutex::new(HashMap::new()),
         out,
         bytes,
         closed: closed.clone(),
@@ -243,43 +167,15 @@ async fn serve(socket: WebSocket, state: WebState) {
                 },
             };
             match item {
-                Observed::Snapshot {
-                    registration,
-                    snapshot,
-                    budget: _budget,
-                } => {
-                    if !pump
-                        .wait_for_ack(&ObservationKey::Snapshot(registration))
-                        .await
-                    {
-                        break;
-                    }
-                    pump.emit(&json!({"jsonrpc":"2.0","method":"snapshot","params":{"subscription_id":registration.to_string(),"snapshot":dto::Snapshot::from(&snapshot)}}));
-                }
                 Observed::Change {
-                    registrations,
+                    scopes,
                     change,
                     budget: _budget,
                 } => {
                     let event = dto::Change::from(change.as_ref());
-                    for registration in registrations {
-                        pump.emit(&json!({ "jsonrpc":"2.0","method":"event","params":{ "subscription_id":registration.to_string(),"event":event} }));
+                    for scope in scopes {
+                        pump.emit(&json!({ "jsonrpc":"2.0", "method":"event", "params":{ "scope":dto::Scope::from(&scope), "event":event } }));
                     }
-                }
-                Observed::Page {
-                    registration,
-                    request_id,
-                    page,
-                    budget: _budget,
-                } => {
-                    let key = ObservationKey::Page {
-                        registration,
-                        request_id: request_id.clone(),
-                    };
-                    if !pump.wait_for_ack(&key).await {
-                        break;
-                    }
-                    pump.emit(&json!({"jsonrpc":"2.0","method":"page","params":{"subscription_id":registration.to_string(),"request_id":request_id,"page":dto::ReadPage::from(&page)}}));
                 }
                 Observed::Closed { reason } => {
                     pump.stop(reason);
@@ -327,11 +223,9 @@ async fn serve(socket: WebSocket, state: WebState) {
         };
         let c = connection.clone();
         requests.spawn(async move {
-            let ack = CancellationToken::new();
-            let outputs = futures::future::join_all(
-                calls.into_iter().map(|call| handle_call(&c, call, &ack)),
-            )
-            .await;
+            let outputs =
+                futures::future::join_all(calls.into_iter().map(|call| handle_call(&c, call)))
+                    .await;
             let mut outputs = outputs.into_iter().flatten();
             if batch {
                 let outputs: Vec<_> = outputs.collect();
@@ -341,7 +235,6 @@ async fn serve(socket: WebSocket, state: WebState) {
             } else if let Some(output) = outputs.next() {
                 c.emit(&output);
             }
-            c.complete_ack(&ack).await;
         });
     }
     closed.cancel();
@@ -375,13 +268,6 @@ fn admit_request(
             Some(Version::V2),
         )));
     }
-    // A mixed batch cannot order its response before a baseline without
-    // holding up the observation FIFO. Reject without taking an in-flight slot.
-    if batch && mixed_batch(&calls) {
-        return Err(Box::new(RpcResponse::Batch(
-            calls.into_iter().filter_map(reject_mixed_call).collect(),
-        )));
-    }
     if in_flight >= MAX_IN_FLIGHT_REQUESTS {
         return Err(overloaded());
     }
@@ -407,20 +293,10 @@ mod admission_tests {
         assert_eq!(conflict.data.unwrap()["kind"], "Conflict");
     }
     #[test]
-    fn mixed_batch_keeps_member_ids_at_in_flight_limit() {
-        let request = Request::Batch(mixed_calls());
-        let response = admit_request(request, MAX_IN_FLIGHT_REQUESTS).unwrap_err();
-        let RpcResponse::Batch(outputs) = *response else {
-            panic!("expected individual mixed-batch errors at capacity");
-        };
-        assert_eq!(outputs.len(), 2);
-        for (output, id) in outputs.into_iter().zip([Id::Str("sub".into()), Id::Num(2)]) {
-            let Output::Failure(failure) = output else {
-                panic!("mixed batch member was not rejected");
-            };
-            assert_eq!(failure.id, id);
-            assert_eq!(failure.error.code, ErrorCode::InvalidParams);
-        }
+    fn mixed_batch_is_admitted_without_baseline_ordering() {
+        let (calls, batch) = admit_request(Request::Batch(mixed_calls()), 0).unwrap();
+        assert!(batch);
+        assert_eq!(calls.len(), 2);
     }
 
     #[test]
@@ -434,66 +310,10 @@ mod admission_tests {
     }
 }
 
-enum ObservationMethod {
-    Subscribe,
-    DebugTurns,
-    DebugItems,
-    DebugItemDetail,
-    History,
-    Queue,
-    Timeline,
-    GroupItems,
-    ItemDetail,
-}
-
-impl ObservationMethod {
-    fn parse(method: &str) -> Option<Self> {
-        Some(match method {
-            "subscription/subscribe" => Self::Subscribe,
-            "session/debugTurns" => Self::DebugTurns,
-            "session/debugItems" => Self::DebugItems,
-            "session/debugItemDetail" => Self::DebugItemDetail,
-            "session/history" => Self::History,
-            "session/queue" => Self::Queue,
-            "session/timeline" => Self::Timeline,
-            "session/groupItems" => Self::GroupItems,
-            "session/itemDetail" => Self::ItemDetail,
-            _ => return None,
-        })
-    }
-}
-
-fn mixed_batch(calls: &[Call]) -> bool {
-    let mut observation_calls = calls.iter().filter_map(|call| match call {
-        Call::MethodCall(call) if call.jsonrpc == Some(Version::V2) => {
-            Some(ObservationMethod::parse(&call.method).is_some())
-        }
-        _ => None,
-    });
-    observation_calls
-        .next()
-        .is_some_and(|first| observation_calls.any(|is_observation| is_observation != first))
-}
-
-fn reject_mixed_call(call: Call) -> Option<Output> {
+async fn handle_call(c: &Connection, call: Call) -> Option<Output> {
     match call {
         Call::MethodCall(call) if call.jsonrpc == Some(Version::V2) => Some(Output::from(
-            Err(Error::invalid_params(
-                "snapshot and page requests cannot share a batch with other methods",
-            )),
-            call.id,
-            Some(Version::V2),
-        )),
-        Call::MethodCall(call) => Some(Output::invalid_request(call.id, Some(Version::V2))),
-        Call::Invalid { id } => Some(Output::invalid_request(id, Some(Version::V2))),
-        Call::Notification(_) => None,
-    }
-}
-
-async fn handle_call(c: &Connection, call: Call, ack: &CancellationToken) -> Option<Output> {
-    match call {
-        Call::MethodCall(call) if call.jsonrpc == Some(Version::V2) => Some(Output::from(
-            dispatch(c, &call.method, call.params, ack).await,
+            dispatch(c, &call.method, call.params).await,
             call.id,
             Some(Version::V2),
         )),
@@ -515,10 +335,14 @@ fn business(error: AshError) -> Error {
             "StorageUnavailable"
         }
     };
+    let mut data = json!({"kind": kind});
+    if let AshError::App(ash_core::AppError::ItemTooLarge { item_id }) = &error {
+        data["item_id"] = json!(item_id);
+    }
     Error {
         code: ErrorCode::ServerError(-32000),
         message: error.to_string(),
-        data: Some(json!({"kind": kind})),
+        data: Some(data),
     }
 }
 fn submission_error(error: AshError) -> Error {
@@ -593,10 +417,8 @@ parameters! {
     RenameSession {session_id:SessionId,title:String,expected_revision:String}
     Archive {session_id:SessionId,archived:bool,expected_revision:String}
     ArchiveBatch {project_id:ProjectId,sessions:Vec<Revision>}
-    Subscribe {scope:dto::Scope,history_limit:Option<ash_app::HistoryLimit>}
-    Unsubscribe {subscription_id:String}
-    ReleaseRange {subscription_id:String,range_id:String}
-    CancelRead {subscription_id:String,request_id:String}
+    Subscribe {scope:dto::Scope}
+    Unsubscribe {scope:dto::Scope}
     CopySession {source_session_id:SessionId,session_id:SessionId}
     Fork {session_id:SessionId,branch_id:BranchId,after_cursor:Option<ash_core::TurnCursor>,expected_revision:String}
     Regenerate {session_id:SessionId,turn_id:TurnId,branch_id:BranchId,input_item_id:ItemId,expected_revision:String}
@@ -606,8 +428,6 @@ parameters! {
 #[derive(Deserialize, TS)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct DebugTurnsParams {
-    subscription_id: String,
-    request_id: String,
     #[ts(type = "string")]
     session_id: SessionId,
     #[ts(as = "Option<String>", optional = nullable)]
@@ -619,8 +439,6 @@ pub(crate) struct DebugTurnsParams {
 #[derive(Deserialize, TS)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct DebugItemsParams {
-    subscription_id: String,
-    request_id: String,
     #[ts(type = "string")]
     session_id: SessionId,
     #[ts(as = "Option<String>", optional = nullable)]
@@ -633,8 +451,6 @@ pub(crate) struct DebugItemsParams {
 #[derive(Deserialize, TS)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct DebugItemDetailParams {
-    subscription_id: String,
-    request_id: String,
     #[ts(type = "string")]
     session_id: SessionId,
     #[ts(as = "Option<String>", optional = nullable)]
@@ -646,8 +462,8 @@ pub(crate) struct DebugItemDetailParams {
 #[derive(Deserialize, TS)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct HistoryParams {
-    subscription_id: String,
-    request_id: String,
+    #[ts(type = "string")]
+    session_id: SessionId,
     #[ts(type = "string")]
     branch_id: BranchId,
     position: ash_app::HistoryPosition,
@@ -658,8 +474,8 @@ pub(crate) struct HistoryParams {
 #[derive(Deserialize, TS)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct QueueParams {
-    subscription_id: String,
-    request_id: String,
+    #[ts(type = "string")]
+    session_id: SessionId,
     #[ts(type = "string")]
     branch_id: BranchId,
     #[ts(optional = nullable)]
@@ -668,9 +484,26 @@ pub(crate) struct QueueParams {
 
 #[derive(Deserialize, TS)]
 #[serde(deny_unknown_fields)]
+pub(crate) struct ItemOverviewsParams {
+    #[ts(type = "string")]
+    observed_session_id: SessionId,
+    #[ts(type = "string")]
+    session_id: SessionId,
+    #[ts(type = "string")]
+    branch_id: BranchId,
+    #[ts(type = "string")]
+    turn_id: TurnId,
+    #[ts(type = "string[]")]
+    item_ids: Vec<ItemId>,
+}
+
+#[derive(Deserialize, TS)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct ItemDetailParams {
-    subscription_id: String,
-    request_id: String,
+    #[ts(type = "string")]
+    observed_session_id: SessionId,
+    #[ts(type = "string")]
+    branch_id: BranchId,
     #[ts(type = "string")]
     session_id: SessionId,
     #[ts(type = "string")]
@@ -680,8 +513,10 @@ pub(crate) struct ItemDetailParams {
 #[derive(Deserialize, TS)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct GroupItemsParams {
-    subscription_id: String,
-    request_id: String,
+    #[ts(type = "string")]
+    observed_session_id: SessionId,
+    #[ts(type = "string")]
+    branch_id: BranchId,
     #[ts(type = "string")]
     session_id: SessionId,
     #[ts(type = "string")]
@@ -693,8 +528,10 @@ pub(crate) struct GroupItemsParams {
 #[derive(Deserialize, TS)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct TimelineParams {
-    subscription_id: String,
-    request_id: String,
+    #[ts(type = "string")]
+    observed_session_id: SessionId,
+    #[ts(type = "string")]
+    branch_id: BranchId,
     #[ts(type = "string")]
     session_id: SessionId,
     #[ts(type = "string")]
@@ -702,12 +539,7 @@ pub(crate) struct TimelineParams {
     position: ash_app::ItemPosition,
 }
 
-async fn dispatch(
-    c: &Connection,
-    method: &str,
-    params: Params,
-    ack: &CancellationToken,
-) -> RpcResult {
+async fn dispatch(c: &Connection, method: &str, params: Params) -> RpcResult {
     if method == "initialize" {
         let p: Initialize = parse(params)?;
         if p.protocol_version != PROTOCOL_VERSION {
@@ -721,11 +553,115 @@ async fn dispatch(
     if !c.initialized.load(Ordering::Acquire) {
         return Err(Error::invalid_request());
     }
-    if let Some(read) = ObservationMethod::parse(method) {
-        return dispatch_observation(c, read, params, ack).await;
-    }
     let app = &c.app;
     match method {
+        "session/timeline" => {
+            let p: TimelineParams = parse(params)?;
+            let page = app
+                .timeline_page(
+                    p.observed_session_id,
+                    p.session_id,
+                    p.branch_id,
+                    p.turn_id,
+                    p.position,
+                )
+                .await
+                .map_err(business)?;
+            value(dto::TimelinePage::from(&page))
+        }
+        "session/groupItems" => {
+            let p: GroupItemsParams = parse(params)?;
+            let page = app
+                .group_items_page(
+                    p.observed_session_id,
+                    p.session_id,
+                    p.branch_id,
+                    p.turn_id,
+                    p.group,
+                    p.position,
+                )
+                .await
+                .map_err(business)?;
+            value(dto::ItemPage::from(&page))
+        }
+        "session/itemOverviews" => {
+            let p: ItemOverviewsParams = parse(params)?;
+            let items = app
+                .item_overviews(
+                    p.observed_session_id,
+                    p.session_id,
+                    p.branch_id,
+                    p.turn_id,
+                    p.item_ids,
+                )
+                .await
+                .map_err(business)?;
+            value(
+                items
+                    .iter()
+                    .map(dto::ItemOverview::from)
+                    .collect::<Vec<_>>(),
+            )
+        }
+        "session/itemDetail" => {
+            let p: ItemDetailParams = parse(params)?;
+            let detail = app
+                .item_detail(p.observed_session_id, p.session_id, p.branch_id, p.item_id)
+                .await
+                .map_err(business)?;
+            value(dto::ItemDetail::from(&detail))
+        }
+        "session/history" => {
+            let p: HistoryParams = parse(params)?;
+            let page = app
+                .history_page(
+                    p.session_id,
+                    p.branch_id,
+                    p.position,
+                    p.limit.unwrap_or_default(),
+                )
+                .await
+                .map_err(business)?;
+            value(dto::HistoryPage::from(&page))
+        }
+        "session/queue" => {
+            let p: QueueParams = parse(params)?;
+            let after = p
+                .after
+                .as_deref()
+                .map(revision)
+                .transpose()?
+                .map(ash_core::QueueOrder);
+            let page = app
+                .queue_page(p.session_id, p.branch_id, after)
+                .await
+                .map_err(business)?;
+            value(dto::QueuePage::from(&page))
+        }
+        "session/debugTurns" => {
+            let p: DebugTurnsParams = parse(params)?;
+            let page = app
+                .debug_turns(p.session_id, p.branch_id, p.before)
+                .await
+                .map_err(business)?;
+            value(dto::DebugTurnPage::from(&page))
+        }
+        "session/debugItems" => {
+            let p: DebugItemsParams = parse(params)?;
+            let page = app
+                .debug_items(p.session_id, p.branch_id, p.turn_id, p.position)
+                .await
+                .map_err(business)?;
+            value(dto::ItemPage::from(&page))
+        }
+        "session/debugItemDetail" => {
+            let p: DebugItemDetailParams = parse(params)?;
+            let detail = app
+                .debug_item_detail(p.session_id, p.branch_id, p.item_id)
+                .await
+                .map_err(business)?;
+            value(dto::ItemDetail::from(&detail))
+        }
         "terminal/list" => {
             let p: ProjectParam = parse(params)?;
             value(
@@ -765,13 +701,7 @@ async fn dispatch(
         }
         "project/read" => {
             let p: ProjectParam = parse(params)?;
-            let project = app
-                .projects()
-                .await
-                .map_err(business)?
-                .into_iter()
-                .find(|v| v.id == p.project_id)
-                .ok_or_else(|| business(AppError::NotFound.into()))?;
+            let project = app.listed_project(p.project_id).await.map_err(business)?;
             value(dto::Project::from(&project))
         }
         "project/create" => {
@@ -799,13 +729,7 @@ async fn dispatch(
         }
         "project/remove" => {
             let p: ProjectParam = parse(params)?;
-            let project = app
-                .projects()
-                .await
-                .map_err(business)?
-                .into_iter()
-                .find(|v| v.id == p.project_id)
-                .ok_or_else(|| business(AppError::NotFound.into()))?;
+            let project = app.listed_project(p.project_id).await.map_err(business)?;
             app.update_project(p.project_id, project.name, true)
                 .await
                 .map_err(business)?;
@@ -813,17 +737,11 @@ async fn dispatch(
         }
         "model/list" => {
             let p: ModelList = parse(params)?;
-            let models = app.models(p.current).await.map_err(business)?;
-            value(dto::Models {
-                current: models.current,
-                choices: models.choices.into_iter().map(Into::into).collect(),
-            })
+            value(app.models(p.current).await.map_err(business)?)
         }
         "model/defaults" => {
             let _: Empty = parse(params)?;
-            value(dto::ModelDefaults::from(
-                app.model_defaults().await.map_err(business)?,
-            ))
+            value(app.model_defaults().await.map_err(business)?)
         }
         "model/setChildDefault" => {
             let p: ChildDefaultModel = parse(params)?;
@@ -899,9 +817,27 @@ async fn dispatch(
         }
         "session/read" => {
             let p: SessionParam = parse(params)?;
-            value(dto::Snapshot::from(
-                &app.read_session(p.session_id).await.map_err(business)?,
+            value(dto::Session::from(
+                &app.session(p.session_id).await.map_err(business)?,
             ))
+        }
+        "session/branches" => {
+            let p: SessionParam = parse(params)?;
+            let branches = app.session_branches(p.session_id).await.map_err(business)?;
+            value(branches.iter().map(dto::Branch::from).collect::<Vec<_>>())
+        }
+        "session/collaboration" => {
+            let p: SessionParam = parse(params)?;
+            let sessions = app
+                .session_collaboration(p.session_id)
+                .await
+                .map_err(business)?;
+            value(sessions.iter().map(dto::Session::from).collect::<Vec<_>>())
+        }
+        "project/sessions" => {
+            let p: ProjectParam = parse(params)?;
+            let sessions = app.project_sessions(p.project_id).await.map_err(business)?;
+            value(sessions.iter().map(dto::Session::from).collect::<Vec<_>>())
         }
         "session/send" => {
             let p: Send = parse(params)?;
@@ -1068,164 +1004,18 @@ async fn dispatch(
                 .map_err(business)?;
             Ok(Value::Null)
         }
-        "subscription/cancelRead" => {
-            let p: CancelRead = parse(params)?;
-            app.cancel_read(c.observer, revision(&p.subscription_id)?, p.request_id)
-                .await
-                .map_err(business)?;
-            Ok(Value::Null)
-        }
-        "subscription/releaseRange" => {
-            let p: ReleaseRange = parse(params)?;
-            app.release_range(c.observer, revision(&p.subscription_id)?, p.range_id)
-                .await
-                .map_err(business)?;
+        "subscription/subscribe" => {
+            let p: Subscribe = parse(params)?;
+            let scope = p.scope.try_into().map_err(business)?;
+            app.subscribe(c.observer, scope).await.map_err(business)?;
             Ok(Value::Null)
         }
         "subscription/unsubscribe" => {
             let p: Unsubscribe = parse(params)?;
-            let id = revision(&p.subscription_id)?;
-            app.unsubscribe(c.observer, id).await.map_err(business)?;
+            let scope = p.scope.try_into().map_err(business)?;
+            app.unsubscribe(c.observer, scope).await.map_err(business)?;
             Ok(Value::Null)
         }
         _ => Err(Error::method_not_found()),
-    }
-}
-
-async fn dispatch_observation(
-    c: &Connection,
-    method: ObservationMethod,
-    params: Params,
-    ack: &CancellationToken,
-) -> RpcResult {
-    let app = &c.app;
-    match method {
-        ObservationMethod::Subscribe => {
-            let p: Subscribe = parse(params)?;
-            let history_limit = p.history_limit.unwrap_or_default();
-            let scope = p.scope.try_into().map_err(business)?;
-            let registration = c.registrations.fetch_add(1, Ordering::Relaxed) + 1;
-            c.register_ack(ObservationKey::Snapshot(registration), ack)
-                .await?;
-            app.subscribe_with_limit(c.observer, registration, scope, history_limit)
-                .await
-                .map_err(business)?;
-            Ok(json!({ "subscription_id":registration.to_string()}))
-        }
-        ObservationMethod::DebugTurns => {
-            let p: DebugTurnsParams = parse(params)?;
-            c.read(
-                &p.subscription_id,
-                p.request_id,
-                ash_app::ReadRequest::DebugTurns {
-                    session_id: p.session_id,
-                    branch_id: p.branch_id,
-                    before: p.before,
-                },
-                ack,
-            )
-            .await
-        }
-        ObservationMethod::DebugItems => {
-            let p: DebugItemsParams = parse(params)?;
-            c.read(
-                &p.subscription_id,
-                p.request_id,
-                ash_app::ReadRequest::DebugItems {
-                    session_id: p.session_id,
-                    branch_id: p.branch_id,
-                    turn_id: p.turn_id,
-                    position: p.position,
-                },
-                ack,
-            )
-            .await
-        }
-        ObservationMethod::DebugItemDetail => {
-            let p: DebugItemDetailParams = parse(params)?;
-            c.read(
-                &p.subscription_id,
-                p.request_id,
-                ash_app::ReadRequest::DebugItemDetail {
-                    session_id: p.session_id,
-                    branch_id: p.branch_id,
-                    item_id: p.item_id,
-                },
-                ack,
-            )
-            .await
-        }
-        ObservationMethod::History => {
-            let p: HistoryParams = parse(params)?;
-            c.read(
-                &p.subscription_id,
-                p.request_id,
-                ash_app::ReadRequest::History {
-                    branch_id: p.branch_id,
-                    position: p.position,
-                    limit: p.limit.unwrap_or_default(),
-                },
-                ack,
-            )
-            .await
-        }
-        ObservationMethod::Queue => {
-            let p: QueueParams = parse(params)?;
-            c.read(
-                &p.subscription_id,
-                p.request_id,
-                ash_app::ReadRequest::Queue {
-                    branch_id: p.branch_id,
-                    after: p
-                        .after
-                        .map(|order| revision(&order).map(ash_core::QueueOrder))
-                        .transpose()?,
-                },
-                ack,
-            )
-            .await
-        }
-        ObservationMethod::Timeline => {
-            let p: TimelineParams = parse(params)?;
-            c.read(
-                &p.subscription_id,
-                p.request_id,
-                ash_app::ReadRequest::Timeline {
-                    session_id: p.session_id,
-                    turn_id: p.turn_id,
-                    position: p.position,
-                },
-                ack,
-            )
-            .await
-        }
-        ObservationMethod::GroupItems => {
-            let p: GroupItemsParams = parse(params)?;
-            c.read(
-                &p.subscription_id,
-                p.request_id,
-                ash_app::ReadRequest::GroupItems {
-                    session_id: p.session_id,
-                    turn_id: p.turn_id,
-                    group: p.group,
-                    position: p.position,
-                },
-                ack,
-            )
-            .await
-        }
-        ObservationMethod::ItemDetail => {
-            let p: ItemDetailParams = parse(params)?;
-            c.read(
-                &p.subscription_id,
-                p.request_id,
-                ash_app::ReadRequest::ItemDetail {
-                    session_id: p.session_id,
-                    item_id: p.item_id,
-                },
-                ack,
-            )
-            .await
-        }
     }
 }

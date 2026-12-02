@@ -1,12 +1,13 @@
 import { createSignal } from 'solid-js';
 import { agentStatus, agentStatuses, type SessionActivity } from './agent-status';
-import { Projection } from './state';
+import { facts } from './state';
+export { facts } from './state';
 import { sessionOrder } from './session-order';
 import { hasNewResult } from './session-completion';
-import { projectViews, findSessionView, type SessionView } from './session-view';
+import { projectViews, findSessionView, sessionMutations, type SessionView } from './session-view';
 import type { Project, Models, Session } from './protocol';
 import type { PaneId } from './pane-target';
-import { projectOf, sessionIdOf, sessionOf, targetFrom, targetReady } from './pane-target';
+import { projectOf, sessionIdOf, sessionOf, targetFrom } from './pane-target';
 
 /** Board preview can show the shared project draft, a session, or an explicit empty state. */
 export type BoardPreview =
@@ -20,9 +21,6 @@ type Surface =
   | { kind: 'board'; preview: BoardPreview }
   | { kind: 'bots'; rootId?: string };
 
-// Sidebar mutations lock their affected sessions, not whichever pane is selected.
-export const sessionMutations = new Set<string>();
-
 function channel() {
   const [version, set] = createSignal(0);
   return { version, publish: () => set((v) => v + 1) };
@@ -33,7 +31,6 @@ export const header = channel(),
   itemContent = channel(),
   queue = channel(),
   agents = channel();
-export const facts = new Projection();
 // Bot session roots have their own SessionIds but share the owning Bot's workspace.
 export const externalBotOwners = new Map<string, string>();
 
@@ -91,10 +88,6 @@ export function openedProject() {
   return projectOf(openedTarget());
 }
 
-export function openedReady() {
-  return targetReady(openedTarget());
-}
-
 export function boardPreview(): BoardPreview {
   return ui.surface.kind === 'board' ? ui.surface.preview : { kind: 'closed' };
 }
@@ -125,18 +118,9 @@ export function paneShows(paneId: PaneId, view: SessionView) {
   return ui.opened === view;
 }
 
-/** Both panes share a view; unrelated rows and panes remain interactive. */
-export function interactionLocked(view: SessionView | null = ui.opened): boolean {
-  const target = view?.target();
-  const id = target?.kind === 'creating' ? target.request.session_id : view?.sessionId;
-  return (
-    !!(id && sessionMutations.has(id)) ||
-    !!(view?.inflight.action || view?.inflight.send || view?.inflight.model)
-  );
-}
-
-export function sessionInteractionLocked(id: string): boolean {
-  return sessionMutations.has(id) || interactionLocked(findSessionView(id) ?? null);
+export function directoryMutationBlocked(id: string): boolean {
+  const view = findSessionView(id);
+  return sessionMutations.has(id) || !!(view?.inflight.action || view?.inflight.send || view?.inflight.model);
 }
 
 export const unread = new Set<string>();
@@ -242,8 +226,10 @@ export function projectName(project: { directory: string; name?: string | null }
 export function isRunning(view?: Pick<SessionActivity, 'active_turn_id' | 'stopping'>) {
   return !!view?.active_turn_id || !!view?.stopping;
 }
-export function phaseLabel(view?: SessionActivity | null) {
-  const state = view?.active_turn_id ? facts.turns.get(view.active_turn_id)?.state : undefined;
+export function phaseLabel(view?: (SessionActivity & { id: string }) | null) {
+  const state = view?.active_turn_id
+    ? facts.existingContent(view.id)?.turns.get(view.active_turn_id)?.state
+    : undefined;
   return view?.stopping
     ? '正在停止'
     : view?.active_turn_id &&

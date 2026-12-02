@@ -328,3 +328,79 @@ async fn restart_coalesces_missed_periods_and_does_not_replay_a_claimed_script()
     assert_eq!(scheduled_items, 1);
     app.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn updating_a_claimed_script_cancels_its_token_before_it_is_spawned() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = open(dir.path(), Fake::new(false)).await;
+    let bot = bot(&app, vec![]).await;
+    let config = every_second(ScheduleAction::Script {
+        script: "printf stale".into(),
+        notify: ScheduleNotification::Followup,
+    });
+    let schedule = app.create_bot_schedule(bot, config.clone()).await.unwrap();
+    let (scheduled_at, token) = app
+        .store
+        .claim_scheduled_script(schedule.clone(), schedule.next_at)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(app
+        .update_bot_schedule(bot, schedule.id, config.clone(), schedule.revision + 1)
+        .await
+        .is_err());
+    assert!(!token.is_cancelled());
+    app.update_bot_schedule(bot, schedule.id, config, schedule.revision)
+        .await
+        .unwrap();
+    assert!(token.is_cancelled());
+    let mut run = crate::ScheduleRun::new(scheduled_at, ScheduleRunStatus::Succeeded);
+    run.stdout = "stale".into();
+    let branch = app.session(bot).await.unwrap().session.selected_branch_id;
+    assert!(app
+        .store
+        .finish_scheduled_script(schedule.clone(), run, Some(branch))
+        .await
+        .unwrap()
+        .is_none());
+    let current = app.bot_schedules(bot).await.unwrap().pop().unwrap();
+    assert_eq!(
+        current.last_run.unwrap().status,
+        ScheduleRunStatus::Interrupted
+    );
+    app.store.schedule_tokens.lock().remove(&schedule.id);
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn stale_prompt_snapshot_cannot_queue_after_update_or_delete() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = open(dir.path(), Fake::new(false)).await;
+    let bot = bot(&app, vec![]).await;
+    let config = every_second(ScheduleAction::Prompt {
+        prompt: "old".into(),
+    });
+    let schedule = app.create_bot_schedule(bot, config.clone()).await.unwrap();
+    let branch = app.session(bot).await.unwrap().session.selected_branch_id;
+    let changed = app
+        .update_bot_schedule(bot, schedule.id, config, schedule.revision)
+        .await
+        .unwrap();
+    assert!(app
+        .store
+        .queue_scheduled_prompt(schedule.clone(), branch, schedule.next_at)
+        .await
+        .unwrap()
+        .is_none());
+    app.delete_bot_schedule(bot, changed.id, changed.revision)
+        .await
+        .unwrap();
+    assert!(app
+        .store
+        .queue_scheduled_prompt(changed, branch, schedule.next_at)
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(app.session(bot).await.unwrap().queued, 0);
+    app.shutdown().await.unwrap();
+}

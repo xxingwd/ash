@@ -1,25 +1,25 @@
 import { describe, expect, it } from 'vite-plus/test';
-import { Projection } from './state';
 import { Subscriptions } from './subscriptions';
+import { readerMetadata } from './reader-test-metadata';
 import type { RpcClient } from './rpc';
-import type { Change, ItemDetail, ReadPage, Scope, Snapshot } from './protocol';
+import type { ItemDetail, Scope } from './protocol';
 
 class Client {
   connected = true;
-  page?: (id: string, page: ReadPage) => void;
-  reads: { method: string; params: Record<string, string> }[] = [];
-  async subscribe(
-    _scope: Scope,
-    _snapshot: (value: Snapshot) => void,
-    _change: (value: Change) => void,
-    page: (id: string, value: ReadPage) => void,
-  ) {
-    this.page = page;
+  reads: {
+    method: string;
+    params: Record<string, string>;
+    resolve: (value: unknown) => void;
+    reject: (error: Error) => void;
+  }[] = [];
+  async subscribe(_scope: Scope) {
     return 'observation';
   }
   async unsubscribe() {}
   async call(method: string, params: Record<string, string>) {
-    this.reads.push({ method, params });
+    const metadata = readerMetadata(method, params);
+    if (metadata !== undefined) return metadata;
+    return new Promise((resolve, reject) => this.reads.push({ method, params, resolve, reject }));
   }
 }
 const detail = (id: string): ItemDetail => ({
@@ -35,23 +35,17 @@ const settle = async () => {
 };
 async function fixture() {
   const client = new Client(),
-    facts = new Projection(),
     subscriptions = new Subscriptions(client as unknown as RpcClient);
-  subscriptions.page = (session, page) => facts.page(session, page);
-  subscriptions.detailReleased = (range) => facts.releaseDetail(range);
+  subscriptions.selectedBranch = () => 'b';
+  const cache = subscriptions.directory.content('s').details;
   const observation = subscriptions.retain({ kind: 'session', session_id: 's' });
   await observation.ready;
-  const respond = (index: number, value: ItemDetail) =>
-    client.page?.(client.reads[index].params.request_id, {
-      kind: 'item_detail',
-      range_id: `lease-${index}`,
-      detail: value,
-    });
-  return { client, facts, subscriptions, observation, respond };
+  const respond = (index: number, value: ItemDetail) => client.reads[index].resolve(value);
+  return { client, cache, subscriptions, observation, respond };
 }
 describe('shared tool item details', () => {
-  it('deduplicates in-flight reads and holds the result until the last pane releases', async () => {
-    const { client, facts, subscriptions, observation, respond } = await fixture();
+  it('deduplicates across panes and reuses a confirmed result after resubscribing', async () => {
+    const { client, cache, subscriptions, observation, respond } = await fixture();
     const a = subscriptions.retainDetail('s', 's', 'tool'),
       b = subscriptions.retainDetail('s', 's', 'tool');
     const loads = Promise.all([a.load(), b.load()]);
@@ -60,19 +54,25 @@ describe('shared tool item details', () => {
     respond(0, detail('tool'));
     await loads;
     a.release();
-    expect(facts.details.get('tool')).toEqual(detail('tool'));
+    expect(cache.get('b', 'tool')).toEqual(detail('tool'));
     b.release();
-    expect(facts.details.has('tool')).toBe(false);
     observation.release();
+    const reopened = subscriptions.retain({ kind: 'session', session_id: 's' });
+    await reopened.ready;
+    const reader = subscriptions.retainDetail('s', 's', 'tool');
+    expect(await reader.load()).toEqual(detail('tool'));
+    expect(client.reads).toHaveLength(1);
+    reader.release();
+    reopened.release();
   });
   it('keeps tool input and result together in one public item detail', async () => {
-    const { facts, subscriptions, observation, respond } = await fixture();
+    const { cache, subscriptions, observation, respond } = await fixture();
     const lease = subscriptions.retainDetail('s', 's', 'tool'),
       pending = lease.load();
     await settle();
     respond(0, detail('tool'));
     await pending;
-    expect(facts.details.get('tool')?.body).toEqual(detail('tool').body);
+    expect(cache.get('b', 'tool')?.body).toEqual(detail('tool').body);
     lease.release();
     observation.release();
   });
@@ -82,10 +82,7 @@ describe('shared tool item details', () => {
       pending = lease.load();
     const rejected = expect(pending).rejects.toThrow('too large');
     await settle();
-    client.page?.(client.reads[0].params.request_id, {
-      kind: 'error',
-      error: { kind: 'ItemTooLarge', message: 'too large', item_id: 'tool' },
-    });
+    client.reads[0].reject(new Error('too large'));
     await rejected;
     expect(client.reads).toHaveLength(1);
     const retry = lease.load();
@@ -96,23 +93,24 @@ describe('shared tool item details', () => {
     observation.release();
   });
   it('does not retain an in-flight result after its last reader closes', async () => {
-    const { facts, subscriptions, observation, respond } = await fixture();
+    const { cache, subscriptions, observation, respond } = await fixture();
     const lease = subscriptions.retainDetail('s', 's', 'tool'),
       pending = lease.load();
     await settle();
     lease.release();
     respond(0, detail('tool'));
     await pending;
-    expect(facts.details.has('tool')).toBe(false);
+    expect(cache.get('b', 'tool')).toBeUndefined();
     observation.release();
   });
   it('discards old instance responses and rereads after reset', async () => {
     const { client, subscriptions, observation, respond } = await fixture();
     const lease = subscriptions.retainDetail('s', 's', 'tool'),
       pending = lease.load();
-    const rejected = expect(pending).rejects.toThrow();
+    const rejected = expect(pending).rejects.toThrow('观察或分支已变化');
     await settle();
     subscriptions.reset();
+    client.reads[0].reject(new Error('disconnected'));
     await rejected;
     respond(0, detail('tool'));
     expect(client.reads.filter((read) => read.method === 'session/itemDetail')).toHaveLength(1);

@@ -1,10 +1,13 @@
 //! Process-local collaboration waits. Durable inputs live in Store.
 use crate::{
     runtime::{Reply, Runtime},
-    storage::Result,
+    storage::{Result, Store},
 };
-use ash_core::{AppError, AshError, SessionId, ToolContext, ToolOutput};
+use ash_core::{
+    AppError, AshError, CancellationToken, ItemRef, SessionId, ToolContext, ToolOutput,
+};
 use serde::{Deserialize, Serialize};
+use tokio::sync::{oneshot, Notify, OwnedSemaphorePermit};
 use tokio::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Default, Deserialize, schemars::JsonSchema)]
@@ -24,6 +27,63 @@ pub(crate) struct AgentWait {
     pub targets: Vec<SessionId>,
     pub deadline: Instant,
     pub reply: Reply<ToolOutput>,
+}
+
+const HOST_WAIT_LIMIT: usize = 128;
+
+pub(crate) struct HostWaitRequest {
+    source: ItemRef,
+    request: WaitAgents,
+    cancellation: CancellationToken,
+    reply: Reply<WaitResult>,
+    _permit: Option<OwnedSemaphorePermit>,
+}
+
+struct WakeWaits<'a>(&'a Notify);
+impl Drop for WakeWaits<'_> {
+    fn drop(&mut self) {
+        self.0.notify_one();
+    }
+}
+
+impl Store {
+    pub(crate) async fn wait_for_agents(
+        &self,
+        source: ItemRef,
+        request: WaitAgents,
+        cancellation: CancellationToken,
+        permit: Option<OwnedSemaphorePermit>,
+    ) -> Result<WaitResult> {
+        if cancellation.is_cancelled() {
+            return Err(AshError::Cancelled);
+        }
+        let _wake_on_drop = WakeWaits(&self.input_changes.ready);
+        let (reply, receive) = oneshot::channel();
+        {
+            let flags = self.control.read();
+            if flags.shutdown {
+                return Err(AppError::StorageUnavailable.into());
+            }
+            let mut pending = self.pending_host_waits.lock();
+            pending.retain(|wait| !wait.reply.is_closed());
+            if pending.len() >= HOST_WAIT_LIMIT {
+                return Err(AppError::Overloaded.into());
+            }
+            pending.push(HostWaitRequest {
+                source,
+                request,
+                cancellation: cancellation.clone(),
+                reply,
+                _permit: permit,
+            });
+        }
+        self.input_changes.ready.notify_one();
+        tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => Err(AshError::Cancelled),
+            result = receive => result.map_err(|_| AppError::StorageUnavailable)?,
+        }
+    }
 }
 
 pub(crate) struct HostWait {
@@ -136,7 +196,6 @@ impl Runtime {
                     let _ = wait.reply.send(Err(AppError::Overloaded.into()));
                 } else {
                     self.agent_waits.push(wait);
-                    self.scheduler.wake();
                 }
             }
         }
@@ -154,39 +213,22 @@ impl Runtime {
                 "timeout must be between 1 and 300 seconds".into(),
             ));
         }
-        let targets = match args.agent_ids {
-            Some(ids) => {
-                if ids.len() > 200 || ids.iter().enumerate().any(|(i, id)| ids[..i].contains(id)) {
-                    return Err(AshError::Config(
-                        "agent_ids must contain at most 200 distinct agents".into(),
-                    ));
-                }
-                for id in &ids {
-                    match self.store.session(*id).await {
-                        Ok(target) if target.parent_id == Some(source.id) => {}
-                        Err(AshError::App(AppError::NotFound)) => {}
-                        Ok(_) => return Err(AppError::Forbidden.into()),
-                        Err(error) => return Err(error),
-                    }
-                }
-                ids
-            }
-            None => {
-                let mut ids = Vec::new();
-                for session in self.store.sessions(None, Some(source.root_id)).await? {
-                    if session.parent_id == Some(source.id)
-                        && (self.active.contains_key(&session.id)
-                            || self
-                                .store
-                                .startable_input_pending(session.selected_branch_id)
-                                .await?)
-                    {
-                        ids.push(session.id);
-                    }
-                }
-                ids
-            }
-        };
+        if args.agent_ids.as_ref().is_some_and(|ids| {
+            ids.len() > 200 || ids.iter().enumerate().any(|(i, id)| ids[..i].contains(id))
+        }) {
+            return Err(AshError::Config(
+                "agent_ids must contain at most 200 distinct agents".into(),
+            ));
+        }
+        let targets = self
+            .store
+            .read_wait_targets(
+                source.root_id,
+                source.id,
+                args.agent_ids,
+                self.active.keys().copied().collect(),
+            )
+            .await?;
         Ok((targets, Instant::now() + Duration::from_secs(seconds)))
     }
 
@@ -210,37 +252,18 @@ impl Runtime {
         deadline: Instant,
         input_available: bool,
     ) -> Result<Option<WaitResult>> {
-        let mut targets = Vec::new();
-        let mut ready = false;
-        for id in ids {
-            let state = match self.store.session(*id).await {
-                Err(AshError::App(AppError::NotFound)) => AgentState::Deleted,
-                Err(error) => return Err(error),
-                Ok(_) if self.active.contains_key(id) => AgentState::Running,
-                Ok(target)
-                    if self
-                        .store
-                        .startable_input_pending(target.selected_branch_id)
-                        .await? =>
-                {
-                    if self.scheduler.is_enabled(id) {
-                        AgentState::Queued
-                    } else {
-                        AgentState::Paused
-                    }
-                }
-                Ok(_) if self.scheduler.is_paused(id) => AgentState::Paused,
-                Ok(_) => AgentState::Idle,
-            };
-            ready |= matches!(
-                state,
+        let active = ids
+            .iter()
+            .copied()
+            .filter(|id| self.active.contains_key(id))
+            .collect();
+        let targets = self.store.read_wait_states(ids.to_vec(), active).await?;
+        let ready = targets.iter().any(|target| {
+            matches!(
+                target.state,
                 AgentState::Idle | AgentState::Deleted | AgentState::Paused
-            );
-            targets.push(TargetState {
-                agent_id: *id,
-                state,
-            });
-        }
+            )
+        });
         let reason = if input_available {
             WaitReason::InputAvailable
         } else if targets.is_empty() {
@@ -256,6 +279,23 @@ impl Runtime {
             reason,
             agents: targets,
         }))
+    }
+
+    pub(crate) async fn register_host_waits(&mut self) {
+        let pending = std::mem::take(&mut *self.store.pending_host_waits.lock());
+        for HostWaitRequest {
+            source,
+            request,
+            cancellation,
+            reply,
+            _permit,
+        } in pending
+        {
+            if !reply.is_closed() {
+                self.wait_host(uuid::Uuid::new_v4(), source, request, cancellation, reply)
+                    .await;
+            }
+        }
     }
 
     pub(crate) async fn wait_host(
@@ -315,7 +355,7 @@ impl Runtime {
                 wait.log("host_wait_resolved", result.reason.diagnostic());
                 let _ = wait.reply.send(Ok(result));
             }
-            Ok(None) if self.host_waits.len() < 128 => self.host_waits.push(wait),
+            Ok(None) if self.host_waits.len() < HOST_WAIT_LIMIT => self.host_waits.push(wait),
             Ok(None) => {
                 wait.log("host_wait_resolved", "overloaded");
                 let _ = wait.reply.send(Err(AppError::Overloaded.into()));
@@ -325,16 +365,6 @@ impl Runtime {
                 let _ = wait.reply.send(Err(error));
             }
         }
-    }
-    pub(crate) fn cancel_host_wait(&mut self, id: uuid::Uuid) {
-        self.host_waits.retain(|wait| {
-            if wait.id == id {
-                wait.log("host_wait_resolved", "cancelled");
-                false
-            } else {
-                true
-            }
-        });
     }
     pub(crate) async fn settle_agent_waits(&mut self) {
         for wait in std::mem::take(&mut self.host_waits) {

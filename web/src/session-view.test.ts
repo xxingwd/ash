@@ -1,12 +1,7 @@
+import { facts } from './state';
 import 'fake-indexeddb/auto';
-import { openDB, deleteDB } from 'idb';
-import {
-  closeRecovery,
-  readRecovery,
-  writeRecovery,
-  type RecoveryKind,
-  type RecoveryValues,
-} from './recovery';
+import { openDB } from 'idb';
+import { readRecovery, writeRecovery, type RecoveryKind, type RecoveryValues } from './recovery';
 import { afterEach, describe, expect, it } from 'vite-plus/test';
 import {
   completeSession,
@@ -23,8 +18,13 @@ import {
 
 const project = { id: 'p', directory: '/project', name: null, archived: false };
 afterEach(async () => {
-  await closeRecovery();
-  await deleteDB('ash-recovery');
+  const db = await openDB('ash-recovery', 1, {
+    upgrade(database) {
+      database.createObjectStore('recovery');
+    },
+  });
+  await db.clear('recovery');
+  db.close();
   projectViews.clear();
   sessionViews.clear();
 });
@@ -153,6 +153,17 @@ describe('visited session views', () => {
     } finally {
       database.close();
     }
+  });
+  it('attaches the content already used by direct reads before the draft loads', async () => {
+    const content = facts.content('early-read');
+    content.observe();
+    const scope = content.sessionScope;
+    expect(sessionViews.has('early-read')).toBe(false);
+    const view = await visitSession('early-read', project);
+    expect(view.content).toBe(content);
+    expect(view.content?.sessionScope).toBe(scope);
+    expect(view.details).toBe(content.details);
+    expect((await visitSession('early-read', project)).content).toBe(content);
   });
   it('shares the same prepared view and workspace across concurrent visits', async () => {
     const [firstProject, secondProject] = await Promise.all([visitProject(project), visitProject(project)]);

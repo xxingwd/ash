@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { chromium } from 'playwright';
-import { makeTurnSession, mockTurnRpc, turnSnapshot, waitForApp, zeroUsage } from './test-helpers.js';
+import { makeTurnSession, mockTurnRpc, turnFixture, waitForApp, zeroUsage } from './test-helpers.js';
 
 const browser = await chromium.launch({
   executablePath: process.env.ASH_WEB_BROWSER_PATH,
@@ -63,16 +63,13 @@ async function fixture(compact) {
       has_detail: false,
     },
   }));
-  let serial = 0,
-    rangeSerial = 0,
-    active = 0,
+  let active = 0,
     peak = 0;
   let gated = true;
   function historyPage(turns) {
     const start = history.indexOf(turns[0]);
     return {
       range: {
-        range_id: `range-${++rangeSerial}`,
         branch_id: session.selected_branch_id,
         visible_cursor: cursor(history.at(-1).id),
         visible_ends: turns.map((turn) => cursor(turn.id)),
@@ -89,47 +86,36 @@ async function fixture(compact) {
     ({ session }) => localStorage.setItem('ash.last-session', JSON.stringify({ id: session.id })),
     { session },
   );
-  await mockTurnRpc(page, async (call, socket) => {
+  await mockTurnRpc(page, async (call, _socket, rpcState) => {
     calls.push(call);
     switch (call.method) {
       case 'model/list':
         return { current: '', choices: [] };
       case 'subscription/unsubscribe':
-      case 'subscription/releaseRange':
         return null;
       case 'subscription/subscribe': {
         const scope = call.params.scope;
-        const snapshot = turnSnapshot(
+        const snapshot = turnFixture(
           scope,
           [project],
           [session, other],
           scope.session_id === other.id ? '另一个会话的正文' : undefined,
         );
         if (scope.session_id === session.id) {
-          const page = historyPage(history.slice(-call.params.history_limit));
-          Object.assign(snapshot, { turns: page.turns, items: page.items, history: page.range });
+          const page = historyPage(history.slice(-5));
+          snapshot.history = page;
           snapshot.branches[0].head = { kind: 'fixed', cursor: cursor(history.at(-1).id) };
         }
-        return { subscription_id: String(++serial), snapshot };
+        rpcState.seed(snapshot);
+        return null;
       }
       case 'session/history': {
         peak = Math.max(peak, ++active);
         if (gated) await new Promise((resolve) => pending.push(resolve));
         const end = history.findIndex((turn) => turn.id === call.params.position.turn_id);
         const page = historyPage(history.slice(Math.max(0, end - call.params.limit), end));
-        socket.send(
-          JSON.stringify({
-            jsonrpc: '2.0',
-            method: 'page',
-            params: {
-              subscription_id: call.params.subscription_id,
-              request_id: call.params.request_id,
-              page: { kind: 'history', page },
-            },
-          }),
-        );
         active--;
-        return null;
+        return page;
       }
       default:
         throw new Error(`Unexpected ${call.method}`);
@@ -137,7 +123,8 @@ async function fixture(compact) {
   });
   await page.goto(process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:8092');
   await waitForApp(page);
-  const historyCalls = () => calls.filter((call) => call.method === 'session/history');
+  const historyCalls = () =>
+    calls.filter((call) => call.method === 'session/history' && call.params.position.kind !== 'latest');
   return {
     page,
     errors,

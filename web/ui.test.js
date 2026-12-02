@@ -1,3 +1,4 @@
+import { setFixtureBranch } from './test-fixtures/rpc.js';
 import { chromium } from 'playwright';
 import assert from 'node:assert/strict';
 import {
@@ -163,8 +164,10 @@ try {
   await streamPage.locator('#scroll-bottom').waitFor({ state: 'visible' });
   live.body.content[0].text = 'New streaming output';
   fixture.event({
-    kind: 'item_update',
-    update: { session_id: 'render-session', turn_id: liveTurn.id, item: live },
+    kind: 'items_changed',
+    session_id: 'render-session',
+    turn_id: liveTurn.id,
+    item_ids: [live.id],
   });
   await streamPage.getByText('New streaming output', { exact: true }).waitFor();
   assert.equal(
@@ -178,8 +181,10 @@ try {
   await streamPage.locator('#scroll-bottom').waitFor({ state: 'hidden' });
   live.body.content[0].text = Array(30).fill('Continuing the response.').join('\n\n');
   fixture.event({
-    kind: 'item_update',
-    update: { session_id: 'render-session', turn_id: liveTurn.id, item: live },
+    kind: 'items_changed',
+    session_id: 'render-session',
+    turn_id: liveTurn.id,
+    item_ids: [live.id],
   });
   await streamPage.getByText('Continuing the response.', { exact: true }).nth(29).waitFor();
   await streamPage.waitForFunction(atBottom);
@@ -240,24 +245,24 @@ try {
       );
       turns.push(turn);
       items.push(sent, reply);
-      const range_id = 'send-live';
-      sendFixture.event({ kind: 'turn_baseline', range_id, turn });
-      sendFixture.event({ kind: 'item_baseline', range_id, item: sent });
-      sendFixture.event({ kind: 'item_baseline', range_id, item: reply });
-      sendFixture.event({
-        kind: 'branch',
-        branch: {
+      sendFixture.event({ kind: 'history_changed', session_id: turn.session_id });
+      (() => {
+        const branch = {
           id: turn.branch_id,
           session_id: turn.session_id,
           fork: null,
           head: { kind: 'running', turn_id: turn.id },
-        },
-      });
+        };
+        setFixtureBranch(sendFixture.sockets.metadata, branch);
+        return sendFixture.event({ kind: 'branches_changed', session_id: branch.session_id });
+      })();
       extendReply = () => {
         reply.body.content[0].text += '\n\nLater stream';
         sendFixture.event({
-          kind: 'item_update',
-          update: { session_id: turn.session_id, turn_id: turn.id, item: reply },
+          kind: 'items_changed',
+          session_id: turn.session_id,
+          turn_id: turn.id,
+          item_ids: [reply.id],
         });
       };
       return null;

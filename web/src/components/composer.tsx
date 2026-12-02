@@ -1,6 +1,8 @@
 import { Collapsible } from '@kobalte/core/collapsible';
 import { Button } from '@kobalte/core/button';
 import { subscriptions } from '../subscriptions';
+import { rpc } from '../rpc';
+import { queueReader } from '../queue-reader';
 import { InputLead } from './input-detail';
 import { IconButton } from './icon-button';
 import { TextField } from '@kobalte/core/text-field';
@@ -10,16 +12,16 @@ import { SelectField } from './select-field';
 import styles from './composer.module.css';
 import { actions } from '../actions';
 import { createEffect, createMemo, createSignal, For, onCleanup, onMount, Show, useContext } from 'solid-js';
-import { facts, header, interactionLocked, projectName, queue } from '../store';
+import { facts, header, projectName, queue } from '../store';
 import { usePane } from '../session-context';
 import {
   cancellableTurn,
   projectOf,
   sessionIdOf,
   sessionOf,
-  targetReady,
+  sendReady,
+  branchReady,
   viewOf,
-  viewReady,
 } from '../pane-target';
 import { readingFor } from '../pane-state';
 import { mutateSession } from '../controller';
@@ -49,8 +51,8 @@ export function ConversationHeader(props: { shell?: boolean }) {
       active: !!view,
       session,
       selected: sessionOf(target)?.selected_branch_id,
-      busy: interactionLocked(view) || !!view?.pendingBranch || !targetReady(target),
-      branches: [...facts.branches.values()].filter((branch) => branch.session_id === session),
+      busy: !!view?.pendingBranch || !branchReady(view, sessionOf(target)),
+      branches: session ? [...facts.content(session).branches.values()] : [],
       origin: view ? { paneId: pane.paneId, view } : null,
     };
   });
@@ -113,14 +115,16 @@ function PendingInputs() {
     const session = sessionIdOf(target);
     const ids = session
       ? facts
-          .queued(session)
+          .content(session)
+          .queued()
           .flatMap((turn) => (turn.state.kind === 'pending' ? [turn.state.first_item] : []))
       : [];
     const observation = session ? subscriptions.identity(session) : undefined;
-    // Observations, branch switches and queue pages install a baseline, not new live inputs.
+    const branch = sessionOf(target)?.selected_branch_id;
+    // An unloaded queue is not an empty baseline. Its first page must not animate as live input.
     const scope =
-      observation && session
-        ? `${session}/${observation}/${sessionOf(target)?.selected_branch_id}/${facts.queueNext(session)}`
+      observation && session && branch && facts.content(session).hasFirstQueuePage(branch)
+        ? `${session}/${observation}/${branch}/${facts.content(session).queueNext()}`
         : undefined;
     motion.beforeUpdate(scope, ids);
     return ids;
@@ -129,7 +133,7 @@ function PendingInputs() {
   const next = () => {
     queue.version();
     const session = sessionIdOf(pane.target());
-    return session ? facts.queueNext(session) : null;
+    return session ? facts.content(session).queueNext() : null;
   };
   const more = async () => {
     const session = sessionIdOf(pane.target()),
@@ -137,7 +141,7 @@ function PendingInputs() {
     if (!session || !branch || !next() || loading()) return;
     setLoading(true);
     try {
-      await subscriptions.queue(session, branch, next() ?? null);
+      await queueReader.load(session, branch);
     } catch (error) {
       setNotice(error instanceof Error ? error.message : String(error));
     } finally {
@@ -176,7 +180,7 @@ function PendingInputs() {
                     const [promoting, setPromoting] = createSignal(false);
                     const item = () => {
                       queue.version();
-                      return facts.items.get(id);
+                      return viewOf(pane.target())?.content?.items.get(id);
                     };
                     const message = () => {
                       const body = item()?.body;
@@ -189,12 +193,12 @@ function PendingInputs() {
                     const canPromote = () => {
                       header.version();
                       const value = item();
-                      const turn = value && facts.turns.get(value.turn_id);
+                      const turn = value && viewOf(pane.target())?.content?.turns.get(value.turn_id);
                       const session = sessionOf(pane.target());
                       return (
                         !promoting() &&
                         !cancelling() &&
-                        targetReady(pane.target()) &&
+                        rpc.connected &&
                         message()?.source.kind === 'user' &&
                         message()?.submission?.original_mode === 'followup' &&
                         turn?.state.kind === 'pending' &&
@@ -206,7 +210,7 @@ function PendingInputs() {
                     const promote = async () => {
                       if (!canPromote()) return;
                       const value = item();
-                      const turn = value && facts.turns.get(value.turn_id);
+                      const turn = value && viewOf(pane.target())?.content?.turns.get(value.turn_id);
                       const execution = sessionOf(pane.target())?.active_turn_id;
                       const origin = paneOrigin(pane);
                       if (!turn || !execution || !origin) return;
@@ -226,7 +230,8 @@ function PendingInputs() {
                       return (
                         cancelling() ||
                         promoting() ||
-                        !targetReady(pane.target()) ||
+                        !rpc.connected ||
+                        !sessionIdOf(pane.target()) ||
                         message()?.source.kind !== 'user'
                       );
                     };
@@ -437,9 +442,7 @@ export function Composer() {
     const stopping = phase === 'cancelling' || cancelling;
     const stop = stopping || (phase === 'running' && !input && !local.inflight.send);
     const writable =
-      !interactionLocked(local) &&
-      viewReady(local) &&
-      (target.kind === 'project' || (!!factsView && !factsView.stopping));
+      sendReady(local, factsView) && (target.kind === 'project' || (!!factsView && !factsView.stopping));
     const label = stopping
       ? '正在停止'
       : local.inflight.send

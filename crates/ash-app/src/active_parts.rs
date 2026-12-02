@@ -2,21 +2,21 @@
 use ash_agent::{engine::PartChange, parts};
 use ash_core::{
     AppError, AshError, ItemBody, ItemId, ItemSummary, MessageContent, Part, PartBody, PartId,
-    ToolProgress, TurnId,
+    SessionId, ToolProgress, TurnId,
 };
-use std::collections::{HashMap, HashSet};
+use parking_lot::Mutex;
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
+
+pub(crate) type SharedParts = Arc<Mutex<ActiveParts>>;
+pub(crate) type LiveParts = HashMap<SessionId, (TurnId, SharedParts)>;
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum ActiveChange {
-    Upsert(Box<crate::ItemOverview>),
+    Upsert(ItemId),
     Remove(Vec<ItemId>),
-    RefreshDetail {
-        item_id: ItemId,
-    },
-    Detail {
-        item_id: ItemId,
-        operation: crate::ItemDetailOperation,
-    },
 }
 #[derive(Default)]
 pub(crate) struct ActiveParts {
@@ -27,6 +27,7 @@ pub(crate) struct ActiveParts {
     pending: Vec<Pending>,
     pub bytes: usize,
     pub pending_bytes: usize,
+    pub usage: ash_core::Usage,
     #[cfg(test)]
     pub projection_count: std::sync::atomic::AtomicUsize,
     timeline: Vec<crate::storage::timeline::Fact>,
@@ -35,16 +36,10 @@ pub(crate) struct ActiveParts {
 struct PartState {
     ended: bool,
     bytes: usize,
-    offset: Option<u64>,
 }
 enum Pending {
     Changed(PartId),
     Removed(Vec<ItemId>),
-    RefreshDetail(ItemId),
-    Detail {
-        item_id: ItemId,
-        operation: crate::ItemDetailOperation,
-    },
 }
 fn item_id(id: PartId) -> ItemId {
     ItemId::from(uuid::Uuid::from(id))
@@ -178,7 +173,18 @@ impl ActiveParts {
             body,
         })
     }
-    /// Read an execution-local detail only after a matching detail lease is established.
+    pub fn item_detail(
+        &self,
+        item: ItemId,
+        turn: TurnId,
+    ) -> Result<Option<crate::ItemDetail>, AshError> {
+        match self.parts.iter().find(|part| item_id(part.id) == item) {
+            Some(part) => self.detail(part, turn),
+            None => Ok(None),
+        }
+    }
+
+    /// Project the current execution-local detail for a specific Item.
     pub fn detail(
         &self,
         part: &Part,
@@ -265,7 +271,6 @@ impl ActiveParts {
             durability: crate::ItemDurability::Temporary,
             body,
         };
-        crate::storage::check_detail_size(&detail)?;
         Ok(Some(detail))
     }
     pub fn stage(&mut self, values: &[Part], observed: bool) -> Result<(), AshError> {
@@ -314,7 +319,6 @@ impl ActiveParts {
                 if state.ended {
                     return Err(AppError::Conflict.into());
                 }
-                let offset = state.offset.ok_or(AppError::Conflict)?;
                 let part = self
                     .parts
                     .iter_mut()
@@ -335,50 +339,10 @@ impl ActiveParts {
                 }
                 if let Some(state) = self.states.get_mut(&part_id) {
                     state.bytes = state.bytes.saturating_add(growth);
-                    state.offset = Some(offset.saturating_add(text.encode_utf16().count() as u64));
                 }
                 self.bytes = self.bytes.saturating_add(growth);
                 if observed {
                     self.mark(part_id);
-                    let already_refreshing = self.pending.iter().any(|pending| matches!(pending, Pending::RefreshDetail(id) if *id == item_id(part_id)));
-                    if already_refreshing {
-                        return Ok(());
-                    }
-                    let operation = if reasoning {
-                        crate::ItemDetailOperation::ReasoningAppend {
-                            utf16_offset: offset,
-                            text,
-                        }
-                    } else {
-                        crate::ItemDetailOperation::TextAppend {
-                            content_index: 0,
-                            utf16_offset: offset,
-                            text,
-                        }
-                    };
-                    self.pending_bytes = self.pending_bytes.saturating_add(growth);
-                    match (self.pending.last_mut(), &operation) {
-                        (
-                            Some(Pending::Detail {
-                                item_id: old,
-                                operation:
-                                    crate::ItemDetailOperation::TextAppend { text: buffer, .. },
-                            }),
-                            crate::ItemDetailOperation::TextAppend { text, .. },
-                        ) if *old == item_id(part_id) => buffer.push_str(text),
-                        (
-                            Some(Pending::Detail {
-                                item_id: old,
-                                operation:
-                                    crate::ItemDetailOperation::ReasoningAppend { text: buffer, .. },
-                            }),
-                            crate::ItemDetailOperation::ReasoningAppend { text, .. },
-                        ) if *old == item_id(part_id) => buffer.push_str(text),
-                        _ => self.pending.push(Pending::Detail {
-                            item_id: item_id(part_id),
-                            operation,
-                        }),
-                    }
                 }
                 Ok(())
             }
@@ -406,7 +370,6 @@ impl ActiveParts {
                 state.ended = true;
                 if observed {
                     self.mark(part_id);
-                    self.pending.push(Pending::RefreshDetail(item_id(part_id)));
                 }
                 Ok(())
             }
@@ -459,14 +422,6 @@ impl ActiveParts {
         let state = self.states.entry(id).or_default();
         self.bytes = self.bytes.saturating_sub(state.bytes).saturating_add(size);
         state.bytes = size;
-        state.offset = match part.body.output() {
-            Some(ItemBody::Message { content, .. }) => match content.as_slice() {
-                [MessageContent::Text { text }] => Some(text.encode_utf16().count() as u64),
-                _ => None,
-            },
-            Some(ItemBody::Reasoning { text, .. }) => Some(text.encode_utf16().count() as u64),
-            _ => None,
-        };
         state.ended |= ended;
         match index {
             Some(i) => self.parts[i] = part,
@@ -474,11 +429,6 @@ impl ActiveParts {
         }
         if observed && changed && public {
             self.mark(id);
-            if !self.pending.iter().any(
-                |pending| matches!(pending, Pending::RefreshDetail(old) if *old == item_id(id)),
-            ) {
-                self.pending.push(Pending::RefreshDetail(item_id(id)));
-            }
         }
         Ok(())
     }
@@ -539,23 +489,17 @@ impl ActiveParts {
         self.timeline = facts;
         true
     }
-    pub fn take_changes(&mut self, turn_id: TurnId) -> Vec<ActiveChange> {
+    pub fn take_changes(&mut self) -> Vec<ActiveChange> {
         self.pending_bytes = 0;
-        let pending = std::mem::take(&mut self.pending);
-        pending
+        std::mem::take(&mut self.pending)
             .into_iter()
             .filter_map(|change| match change {
                 Pending::Changed(id) => self
                     .parts
                     .iter()
-                    .find(|part| part.id == id)
-                    .and_then(|part| self.view(part, turn_id))
-                    .map(|item| ActiveChange::Upsert(Box::new(item))),
+                    .any(|part| part.id == id)
+                    .then_some(ActiveChange::Upsert(item_id(id))),
                 Pending::Removed(ids) => Some(ActiveChange::Remove(ids)),
-                Pending::RefreshDetail(item_id) => Some(ActiveChange::RefreshDetail { item_id }),
-                Pending::Detail { item_id, operation } => {
-                    Some(ActiveChange::Detail { item_id, operation })
-                }
             })
             .collect()
     }
@@ -750,12 +694,17 @@ mod tests {
                 input: serde_json::json!({"secret":"private"}),
             },
         });
-        active.put(part, true).unwrap();
-        let changes = active.take_changes(TurnId::new());
-        let ActiveChange::Upsert(item) = &changes[0] else {
-            panic!("expected item")
-        };
-        let json = serde_json::to_string(item).unwrap();
+        active.put(part.clone(), true).unwrap();
+        let changes = active.take_changes();
+        assert_eq!(changes, [ActiveChange::Upsert(item_id(part.id))]);
+        assert_eq!(
+            active
+                .projection_count
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+        let item = active.view(&part, TurnId::new()).unwrap();
+        let json = serde_json::to_string(&item).unwrap();
         assert!(!json.contains("private"));
         assert!(
             matches!(&item.body, crate::ItemPreview::Tool { description, .. } if description == &"中".repeat(160))
@@ -766,9 +715,8 @@ mod tests {
         let mut active = ActiveParts::default();
         let part = Part::text("中🙂");
         let id = part.id;
-        let turn = TurnId::new();
         active.put(part, true).unwrap();
-        active.take_changes(turn);
+        active.take_changes();
         for text in ["👋", "末尾"] {
             active
                 .apply(
@@ -780,18 +728,15 @@ mod tests {
                 )
                 .unwrap();
         }
-        let changes = active.take_changes(turn);
-        assert_eq!(changes.len(), 2);
-        assert!(
-            matches!(&changes[1], ActiveChange::Detail { operation: crate::ItemDetailOperation::TextAppend { utf16_offset: 3, text, .. }, .. } if text == "👋末尾")
-        );
-        assert!(matches!(&changes[0],ActiveChange::Upsert(item) if item.id==item_id(id)));
+        let changes = active.take_changes();
+        assert_eq!(changes.len(), 1);
+        assert!(matches!(&changes[0],ActiveChange::Upsert(item) if *item==item_id(id)));
         assert!(
             matches!(active.parts[0].body.output(), Some(ItemBody::Message { content, .. }) if matches!(content.as_slice(), [MessageContent::Text { text }] if text == "中🙂👋末尾"))
         );
     }
     #[test]
-    fn replacement_and_append_in_same_batch_do_not_replay_text_twice() {
+    fn replacement_and_append_in_same_batch_publish_once() {
         let mut active = ActiveParts::default();
         let part = Part::text("base");
         let id = part.id;
@@ -805,11 +750,15 @@ mod tests {
                 true,
             )
             .unwrap();
-        let changes = active.take_changes(TurnId::new());
-        assert!(changes.iter().any(|change| matches!(change, ActiveChange::RefreshDetail { item_id: changed } if *changed == item_id(id))));
-        assert!(!changes
-            .iter()
-            .any(|change| matches!(change, ActiveChange::Detail { .. })));
+        let changes = active.take_changes();
+        assert!(matches!(changes.as_slice(), [ActiveChange::Upsert(item)] if *item == item_id(id)));
+        let detail = active
+            .item_detail(item_id(id), TurnId::new())
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(detail.body, crate::ItemDetailBody::Message { content, .. } if matches!(content.as_slice(), [crate::MessageContentView::Text { text, .. }] if text == "base delta"))
+        );
     }
     #[test]
     fn ending_reasoning_rejects_appends_and_clear_revokes_identity() {
@@ -819,9 +768,8 @@ mod tests {
             elapsed_seconds: 0,
         });
         let id = part.id;
-        let turn = TurnId::new();
         active.put(part, true).unwrap();
-        active.take_changes(turn);
+        active.take_changes();
         active
             .apply(
                 PartChange::FinishReasoning {
@@ -842,7 +790,7 @@ mod tests {
             .is_err());
         active.clear(true);
         assert!(active
-            .take_changes(turn)
+            .take_changes()
             .iter()
             .any(|change| matches!(change,ActiveChange::Remove(ids) if ids==&[item_id(id)])));
     }
@@ -870,7 +818,6 @@ mod tests {
         assert!(json.contains("image/png"));
         assert!(!json.contains("255,255"));
         assert!(!json.contains("not in detail"));
-        assert!(active.take_changes(detail.turn_id).iter().any(|change| matches!(change, ActiveChange::RefreshDetail { item_id } if *item_id == detail.id)));
     }
     #[test]
     fn receipt_batch_advances_position_by_number_of_canonical_inputs() {
@@ -891,7 +838,7 @@ mod tests {
         };
         let text = Part::text("answer");
         active.put(receipt.clone(), true).unwrap();
-        assert!(active.take_changes(TurnId::new()).is_empty());
+        assert!(active.take_changes().is_empty());
         let mut changed = receipt.clone();
         if let PartBody::Received { input_ids } = &mut changed.body {
             input_ids.pop();
@@ -911,6 +858,6 @@ mod tests {
             .stage(&[second.clone(), first.clone()], true)
             .is_err());
         assert_eq!(active.parts, [first, second]);
-        assert!(active.take_changes(TurnId::new()).is_empty());
+        assert!(active.take_changes().is_empty());
     }
 }

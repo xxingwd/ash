@@ -1,6 +1,6 @@
 import { chromium } from 'playwright';
 import assert from 'node:assert/strict';
-import { makeTurnSession, mockTurnRpc, turnSnapshot, waitForApp, zeroUsage } from './test-helpers.js';
+import { makeTurnSession, mockTurnRpc, turnFixture, waitForApp, zeroUsage } from './test-helpers.js';
 
 const browser = await chromium.launch({
   executablePath: process.env.ASH_WEB_BROWSER_PATH,
@@ -79,35 +79,35 @@ async function mount(page) {
     },
     { session },
   );
-  let serial = 0;
-  await mockTurnRpc(page, (call) => {
+  await mockTurnRpc(page, (call, _socket, rpcState) => {
     switch (call.method) {
       case 'model/list':
         return { current: '', choices: [] };
       case 'subscription/unsubscribe':
-      case 'subscription/releaseRange':
         return null;
       case 'subscription/subscribe': {
         const scope = call.params.scope;
-        const snapshot = turnSnapshot(scope, [project], [session]);
+        const snapshot = turnFixture(scope, [project], [session]);
         if (scope.kind === 'session') {
           snapshot.branches[0].head = { kind: 'fixed', cursor: cursor('output') };
           Object.assign(snapshot, {
-            turns,
-            items,
             history: {
-              range_id: 'history',
-              branch_id: session.selected_branch_id,
-              visible_cursor: cursor('output'),
-              visible_ends: turns.map((turn) => cursor(turn.id)),
-              messages_complete: true,
-              turn_ids: turns.map((turn) => turn.id),
-              before: null,
-              after: null,
+              range: {
+                branch_id: session.selected_branch_id,
+                visible_cursor: cursor('output'),
+                visible_ends: turns.map((turn) => cursor(turn.id)),
+                messages_complete: true,
+                turn_ids: turns.map((turn) => turn.id),
+                before: null,
+                after: null,
+              },
+              turns: turns,
+              items: items,
             },
           });
         }
-        return { subscription_id: String(++serial), snapshot };
+        rpcState.seed(snapshot);
+        return null;
       }
       default:
         throw new Error(`Unexpected ${call.method}`);

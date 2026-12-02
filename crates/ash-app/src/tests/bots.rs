@@ -1,3 +1,4 @@
+use super::latest_history;
 use super::open;
 use crate::{
     AgentTask, App, BotConfiguration, ChannelDelivery, ChannelInput, ChannelTransport, CreateBot,
@@ -605,7 +606,7 @@ async fn enabling_a_bot_through_configuration_resumes_queued_channel_input() {
     let app = open(dir.path(), model.clone()).await;
     let project = app.create_project(dir.path().into(), None).await.unwrap();
     let owner = create_bot(&app, project.id, "Receiver").await;
-    app.set_bot_enabled(owner, false).await.unwrap();
+    app.stop(owner).await.unwrap();
     let (account, version) = qq_account(&app, owner).await;
     let request = receive_qq(
         &app,
@@ -1055,6 +1056,10 @@ async fn stop_between_child_completion_and_report_does_not_resume_the_bot() {
         .await
         .unwrap()
         .remove(&account.transport.account_id().unwrap());
+    let mut observer = app.observer().await.unwrap();
+    app.subscribe(observer.id(), crate::Scope::Session { session_id: bot })
+        .await
+        .unwrap();
     let queued_channel = receive_qq(
         &app,
         &account,
@@ -1068,18 +1073,27 @@ async fn stop_between_child_completion_and_report_does_not_resume_the_bot() {
     )
     .await;
     assert!(queued_channel.fresh);
+    tokio::time::timeout(WAIT, async {
+        while let Some(event) = observer.recv().await {
+            if let crate::Observed::Change { change, .. } = event {
+                if matches!(change.as_ref(), crate::Change::QueueChanged { session_id } if *session_id == bot) {
+                    return;
+                }
+            }
+        }
+        panic!("observer closed before the channel queue changed");
+    }).await.unwrap();
     let bots = app.bots().await.unwrap();
     assert_eq!(bots.len(), 1);
     assert!(!bots[0].configuration.enabled);
     let view = app.session(bot).await.unwrap();
     assert!(!view.dispatch_enabled);
     assert!(view.queued >= 1);
-    let snapshot = app.read_session(bot).await.unwrap();
-    assert_eq!(
-        snapshot.queue_range_id.as_deref().is_some(),
-        view.queued > 0
-    );
-    assert!(snapshot.items.iter().any(|item| {
+    let queued = app
+        .queue_page(bot, view.session.selected_branch_id, None)
+        .await
+        .unwrap();
+    assert!(queued.items.iter().any(|item| {
         item.id == queued_channel.input_item_id
             && matches!(
                 &item.body,
@@ -1088,18 +1102,18 @@ async fn stop_between_child_completion_and_report_does_not_resume_the_bot() {
                     ..
                 }
             )
-            && snapshot.turns.iter().any(|turn| {
+            && queued.turns.iter().any(|turn| {
                 turn.id == item.turn_id && matches!(turn.state, TurnState::Pending { .. })
             })
     }));
-    assert!(snapshot.items.iter().any(|item| {
+    assert!(queued.items.iter().any(|item| {
         matches!(
             &item.body,
             ItemPreview::Message {
                 source: crate::MessageSourcePreview::AgentFinished { .. },
                 ..
             }
-        ) && snapshot
+        ) && queued
             .turns
             .iter()
             .any(|turn| turn.id == item.turn_id && matches!(turn.state, TurnState::Pending { .. }))
@@ -1166,7 +1180,7 @@ async fn failed_bot_runs_a_late_child_report_without_retrying_failed_input() {
         .await
         .unwrap()
         .unwrap();
-    let snapshot = app.read_session(bot).await.unwrap();
+    let snapshot = latest_history(&app, bot).await;
     let report_id = snapshot
         .items
         .iter()
@@ -1386,8 +1400,8 @@ async fn bot_child_report_uses_the_selected_parent_branch_and_original_request_r
         .await
         .unwrap()
         .unwrap();
-    let snapshot = app.read_session(bot).await.unwrap();
-    let report_id = snapshot
+    let queued = app.queue_page(bot, branch, None).await.unwrap();
+    let report_id = queued
         .items
         .iter()
         .find_map(|item| match &item.body {

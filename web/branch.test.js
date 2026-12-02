@@ -6,10 +6,16 @@ import {
   messageItem,
   mockTurnRpc,
   readRecoveryValue,
-  turnSnapshot,
+  turnFixture,
   waitForApp,
 } from './test-helpers.js';
-import { notify } from './test-fixtures/rpc.js';
+import {
+  notifyChange,
+  fixtureMetadata,
+  setFixtureBranch,
+  anchorHistory,
+  seedFixture,
+} from './test-fixtures/rpc.js';
 
 const browser = await chromium.launch({
   executablePath: process.env.ASH_WEB_BROWSER_PATH,
@@ -57,93 +63,96 @@ async function checkEdit(delivery) {
     editSnapshot,
     deleted = false;
   const snapshot = (scope) => {
-    const value = turnSnapshot(scope, [project], deleted ? [] : [session]);
+    const value = turnFixture(scope, [project], deleted ? [] : [session]);
     if (scope.kind === 'session' && !deleted) {
-      value.turns = turns;
-      value.items = items;
       value.branches = branches;
       value.history = {
-        range_id: `history-${session.revision}`,
-        branch_id: session.selected_branch_id,
-        visible_cursor: end(turns.at(-1)),
-        visible_ends: turns.map(end),
-        turn_ids: turns.map(({ id }) => id),
-        messages_complete: true,
-        before: null,
-        after: null,
+        range: {
+          branch_id: session.selected_branch_id,
+          visible_cursor: end(turns.at(-1)),
+          visible_ends: turns.map(end),
+          turn_ids: turns.map(({ id }) => id),
+          messages_complete: true,
+          before: null,
+          after: null,
+        },
+        turns: turns,
+        items: items,
       };
     }
     return value;
   };
   const started = Promise.withResolvers(),
     response = Promise.withResolvers();
-  let registration = 0,
-    requestedBranch,
-    registrySubscription,
-    subscription,
-    socket;
+  let requestedBranch, registrySubscription, subscription, socket;
   await page.addInitScript(() => localStorage.setItem('ash.last-session', JSON.stringify({ id: 'session' })));
-  await mockTurnRpc(page, async (call, connection) => {
-    calls.push(call.method);
-    switch (call.method) {
-      case 'model/list':
-        return { current: 'fixture/coding', choices: [] };
-      case 'subscription/unsubscribe':
-        return null;
-      case 'subscription/subscribe': {
-        const id = String(++registration);
-        if (call.params.scope.kind === 'projects') registrySubscription = id;
-        if (call.params.scope.kind === 'session') {
-          subscription = id;
-          socket = connection;
+  await mockTurnRpc(
+    page,
+    async (call, connection, rpcState) => {
+      calls.push(call.method);
+      switch (call.method) {
+        case 'model/list':
+          return { current: 'fixture/coding', choices: [] };
+        case 'subscription/unsubscribe':
+          return null;
+        case 'subscription/subscribe': {
+          const id = JSON.stringify(call.params.scope);
+          if (call.params.scope.kind === 'projects') registrySubscription = id;
+          if (call.params.scope.kind === 'session') {
+            subscription = id;
+            socket = connection;
+          }
+          rpcState.seed(snapshot(call.params.scope));
+          return null;
         }
-        return { subscription_id: id, snapshot: snapshot(call.params.scope) };
+        case 'session/history': {
+          const page = snapshot({ kind: 'session', session_id: session.id }).history;
+          if (call.params.position.kind === 'anchor') {
+            assert.equal(call.params.limit, 1);
+            return anchorHistory(page, call.params.position.turn_id);
+          }
+          return page;
+        }
+        case 'session/edit': {
+          assert.equal(call.params.item_id, input.id);
+          assert.equal(call.params.expected_revision, '1');
+          requestedBranch = call.params.branch_id;
+          started.resolve();
+          await response.promise;
+          if (failed)
+            throw Object.assign(new Error('Edit rejected'), {
+              kind: delivery === 'unknown' ? 'OutcomeUnknown' : 'Conflict',
+            });
+          if (delivery === 'deleted')
+            setTimeout(() => {
+              fixtureMetadata(connection).projects.set(project.id, {
+                ...project,
+                name: 'Edit reply delivered',
+              });
+              notifyChange(connection, registrySubscription, {
+                kind: 'project_changed',
+                project_id: project.id,
+              });
+            }, 0);
+          const value = editSnapshot ?? snapshot({ kind: 'session', session_id: session.id });
+          return {
+            session: value.sessions.find((view) => view.id === session.id),
+            branches: value.branches,
+            draft: { content: [{ kind: 'text', text: 'Edit this input' }] },
+          };
+        }
+        default:
+          throw new Error(`Unexpected branch RPC: ${call.method}`);
       }
-      case 'session/edit': {
-        assert.equal(call.params.item_id, input.id);
-        assert.equal(call.params.expected_revision, '1');
-        requestedBranch = call.params.branch_id;
-        started.resolve();
-        await response.promise;
-        if (failed)
-          throw Object.assign(new Error('Edit rejected'), {
-            kind: delivery === 'unknown' ? 'OutcomeUnknown' : 'Conflict',
-          });
-        if (delivery === 'deleted')
-          setTimeout(
-            () =>
-              connection.send(
-                JSON.stringify({
-                  jsonrpc: '2.0',
-                  method: 'event',
-                  params: {
-                    subscription_id: registrySubscription,
-                    event: { kind: 'project', project: { ...project, name: 'Edit reply delivered' } },
-                  },
-                }),
-              ),
-            0,
-          );
-        return {
-          snapshot: editSnapshot ?? snapshot({ kind: 'session', session_id: session.id }),
-          draft: { content: [{ kind: 'text', text: 'Edit this input' }] },
-        };
-      }
-      default:
-        throw new Error(`Unexpected branch RPC: ${call.method}`);
-    }
-  });
-  const push = () =>
-    socket.send(
-      JSON.stringify({
-        jsonrpc: '2.0',
-        method: 'snapshot',
-        params: {
-          subscription_id: subscription,
-          snapshot: snapshot({ kind: 'session', session_id: session.id }),
-        },
-      }),
-    );
+    },
+    { history: true },
+  );
+  const push = () => {
+    seedFixture(socket, snapshot({ kind: 'session', session_id: session.id }));
+    notifyChange(socket, subscription, { kind: 'session_changed', session_id: session.id });
+    notifyChange(socket, subscription, { kind: 'branches_changed', session_id: session.id });
+    notifyChange(socket, subscription, { kind: 'history_changed', session_id: session.id });
+  };
   try {
     await page.goto(process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:8092');
     await waitForApp(page);
@@ -175,16 +184,8 @@ async function checkEdit(delivery) {
     if (delivery === 'deleted') {
       editSnapshot = snapshot({ kind: 'session', session_id: session.id });
       deleted = true;
-      socket.send(
-        JSON.stringify({
-          jsonrpc: '2.0',
-          method: 'event',
-          params: {
-            subscription_id: subscription,
-            event: { kind: 'session_deleted', session_id: session.id },
-          },
-        }),
-      );
+      fixtureMetadata(socket).sessions.delete(session.id);
+      notifyChange(socket, subscription, { kind: 'session_deleted', session_id: session.id });
       await page.locator(`.session-row[data-session="${session.id}"]`).first().waitFor({ state: 'detached' });
       response.resolve();
       // The marker follows the reply on the same socket, so its render acknowledges reply handling.
@@ -264,18 +265,13 @@ async function checkEdit(delivery) {
         session = { ...session, revision: '3', title: 'Newer version', selected_branch_id: branchId };
         push();
       } else {
-        const range_id = 'fixture-live';
-        const { result: _result, finished_at: _finished, ...state } = newer.state;
+        setFixtureBranch(fixtureMetadata(socket), branch);
         for (const event of [
-          { kind: 'turn_baseline', range_id, turn: { ...newer, state: { ...state, kind: 'running' } } },
-          { kind: 'item_baseline', range_id, item: newerItem },
-          {
-            kind: 'turn_update',
-            update: { session_id: newer.session_id, turn_id: newer.id, state: newer.state, has_output: true },
-          },
-          { kind: 'branch', branch },
+          { kind: 'history_changed', session_id: session.id },
+          { kind: 'turn_changed', session_id: newer.session_id, turn_id: newer.id },
+          { kind: 'branches_changed', session_id: branch.session_id },
         ])
-          notify(socket, 'event', { subscription_id: subscription, event });
+          notifyChange(socket, subscription, event);
       }
       await page.getByText('A newer reply', { exact: true }).waitFor();
     }

@@ -37,7 +37,7 @@ const [items, setItems] = createSignal([
   ['image','custom','image output', null],
   ['unsafe','webfetch','javascript:alert(1)', null],
 ].map(([id,name,description,resource]) => ({id,turn_id:'turn',position:0,durability:'confirmed',body:{kind:'tool',call_id:id,name,description,resource,phase:id==='bash'?'preparing':id==='failed'?'failed':'finished',waiting_for_agent:false}})));
-const details = new Map(items().map(item => [item.id, {id:item.id,turn_id:'turn',position:0,durability:'confirmed',body:{kind:'tool',call_id:item.id,name:item.body.name,input:item.id==='bash'?null:{pattern:'full private parameter'},result:item.id==='bash'?null:item.id==='failed'?{Err:'command exited with 1'}:{Ok:{text:item.id==='web'?'# Retrieved page':'Historical tool output',attachments:[]}}}}]));
+const details = new Map(items().map(item => [item.id, {id:item.id,turn_id:'turn',position:0,durability:item.id==='bash'?'temporary':'confirmed',body:{kind:'tool',call_id:item.id,name:item.body.name,input:item.id==='bash'?null:{pattern:'full private parameter'},result:item.id==='bash'?null:item.id==='failed'?{Err:'command exited with 1'}:{Ok:{text:item.id==='web'?'# Retrieved page':'Historical tool output',attachments:[]}}}}]));
 details.get('web').body.result = {Ok:{text:'# Retrieved page\\n\\n~~~text\\n' + Array.from({length:50},(_,i)=>'code line '+i).join('\\n') + '\\n~~~',attachments:[]}};
 details.get('mcp').body.input = {query:'project notes',large:'private '.repeat(200000)};
 details.get('null').body.input = null;
@@ -45,6 +45,7 @@ details.get('image').body.result = {Ok:{text:'',attachments:[{Text:'Image captio
 window.toolReads = [];
 window.toolReleases = [];
 const attempts = new Map();
+facts.sessions.set('session', {selected_branch_id:'branch'});
 subscriptions.identity = () => 'fixture';
 subscriptions.retainDetail = (_observed, _session, id) => ({
   load: async () => {
@@ -52,7 +53,7 @@ subscriptions.retainDetail = (_observed, _session, id) => ({
     const attempt = (attempts.get(id) ?? 0) + 1;
     attempts.set(id, attempt);
     if (id === 'retry' && attempt === 1) throw new Error('Temporary detail failure');
-    facts.details.set(id, details.get(id));
+    facts.content('session').details.put('branch', details.get(id));
     itemContent.publish();
   },
   release: () => window.toolReleases.push(id),
@@ -60,8 +61,8 @@ subscriptions.retainDetail = (_observed, _session, id) => ({
 window.advanceTool = (phase) => {
   setItems(items => items.map(item => item.id === 'bash' ? {...item,durability:phase==='finished'?'confirmed':'temporary',body:{...item.body,phase}} : item));
   const detail = details.get('bash');
-  details.set('bash', {...detail,body:{...detail.body,input:{command:'printf 参数中🙂'},result:phase==='finished'?{Ok:{text:'Tool finished 中🙂',attachments:[]}}:null}});
-  facts.details.set('bash', details.get('bash'));
+  details.set('bash', {...detail,durability:phase==='finished'?'confirmed':'temporary',body:{...detail.body,input:{command:'printf 参数中🙂'},result:phase==='finished'?{Ok:{text:'Tool finished 中🙂',attachments:[]}}:null}});
+  facts.content('session').details.put('branch', details.get('bash'));
   itemContent.publish();
 };
 bindActions({copyText: async text => {window.copiedToolText=text; return true;}});

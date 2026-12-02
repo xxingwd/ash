@@ -1,3 +1,4 @@
+import type { HistoryReader } from './history-reader';
 import type { Project, Models, TurnCursor } from './protocol';
 import type { BranchAction, SessionView } from './session-view';
 import type { PaneId } from './pane-target';
@@ -13,6 +14,7 @@ export type ArchiveBatch = {
 
 // Components own interaction; commands own transport and session transactions.
 type AppActions = {
+  history: Pick<HistoryReader, 'loadPage' | 'error' | 'invalidate'>;
   duplicateSession: (source: string) => Promise<void>;
   branch: (action: BranchAction, targetId: string, origin: PaneOrigin) => Promise<void>;
   forkAt: (cursor: TurnCursor, origin: PaneOrigin) => Promise<void>;
