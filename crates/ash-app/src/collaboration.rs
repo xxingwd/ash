@@ -238,7 +238,7 @@ impl Tool for AgentTool {
         match self.kind {
             ToolKind::Spawn => schema::<SpawnArgs>(),
             ToolKind::Send | ToolKind::Followup => schema::<SendArgs>(),
-            ToolKind::Wait => schema::<crate::waiting::WaitArgs>(),
+            ToolKind::Wait => schema::<crate::waiting::WaitAgents>(),
             ToolKind::List | ToolKind::Workspaces => schema::<Empty>(),
             ToolKind::WorkspaceAgents => schema::<WorkspaceArgs>(),
             ToolKind::Interrupt => schema::<Target>(),
@@ -715,7 +715,7 @@ mod tests {
 
     #[test]
     fn wait_schema_documents_target_selection_and_timeout() {
-        let schema = schema::<crate::waiting::WaitArgs>();
+        let schema = schema::<crate::waiting::WaitAgents>();
         insta::assert_json_snapshot!(schema["properties"], @r#"
         {
           "agent_ids": {

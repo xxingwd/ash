@@ -1103,7 +1103,7 @@ async fn register_wait(
     runtime
         .wait_agent(
             context,
-            crate::waiting::WaitArgs {
+            crate::waiting::WaitAgents {
                 agent_ids: Some(vec![target]),
                 timeout: Some(1),
             },

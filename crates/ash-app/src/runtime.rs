@@ -52,7 +52,7 @@ pub(crate) enum Command {
     },
     WaitAgent {
         context: ToolContext,
-        args: crate::waiting::WaitArgs,
+        args: crate::waiting::WaitAgents,
         reply: Reply<ToolOutput>,
     },
 }

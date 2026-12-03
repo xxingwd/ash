@@ -20,8 +20,6 @@ pub struct WaitAgents {
     pub timeout: Option<u64>,
 }
 
-pub(crate) type WaitArgs = WaitAgents;
-
 pub(crate) struct AgentWait {
     pub context: ToolContext,
     pub targets: Vec<SessionId>,
@@ -154,7 +152,7 @@ impl Runtime {
     pub(crate) async fn wait_agent(
         &mut self,
         context: ToolContext,
-        args: WaitArgs,
+        args: WaitAgents,
         reply: Reply<ToolOutput>,
     ) {
         let setup = self
