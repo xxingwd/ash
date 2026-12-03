@@ -48,10 +48,16 @@ fn command(args: impl IntoIterator<Item = OsString>) -> Result<Command, &'static
 }
 
 fn main() -> ExitCode {
-    let result = match command(std::env::args_os().skip(1)) {
+    let mut args = std::env::args_os().skip(1).peekable();
+    let rollback = args.next_if(|arg| arg == "--rollback-45-to-43").is_some();
+    let result = match command(args) {
         Ok(Command::Help) => {
-            println!("ash-migrate --data-dir <existing-directory> [--apply --backup <new-file>]\n\nStop the Ash host and all other SQLite clients first. Default is a read-only migration preflight. --apply requires an explicit new backup path. Reports contain counts only; no work is resumed.");
+            println!("ash-migrate [--rollback-45-to-43] --data-dir <existing-directory> [--apply --backup <new-file>]\n\nStop the Ash host and all other SQLite clients first. Default is a read-only migration preflight. --apply requires an explicit new backup path. Reports contain counts only; no work is resumed.");
             return ExitCode::SUCCESS;
+        }
+        Ok(Command::Inspect(path)) if rollback => ash_migrate::rollback_45_to_43(&path, None),
+        Ok(Command::Apply { directory, backup }) if rollback => {
+            ash_migrate::rollback_45_to_43(&directory, Some(&backup))
         }
         Ok(Command::Inspect(path)) => ash_migrate::inspect(&path),
         Ok(Command::Apply { directory, backup }) => ash_migrate::apply(&directory, &backup),

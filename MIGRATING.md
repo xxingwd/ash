@@ -107,6 +107,24 @@ schema 27 转换保留输入模式、队列、引用、图片和已确认历史�
 
 迁移器不承诺抵抗能并发篡改数据目录或访问已打开 SQLite 文件的本地进程。数据库与文件系统并非一个跨崩溃事务；如应用失败，检查备份和目标状态再恢复。
 
+### 从 schema 45 离线转换到 schema 43
+
+这是给仍需使用 schema 43 的旧版运行时的离线回退，不是升级到 47 的步骤；不能输入 schema 46 或 47 的库。可用此脚本保留 45 源库中的会话、历史、队列和首发回执。
+转换把 schema 45 已删除的所有会话 ID 写入 schema 43 的 `session_start_tombstones`。包含 schema 43 防复用修复的旧运行时在普通
+创建和首发创建时均拒绝重用这些 ID；但 schema 43 本身没有防重用的数据库触发器，未修补的旧版
+schema 43 二进制只在首发创建时检查此表，普通创建仍可能重用 ID。因此须使用包含此修复的运行时，
+且不能依赖外部 SQLite 写入维持该保护。schema 43 普通会话删除本身不会生成 tombstone；转换仅保留
+回退前已有的删除记录及 schema 43 首发回执删除时产生的记录。
+schema 43 无法表达持久调度状态。存在 `paused`、`queued` 或 `resume` 会话时，脚本会报错并保留源库。
+转换完成后，旧版运行时按 schema 43 的调度规则处理现有队列。
+
+停止使用该数据目录的 Ash 进程和 SQLite 客户端后，从仓库根目录执行。第一条命令预检，第二条命令备份后应用。备份路径须尚不存在。
+
+```sh
+./scripts/migrate-schema45-to-43.sh --data-dir ~/.ash
+./scripts/migrate-schema45-to-43.sh --data-dir ~/.ash --apply --backup ~/.ash/ash.sqlite3.before-rollback-to-v43.sqlite3
+```
+
 ## 历史阶段：schema 35／RPC 16
 
 从 RPC 15 升级需同步更新客户端与服务端。RPC 16 不修改 schema 35 或持久数据，不需要为此执行数据库迁移。
