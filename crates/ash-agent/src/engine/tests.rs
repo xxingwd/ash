@@ -2,6 +2,15 @@ use crate::compaction::SYSTEM_PROMPT as COMPACTION_SYSTEM_PROMPT;
 use ash_core::Input;
 use tokio::sync::mpsc;
 
+fn test_estimate(input_tokens: usize) -> RequestEstimate {
+    RequestEstimate {
+        input_tokens,
+        output_reserve: None,
+        payload_bytes: None,
+        version: ash_core::REQUEST_ESTIMATE_VERSION,
+    }
+}
+
 mod attempts;
 mod budget;
 mod definition;
@@ -559,9 +568,10 @@ impl ModelClient for Scripted {
         } else {
             20
         };
-        Ok(PreparedModelRequest::new(Some(tokens), move || {
-            self.stream(request.clone())
-        }))
+        Ok(PreparedModelRequest::with_estimate(
+            test_estimate(tokens),
+            move || self.stream(request.clone()),
+        ))
     }
     fn stream(&self, request: ModelRequest) -> Result<ModelStream, ProtocolError> {
         self.requests.lock().unwrap().push(request);
@@ -1471,9 +1481,10 @@ impl ModelClient for Budgeted {
         } else {
             self.tokens
         };
-        Ok(PreparedModelRequest::new(Some(tokens), move || {
-            self.stream(request.clone())
-        }))
+        Ok(PreparedModelRequest::with_estimate(
+            test_estimate(tokens),
+            move || self.stream(request.clone()),
+        ))
     }
     fn stream(&self, _: ModelRequest) -> Result<ModelStream, ProtocolError> {
         if self.streams.fetch_add(1, Ordering::SeqCst) == 0 && self.retry {
@@ -1537,9 +1548,10 @@ async fn manual_and_automatic_compaction_publish_the_same_block_lifecycle() {
             } else {
                 97
             };
-            Ok(PreparedModelRequest::new(Some(tokens), move || {
-                self.stream(request.clone())
-            }))
+            Ok(PreparedModelRequest::with_estimate(
+                test_estimate(tokens),
+                move || self.stream(request.clone()),
+            ))
         }
         fn stream(&self, request: ModelRequest) -> Result<ModelStream, ProtocolError> {
             if request.system.as_deref() == Some(COMPACTION_SYSTEM_PROMPT) {

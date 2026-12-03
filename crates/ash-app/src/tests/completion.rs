@@ -26,9 +26,15 @@ impl ModelClient for OversizedAnswer {
         request: ModelRequest,
     ) -> Result<ash_core::PreparedModelRequest<'_>, ProtocolError> {
         // Keep automatic compaction out of these completion/observation regressions.
-        Ok(ash_core::PreparedModelRequest::new(Some(100), move || {
-            self.stream(request.clone())
-        }))
+        Ok(ash_core::PreparedModelRequest::with_estimate(
+            ash_core::RequestEstimate {
+                input_tokens: 100,
+                output_reserve: None,
+                payload_bytes: None,
+                version: ash_core::REQUEST_ESTIMATE_VERSION,
+            },
+            move || self.stream(request.clone()),
+        ))
     }
 
     fn stream(&self, request: ModelRequest) -> Result<ModelStream, ProtocolError> {

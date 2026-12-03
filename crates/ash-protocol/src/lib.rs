@@ -1120,9 +1120,9 @@ mod http_tests {
         assert_eq!(bodies[0], bodies[1]);
         assert_eq!(
             prepared.estimated_tokens(),
-            Some(estimate::estimate_request_shape(
+            estimate::estimate_request_shape(
                 &serde_json::from_slice::<Map<String, Value>>(&bodies[0]).unwrap()
-            ))
+            )
         );
         assert_eq!(
             serde_json::from_slice::<Value>(&bodies[0]).unwrap()["model"],

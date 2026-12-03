@@ -55,9 +55,15 @@ impl ModelClient for Model {
     fn prepare(&self, request: ModelRequest) -> Result<PreparedModelRequest<'_>, ProtocolError> {
         let tokens = ash_core::estimate_request_tokens(request.view());
         self.prepared.lock().unwrap().push(request.clone());
-        Ok(PreparedModelRequest::new(Some(tokens), move || {
-            self.stream(request.clone())
-        }))
+        Ok(PreparedModelRequest::with_estimate(
+            ash_core::RequestEstimate {
+                input_tokens: tokens,
+                output_reserve: None,
+                payload_bytes: None,
+                version: ash_core::REQUEST_ESTIMATE_VERSION,
+            },
+            move || self.stream(request.clone()),
+        ))
     }
     fn stream(&self, request: ModelRequest) -> Result<ModelStream, ProtocolError> {
         let summary = is_summary(&request);

@@ -107,36 +107,19 @@ impl PromptPrefix {
 /// A translated request that can start a fresh stream for each retry.
 /// The implementation owns any wire payload; core never interprets it.
 pub struct PreparedModelRequest<'a> {
-    estimate: Option<RequestEstimate>,
+    estimate: RequestEstimate,
     budget_key: Option<String>,
     prompt_prefix: Option<PromptPrefix>,
     start: Box<dyn Fn() -> Result<ModelStream, ProtocolError> + Send + 'a>,
 }
 
 impl<'a> PreparedModelRequest<'a> {
-    pub fn new(
-        estimated_tokens: Option<usize>,
-        start: impl Fn() -> Result<ModelStream, ProtocolError> + Send + 'a,
-    ) -> Self {
-        Self {
-            estimate: estimated_tokens.map(|input_tokens| RequestEstimate {
-                input_tokens,
-                output_reserve: None,
-                payload_bytes: None,
-                version: crate::REQUEST_ESTIMATE_VERSION,
-            }),
-            budget_key: None,
-            prompt_prefix: None,
-            start: Box::new(start),
-        }
-    }
-
     pub fn with_estimate(
         estimate: RequestEstimate,
         start: impl Fn() -> Result<ModelStream, ProtocolError> + Send + 'a,
     ) -> Self {
         Self {
-            estimate: Some(estimate),
+            estimate,
             budget_key: None,
             prompt_prefix: None,
             start: Box::new(start),
@@ -164,16 +147,13 @@ impl<'a> PreparedModelRequest<'a> {
     }
 
     #[must_use]
-    pub const fn estimate(&self) -> Option<RequestEstimate> {
+    pub const fn estimate(&self) -> RequestEstimate {
         self.estimate
     }
 
     #[must_use]
-    pub const fn estimated_tokens(&self) -> Option<usize> {
-        match self.estimate {
-            Some(estimate) => Some(estimate.input_tokens),
-            None => None,
-        }
+    pub const fn estimated_tokens(&self) -> usize {
+        self.estimate.input_tokens
     }
 
     pub fn stream(&self) -> Result<ModelStream, ProtocolError> {
@@ -320,12 +300,5 @@ mod tests {
             }
         }
         assert_eq!(Client.output_reserve(), None);
-    }
-
-    #[test]
-    fn legacy_prepared_requests_keep_unknown_estimates_unknown() {
-        let prepared = PreparedModelRequest::new(None, || Ok(Box::pin(futures::stream::empty())));
-        assert_eq!(prepared.estimate(), None);
-        assert_eq!(prepared.estimated_tokens(), None);
     }
 }

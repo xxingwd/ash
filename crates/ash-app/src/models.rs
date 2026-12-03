@@ -804,9 +804,15 @@ providers:
                 request: ModelRequest,
             ) -> Result<PreparedModelRequest<'_>, ProtocolError> {
                 assert_eq!(request.model.as_str(), "actual/model");
-                Ok(PreparedModelRequest::new(Some(123), move || {
-                    self.stream(request.clone())
-                }))
+                Ok(PreparedModelRequest::with_estimate(
+                    ash_core::RequestEstimate {
+                        input_tokens: 123,
+                        output_reserve: None,
+                        payload_bytes: None,
+                        version: ash_core::REQUEST_ESTIMATE_VERSION,
+                    },
+                    move || self.stream(request.clone()),
+                ))
             }
 
             fn stream(&self, request: ModelRequest) -> Result<ModelStream, ProtocolError> {
@@ -836,7 +842,7 @@ providers:
                 max_tokens: None,
             };
             let prepared = ModelClient::prepare(&models, request).unwrap();
-            assert_eq!(prepared.estimated_tokens(), Some(123));
+            assert_eq!(prepared.estimated_tokens(), 123);
             let _stream = prepared.stream().unwrap();
         }
         assert_eq!(*a.0.lock().unwrap(), ["actual/model", "actual/model"]);
@@ -882,7 +888,7 @@ providers:
             max_tokens: None,
         };
         let prepared = client.prepare(request.clone()).unwrap();
-        assert_eq!(prepared.estimate().unwrap().output_reserve, Some(4321));
+        assert_eq!(prepared.estimate().output_reserve, Some(4321));
         let _stream = prepared.stream().unwrap();
         let _stream = client.stream(request).unwrap();
     }

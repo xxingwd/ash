@@ -9,9 +9,10 @@ struct ImmediateFailure {
 impl ModelClient for ImmediateFailure {
     fn prepare(&self, request: ModelRequest) -> Result<PreparedModelRequest<'_>, ProtocolError> {
         self.preparations.fetch_add(1, Ordering::SeqCst);
-        Ok(PreparedModelRequest::new(Some(1), move || {
-            self.stream(request.clone())
-        }))
+        Ok(PreparedModelRequest::with_estimate(
+            test_estimate(1),
+            move || self.stream(request.clone()),
+        ))
     }
 
     fn stream(&self, _: ModelRequest) -> Result<ModelStream, ProtocolError> {

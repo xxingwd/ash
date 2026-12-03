@@ -397,9 +397,7 @@ struct PreparedRequest<'a> {
 impl PreparedRequest<'_> {
     // A requested output preference is not necessarily the final wire reserve.
     fn wire_input_budget(&self, context_window: usize) -> usize {
-        self.adapter.estimate().map_or(context_window, |estimate| {
-            estimate.input_budget(context_window)
-        })
+        self.adapter.estimate().input_budget(context_window)
     }
 }
 
@@ -1480,7 +1478,7 @@ impl<'a> Runner<'a> {
 fn validate_payload(prepared: &PreparedModelRequest<'_>) -> Result<(), AshError> {
     if prepared
         .estimate()
-        .and_then(|estimate| estimate.payload_bytes)
+        .payload_bytes
         .is_some_and(|bytes| bytes > MAX_OUTPUT_BYTES)
     {
         return Err(AppError::PayloadTooLarge.into());
@@ -1493,25 +1491,13 @@ fn tools_hash(tools: &[ash_core::ToolDefinition]) -> Result<String, AshError> {
     let bytes = serde_json::to_vec(tools).map_err(|error| AshError::Config(error.into()))?;
     Ok(format!("{:x}", Sha256::digest(bytes)))
 }
-fn request_estimate(
-    request: &ModelRequest,
-    prepared: &PreparedModelRequest<'_>,
-) -> RequestEstimate {
-    prepared.estimate().unwrap_or_else(|| RequestEstimate {
-        input_tokens: ash_core::estimate_request_tokens(request.view()),
-        output_reserve: request.max_tokens,
-        payload_bytes: None,
-        version: ash_core::REQUEST_ESTIMATE_VERSION,
-    })
-}
-
 fn prepare_request<'a>(
     model: &'a dyn ModelClient,
     request: ModelRequest,
     route: &str,
 ) -> Result<PreparedRequest<'a>, ProtocolError> {
     let prepared = model.prepare(request.clone())?;
-    let estimate = request_estimate(&request, &prepared);
+    let estimate = prepared.estimate();
     let tokens = request
         .context
         .budget_checkpoint()

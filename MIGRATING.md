@@ -2,6 +2,8 @@
 
 ## 当前：schema 45／RPC 20
 
+自定义 Rust `ModelClient` 使用 `PreparedModelRequest::with_estimate(RequestEstimate, …)`；每次准备必须提供输入估算，具体估算信息通过 `estimate()` 直接读取。不需要为此更改持久数据。
+
 RPC 20 的订阅按 `{scope}` 登记和退订，ACK 只返回 `null`；不再发 `subscription_id` 或观察快照。
 `event {scope,event}` 仅通知受影响的范围与对象身份。读 `project/list`、`project/read`、`project/sessions`、
 `session/read`、`session/collaboration` 和 `session/branches` 获取元数据；会话头只返回目标 Session。

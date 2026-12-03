@@ -43,9 +43,10 @@ impl ModelClient for ManualModel {
     fn prepare(&self, request: ModelRequest) -> Result<PreparedModelRequest<'_>, ProtocolError> {
         let tokens = ash_core::estimate_request_tokens(request.view());
         self.prepared.lock().unwrap().push(request.clone());
-        Ok(PreparedModelRequest::new(Some(tokens), move || {
-            self.stream(request.clone())
-        }))
+        Ok(PreparedModelRequest::with_estimate(
+            test_estimate(tokens),
+            move || self.stream(request.clone()),
+        ))
     }
 
     fn stream(&self, request: ModelRequest) -> Result<ModelStream, ProtocolError> {

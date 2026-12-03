@@ -27,7 +27,7 @@ fn prepared_prefix_matches_estimate_and_rejects_scope_changes() {
         let request = test_support::request(vec![]);
         let prepared = client.prepare(request.clone()).unwrap();
         let prefix = prepared.prompt_prefix().unwrap();
-        assert_eq!(prefix.input_tokens(), prepared.estimated_tokens().unwrap());
+        assert_eq!(prefix.input_tokens(), prepared.estimated_tokens());
         let identical = client.prepare(request.clone()).unwrap();
         assert_eq!(
             prefix.shared_tokens(identical.prompt_prefix().unwrap()),
@@ -86,7 +86,7 @@ fn prepared_prefix_matches_independent_estimator_for_provider_images_and_formats
             assert!(body.contains_key(field), "{protocol}");
             let prepared = adapter.prepare(request).unwrap();
             let expected = estimate_request_shape(&body);
-            assert_eq!(prepared.estimated_tokens(), Some(expected), "{protocol}");
+            assert_eq!(prepared.estimated_tokens(), expected, "{protocol}");
             assert_eq!(
                 prepared.prompt_prefix().unwrap().input_tokens(),
                 expected,
@@ -194,7 +194,7 @@ fn route_output_reserve_matches_default_prepared_metadata() {
         let prepared = adapter.prepare(test_support::request(vec![])).unwrap();
         assert_eq!(adapter.output_reserve(), expected, "{protocol}");
         assert_eq!(
-            prepared.estimate().unwrap().output_reserve,
+            prepared.estimate().output_reserve,
             adapter.output_reserve(),
             "{protocol}"
         );
@@ -216,7 +216,6 @@ fn per_request_output_caps_are_independent_of_route_defaults() {
                 .prepare(request.clone())
                 .unwrap()
                 .estimate()
-                .unwrap()
                 .output_reserve,
             Some(123)
         );
@@ -236,7 +235,7 @@ fn prepared_metadata_separates_final_output_reserve_transport_and_input() {
         let adapter = adapter(protocol, json!({field: 2048}));
         let body = adapter.body(request.view());
         let prepared = adapter.prepare(request.clone()).unwrap();
-        let estimate = prepared.estimate().unwrap();
+        let estimate = prepared.estimate();
         assert_eq!(estimate.version, ash_core::REQUEST_ESTIMATE_VERSION);
         assert_eq!(estimate.version, 3);
         assert_eq!(estimate.input_tokens, estimate_request_shape(&body));
@@ -292,7 +291,7 @@ fn completions_summary_caps_use_one_native_field_and_charge_the_final_wire_cap()
             "unexpected competing cap: {wire}"
         );
         assert_eq!(estimate.output_reserve, Some(expected));
-        assert_eq!(adapter.prepare(request).unwrap().estimate(), Some(estimate));
+        assert_eq!(adapter.prepare(request).unwrap().estimate(), estimate);
         assert_eq!(
             estimate.input_budget(32000),
             32000 - expected as usize - 320
@@ -355,7 +354,7 @@ fn anthropic_summary_caps_preserve_valid_manual_thinking_and_charge_the_ordinary
         assert_eq!(estimate.output_reserve, Some(expected));
         assert_eq!(
             adapter.prepare(request.clone()).unwrap().estimate(),
-            Some(estimate)
+            estimate
         );
         assert_eq!(
             estimate.input_budget(32000),
@@ -395,8 +394,7 @@ fn anthropic_structured_output_schema_increases_prepared_input_estimates() {
     let plain = adapter(Protocol::AnthropicMessages, json!({}))
         .prepare(request.clone())
         .unwrap()
-        .estimate()
-        .unwrap();
+        .estimate();
     let mut options = json!({"output_config": {"format": {
         "type": "json_schema",
         "schema": {
@@ -409,15 +407,13 @@ fn anthropic_structured_output_schema_increases_prepared_input_estimates() {
     let short = adapter(Protocol::AnthropicMessages, options.clone())
         .prepare(request.clone())
         .unwrap()
-        .estimate()
-        .unwrap();
+        .estimate();
     options["output_config"]["format"]["schema"]["properties"]["answer"]["description"] =
         json!("field description ".repeat(3000));
     let large = adapter(Protocol::AnthropicMessages, options)
         .prepare(request)
         .unwrap()
-        .estimate()
-        .unwrap();
+        .estimate();
 
     assert!(short.input_tokens > plain.input_tokens);
     assert!(large.input_tokens > short.input_tokens + 10_000);
@@ -482,8 +478,8 @@ fn user_tool_attachment_and_child_message_images_ignore_encoded_size() {
         Protocol::Responses,
     ] {
         let adapter = adapter(protocol, json!({}));
-        let small = adapter.prepare(small.clone()).unwrap().estimate().unwrap();
-        let large = adapter.prepare(large.clone()).unwrap().estimate().unwrap();
+        let small = adapter.prepare(small.clone()).unwrap().estimate();
+        let large = adapter.prepare(large.clone()).unwrap().estimate();
         assert_eq!(small.input_tokens, large.input_tokens);
         assert!(large.input_tokens >= 1600 * 3);
         assert!(large.payload_bytes > small.payload_bytes);

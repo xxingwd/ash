@@ -24,9 +24,15 @@ impl ModelClient for Model {
     fn prepare(&self, request: ModelRequest) -> Result<PreparedModelRequest<'_>, ProtocolError> {
         self.preparations.fetch_add(1, Ordering::SeqCst);
         self.prepared.notify_one();
-        Ok(PreparedModelRequest::new(Some(1), move || {
-            self.stream(request.clone())
-        }))
+        Ok(PreparedModelRequest::with_estimate(
+            ash_core::RequestEstimate {
+                input_tokens: 1,
+                output_reserve: None,
+                payload_bytes: None,
+                version: ash_core::REQUEST_ESTIMATE_VERSION,
+            },
+            move || self.stream(request.clone()),
+        ))
     }
     fn stream(&self, _: ModelRequest) -> Result<ModelStream, ProtocolError> {
         self.attempts.fetch_add(1, Ordering::SeqCst);
