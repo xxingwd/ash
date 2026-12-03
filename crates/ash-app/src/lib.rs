@@ -52,8 +52,8 @@ pub use preview::{StepPhase, StepPreview, StepPreviewBody};
 pub use project::canonical_working_dir;
 pub use read_model::*;
 pub use schedules::{
-    BotSchedule, ScheduleAction, ScheduleConfig, ScheduleNotification, ScheduleRun,
-    ScheduleRunStatus,
+    BotSchedule, ScheduleAction, ScheduleConfig, ScheduleNotification, ScheduleNotificationResult,
+    ScheduleRun, ScheduleRunPage, ScheduleRunResult, ScheduleRunStatus, ScheduleRunSummary,
 };
 pub use settings::{ExtensionConfiguration, McpExtension};
 pub use skills::SkillInstallation;

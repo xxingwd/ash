@@ -116,7 +116,7 @@ async function fixture() {
     page,
     (call, _socket, rpcState) => {
       calls.push(call.method);
-      if (call.method === 'initialize') return { protocol_version: 20, instance_id: 'fixture-instance' };
+      if (call.method === 'initialize') return { protocol_version: 21, instance_id: 'fixture-instance' };
       if (call.method === 'model/defaults') return { model: 'fixture/coding', child_model: null };
       if (call.method === 'model/list')
         return {

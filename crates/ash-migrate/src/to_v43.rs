@@ -93,7 +93,7 @@ mod tests {
         let backup = dir.path().join("backup.sqlite");
         assert_eq!(
             crate::apply(dir.path(), &backup).unwrap().steps,
-            [43, 44, 45]
+            [43, 44, 45, 46, 47]
         );
         let old = Connection::open(&backup).unwrap();
         assert_eq!(database::version(&old).unwrap(), 42);

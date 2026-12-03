@@ -111,7 +111,7 @@ try {
       }
       const result =
         method === 'initialize'
-          ? { instance_id: 'bot-rest-projection', protocol_version: 20 }
+          ? { instance_id: 'bot-rest-projection', protocol_version: 21 }
           : method === 'terminal/list'
             ? []
             : null;

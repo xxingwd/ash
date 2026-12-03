@@ -29,7 +29,7 @@ for (const key of ['runs', 'updates', 'cpu', 'interval'])
   assert.ok(Number.isInteger(options[key]) && options[key] > 0);
 const require = createRequire(join(root, 'web/package.json'));
 const { chromium } = require('playwright');
-const protocolVersion = 20;
+const protocolVersion = 21;
 const client = { name: 'solid', dir: 'web' };
 const scenarios = ['history-open', 'stream-prose', 'stream-markdown', 'session-status', 'stream-burst'];
 await mkdir(options.out, { recursive: true });

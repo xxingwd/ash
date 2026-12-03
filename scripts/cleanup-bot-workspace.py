@@ -18,7 +18,7 @@ from pathlib import Path
 from migration import backup_database, checked_transaction, open_database
 
 
-SUPPORTED_SCHEMAS = (25, 26, 27, 28, 35, 40, 41, 42, 43, 44, 45)
+SUPPORTED_SCHEMAS = (25, 26, 27, 28, 35, 40, 41, 42, 43, 44, 45, 46, 47)
 
 
 def ensure_no_terminals(directory, project_id):

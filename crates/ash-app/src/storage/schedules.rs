@@ -1,15 +1,19 @@
 use super::{
-    db, decode, encode, get_session, id, integer, natural, query, submit_in, Connection,
-    OptionalExtension, Result, Row, Store,
+    db, decode, encode, get_project, get_session, id, integer, natural, query, submit_in,
+    Connection, LiveControl, OptionalExtension, Result, Row, Store,
 };
-use crate::schedules::{now_ms, ScheduledItem};
-use crate::{BotSchedule, ScheduleAction, ScheduleConfig, ScheduleRun, ScheduleRunStatus};
-use ash_core::{AppError, BranchId, Input, InputMode, MessageSource, SessionId};
-use rusqlite::params;
+use crate::schedules::{now_ms, ScheduledItem, SCAN_LIMIT};
+use crate::{
+    BotSchedule, ScheduleAction, ScheduleConfig, ScheduleNotificationResult, ScheduleRun,
+    ScheduleRunPage, ScheduleRunStatus, ScheduleRunSummary,
+};
+use ash_core::{AppError, AshError, BranchId, Input, InputMode, MessageSource, SessionId};
+use rusqlite::{params, Transaction};
 use std::sync::Arc;
 use uuid::Uuid;
 
-const SCAN_LIMIT: i64 = 32;
+const HISTORY_PAGE: u16 = 20;
+const HISTORY_LIMIT: u32 = 100;
 
 fn row(r: &Row<'_>) -> rusqlite::Result<BotSchedule> {
     Ok(BotSchedule {
@@ -18,27 +22,52 @@ fn row(r: &Row<'_>) -> rusqlite::Result<BotSchedule> {
         config: decode(r.get("config")?)?,
         revision: natural(r, "revision")?,
         next_at: r.get("next_at")?,
-        last_run: r
-            .get::<_, Option<String>>("last_run")?
-            .map(decode)
-            .transpose()?,
-        running_at: r.get("running_at")?,
+        last_run: None,
+        running_at: None,
     })
 }
 
-fn schedule(c: &Connection, bot: SessionId, id: Uuid) -> Result<Option<BotSchedule>> {
+fn summary(r: &Row<'_>) -> rusqlite::Result<ScheduleRunSummary> {
+    Ok(ScheduleRunSummary {
+        scheduled_at: r.get("scheduled_at")?,
+        started_at: r.get("started_at")?,
+        finished_at: r.get("finished_at")?,
+        data: decode(r.get("result")?)?,
+    })
+}
+
+fn fill_recent(c: &Connection, value: &mut BotSchedule) -> Result<()> {
+    let id = value.id.to_string();
+    value.last_run = c
+        .query_row(
+            "SELECT scheduled_at,started_at,finished_at,result FROM bot_schedule_runs
+         WHERE schedule_id=?1 AND finished_at IS NOT NULL ORDER BY scheduled_at DESC LIMIT 1",
+            [&id],
+            summary,
+        )
+        .optional()
+        .map_err(db)?;
+    value.running_at = c.query_row(
+        "SELECT scheduled_at FROM bot_schedule_runs WHERE schedule_id=?1 AND finished_at IS NULL",
+        [&id], |r| r.get(0),
+    ).optional().map_err(db)?;
+    Ok(())
+}
+
+fn schedule(c: &Connection, bot: SessionId, id: Uuid) -> Result<BotSchedule> {
     c.query_row(
         "SELECT * FROM bot_schedules WHERE bot_id=?1 AND id=?2",
         params![bot.to_string(), id.to_string()],
         row,
     )
     .optional()
-    .map_err(db)
+    .map_err(db)?
+    .ok_or_else(|| AppError::NotFound.into())
 }
 
 fn require_bot(c: &Connection, bot: SessionId) -> Result<()> {
     let present: bool = c.query_row(
-        "SELECT EXISTS(SELECT 1 FROM bots WHERE session_id=?1 AND NOT EXISTS (SELECT 1 FROM bot_threads WHERE session_id=?1))",
+        "SELECT EXISTS(SELECT 1 FROM bots WHERE session_id=?1 AND NOT EXISTS(SELECT 1 FROM bot_threads WHERE session_id=?1))",
         [bot.to_string()], |r| r.get(0),
     ).map_err(db)?;
     if !present {
@@ -53,51 +82,175 @@ fn next_occurrence(schedule: &BotSchedule, now: i64) -> (i64, i64) {
     (latest, latest + interval)
 }
 
-/// An occurrence never targets a different bot or creates a session. If a tick
-/// is still queued on this branch, it represents the same periodic check.
+fn destination(c: &Connection, flags: &LiveControl, bot: SessionId) -> Result<Option<BranchId>> {
+    let session = match get_session(c, bot) {
+        Ok(session) => session,
+        Err(AshError::App(AppError::NotFound)) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if flags.is_stopping(&session)
+        || session.archived
+        || get_project(c, session.project_id)?.archived
+        || super::dispatch::state(c, bot)?.is_paused()
+        || super::bots::bot_enabled(c, bot)? != Some(true)
+    {
+        return Ok(None);
+    }
+    Ok(Some(session.selected_branch_id))
+}
+
+// A due scan is only a hint. Revalidate the revision, clock cursor and admission inside the write.
+fn advance(
+    tx: &Transaction<'_>,
+    flags: &LiveControl,
+    value: &BotSchedule,
+    now: i64,
+) -> Result<Option<(i64, BranchId)>> {
+    if value.next_at > now {
+        return Ok(None);
+    }
+    let Some(branch) = destination(tx, flags, value.bot_id)? else {
+        return Ok(None);
+    };
+    let (due, next) = next_occurrence(value, now);
+    let changed = tx
+        .execute(
+            "UPDATE bot_schedules SET next_at=?2 WHERE id=?1 AND next_at=?3 AND revision=?4
+         AND json_extract(config,'$.enabled')=1 AND NOT EXISTS (
+             SELECT 1 FROM bot_schedule_runs r WHERE r.schedule_id=?1 AND r.finished_at IS NULL)",
+            params![
+                value.id.to_string(),
+                next,
+                value.next_at,
+                integer(value.revision)?
+            ],
+        )
+        .map_err(db)?;
+    Ok((changed == 1).then_some((due, branch)))
+}
+
+// An occurrence never targets a different Bot or creates a session.
 fn queue(
-    tx: &rusqlite::Transaction<'_>,
-    schedule: &BotSchedule,
-    run: &mut ScheduleRun,
+    tx: &Transaction<'_>,
+    value: &BotSchedule,
+    run: &mut ScheduleRunSummary,
     branch: BranchId,
     text: String,
     mode: InputMode,
 ) -> Result<ScheduledItem> {
     let pending: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM turns t JOIN items i ON i.id=t.first_item_id WHERE t.branch_id=?1 AND t.state_kind='pending' AND json_extract(i.body,'$.source.kind')='scheduled_task' AND json_extract(i.body,'$.source.schedule_id')=?2)",
-        params![branch.to_string(), schedule.id.to_string()], |r| r.get(0),
+        params![branch.to_string(), value.id.to_string()], |r| r.get(0),
     ).map_err(db)?;
     if pending {
-        run.status = ScheduleRunStatus::Coalesced;
+        run.data.notification = ScheduleNotificationResult::Coalesced;
         return Ok(None);
     }
-    let item_id = Uuid::new_v5(&schedule.id, &run.scheduled_at.to_be_bytes()).into();
+    let item_id = Uuid::new_v5(&value.id, &run.scheduled_at.to_be_bytes()).into();
     let (item, fresh) = submit_in(
         tx,
         branch,
         item_id,
         Input::user(text),
         MessageSource::ScheduledTask {
-            schedule_id: schedule.id,
+            schedule_id: value.id,
             scheduled_at: run.scheduled_at,
         },
         None,
         mode,
     )?;
-    run.delivered = Some(item_id);
+    run.data.notification = ScheduleNotificationResult::Queued;
+    if fresh {
+        run.data.delivered = Some(item_id);
+        run.data.branch_id = Some(branch);
+    }
     Ok(fresh.then(|| Arc::new(item)))
+}
+
+fn insert_run(tx: &Transaction<'_>, schedule_id: Uuid, run: &ScheduleRunSummary) -> Result<()> {
+    tx.execute(
+        "INSERT INTO bot_schedule_runs(schedule_id,scheduled_at,started_at,finished_at,result) VALUES(?1,?2,?3,?4,?5)",
+        params![schedule_id.to_string(), run.scheduled_at, run.started_at, run.finished_at, encode(&run.data)?],
+    ).map_err(db)?;
+    Ok(())
+}
+
+fn prune(tx: &Transaction<'_>, schedule_id: Uuid) -> Result<()> {
+    tx.execute(
+        "DELETE FROM bot_schedule_runs WHERE schedule_id=?1 AND finished_at IS NOT NULL AND scheduled_at < (
+            SELECT scheduled_at FROM bot_schedule_runs WHERE schedule_id=?1 AND finished_at IS NOT NULL
+            ORDER BY scheduled_at DESC LIMIT 1 OFFSET ?2)",
+        params![schedule_id.to_string(), HISTORY_LIMIT-1],
+    ).map_err(db)?;
+    Ok(())
 }
 
 impl Store {
     pub(crate) async fn bot_schedules(&self, bot: SessionId) -> Result<Vec<BotSchedule>> {
         self.read(move |c| {
             require_bot(c, bot)?;
-            query(
+            let mut values = query(
                 c,
                 "SELECT * FROM bot_schedules WHERE bot_id=?1 ORDER BY id",
                 [bot.to_string()],
                 row,
+            )?;
+            for value in &mut values {
+                fill_recent(c, value)?;
+            }
+            Ok(values)
+        })
+        .await
+    }
+
+    pub(crate) async fn bot_schedule_runs(
+        &self,
+        bot: SessionId,
+        id: Uuid,
+        before: Option<i64>,
+    ) -> Result<ScheduleRunPage> {
+        self.read(move |c| {
+            schedule(c, bot, id)?;
+            let mut runs = query(
+                c,
+                "SELECT scheduled_at,started_at,finished_at,result FROM bot_schedule_runs
+                 WHERE schedule_id=?1 AND scheduled_at<?2 ORDER BY scheduled_at DESC LIMIT ?3",
+                params![id.to_string(), before.unwrap_or(i64::MAX), HISTORY_PAGE + 1],
+                summary,
+            )?;
+            let next_before = if runs.len() > usize::from(HISTORY_PAGE) {
+                runs.pop();
+                runs.last().map(|r| r.scheduled_at)
+            } else {
+                None
+            };
+            Ok(ScheduleRunPage { runs, next_before })
+        })
+        .await
+    }
+
+    pub(crate) async fn bot_schedule_run(
+        &self,
+        bot: SessionId,
+        id: Uuid,
+        scheduled_at: i64,
+    ) -> Result<ScheduleRun> {
+        self.read(move |c| {
+            c.query_row(
+                "SELECT r.* FROM bot_schedule_runs r JOIN bot_schedules s ON s.id=r.schedule_id
+                 WHERE s.bot_id=?1 AND r.schedule_id=?2 AND r.scheduled_at=?3",
+                params![bot.to_string(), id.to_string(), scheduled_at],
+                |r| {
+                    Ok(ScheduleRun {
+                        summary: summary(r)?,
+                        stdout: r.get("stdout")?,
+                        stderr: r.get("stderr")?,
+                    })
+                },
             )
+            .optional()
+            .map_err(db)?
+            .ok_or_else(|| AppError::NotFound.into())
         })
         .await
     }
@@ -111,10 +264,10 @@ impl Store {
         self.call(move |c| {
             let _permit = permit;
             require_bot(c, bot)?;
-            let schedule = BotSchedule { id: Uuid::new_v4(), bot_id: bot, revision: 1, next_at: now_ms() + config.interval_ms(), config, last_run: None, running_at: None };
+            let value = BotSchedule { id: Uuid::new_v4(), bot_id: bot, revision: 1, next_at: now_ms() + config.interval_ms(), config, last_run: None, running_at: None };
             c.execute("INSERT INTO bot_schedules(id,bot_id,config,next_at,revision) VALUES(?1,?2,?3,?4,1)",
-                params![schedule.id.to_string(), bot.to_string(), encode(&schedule.config)?, schedule.next_at]).map_err(db)?;
-            Ok(schedule)
+                params![value.id.to_string(), bot.to_string(), encode(&value.config)?, value.next_at]).map_err(db)?;
+            Ok(value)
         }).await
     }
 
@@ -124,6 +277,7 @@ impl Store {
         id: Uuid,
         config: ScheduleConfig,
         revision: u64,
+        script_confirmed: bool,
         permit: Option<tokio::sync::OwnedSemaphorePermit>,
     ) -> Result<BotSchedule> {
         let control = self.control.clone();
@@ -134,17 +288,26 @@ impl Store {
             if flags.shutdown {
                 return Err(AppError::StorageUnavailable.into());
             }
-            let mut value = check_revision(c, bot, id, revision)?;
-            if value.config != config {
-                if value.config.interval_seconds != config.interval_seconds
-                    || (!value.config.enabled && config.enabled)
-                {
-                    value.next_at = now_ms() + config.interval_ms();
+            let tx = c.transaction().map_err(db)?;
+            let mut value = check_revision(&tx, bot, id, revision)?;
+            if !script_confirmed && matches!(config.action, ScheduleAction::Script { .. }) {
+                let disabling_only = value.config.enabled
+                    && !config.enabled
+                    && value.config.action == config.action
+                    && value.config.interval_seconds == config.interval_seconds
+                    && value.config.name == config.name;
+                if !disabling_only {
+                    return Err(AppError::Forbidden.into());
                 }
-                value.config = config;
             }
+            if value.config.interval_seconds != config.interval_seconds
+                || (!value.config.enabled && config.enabled)
+            {
+                value.next_at = now_ms() + config.interval_ms();
+            }
+            value.config = config;
             value.revision += 1;
-            c.execute(
+            tx.execute(
                 "UPDATE bot_schedules SET config=?2,next_at=?3,revision=?4 WHERE id=?1",
                 params![
                     id.to_string(),
@@ -154,6 +317,8 @@ impl Store {
                 ],
             )
             .map_err(db)?;
+            fill_recent(&tx, &mut value)?;
+            tx.commit().map_err(db)?;
             if let Some(token) = tokens.lock().get(&id) {
                 token.cancel();
             }
@@ -188,64 +353,56 @@ impl Store {
 
     pub(crate) async fn due_bot_schedules(
         &self,
-        now: i64,
+        through: i64,
+        after: Option<(i64, Uuid)>,
         include_scripts: bool,
     ) -> Result<Vec<BotSchedule>> {
-        self.call(move |c| query(c,
+        let (after_at, after_id) = after.map_or_else(
+            || (i64::MIN, String::new()),
+            |(at, id)| (at, id.to_string()),
+        );
+        self.read(move |c| query(c,
             "SELECT bs.* FROM bot_schedules bs JOIN bots b ON b.session_id=bs.bot_id JOIN sessions s ON s.id=bs.bot_id
              JOIN projects p ON p.id=s.project_id
-             WHERE bs.next_at<=?1 AND bs.running_at IS NULL AND b.enabled AND NOT s.archived AND NOT p.archived
-             AND json_extract(bs.config,'$.enabled')=1 AND (?2 OR json_extract(bs.config,'$.action.kind')='prompt')
-             ORDER BY bs.next_at,bs.id LIMIT ?3",
-            params![now, include_scripts, SCAN_LIMIT], row)).await
+             WHERE bs.next_at<=?1 AND (bs.next_at,bs.id)>(?2,?3)
+             AND b.enabled AND NOT s.archived AND NOT p.archived AND s.dispatch_state<>'paused'
+             AND json_extract(bs.config,'$.enabled')=1 AND (?4 OR json_extract(bs.config,'$.action.kind')='prompt')
+             AND NOT EXISTS(SELECT 1 FROM bot_schedule_runs r WHERE r.schedule_id=bs.id AND r.finished_at IS NULL)
+             ORDER BY bs.next_at,bs.id LIMIT ?5",
+            params![through, after_at, after_id, include_scripts, i64::from(SCAN_LIMIT)], row)).await
     }
 
     pub(crate) async fn queue_scheduled_prompt(
         &self,
-        schedule: BotSchedule,
-        branch: BranchId,
+        value: BotSchedule,
         now: i64,
     ) -> Result<ScheduledItem> {
         let control = self.control.clone();
+        let store = self.clone();
         self.call(move |c| {
             let flags = control.read();
             let tx = c.transaction().map_err(db)?;
-            let Some(current) = self::schedule(&tx, schedule.bot_id, schedule.id)? else {
-                return Ok(None);
-            };
-            let session = get_session(&tx, schedule.bot_id)?;
-            if current.revision != schedule.revision
-                || current.next_at != schedule.next_at
-                || current.running_at.is_some()
-                || !current.config.enabled
-                || current.next_at > now
-                || session.selected_branch_id != branch
-                || flags.is_stopping(&session)
-                || super::dispatch::state(&tx, session.id)?.is_paused()
-                || super::bots::bot_enabled(&tx, session.id)? != Some(true)
-                || !writable_session(&tx, session.id)?
-            {
-                return Ok(None);
-            }
-            let (due, next) = next_occurrence(&schedule, now);
-            let mut run = ScheduleRun::new(due, ScheduleRunStatus::Queued);
-            let ScheduleAction::Prompt { prompt } = &schedule.config.action else {
+            let ScheduleAction::Prompt { prompt } = &value.config.action else {
                 return Err(AppError::Conflict.into());
             };
+            let Some((due, branch)) = advance(&tx, &flags, &value, now)? else {
+                return Ok(None);
+            };
+            let mut run = ScheduleRun::new(due, ScheduleRunStatus::Succeeded).summary;
             let item = queue(
                 &tx,
-                &schedule,
+                &value,
                 &mut run,
                 branch,
                 prompt.clone(),
                 InputMode::Followup,
             )?;
-            tx.execute(
-                "UPDATE bot_schedules SET next_at=?2,last_run=?3 WHERE id=?1",
-                params![schedule.id.to_string(), next, encode(&run)?],
-            )
-            .map_err(db)?;
+            insert_run(&tx, value.id, &run)?;
+            prune(&tx, value.id)?;
             tx.commit().map_err(db)?;
+            if let Some(item) = &item {
+                store.notify_input(item.session_id, true);
+            }
             Ok(item)
         })
         .await
@@ -253,110 +410,96 @@ impl Store {
 
     pub(crate) async fn claim_scheduled_script(
         &self,
-        schedule: BotSchedule,
+        value: BotSchedule,
         now: i64,
     ) -> Result<Option<(i64, ash_core::CancellationToken)>> {
         let tokens = self.schedule_tokens.clone();
         let control = self.control.clone();
         self.call(move |c| {
             let flags = control.read();
-            let session = get_session(c, schedule.bot_id)?;
-            if flags.is_stopping(&session) || super::dispatch::state(c, session.id)?.is_paused() || super::bots::bot_enabled(c, session.id)? != Some(true) || !writable_session(c, session.id)? { return Ok(None); }
-            let (due, next) = next_occurrence(&schedule, now);
-            let changed = c.execute("UPDATE bot_schedules SET next_at=?2,running_at=?3 WHERE id=?1 AND running_at IS NULL AND next_at=?4 AND revision=?5",
-                params![schedule.id.to_string(), next, due, schedule.next_at, integer(schedule.revision)?]).map_err(db)?;
-            if changed == 0 { return Ok(None); }
+            let tx = c.transaction().map_err(db)?;
+            let Some((due, _)) = advance(&tx, &flags, &value, now)? else {
+                return Ok(None);
+            };
+            let mut run = ScheduleRun::new(due, ScheduleRunStatus::Running).summary;
+            run.started_at = Some(now_ms());
+            insert_run(&tx, value.id, &run)?;
+            tx.commit().map_err(db)?;
             let token = ash_core::CancellationToken::new();
-            tokens.lock().insert(schedule.id, token.clone());
+            tokens.lock().insert(value.id, token.clone());
             Ok(Some((due, token)))
-        }).await
+        })
+        .await
     }
 
     pub(crate) async fn finish_scheduled_script(
         &self,
         started: BotSchedule,
         mut run: ScheduleRun,
-        branch: Option<BranchId>,
+        allow_notification: bool,
     ) -> Result<ScheduledItem> {
         let control = self.control.clone();
+        let store = self.clone();
         self.call(move |c| {
             let flags = control.read();
             let tx = c.transaction().map_err(db)?;
-            let Some(current) = schedule(&tx, started.bot_id, started.id)? else {
-                return Ok(None);
+            let current = match schedule(&tx, started.bot_id, started.id) {
+                Ok(value) => value,
+                Err(AshError::App(AppError::NotFound)) => return Ok(None),
+                Err(error) => return Err(error),
             };
-            if current.running_at != Some(run.scheduled_at) {
-                return Ok(None);
-            }
-            if current.revision != started.revision {
-                run = ScheduleRun::new(run.scheduled_at, ScheduleRunStatus::Interrupted);
-            }
+            let active: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM bot_schedule_runs WHERE schedule_id=?1 AND scheduled_at=?2 AND finished_at IS NULL)",
+                params![started.id.to_string(), run.summary.scheduled_at], |r| r.get(0),
+            ).map_err(db)?;
+            if !active { return Ok(None); }
+            let ScheduleAction::Script { notify, .. } = started.config.action else { return Err(AppError::Conflict.into()); };
             let mut item = None;
-            if let (Some(branch), ScheduleAction::Script { notify, .. }) =
-                (branch, &current.config.action)
-            {
-                let owner = get_session(&tx, current.bot_id)?;
-                if owner.selected_branch_id == branch
-                    && !flags.is_stopping(&owner)
-                    && !super::dispatch::state(&tx, owner.id)?.is_paused()
-                    && current.config.enabled
-                    && current.revision == started.revision
-                    && run.status == ScheduleRunStatus::Succeeded
-                    && !run.stdout.trim().is_empty()
-                    && super::bots::bot_enabled(&tx, current.bot_id)? == Some(true)
-                    && writable_session(&tx, current.bot_id)?
-                {
-                    if let Some(mode) = notify.mode() {
-                        let text = run.stdout.clone();
-                        item = queue(&tx, &current, &mut run, branch, text, mode)?;
+            if let Some(mode) = notify.mode() {
+                run.summary.data.notification = if !allow_notification || !current.config.enabled || current.revision != started.revision {
+                    ScheduleNotificationResult::Suppressed
+                } else {
+                    ScheduleNotificationResult::NoEligibleOutput
+                };
+                if run.summary.data.notification != ScheduleNotificationResult::Suppressed && run.summary.data.status == ScheduleRunStatus::Succeeded && !run.stdout.trim().is_empty() {
+                    if let Some(branch) = destination(&tx, &flags, current.bot_id)? {
+                        item = queue(&tx, &current, &mut run.summary, branch, run.stdout.clone(), mode)?;
+                    } else {
+                        run.summary.data.notification = ScheduleNotificationResult::Suppressed;
                     }
                 }
             }
             tx.execute(
-                "UPDATE bot_schedules SET running_at=NULL,last_run=?2 WHERE id=?1",
-                params![current.id.to_string(), encode(&run)?],
-            )
-            .map_err(db)?;
+                "UPDATE bot_schedule_runs SET finished_at=?3,result=?4,stdout=?5,stderr=?6,started_at=COALESCE(?7,started_at) WHERE schedule_id=?1 AND scheduled_at=?2",
+                params![started.id.to_string(), run.summary.scheduled_at, run.summary.finished_at, encode(&run.summary.data)?, run.stdout, run.stderr, run.summary.started_at],
+            ).map_err(db)?;
+            prune(&tx, started.id)?;
             tx.commit().map_err(db)?;
+            if let Some(item) = &item {
+                store.notify_input(item.session_id, true);
+            }
             Ok(item)
-        })
-        .await
+        }).await
     }
 
     pub(crate) async fn recover_bot_schedules(&self) -> Result<()> {
         self.call(move |c| {
             let tx = c.transaction().map_err(db)?;
-            let running = query(
-                &tx,
-                "SELECT id,running_at FROM bot_schedules WHERE running_at IS NOT NULL",
-                [],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
-            )?;
-            for (id, at) in running {
-                tx.execute(
-                    "UPDATE bot_schedules SET running_at=NULL,last_run=?2 WHERE id=?1",
-                    params![
-                        id,
-                        encode(&ScheduleRun::new(at, ScheduleRunStatus::Interrupted))?
-                    ],
-                )
-                .map_err(db)?;
-            }
+            let schedules: Vec<Uuid> = query(&tx, "SELECT schedule_id FROM bot_schedule_runs WHERE finished_at IS NULL", [], |r| id(r, "schedule_id"))?;
+            tx.execute(
+                "UPDATE bot_schedule_runs SET finished_at=?1, result=json_set(result,'$.status','interrupted','$.notification','suppressed') WHERE finished_at IS NULL",
+                [now_ms()],
+            ).map_err(db)?;
+            for id in schedules { prune(&tx, id)?; }
             tx.commit().map_err(db)
-        })
-        .await
+        }).await
     }
 }
 
 fn check_revision(c: &Connection, bot: SessionId, id: Uuid, revision: u64) -> Result<BotSchedule> {
-    let value = schedule(c, bot, id)?.ok_or(AppError::NotFound)?;
+    let value = schedule(c, bot, id)?;
     if value.revision != revision {
         return Err(AppError::Conflict.into());
     }
     Ok(value)
-}
-
-fn writable_session(c: &Connection, bot: SessionId) -> Result<bool> {
-    let session = get_session(c, bot)?;
-    Ok(!session.archived && !super::get_project(c, session.project_id)?.archived)
 }

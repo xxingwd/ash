@@ -1,7 +1,7 @@
 use super::{open, Fake};
 use crate::{
     App, BotConfiguration, BotProfile, BotSchedule, CreateBot, ScheduleAction, ScheduleConfig,
-    ScheduleNotification, ScheduleRunStatus,
+    ScheduleNotification, ScheduleNotificationResult, ScheduleRunStatus,
 };
 use ash_core::{
     InputMode, ItemBody, MessageSource, ModelClient, ModelEvent, ModelRequest, ModelStream,
@@ -99,23 +99,38 @@ async fn scheduled_prompt_wakes_only_the_bot_main_and_can_delegate_to_a_project(
     let schedule = app
         .create_bot_schedule(
             bot,
-            every_second(ScheduleAction::Prompt {
-                prompt: "check one project".into(),
-            }),
+            ScheduleConfig {
+                interval_seconds: 3600,
+                ..every_second(ScheduleAction::Prompt {
+                    prompt: "check one project".into(),
+                })
+            },
         )
+        .await
+        .unwrap();
+    let id = schedule.id;
+    app.store
+        .call(move |db| {
+            db.execute(
+                "UPDATE bot_schedules SET next_at=?1 WHERE id=?2",
+                rusqlite::params![crate::schedules::now_ms(), id.to_string()],
+            )
+            .map_err(|e| ash_core::AshError::Storage(e.into()))?;
+            Ok(())
+        })
         .await
         .unwrap();
     let entry = wait_for_schedule(&app, bot, &schedule, |s| {
         s.last_run
             .as_ref()
-            .is_some_and(|run| run.delivered.is_some())
+            .is_some_and(|run| run.data.delivered.is_some())
     })
     .await;
     app.delete_bot_schedule(bot, schedule.id, schedule.revision)
         .await
         .unwrap();
     let run = entry.last_run.unwrap();
-    let input = app.item(run.delivered.unwrap()).await.unwrap();
+    let input = app.item(run.data.delivered.unwrap()).await.unwrap();
     assert_eq!(input.session_id, bot);
     assert!(
         matches!(&input.body, ItemBody::Message { source: MessageSource::ScheduledTask { schedule_id, scheduled_at }, submission: Some(submission), .. } if *schedule_id == schedule.id && *scheduled_at == run.scheduled_at && submission.original_mode == InputMode::Followup)
@@ -135,23 +150,76 @@ async fn scheduled_prompt_wakes_only_the_bot_main_and_can_delegate_to_a_project(
     app.shutdown().await.unwrap();
 }
 
+#[tokio::test]
+async fn paused_bot_cannot_starve_other_bots_schedules() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = open(dir.path(), Fake::new(false)).await;
+    let paused = bot(&app, vec![]).await;
+    let ready = bot(&app, vec![]).await;
+    let initial = app.session(paused).await.unwrap();
+    app.fork(
+        paused,
+        ash_core::BranchId::new(),
+        None,
+        initial.session.revision,
+    )
+    .await
+    .unwrap();
+    let view = app.session(paused).await.unwrap();
+    assert_eq!(view.bot_enabled, Some(true));
+    assert!(!view.dispatch_enabled);
+
+    let prompt = every_second(ScheduleAction::Prompt {
+        prompt: "periodic check".into(),
+    });
+    for _ in 0..crate::schedules::SCAN_LIMIT {
+        app.create_bot_schedule(paused, prompt.clone())
+            .await
+            .unwrap();
+    }
+    let schedule = app
+        .create_bot_schedule(
+            ready,
+            ScheduleConfig {
+                interval_seconds: 2,
+                ..prompt
+            },
+        )
+        .await
+        .unwrap();
+    let result = wait_for_schedule(&app, ready, &schedule, |s| s.last_run.is_some()).await;
+    let input = app
+        .item(result.last_run.unwrap().data.delivered.unwrap())
+        .await
+        .unwrap();
+    assert_eq!(input.session_id, ready);
+    assert!(app
+        .bot_schedules(paused)
+        .await
+        .unwrap()
+        .iter()
+        .all(|s| s.last_run.is_none()));
+    app.shutdown().await.unwrap();
+}
+
 #[cfg(unix)]
 fn script(text: &str, notify: ScheduleNotification) -> ScheduleConfig {
     every_second(ScheduleAction::Script {
         script: text.into(),
         notify,
+        timeout_seconds: Some(30),
     })
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn scripts_record_results_but_only_nonempty_success_can_deliver() {
-    use ScheduleNotification::{Followup, Inject, None};
+    use ScheduleNotification::{Followup, Inject, None as NoNotification};
     let dir = tempfile::tempdir().unwrap();
     let app = open(dir.path(), Fake::new(false)).await;
     let bot = bot(&app, vec![]).await;
     let cases = [
-        ("printf silent", None),
+        ("printf silent", NoNotification),
         ("printf '  '", Followup),
         ("printf failed; exit 10", Followup),
         ("printf queued", Inject),
@@ -167,27 +235,45 @@ async fn scripts_record_results_but_only_nonempty_success_can_deliver() {
     let mut results = Vec::new();
     for (index, schedule) in schedules.iter().enumerate() {
         let result = wait_for_schedule(&app, bot, schedule, |s| s.last_run.is_some()).await;
-        if index == 3 {
+        let summary = if index == 3 {
             let next = wait_for_schedule(&app, bot, schedule, |s| {
-                s.last_run
-                    .as_ref()
-                    .is_some_and(|run| run.status == ScheduleRunStatus::Coalesced)
+                s.last_run.as_ref().is_some_and(|run| {
+                    run.data.notification == ScheduleNotificationResult::Coalesced
+                })
             })
             .await;
-            assert!(next.last_run.unwrap().delivered.is_none());
-        }
+            assert!(next.last_run.unwrap().data.delivered.is_none());
+            app.bot_schedule_runs(bot, schedule.id, None)
+                .await
+                .unwrap()
+                .runs
+                .into_iter()
+                .find(|run| run.data.notification == ScheduleNotificationResult::Queued)
+                .expect("first inject was actually enqueued")
+        } else {
+            result.last_run.unwrap()
+        };
+        let run = app
+            .bot_schedule_run(bot, schedule.id, summary.scheduled_at)
+            .await
+            .unwrap();
         app.delete_bot_schedule(bot, schedule.id, schedule.revision)
             .await
             .unwrap();
-        results.push(result.last_run.unwrap());
+        results.push(run);
     }
     assert_eq!(results[0].stdout, "silent");
-    assert_eq!(results[2].status, ScheduleRunStatus::Failed);
-    assert!(results[..3].iter().all(|run| run.delivered.is_none()));
+    assert_eq!(results[2].summary.data.status, ScheduleRunStatus::Failed);
+    assert!(results[..3]
+        .iter()
+        .all(|run| run.summary.data.delivered.is_none()));
     let pending = app.session(bot).await.unwrap();
     assert_eq!(pending.queued, 1);
     assert!(!pending.dispatch_enabled);
-    let item = app.item(results[3].delivered.unwrap()).await.unwrap();
+    let item = app
+        .item(results[3].summary.data.delivered.unwrap())
+        .await
+        .unwrap();
     assert!(
         matches!(&item.body, ItemBody::Message { submission: Some(submission), .. } if submission.original_mode == InputMode::Inject)
     );
@@ -210,7 +296,7 @@ async fn followup_script_wakes_main_but_stop_revokes_late_notification() {
     let completed = wait_for_schedule(&app, bot, &successful, |s| {
         s.last_run
             .as_ref()
-            .is_some_and(|run| run.delivered.is_some())
+            .is_some_and(|run| run.data.delivered.is_some())
     })
     .await;
     app.delete_bot_schedule(bot, successful.id, successful.revision)
@@ -218,7 +304,7 @@ async fn followup_script_wakes_main_but_stop_revokes_late_notification() {
         .unwrap();
     app.drain(bot).await.unwrap();
     let item = app
-        .item(completed.last_run.unwrap().delivered.unwrap())
+        .item(completed.last_run.unwrap().data.delivered.unwrap())
         .await
         .unwrap();
     assert!(matches!(
@@ -241,8 +327,12 @@ async fn followup_script_wakes_main_but_stop_revokes_late_notification() {
     app.stop(bot).await.unwrap();
     let result = wait_for_schedule(&app, bot, &running, |s| s.last_run.is_some()).await;
     let run = result.last_run.unwrap();
-    assert_eq!(run.status, ScheduleRunStatus::Interrupted);
-    assert!(run.delivered.is_none());
+    assert_eq!(run.data.status, ScheduleRunStatus::Cancelled);
+    assert_eq!(
+        run.data.notification,
+        ScheduleNotificationResult::Suppressed
+    );
+    assert!(run.data.delivered.is_none());
     tokio::time::sleep(Duration::from_millis(1100)).await;
     let still_stopped = app.bot_schedules(bot).await.unwrap().pop().unwrap();
     assert_eq!(still_stopped.next_at, result.next_at);
@@ -275,6 +365,7 @@ async fn restart_coalesces_missed_periods_and_does_not_replay_a_claimed_script()
                 ..every_second(ScheduleAction::Script {
                     script: "printf must-not-run".into(),
                     notify: ScheduleNotification::Followup,
+                    timeout_seconds: Some(30),
                 })
             },
         )
@@ -292,10 +383,14 @@ async fn restart_coalesces_missed_periods_and_does_not_replay_a_claimed_script()
         )
         .unwrap();
         db.execute(
-            "UPDATE bot_schedules SET next_at=?1,running_at=?2 WHERE id=?3",
-            rusqlite::params![last_due + 3_600_000, last_due, interrupted.id.to_string()],
+            "UPDATE bot_schedules SET next_at=?1 WHERE id=?2",
+            rusqlite::params![last_due + 3_600_000, interrupted.id.to_string()],
         )
         .unwrap();
+        db.execute(
+            "INSERT INTO bot_schedule_runs(schedule_id,scheduled_at,started_at,result) VALUES(?1,?2,?2,?3)",
+            rusqlite::params![interrupted.id.to_string(), last_due, r#"{"status":"running","notification":"none"}"#],
+        ).unwrap();
     }
     let app = open(dir.path(), Fake::new(false)).await;
     let prompt = wait_for_schedule(&app, bot, &pending, |s| s.last_run.is_some()).await;
@@ -305,8 +400,8 @@ async fn restart_coalesces_missed_periods_and_does_not_replay_a_claimed_script()
     assert!(script.running_at.is_none());
     assert_eq!(script.next_at, last_due + 3_600_000);
     let run = script.last_run.unwrap();
-    assert_eq!(run.status, ScheduleRunStatus::Interrupted);
-    assert!(run.delivered.is_none());
+    assert_eq!(run.data.status, ScheduleRunStatus::Interrupted);
+    assert!(run.data.delivered.is_none());
     app.drain(bot).await.unwrap();
     app.shutdown().await.unwrap();
 
@@ -337,6 +432,7 @@ async fn updating_a_claimed_script_cancels_its_token_before_it_is_spawned() {
     let config = every_second(ScheduleAction::Script {
         script: "printf stale".into(),
         notify: ScheduleNotification::Followup,
+        timeout_seconds: Some(30),
     });
     let schedule = app.create_bot_schedule(bot, config.clone()).await.unwrap();
     let (scheduled_at, token) = app
@@ -356,17 +452,16 @@ async fn updating_a_claimed_script_cancels_its_token_before_it_is_spawned() {
     assert!(token.is_cancelled());
     let mut run = crate::ScheduleRun::new(scheduled_at, ScheduleRunStatus::Succeeded);
     run.stdout = "stale".into();
-    let branch = app.session(bot).await.unwrap().session.selected_branch_id;
     assert!(app
         .store
-        .finish_scheduled_script(schedule.clone(), run, Some(branch))
+        .finish_scheduled_script(schedule.clone(), run, !token.is_cancelled())
         .await
         .unwrap()
         .is_none());
     let current = app.bot_schedules(bot).await.unwrap().pop().unwrap();
     assert_eq!(
-        current.last_run.unwrap().status,
-        ScheduleRunStatus::Interrupted
+        current.last_run.unwrap().data.notification,
+        ScheduleNotificationResult::Suppressed
     );
     app.store.schedule_tokens.lock().remove(&schedule.id);
     app.shutdown().await.unwrap();
@@ -381,14 +476,13 @@ async fn stale_prompt_snapshot_cannot_queue_after_update_or_delete() {
         prompt: "old".into(),
     });
     let schedule = app.create_bot_schedule(bot, config.clone()).await.unwrap();
-    let branch = app.session(bot).await.unwrap().session.selected_branch_id;
     let changed = app
         .update_bot_schedule(bot, schedule.id, config, schedule.revision)
         .await
         .unwrap();
     assert!(app
         .store
-        .queue_scheduled_prompt(schedule.clone(), branch, schedule.next_at)
+        .queue_scheduled_prompt(schedule.clone(), schedule.next_at)
         .await
         .unwrap()
         .is_none());
@@ -397,10 +491,121 @@ async fn stale_prompt_snapshot_cannot_queue_after_update_or_delete() {
         .unwrap();
     assert!(app
         .store
-        .queue_scheduled_prompt(changed, branch, schedule.next_at)
+        .queue_scheduled_prompt(changed, schedule.next_at)
         .await
         .unwrap()
         .is_none());
     assert_eq!(app.session(bot).await.unwrap().queued, 0);
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn run_history_is_scoped_and_pages_without_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = open(dir.path(), Fake::new(false)).await;
+    let owner = bot(&app, vec![]).await;
+    let other = bot(&app, vec![]).await;
+    let value = app
+        .create_bot_schedule(
+            owner,
+            ScheduleConfig {
+                enabled: false,
+                ..every_second(ScheduleAction::Prompt {
+                    prompt: "fixture".into(),
+                })
+            },
+        )
+        .await
+        .unwrap();
+    app.store.call(move |db| {
+        db.execute("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<25)
+            INSERT INTO bot_schedule_runs(schedule_id,scheduled_at,finished_at,result,stdout)
+            SELECT ?1,i,i,'{\"status\":\"succeeded\",\"notification\":\"none\"}','secret output' FROM n",
+            [value.id.to_string()]).map_err(|e| ash_core::AshError::Storage(e.into()))?;
+        Ok(())
+    }).await.unwrap();
+    let first = app.bot_schedule_runs(owner, value.id, None).await.unwrap();
+    assert_eq!(first.runs.len(), 20);
+    assert_eq!(first.runs[0].scheduled_at, 25);
+    assert_eq!(first.next_before, Some(6));
+    let second = app
+        .bot_schedule_runs(owner, value.id, first.next_before)
+        .await
+        .unwrap();
+    assert_eq!(
+        second
+            .runs
+            .iter()
+            .map(|run| run.scheduled_at)
+            .collect::<Vec<_>>(),
+        [5, 4, 3, 2, 1]
+    );
+    assert!(second.next_before.is_none());
+    assert!(!serde_json::to_string(&first)
+        .unwrap()
+        .contains("secret output"));
+    assert_eq!(
+        app.bot_schedule_run(owner, value.id, 1)
+            .await
+            .unwrap()
+            .stdout,
+        "secret output"
+    );
+    assert!(app.bot_schedule_run(other, value.id, 1).await.is_err());
+    assert!(app.bot_schedule_runs(other, value.id, None).await.is_err());
+    app.delete_bot_schedule(owner, value.id, value.revision)
+        .await
+        .unwrap();
+    assert!(app.bot_schedule_run(owner, value.id, 1).await.is_err());
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn schedule_updates_do_not_rewrite_existing_model_context() {
+    #[derive(Default)]
+    struct Requests(std::sync::Mutex<Vec<ModelRequest>>);
+    impl ModelClient for Requests {
+        fn stream(&self, request: ModelRequest) -> Result<ModelStream, ProtocolError> {
+            self.0.lock().unwrap().push(request);
+            Ok(Box::pin(futures::stream::iter([
+                Ok(ModelEvent::Text("ok".into())),
+                Ok(ModelEvent::Stop(StopReason::EndTurn)),
+            ])))
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let model = Arc::new(Requests::default());
+    let app = open(dir.path(), model.clone()).await;
+    let bot = bot(&app, vec![]).await;
+    let mut config = ScheduleConfig {
+        enabled: false,
+        interval_seconds: 3600,
+        ..every_second(ScheduleAction::Prompt {
+            prompt: "future task".into(),
+        })
+    };
+    let schedule = app.create_bot_schedule(bot, config.clone()).await.unwrap();
+    super::send(&app, bot, ash_core::ItemId::new(), "before".into(), None)
+        .await
+        .unwrap();
+    app.drain(bot).await.unwrap();
+    config.enabled = true;
+    app.update_bot_schedule(bot, schedule.id, config, schedule.revision)
+        .await
+        .unwrap();
+    super::send(&app, bot, ash_core::ItemId::new(), "after".into(), None)
+        .await
+        .unwrap();
+    app.drain(bot).await.unwrap();
+    {
+        let requests = model.0.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].system, requests[1].system);
+        assert_eq!(requests[0].tools, requests[1].tools);
+        assert_eq!(
+            requests[0].context.current().unwrap().0.text(),
+            requests[1].context.history()[0].0.text()
+        );
+    }
     app.shutdown().await.unwrap();
 }

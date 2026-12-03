@@ -16,7 +16,7 @@ void test('mock RPC supplies a default handshake and permits explicit overrides'
     const call = (method) =>
       new Promise((resolve) => {
         resolveReply = resolve;
-        receive(JSON.stringify({ jsonrpc: '2.0', id: 1, method, params: { protocol_version: 20 } }));
+        receive(JSON.stringify({ jsonrpc: '2.0', id: 1, method, params: { protocol_version: 21 } }));
       });
     return { call, sockets };
   }
@@ -26,7 +26,7 @@ void test('mock RPC supplies a default handshake and permits explicit overrides'
     return 'handled';
   });
   assert.deepEqual((await ordinary.call('initialize')).result, {
-    protocol_version: 20,
+    protocol_version: 21,
     instance_id: 'fixture-instance',
   });
   assert.equal((await ordinary.call('example')).result, 'handled');

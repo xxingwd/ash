@@ -51,7 +51,15 @@ mod tests {
         let report = crate::apply(dir.path(), &backup).unwrap();
         assert_eq!(
             report.steps,
-            [TARGET_VERSION, 42, 43, 44, crate::CURRENT_SCHEMA_VERSION]
+            [
+                TARGET_VERSION,
+                42,
+                43,
+                44,
+                45,
+                46,
+                crate::CURRENT_SCHEMA_VERSION
+            ]
         );
         let backup_db = Connection::open(&backup).unwrap();
         assert_eq!(

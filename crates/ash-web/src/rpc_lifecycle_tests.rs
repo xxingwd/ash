@@ -141,7 +141,7 @@ impl Server {
             &mut socket,
             "init",
             "initialize",
-            json!({"protocol_version":20}),
+            json!({"protocol_version":21}),
         )
         .await;
         assert!(response(&mut socket, "init").await.get("result").is_some());

@@ -1954,6 +1954,62 @@ mod schema_tests {
     use super::*;
 
     #[tokio::test]
+    async fn tombstoned_session_ids_are_rejected_by_both_creation_paths() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path()).await.unwrap();
+        let project = store
+            .register_project(directory.path().to_path_buf(), None, None)
+            .await
+            .unwrap();
+        let id = SessionId::new();
+        let project_id = project.id;
+        let root = move |id| {
+            configured_root(
+                id,
+                project_id,
+                ash_agent::AgentConfig::new(ash_core::ModelId::new("fixture/model"), None, None),
+            )
+        };
+        store
+            .call(move |c| {
+                c.execute(
+                    "INSERT INTO session_tombstones VALUES(?1)",
+                    [id.to_string()],
+                )
+                .map_err(db)?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            store.create_session(root(id)).await,
+            Err(AshError::App(AppError::NotFound))
+        ));
+        assert!(matches!(
+            store
+                .start_session(
+                    SessionStart {
+                        id,
+                        project_id,
+                        model: "fixture/model".into(),
+                        item_id: ash_core::ItemId::new(),
+                        input: "input".into(),
+                    },
+                    None,
+                    move |id, _, _| Ok(root(id)),
+                )
+                .await,
+            Err(AshError::App(AppError::NotFound))
+        ));
+        assert!(matches!(
+            store.session(id).await,
+            Err(AshError::App(AppError::NotFound))
+        ));
+        store.create_session(root(SessionId::new())).await.unwrap();
+        store.close().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn queued_count_seeks_selected_branch_pending_turns() {
         let directory = tempfile::tempdir().unwrap();
         let store = Store::open(directory.path()).await.unwrap();

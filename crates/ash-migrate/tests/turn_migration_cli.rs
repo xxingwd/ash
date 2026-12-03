@@ -80,7 +80,7 @@ async fn binary_rejects_live_hosts_and_requires_explicit_backup() {
     assert_eq!(report["target_schema"], ash_migrate::CURRENT_SCHEMA_VERSION);
     assert_eq!(
         report["steps"],
-        serde_json::json!([28, 35, 40, 41, 42, 43, 44, 45])
+        serde_json::json!([28, 35, 40, 41, 42, 43, 44, 45, 46, 47])
     );
     assert_eq!(report["source_messages"], 0);
     assert_eq!(report["target_turns"], 0);

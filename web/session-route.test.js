@@ -103,7 +103,7 @@ async function fixture(browser, settings = {}, extraSessions = []) {
   const handler = async ({ method, params }, connection) => {
     switch (method) {
       case 'initialize':
-        return { protocol_version: 20, instance_id: `independent-fixture-${instance}` };
+        return { protocol_version: 21, instance_id: `independent-fixture-${instance}` };
       case 'model/list':
         return { current: 'fixture/model', choices: [] };
       case 'subscription/unsubscribe':

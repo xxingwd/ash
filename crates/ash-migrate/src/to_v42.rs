@@ -136,7 +136,7 @@ mod tests {
             let backup = dir.path().join("backup.sqlite");
             assert_eq!(
                 crate::apply(dir.path(), &backup).unwrap().steps,
-                [42, 43, 44, 45]
+                [42, 43, 44, 45, 46, 47]
             );
             let db = Connection::open(dir.path().join("ash.sqlite3")).unwrap();
             let (config, spec): (String, String) = db.query_row("SELECT s.config,b.creation_spec FROM sessions s JOIN bots b ON b.session_id=s.id",[],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
@@ -178,7 +178,7 @@ mod tests {
         let backup = dir.path().join("backup.sqlite");
         assert_eq!(
             crate::apply(dir.path(), &backup).unwrap().steps,
-            [42, 43, 44, 45]
+            [42, 43, 44, 45, 46, 47]
         );
     }
 

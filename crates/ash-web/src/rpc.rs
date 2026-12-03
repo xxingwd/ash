@@ -27,7 +27,7 @@ use std::{
 use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 use ts_rs::TS;
-const PROTOCOL_VERSION: u64 = 20;
+const PROTOCOL_VERSION: u64 = 21;
 const MAX_BATCH_CALLS: usize = 32;
 const MAX_IN_FLIGHT_REQUESTS: usize = 16;
 type RpcResult = Result<Value, Error>;

@@ -56,6 +56,7 @@ import { IconButton } from './icon-button';
 import { ScrollArea } from './scroll-area';
 import styles from './bots.module.css';
 import { BotAccounts } from './bot-settings';
+import { BotSchedules } from './bot-schedules';
 
 type BotDialogState = ({ kind: 'create' } | { kind: 'edit'; bot: BotView }) & { opener: HTMLElement };
 
@@ -518,7 +519,12 @@ export function BotInformation(props: { botId: string; sessionRootId: string }) 
         }}
       </Show>
       <Show when={manager.find(props.botId)?.session.id} keyed>
-        {(botId) => <BotAccounts botId={botId} />}
+        {(botId) => (
+          <>
+            <BotAccounts botId={botId} />
+            <BotSchedules botId={botId} />
+          </>
+        )}
       </Show>
     </>
   );

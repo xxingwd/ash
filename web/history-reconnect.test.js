@@ -1,4 +1,4 @@
-// Real Solid transcript and socket lifecycle, with a controllable RPC20 server fixture.
+// Real Solid transcript and socket lifecycle, with a controllable RPC21 server fixture.
 import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright';
@@ -84,7 +84,7 @@ try {
       const { id, method, params } = JSON.parse(String(raw));
       switch (method) {
         case 'initialize':
-          send({ id, result: { protocol_version: 20, instance_id: 'same-runtime' } });
+          send({ id, result: { protocol_version: 21, instance_id: 'same-runtime' } });
           break;
         case 'subscription/subscribe':
         case 'subscription/unsubscribe':

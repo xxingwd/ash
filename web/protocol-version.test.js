@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 
 const base = process.env.ASH_WEB_TEST_URL;
-assert.ok(base, 'Set ASH_WEB_TEST_URL to the isolated v20 fixture');
+assert.ok(base, 'Set ASH_WEB_TEST_URL to the isolated v21 fixture');
 
 async function withSocket(run) {
   const socket = new WebSocket(`${base.replace(/^http/, 'ws')}/rpc`);
@@ -28,15 +28,15 @@ async function withSocket(run) {
 }
 
 await withSocket(async (call) => {
-  for (const protocol_version of [19, 18, 17, 16, 15, 14, 13, 0]) {
+  for (const protocol_version of [20, 19, 18, 17, 16, 15, 14, 13, 0]) {
     const rejected = await call('initialize', { protocol_version });
     assert.equal(rejected.error?.code, -32602);
     assert.match(rejected.error.message, /unsupported protocol version/);
     const gated = await call('model/list', {});
     assert.equal(gated.error?.code, -32600, 'failed initialization must not grant RPC access');
   }
-  const accepted = await call('initialize', { protocol_version: 20 });
-  assert.equal(accepted.result?.protocol_version, 20);
+  const accepted = await call('initialize', { protocol_version: 21 });
+  assert.equal(accepted.result?.protocol_version, 21);
   assert.ok(accepted.result.instance_id);
 });
-console.log('Protocol v20 accepted; v19 and older rejected without granting access.');
+console.log('Protocol v21 accepted; v20 and older rejected without granting access.');

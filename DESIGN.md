@@ -1,6 +1,6 @@
 # Ash architecture
 
-The default App uses schema 45 and RPC 20: Session and Branch own Turn history, and each Turn
+The default App uses schema 47 and RPC 21: Session and Branch own Turn history, and each Turn
 contains ordered canonical Items. [PROTOCOL.md](PROTOCOL.md) is the wire contract and
 [MIGRATING.md](MIGRATING.md) describes the offline data boundary. This is a breaking cutover;
 remaining integration and acceptance work is tracked separately, not implied complete by this design.
@@ -97,9 +97,9 @@ directory to file/search/shell tools, PromptContext, Instructions, Skills, MCP a
 Missing or redirected canonical directories fail, with no owner-project fallback. Copy preserves
 only the reference; Stop/Delete remain scoped by root and never delete user resource directories.
 
-The Store holds the data directory lock from the read-only version probe through shutdown. Startup accepts only schema 45 or a fresh database; it refuses older and newer formats before recovery or modification. New databases use the current schema directly. Existing schema 44 databases require a stopped, explicit offline migration; runtime never migrates them.
+The Store holds the data directory lock from the read-only version probe through shutdown. Startup accepts only schema 47 or a fresh database; it refuses older and newer formats before recovery or modification. New databases use the current schema directly. Existing databases on supported older schemas require a stopped, explicit offline migration; runtime never migrates them.
 Earlier schema 26 added Goal facts and schema 25 Bot-owned markers/grants.
-Older migrations remain versioned and are applied offline. RPC 20 retains typed Goal continuation origin
+Older migrations remain versioned and are applied offline. RPC 21 retains typed Goal continuation origin
 and finite-grant methods; workspace_id remains separate from project_id without changing durable
 Session or Scope shapes.
 Managed Git resources, repository-generation validation and automatic resource collection remain
@@ -139,6 +139,17 @@ and original Bot request routes. Bot enablement, queue admission and in-progress
 remain independent. Boot clears prior process grants and reauthorizes only eligible enabled Bots.
 Goal continuations keep their separate time and budget grant; their claim also checks durable pause.
 
+## Bot schedules
+
+Schedule definitions and bounded run history live in SQLite. The App reads history directly from
+Store. The Store commits schedule updates/deletes and cancels any claimed script; Runtime owns
+live script jobs and a due-scan cursor. The claim transaction advances the interval and stores the
+run; Prompt also commits the existing session queue input in that transaction. Script runs outside
+SQLite; finalization commits its result and any optional notification to the Bot main session's
+selected branch together. The foreground model, Harness, and Extension do not execute scheduled
+scripts. A schedule does not choose the interpreter: all scripts use the host-configured Bash.
+See the [Bot schedule contract](docs/bots.md#bot-定时任务).
+
 ## Goal facts, not continuation authority
 
 Schema26 adds one optional Goal record per root Session, revisioned independently from Session.
@@ -157,7 +168,7 @@ and trusted ToolContext. The business transaction may precede engine ToolResult 
 updated_by is operation provenance, not proof a referenced tool Item is confirmed. Same-batch tools may continue
 and external side effects cannot be rolled back by Goal Pause or Clear.
 
-RPC 20 exposes the host Goal input origin and finite continuation operations. A grant belongs only to
+RPC 21 exposes the host Goal input origin and finite continuation operations. A grant belongs only to
 this Runtime process and one ordinary non-Bot root/current Branch. Explicit arm requires Active and
 a matching Goal revision; state reads, Resume, restart and Copy never recreate a grant. It sets
 bounded root-round, stalled-progress and time allowances, not shared token/cost reservations.
@@ -221,7 +232,7 @@ checks, timed capacity requests/wait/expiry, and actual PreparedModelRequest::st
 synchronous adapter error counts as an attempt. ExecutionReport and the memory host's RunResult
 return final statistics; Observer and persistent App outcomes do not acquire a parallel metrics
 store. These counters are not delivery receipts, billing facts, or shared budget reservations.
-The timeout itself changes no schema or wire data; the current host is schema 45/RPC 20.
+The timeout itself changes no schema or wire data; the current host is schema 47/RPC 21.
 See [engine verification](docs/engine-verification.md) and [SDK](docs/embedded-agent.md).
 
 ### Request budgeting and compaction

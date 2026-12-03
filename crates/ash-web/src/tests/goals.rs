@@ -23,7 +23,7 @@ async fn goal_rpcs_share_revision_checks_and_never_authorize_execution() {
         &mut socket,
         "init",
         "initialize",
-        object!({"protocol_version":20}),
+        object!({"protocol_version":21}),
     )
     .await;
     assert!(response(&mut socket, "init").await.get("error").is_none());
@@ -225,7 +225,7 @@ async fn goal_continuation_rpc_requires_explicit_bounded_authorization_and_allow
         &mut socket,
         "init",
         "initialize",
-        object!({"protocol_version":20}),
+        object!({"protocol_version":21}),
     )
     .await;
     assert!(response(&mut socket, "init").await.get("error").is_none());
@@ -445,7 +445,7 @@ async fn goal_arm_rpc_rejects_child_and_bot_roles_and_human_send_cannot_claim_go
         &mut socket,
         "init",
         "initialize",
-        object!({"protocol_version":20}),
+        object!({"protocol_version":21}),
     )
     .await;
     assert!(response(&mut socket, "init").await.get("error").is_none());

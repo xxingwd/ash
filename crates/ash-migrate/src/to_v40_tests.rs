@@ -64,11 +64,11 @@ fn all_acp_versions_upgrade_directly_and_keep_backup_and_native_facts() {
     for version in 36..=39 {
         let dir = fixture(version);
         let preview = inspect(dir.path()).unwrap();
-        assert_eq!(preview.steps, [40, 41, 42, 43, 44, 45]);
+        assert_eq!(preview.steps, [40, 41, 42, 43, 44, 45, 46, 47]);
         assert_eq!(preview.removed_acp_sessions, 2);
         let backup = dir.path().join("old.sqlite");
         let report = apply(dir.path(), &backup).unwrap();
-        assert_eq!(report.steps, [40, 41, 42, 43, 44, 45]);
+        assert_eq!(report.steps, [40, 41, 42, 43, 44, 45, 46, 47]);
         let db = Connection::open(dir.path().join("ash.sqlite3")).unwrap();
         verify_startup(&db).unwrap();
         database::validate_integrity(&db).unwrap();

@@ -183,7 +183,7 @@ Edit 已消费输入以 ThroughItem 精确保留之前的确认前缀并返回�
 
 ## 启动迁移边界
 
-默认在线模型是 schema 45／RPC 20，队列和启动资格均由 SQLite 持有；不保留并行的旧
+默认在线模型是 schema 47／RPC 21，队列和启动资格均由 SQLite 持有；不保留并行的旧
 Message／Part 队列或双写。schema 27 的冻结 Message／Part／delivery 解码位于 `ash-migrate` 的私有迁移模块，
 只在显式离线迁移中转换；运行时不打开旧库。转换保留输入 Item 身份、历史原始参数、创建 ledger 和已接受收据；无证据的旧
 来源或冲突拒绝，不能用当前名称、Profile、模型或启停状态猜测。工具与输入旧 UUID 碰撞时使用

@@ -25,7 +25,7 @@ pub(super) fn verify_layout(db: &Connection) -> Result<(), to_v35::UpgradeError>
     Ok(())
 }
 
-fn equivalent_ddl(name: &str, actual: &str, expected: &str) -> bool {
+pub(super) fn equivalent_ddl(name: &str, actual: &str, expected: &str) -> bool {
     if actual == expected {
         return true;
     }

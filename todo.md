@@ -2,7 +2,7 @@
 
 更新：2026-11-17。本文是仓库唯一任务清单。**模块是主目录，实施顺序是独立视图**：先说明 Agent 有哪些稳定职责，再列 Harness／SDK 如何装配交付、Workflow 如何组织、Bot／Git／Web 如何使用。
 
-当前行为以 [DESIGN](DESIGN.md)、[PROTOCOL](PROTOCOL.md)、[COLLABORATION](COLLABORATION.md)、[MIGRATING](MIGRATING.md) 及领域文档为准；[Agent SDK／Harness 目标规范](docs/agent-sdk-harness.md) 定义迁移目标。本文未勾选项仍待交付，既有实现保留为基线。当前已交付 DATA、MODEL、SDK／RESULT-01／02／06、OPS、FILE、ASM、POL、ENGINE-01—04、进程内 MULTI-01—05、通用 BOT-01—15（目录回收为显式离线、空目录限定），以及已有 Project 工作区 ENV-01／03—06／08／11／12、Goal 状态、有限续跑与压缩竞态 GOAL-01—10；当前使用 **schema 45／RPC 20**，TURN-01—07 已完成事实模型、默认 Store／Runtime、分层读取和 Web 的联合替换。已勾选的兼容项仅对应实际交付范围，跨层预算及 Workflow／Git 不因有限续跑或兼容勾选而成为已交付产品。实际验证与限制见[迭代记录](docs/iteration-baseline.md)。
+当前行为以 [DESIGN](DESIGN.md)、[PROTOCOL](PROTOCOL.md)、[COLLABORATION](COLLABORATION.md)、[MIGRATING](MIGRATING.md) 及领域文档为准；[Agent SDK／Harness 目标规范](docs/agent-sdk-harness.md) 定义迁移目标。本文未勾选项仍待交付，既有实现保留为基线。当前已交付 DATA、MODEL、SDK／RESULT-01／02／06、OPS、FILE、ASM、POL、ENGINE-01—04、进程内 MULTI-01—05、通用 BOT-01—15（目录回收为显式离线、空目录限定），以及已有 Project 工作区 ENV-01／03—06／08／11／12、Goal 状态、有限续跑与压缩竞态 GOAL-01—10；当前使用 **schema 47／RPC 21**，TURN-01—07 已完成事实模型、默认 Store／Runtime、分层读取和 Web 的联合替换。已勾选的兼容项仅对应实际交付范围，跨层预算及 Workflow／Git 不因有限续跑或兼容勾选而成为已交付产品。实际验证与限制见[迭代记录](docs/iteration-baseline.md)。
 
 **排期更新（2026-11-17，覆盖此前继续实施的安排）**：以下五类统一保留为**后续待办，暂不推进、暂无排期**；待用户明确重新安排后再启动，不因依赖就绪或任务未完成自动实施。
 
@@ -20,7 +20,7 @@
 
 原任务编号保留以便追踪；SDK／ASM／POL 等前缀是任务族，不能再当作同一层级的架构模块。每条复选任务只在一个主归属出现，跨模块依赖通过引用表达。模块划分不预定 crate、trait 或独立模型调用数量。
 
-**模型收敛（已交付）**：[TURN-01—07](#turn-model) 已将默认 App 收敛为 Session／Branch → Turn → Item，复用原 Store actor、Runtime、Scheduler 和 engine。输入与助手正文使用消息 Item；原输入同事务移动，统计查询时派生，过程分组仅为 UI 投影。默认新库为 schema 45，RPC 20 明确拒绝旧客户端。启动拒绝旧库；受支持的旧库须停服并显式离线预检、备份和迁移，详见[迁移指南](MIGRATING.md)。旧持久类型仅在 `ash-migrate` 的私有迁移模块解码，旧在线 Message／Part 存储及过程接口已删除。联合切换的历史验收和限制见[迭代记录第39节](docs/iteration-baseline.md#turn-cutover-acceptance)。
+**模型收敛（已交付）**：[TURN-01—07](#turn-model) 已将默认 App 收敛为 Session／Branch → Turn → Item，复用原 Store actor、Runtime、Scheduler 和 engine。输入与助手正文使用消息 Item；原输入同事务移动，统计查询时派生，过程分组仅为 UI 投影。默认新库为 schema 47，RPC 21 明确拒绝旧客户端。启动拒绝旧库；受支持的旧库须停服并显式离线预检、备份和迁移，详见[迁移指南](MIGRATING.md)。旧持久类型仅在 `ash-migrate` 的私有迁移模块解码，旧在线 Message／Part 存储及过程接口已删除。联合切换的历史验收和限制见[迭代记录第39节](docs/iteration-baseline.md#turn-cutover-acceptance)。
 
 架构简化实施进度另见[代码简化 TODO](docs/code-simplification-todo.md)。
 

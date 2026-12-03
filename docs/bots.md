@@ -123,21 +123,24 @@ SQLite 保存 Bot 启用状态和队列调度资格；Runtime 只按 Stop 屏障
 
 定时任务归 Bot 管理，**只投递到该 Bot 的 Web 主会话**。不跟随当前打开的会话，不创建新的平级会话，也不发往外部渠道。定时器不选项目或派活；主会话可用现有 `spawn_agent` 在获准的工作区创建直属子 Agent，或用 `followup_task` 继续原工作。
 
-首版通过本地 REST 管理：
+在 Bot 的「信息 → 定时任务」管理。固定间隔以秒计；停用任务可保留历史。脚本保存或重新启用前需要确认权限、解释器和通知方式。任务不依赖 Agent 在线或 Harness 装配。
 
-- `GET /api/bots/{bot_id}/schedules` 查询配置、下次运行、在途状态和最近结果。
-- `POST /api/bots/{bot_id}/schedules` 创建，直接提交配置，例如：
+可信本地 REST：
 
-  ```json
-  {"name":"检查项目","enabled":true,"interval_seconds":300,"action":{"kind":"prompt","prompt":"检查是否有值得委派的新工作。"}}
-  ```
+- `GET /api/bots/{bot_id}/schedules` 列出配置、下次触发、在途和最近结果摘要。
+- `POST /api/bots/{bot_id}/schedules` 创建，提交配置（例如 `{"name":"检查项目","enabled":true,"interval_seconds":300,"action":{"kind":"prompt","prompt":"检查是否有值得委派的新工作。"}}`）。
+- `PUT /api/bots/{bot_id}/schedules/{id}` 提交 `{"config":{...},"expected_revision":1}`；改变间隔或重新启用从保存时重新计时。创建、更新脚本须带 `X-Ash-Confirm-Script: true`，只有不改其它配置的停用可省略。这是本地操作者确认，不是独立身份认证；不要把可信本地端口暴露给不受信的客户端。
+- `GET /api/bots/{bot_id}/schedules/{id}/runs?before={scheduled_at}` 倒序分页，每页最多 20 条摘要，用 `next_before` 继续。
+- `GET /api/bots/{bot_id}/schedules/{id}/runs/{scheduled_at}` 查单次详情与 stdout／stderr。
+- `DELETE /api/bots/{bot_id}/schedules/{id}?expected_revision=1` 删除任务及其运行记录。每个任务保留最近 100 条已结束的运行；不撤回已提交会话输入。
 
-- `PUT /api/bots/{bot_id}/schedules/{id}` 提交 `{ "config": { ... }, "expected_revision": 1 }`，启停也走此接口。改变间隔或重新启用单个任务时，从保存时重新计时。
-- `DELETE /api/bots/{bot_id}/schedules/{id}?expected_revision=1` 删除。编辑或删除不会撤回已经入队的消息。
+Prompt 用 `Followup` 请求现有会话推进，空闲且获准时唤醒、忙时排队。脚本由宿主直接运行，**不是由模型或模型的 Shell 工具执行**。脚本统一使用 Bash，解释器路径可在启动前用绝对路径 `ASH_SCHEDULE_BASH` 配置（默认 `/bin/bash`）。从旧库迁移的 `sh` 脚本保留原文并停用，不会自动按 Bash 执行；核对后再手动确认启用。脚本定义示例：`{"kind":"script","script":"printf 'ready\n'","notify":"none","timeout_seconds":30}`。省略超时默认 30 秒，`null` 不设超时，仍可取消。
 
-提示词以 `Followup` 入队，空闲时唤醒、忙时排队。脚本使用 `{"kind":"script","script":"...","notify":"none"}`，默认只记录结果；可改成 `inject`（入队但不唤醒）或 `followup`（同提示词）。仅成功且 stdout 非空白的脚本才会通知，stderr 只保存在结果中。收到的消息标明定时来源，不冒充用户或频道消息。同一任务已有待处理输入时，不再往当前队列堆积重复检查。
+宿主在 Bot 工作目录非交互执行，不继承宿主环境变量，只提供固定 `PATH`。脚本仍以宿主账户权限运行，不是沙箱，不可信脚本不可使用。退出状态 `0` 为成功，非零或意外信号为失败；stdout 和 stderr 各保留最多 16 KiB，超限继续排空并标记，不改变成功状态。超时和取消记录已读取的有界输出，清理原进程组；主动脱离进程组的子进程不保证随停止退出。
 
-脚本仅支持有 `/bin/sh` 的 Unix 宿主，由操作者配置，以宿主账户权限在 Bot 工作目录运行；这不是沙箱，勿配置不可信脚本。运行上限 30 秒，stdout 和 stderr 各限 16 KiB，同一任务不并行。Stop 或停用 Bot 后不再启动新的触发，取消在途脚本并抑制其迟到通知；已发生的脚本副作用无法撤销。宿主恢复时不补跑全部错过的周期，只处理最近一个到期周期；中途退出的脚本标记为中断，同一触发不会重跑。最近结果记录的是调度或脚本结果，不表示模型已经完成其后的工作。
+`notify` 默认 `none`（只记结果）。`inject` / `followup` 只有成功且 stdout 非空白时，才把有界 stdout 作为 `ScheduledTask` 数据写到 Bot 主会话；`inject` 不唤醒，`followup` 使用既有准入。stderr 不投递；stdout 不是授权或系统指令。已有该任务的待处理输入时合并。动作结束、通知入队和模型已处理是不同事实。
+
+同一任务不重叠。Stop、停用 Bot／任务或替换配置取消相应在途脚本并抑制迟到通知；不可撤销脚本已做的事。宿主恢复时跳过较早的漏过周期，只处理最近一期；中途退出的脚本标为中断，已认领的触发不重跑。
 
 ## 可靠 IO 与安全边界
 

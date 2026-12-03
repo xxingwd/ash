@@ -136,6 +136,9 @@ Information panel. Anyone who can privately message a configured platform accoun
 Removing an account stops incoming and outgoing messages, but keeps existing history. The client only reads native thread
 channel metadata; it does not create manual bindings. Run `npm run test:bot-sessions` from
 `web/` for the isolated browser regression (mock RPC and REST, real frontend).
+The Bot web session’s Information panel also has [Scheduled tasks](../docs/bots.md#bot-定时任务):
+edit fixed-interval tasks, confirm script writes, refresh results, and page run history. Scripts use Bash;
+the schema 47 migration preserves old script text and history but disables former `sh` tasks until reviewed.
 
 `web/` is a SolidJS + strict TypeScript client built with project-local Vite+ (Vite and Rolldown). Kobalte supplies unstyled
 accessible buttons, text and number fields, file pickers, menus, dialogs/drawers, collapsibles, tabs,
@@ -486,7 +489,7 @@ backup. Run `npm run test:recovery` for real-browser IndexedDB failure, multi-ta
 and local-model regressions. With an isolated `browser_fixture` backend and a Vite server proxying to
 it, run `npm run test:recovery-real` to verify lost-acknowledgement identity reuse and cross-tab
 conflicts against production RPC/SQLite. Run `node branch-recovery.test.js` with `ASH_WEB_TEST_URL`
-pointing to an isolated Vite server for real IndexedDB branch retries with mocked RPC v20: explicit
+pointing to an isolated Vite server for real IndexedDB branch retries with mocked RPC v21: explicit
 confirmation reuses the stored parameters, unknown outcomes retain them, and known conflicts unlock
 the composer without clearing the draft. `src/recovery.test.ts` and `src/session-recovery.test.ts`
 test the real request/transaction boundaries with fake-indexeddb.

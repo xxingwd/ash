@@ -1,4 +1,4 @@
-const protocolVersion = 20;
+const protocolVersion = 21;
 
 export function anchorHistory(page, turnId) {
   const index = page.range.turn_ids.indexOf(turnId);

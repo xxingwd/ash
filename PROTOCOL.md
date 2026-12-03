@@ -1,8 +1,8 @@
-# Ash Web 协议 v20
+# Ash Web 协议 v21
 
-客户端与服务端必须同步升级。`initialize` 仅接受版本 20，版本 19 及更早版本不会协商、降级或兼容。准确 JSON 字段及可选值以 `crates/ash-web/src/dto.rs`、`dto/read.rs` 和生成的 `web/src/protocol.ts` 为准；不要手改生成文件。架构见 [DESIGN.md](DESIGN.md)，旧库离线迁移见 [MIGRATING.md](MIGRATING.md)。
+客户端与服务端必须同步升级。`initialize` 仅接受版本 21，版本 20 及更早版本不会协商、降级或兼容。准确 JSON 字段及可选值以 `crates/ash-web/src/dto.rs`、`dto/read.rs` 和生成的 `web/src/protocol.ts` 为准；不要手改生成文件。架构见 [DESIGN.md](DESIGN.md)，旧库离线迁移见 [MIGRATING.md](MIGRATING.md)。
 
-RPC 20 仅支持 Ash 原生会话。升级行为见[迁移指南](MIGRATING.md)。
+RPC 21 仅支持 Ash 原生会话。升级行为见[迁移指南](MIGRATING.md)。
 
 历史变更（RPC 16）：退役右侧栏专用的协作历史投影：快照不再包含 `communications`，不再发送 `communications` 页或 `communication` 事件；`session/communications` 不保留别名，返回 `-32601`。协作输入仍通过会话的队列与 Turn／Item 历史公开，原有协作执行和持久数据不变。
 
@@ -119,6 +119,8 @@ WebSocket；微信用出站 HTTPS 长轮询。飞书和 QQ 的 `transport` 为 `
 使用 `{allow_unknown:false}` 重试明确失败；Unknown 必须显式设置 true 并提示可能重复。
 投递不成功不触发模型重跑。
 
+定时任务由 `/api/bots/{id}/schedules` 管理；脚本配置只接受 `kind`、`script`、`notify` 和 `timeout_seconds`，不接受旧 `interpreter` 字段。脚本一律使用宿主配置的 Bash。任务、运行历史及确认要求见 [Bot 定时任务契约](docs/bots.md#bot-定时任务)。
+
 输入来源为 `source:{kind:"channel",channel_id,sender}`，是宿主校验并持久保存的来源；
 它不是 Agent Reference，没有 source session，不能按正文自称授予权限。
 完整约束见 [docs/bots.md](docs/bots.md)。
@@ -129,7 +131,7 @@ WebSocket；微信用出站 HTTPS 长轮询。飞书和 QQ 的 `transport` 为 `
 
 | 方法 | 参数 → 结果 |
 | --- | --- |
-| `initialize` | `{protocol_version:20}` → `{protocol_version:20,instance_id}` |
+| `initialize` | `{protocol_version:21}` → `{protocol_version:21,instance_id}` |
 | `project/list`、`project/read` | `{}`；`{project_id}` → 项目列表／项目 （只读已提交的导航可见项目，不注册观察） |
 | `project/create`、`project/rename` | `{directory,name?}`；`{project_id,name?}` |
 | `project/reorder`、`project/remove` | `{project_id,before_project_id?}`；`{project_id}` → null |
@@ -259,7 +261,7 @@ chunks and a 64 KiB unacknowledged window; after xterm consumes bytes, the same 
 A WebSocket close releases only its attach client. `{"type":"detached"}` replaces the old `exit`
 control; refresh the live list to distinguish Shell exit from detach. Hidden panels detach, showing
 one reconnects to the existing TerminalId, and unexpected disconnects have three bounded retries.
-Old/new terminal clients and servers must be upgraded together; RPC v20 does not independently
+Old/new terminal clients and servers must be upgraded together; RPC v21 does not independently
 negotiate this WebSocket resource framing. See [terminal integration](docs/terminal-integration.md).
 Use `terminal/stop` for explicit termination, affecting every attached browser.
 Terminal list reads on panel open, project restoration, focus and RPC reconnection refresh local tabs.

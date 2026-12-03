@@ -1,6 +1,8 @@
-//! Bot-owned automation; the existing Runtime is the sole admission authority.
-use crate::{runtime::Runtime, storage::Result, App, Session};
-use ash_core::{AppError, AshError, CancellationToken, InputMode, Item, SessionId};
+//! Bot-owned automation. Store admits occurrences; Runtime owns live scripts.
+use crate::{runtime::Runtime, storage::Result, App};
+use ash_core::{
+    AppError, AshError, BranchId, CancellationToken, InputMode, Item, ItemId, SessionId,
+};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, path::PathBuf, sync::Arc};
 use tokio::task::{Id, JoinError, JoinSet};
@@ -10,6 +12,8 @@ mod script;
 
 const MAX_TASK_TEXT: usize = 32 * 1024;
 const MAX_RUNNING_SCRIPTS: usize = 4;
+const DEFAULT_TIMEOUT_SECONDS: u32 = 30;
+pub(crate) const SCAN_LIMIT: u16 = 32;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -30,7 +34,16 @@ impl ScheduleConfig {
         }
         let text = match &self.action {
             ScheduleAction::Prompt { prompt } => prompt,
-            ScheduleAction::Script { script, .. } => script,
+            ScheduleAction::Script {
+                script,
+                timeout_seconds,
+                ..
+            } => {
+                if *timeout_seconds == Some(0) {
+                    return Err(AshError::Config("脚本超时必须大于零".into()));
+                }
+                script
+            }
         };
         if text.trim().is_empty() || text.contains('\0') {
             return Err(AshError::Config("提示词或脚本必须为非空文本".into()));
@@ -56,7 +69,22 @@ pub enum ScheduleAction {
         script: String,
         #[serde(default)]
         notify: ScheduleNotification,
+        #[serde(default = "default_timeout")]
+        timeout_seconds: Option<u32>,
     },
+}
+
+fn default_timeout() -> Option<u32> {
+    Some(DEFAULT_TIMEOUT_SECONDS)
+}
+
+pub(crate) fn bash_path() -> Result<PathBuf> {
+    let path = std::env::var_os("ASH_SCHEDULE_BASH")
+        .map_or_else(|| PathBuf::from("/bin/bash"), PathBuf::from);
+    if !path.is_absolute() {
+        return Err(AshError::Config("ASH_SCHEDULE_BASH 必须是绝对路径".into()));
+    }
+    Ok(path)
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -86,45 +114,94 @@ pub struct BotSchedule {
     pub config: ScheduleConfig,
     /// Unix milliseconds, including when the task is disabled.
     pub next_at: i64,
-    pub last_run: Option<ScheduleRun>,
+    pub last_run: Option<ScheduleRunSummary>,
     pub running_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ScheduleRunPage {
+    pub runs: Vec<ScheduleRunSummary>,
+    pub next_before: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ScheduleRun {
+    #[serde(flatten)]
+    pub summary: ScheduleRunSummary,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ScheduleRunSummary {
+    pub scheduled_at: i64,
+    pub started_at: Option<i64>,
+    pub finished_at: Option<i64>,
+    #[serde(flatten)]
+    pub data: ScheduleRunResult,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ScheduleRun {
-    pub scheduled_at: i64,
-    pub finished_at: i64,
+pub struct ScheduleRunResult {
     pub status: ScheduleRunStatus,
-    pub delivered: Option<ash_core::ItemId>,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub stdout: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub stderr: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notification: ScheduleNotificationResult,
+    pub delivered: Option<ItemId>,
+    pub branch_id: Option<BranchId>,
+    pub exit_code: Option<i32>,
+    pub signal: Option<i32>,
+    pub duration_ms: Option<u64>,
     pub error: Option<String>,
+    #[serde(default)]
+    pub stdout_truncated: bool,
+    #[serde(default)]
+    pub stderr_truncated: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ScheduleRunStatus {
-    Queued,
-    Coalesced,
+    Running,
     Succeeded,
     Failed,
+    TimedOut,
+    Cancelled,
     Interrupted,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScheduleNotificationResult {
+    None,
+    NoEligibleOutput,
+    Queued,
+    Coalesced,
+    Suppressed,
+    Unknown,
 }
 
 impl ScheduleRun {
     pub(crate) fn new(scheduled_at: i64, status: ScheduleRunStatus) -> Self {
         Self {
-            scheduled_at,
-            finished_at: now_ms(),
-            status,
-            delivered: None,
+            summary: ScheduleRunSummary {
+                scheduled_at,
+                started_at: None,
+                finished_at: (status != ScheduleRunStatus::Running).then(now_ms),
+                data: ScheduleRunResult {
+                    status,
+                    notification: ScheduleNotificationResult::None,
+                    delivered: None,
+                    branch_id: None,
+                    exit_code: None,
+                    signal: None,
+                    duration_ms: None,
+                    error: None,
+                    stdout_truncated: false,
+                    stderr_truncated: false,
+                },
+            },
             stdout: String::new(),
             stderr: String::new(),
-            error: None,
         }
     }
 }
@@ -137,6 +214,26 @@ impl App {
     pub async fn bot_schedules(&self, bot: SessionId) -> Result<Vec<BotSchedule>> {
         self.ensure_open()?;
         self.store.bot_schedules(bot).await
+    }
+
+    pub async fn bot_schedule_runs(
+        &self,
+        bot: SessionId,
+        id: Uuid,
+        before: Option<i64>,
+    ) -> Result<ScheduleRunPage> {
+        self.ensure_open()?;
+        self.store.bot_schedule_runs(bot, id, before).await
+    }
+
+    pub async fn bot_schedule_run(
+        &self,
+        bot: SessionId,
+        id: Uuid,
+        scheduled_at: i64,
+    ) -> Result<ScheduleRun> {
+        self.ensure_open()?;
+        self.store.bot_schedule_run(bot, id, scheduled_at).await
     }
 
     pub async fn create_bot_schedule(
@@ -153,13 +250,26 @@ impl App {
         &self,
         bot: SessionId,
         id: Uuid,
+        config: ScheduleConfig,
+        revision: u64,
+    ) -> Result<BotSchedule> {
+        self.update_bot_schedule_with_confirmation(bot, id, config, revision, true)
+            .await
+    }
+
+    /// For operator-facing adapters; an unconfirmed script may only be disabled unchanged.
+    pub async fn update_bot_schedule_with_confirmation(
+        &self,
+        bot: SessionId,
+        id: Uuid,
         mut config: ScheduleConfig,
         revision: u64,
+        script_confirmed: bool,
     ) -> Result<BotSchedule> {
         self.ensure_open()?;
         let permit = self.write_budget(config.validate()?)?;
         self.store
-            .update_bot_schedule(bot, id, config, revision, permit)
+            .update_bot_schedule(bot, id, config, revision, script_confirmed, permit)
             .await
     }
 
@@ -175,10 +285,17 @@ struct Running {
     cancel: CancellationToken,
 }
 
+struct ScheduleScan {
+    through: i64,
+    after: (i64, Uuid),
+}
+
 #[derive(Default)]
 pub(crate) struct ScheduleRuns {
     jobs: JoinSet<ScheduleRun>,
     running: HashMap<Id, Running>,
+    scan: Option<ScheduleScan>,
+    pub(crate) bash: Option<PathBuf>,
 }
 
 impl ScheduleRuns {
@@ -190,14 +307,27 @@ impl ScheduleRuns {
         &mut self,
         schedule: BotSchedule,
         scheduled_at: i64,
-        command: String,
         directory: PathBuf,
         cancel: CancellationToken,
     ) {
+        let ScheduleAction::Script {
+            script,
+            timeout_seconds,
+            ..
+        } = &schedule.config.action
+        else {
+            return;
+        };
+        let bash = self
+            .bash
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("/bin/bash"));
         let job = self.jobs.spawn(script::run(
             scheduled_at,
-            command,
+            script.clone(),
             directory,
+            bash,
+            *timeout_seconds,
             cancel.clone(),
         ));
         self.running.insert(
@@ -240,42 +370,42 @@ impl ScheduleRuns {
 impl Runtime {
     pub(crate) async fn tick_schedules(&mut self) -> Result<()> {
         let now = now_ms();
-        for schedule in self
+        // Bound a sweep in time so newly due work cannot keep it from wrapping.
+        let through = self
+            .bot_schedules
+            .scan
+            .as_ref()
+            .map_or(now, |scan| scan.through.min(now));
+        let after = self.bot_schedules.scan.as_ref().map(|scan| scan.after);
+        let schedules = self
             .store
-            .due_bot_schedules(now, self.bot_schedules.has_capacity())
-            .await?
-        {
-            let session = self.store.session(schedule.bot_id).await?;
-            if self.is_stopping(&session)
-                || self.store.dispatch_state(session.id).await?.is_paused()
-            {
-                continue;
-            }
+            .due_bot_schedules(through, after, self.bot_schedules.has_capacity())
+            .await?;
+        self.bot_schedules.scan =
+            schedules
+                .get(usize::from(SCAN_LIMIT) - 1)
+                .map(|last| ScheduleScan {
+                    through,
+                    after: (last.next_at, last.id),
+                });
+        for schedule in schedules {
             match &schedule.config.action {
                 ScheduleAction::Prompt { .. } => {
-                    if let Some(item) = self
-                        .store
-                        .queue_scheduled_prompt(schedule, session.selected_branch_id, now)
-                        .await?
-                    {
-                        self.publish_agent_input(&session, item, true).await?;
-                    }
+                    self.store.queue_scheduled_prompt(schedule, now).await?;
                 }
-                ScheduleAction::Script { script, .. } if self.bot_schedules.has_capacity() => {
-                    let command = script.clone();
-                    let directory = self.store.workspace(session.id).await?.directory;
+                ScheduleAction::Script { .. } if self.bot_schedules.has_capacity() => {
+                    let directory = match self.store.workspace(schedule.bot_id).await {
+                        Ok(workspace) => workspace.directory,
+                        Err(AshError::App(AppError::NotFound)) => continue,
+                        Err(error) => return Err(error),
+                    };
                     if let Some((scheduled_at, cancel)) = self
                         .store
                         .claim_scheduled_script(schedule.clone(), now)
                         .await?
                     {
-                        self.bot_schedules.start(
-                            schedule,
-                            scheduled_at,
-                            command,
-                            directory,
-                            cancel,
-                        );
+                        self.bot_schedules
+                            .start(schedule, scheduled_at, directory, cancel);
                     }
                 }
                 ScheduleAction::Script { .. } => {}
@@ -297,35 +427,12 @@ impl Runtime {
         };
         self.store.schedule_tokens.lock().remove(&job.schedule.id);
         let run = match result {
-            Ok((_, run)) if !job.cancel.is_cancelled() => run,
-            _ => ScheduleRun::new(job.scheduled_at, ScheduleRunStatus::Interrupted),
+            Ok((_, run)) => run,
+            Err(_) => ScheduleRun::new(job.scheduled_at, ScheduleRunStatus::Interrupted),
         };
-        let session = match self.store.session(job.schedule.bot_id).await {
-            Ok(session) => Some(session),
-            Err(AshError::App(AppError::NotFound)) => None,
-            Err(error) => return Err(error),
-        };
-        let target = match session.as_ref() {
-            Some(session)
-                if !self.is_stopping(session)
-                    && !self.store.dispatch_state(session.id).await?.is_paused() =>
-            {
-                Some(session)
-            }
-            _ => None,
-        };
-        if let (Some(session), Some(item)) = (
-            target,
-            self.store
-                .finish_scheduled_script(
-                    job.schedule,
-                    run,
-                    target.map(|s: &Session| s.selected_branch_id),
-                )
-                .await?,
-        ) {
-            self.publish_agent_input(session, item, true).await?;
-        }
+        self.store
+            .finish_scheduled_script(job.schedule, run, !job.cancel.is_cancelled())
+            .await?;
         Ok(())
     }
 }

@@ -148,6 +148,14 @@ fn router_with_state(state: WebState) -> Router {
             "/api/bots/{id}/schedules/{schedule_id}",
             axum::routing::put(bots::update_bot_schedule).delete(bots::delete_bot_schedule),
         )
+        .route(
+            "/api/bots/{id}/schedules/{schedule_id}/runs",
+            get(bots::bot_schedule_runs),
+        )
+        .route(
+            "/api/bots/{id}/schedules/{schedule_id}/runs/{scheduled_at}",
+            get(bots::bot_schedule_run),
+        )
         .route("/api/bot-sessions/{id}/bot", get(bots::bot_for_session))
         .route(
             "/api/bots/{id}/accounts",

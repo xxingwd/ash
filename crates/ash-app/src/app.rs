@@ -59,6 +59,7 @@ impl App {
         models: Arc<Models>,
         harness: Harness,
     ) -> Result<Self> {
+        let bash = crate::schedules::bash_path()?;
         let store = Store::open(&config.data_dir).await?;
         let config = Arc::new(config);
         let selected = models
@@ -82,7 +83,8 @@ impl App {
             harness,
         ));
         let catalog = Arc::new(parking_lot::RwLock::new(Catalog { models, selected }));
-        let runtime = Runtime::new(store.clone(), resources.clone(), catalog.clone());
+        let mut runtime = Runtime::new(store.clone(), resources.clone(), catalog.clone());
+        runtime.bot_schedules.bash = Some(bash);
         let executor = Handle::current();
         let task = executor.spawn(runtime.run(receiver, controls));
         Ok(Self {

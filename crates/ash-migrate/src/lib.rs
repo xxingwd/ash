@@ -42,6 +42,8 @@ mod to_v42;
 mod to_v43;
 mod to_v44;
 mod to_v45;
+mod to_v46;
+mod to_v47;
 
 #[cfg(test)]
 mod to_v40_tests;
@@ -55,21 +57,23 @@ use serde::Serialize;
 use std::path::Path;
 
 /// The only schema accepted by the runtime after startup preparation.
-pub const CURRENT_SCHEMA_VERSION: i64 = to_v45::TARGET_VERSION;
+pub const CURRENT_SCHEMA_VERSION: i64 = to_v47::TARGET_VERSION;
 
 /// Install the current schema in the caller's transaction on an empty database.
 pub fn initialize_schema(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     tx.execute_batch(to_v45::SCHEMA)?;
+    tx.execute_batch("DROP TABLE bot_schedules;")?;
+    tx.execute_batch(to_v46::SCHEMA)?;
     tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)
 }
 
 fn verify_startup(connection: &Connection) -> Result<(), InspectionError> {
-    to_v45::verify_layout(connection).map_err(|_| InspectionError::CurrentSchema)
+    to_v47::verify_layout(connection).map_err(|_| InspectionError::CurrentSchema)
 }
 
 fn require_migration_source(version: i64) -> Result<(), InspectionError> {
     match version {
-        27..=to_v44::TARGET_VERSION => Ok(()),
+        27..=to_v46::TARGET_VERSION => Ok(()),
         _ => Err(InspectionError::UnsupportedVersion(version)),
     }
 }
@@ -81,6 +85,7 @@ pub struct Report {
     pub steps: Vec<i64>,
     pub applied: bool,
     pub removed_acp_sessions: i64,
+    pub disabled_sh_schedules: usize,
     #[serde(flatten)]
     conversion: Option<Inspection>,
 }
@@ -115,11 +120,11 @@ fn prepare(
 ) -> Result<Report, InspectionError> {
     let source_schema = database::version(source)?;
     let target_schema = CURRENT_SCHEMA_VERSION;
-    let (steps, conversion) = if source_schema == target_schema {
+    let (steps, conversion, disabled_sh_schedules) = if source_schema == target_schema {
         verify_startup(source)?;
-        to_v42::verify_facts(source).map_err(|_| InspectionError::Upgrade)?;
+        to_v47::verify_facts(source)?;
         database::validate_integrity(source)?;
-        (Vec::new(), None)
+        (Vec::new(), None, 0)
     } else {
         let (mut steps, conversion) = if source_schema <= to_v35::TARGET_VERSION {
             prepare_through_v35(source, target, source_schema, apply)?
@@ -148,9 +153,17 @@ fn prepare(
             to_v44::upgrade(target)?;
             steps.push(to_v44::TARGET_VERSION);
         }
-        to_v45::upgrade(target)?;
-        steps.push(to_v45::TARGET_VERSION);
-        (steps, conversion)
+        if source_schema < to_v45::TARGET_VERSION {
+            to_v45::upgrade(target)?;
+            steps.push(to_v45::TARGET_VERSION);
+        }
+        if source_schema < to_v46::TARGET_VERSION {
+            to_v46::upgrade(target)?;
+            steps.push(to_v46::TARGET_VERSION);
+        }
+        let disabled = to_v47::upgrade(target)?;
+        steps.push(to_v47::TARGET_VERSION);
+        (steps, conversion, disabled)
     };
     let removed_acp_sessions = if (36..=39).contains(&source_schema) {
         source
@@ -168,6 +181,7 @@ fn prepare(
         target_schema,
         applied: apply && !steps.is_empty(),
         removed_acp_sessions,
+        disabled_sh_schedules,
         steps,
         conversion,
     })

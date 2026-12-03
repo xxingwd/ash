@@ -189,7 +189,7 @@ try {
       }
       const result =
         method === 'initialize'
-          ? { instance_id: 'bot-sessions', protocol_version: 20 }
+          ? { instance_id: 'bot-sessions', protocol_version: 21 }
           : method === 'terminal/list'
             ? []
             : method === 'model/list'

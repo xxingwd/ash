@@ -2,7 +2,30 @@ use super::{embedded, json, request, router};
 use ash_app::{BotConfiguration, CreateBot};
 use ash_core::SessionId;
 use axum::http::StatusCode;
+use axum::{body::Body, http::Request, Router};
 use serde_json::{json, Value};
+use tower::ServiceExt;
+
+async fn confirmed(
+    router: &Router,
+    method: &str,
+    uri: &str,
+    body: Value,
+) -> axum::response::Response {
+    router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("content-type", "application/json")
+                .header("x-ash-confirm-script", "true")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+}
 
 #[tokio::test]
 async fn schedules_support_scoped_crud_and_revision_conflicts() {
@@ -45,6 +68,44 @@ async fn schedules_support_scoped_crud_and_revision_conflicts() {
         json!([created])
     );
     let item = format!("{path}/{schedule}");
+    let runs = format!("{item}/runs");
+    let page = request(&routes, "GET", &runs, Value::Null).await;
+    assert_eq!(page.status(), StatusCode::OK);
+    assert_eq!(json(page).await, json!({"runs": [], "next_before": null}));
+    assert_eq!(
+        request(&routes, "GET", &format!("{runs}?before=123"), Value::Null)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        request(&routes, "GET", &format!("{runs}/123"), Value::Null)
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        request(
+            &routes,
+            "GET",
+            &format!("/api/bots/{other}/schedules/{schedule}/runs"),
+            Value::Null
+        )
+        .await
+        .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        request(
+            &routes,
+            "GET",
+            &format!("/api/bots/{other}/schedules/{schedule}/runs/123"),
+            Value::Null
+        )
+        .await
+        .status(),
+        StatusCode::NOT_FOUND
+    );
     assert!(request(&routes, "DELETE", &item, Value::Null)
         .await
         .status()
@@ -57,7 +118,7 @@ async fn schedules_support_scoped_crud_and_revision_conflicts() {
     let replacement = json!({"name":"Script", "enabled":false, "interval_seconds":120, "action":{"kind":"script", "script":"echo hello", "notify":"inject"}});
     let update = json!({"config":replacement, "expected_revision":revision});
     assert_eq!(
-        request(&routes, "PUT", &other_item, update.clone())
+        confirmed(&routes, "PUT", &other_item, update.clone())
             .await
             .status(),
         StatusCode::NOT_FOUND
@@ -73,14 +134,20 @@ async fn schedules_support_scoped_crud_and_revision_conflicts() {
         .status(),
         StatusCode::NOT_FOUND
     );
-    let response = request(&routes, "PUT", &item, update.clone()).await;
+    assert_eq!(
+        request(&routes, "PUT", &item, update.clone())
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let response = confirmed(&routes, "PUT", &item, update.clone()).await;
     assert_eq!(response.status(), StatusCode::OK);
     let updated = json(response).await;
-    assert_eq!(updated["config"], replacement);
+    assert_eq!(updated["config"]["action"]["script"], "echo hello");
     let new_revision = updated["revision"].as_u64().unwrap();
     assert_ne!(new_revision, revision);
     assert_eq!(
-        request(&routes, "PUT", &item, update).await.status(),
+        confirmed(&routes, "PUT", &item, update).await.status(),
         StatusCode::CONFLICT
     );
     assert_eq!(
@@ -94,6 +161,10 @@ async fn schedules_support_scoped_crud_and_revision_conflicts() {
         .status(),
         StatusCode::CONFLICT
     );
+    let prompt_update = json!({"config":config, "expected_revision":new_revision});
+    let response = request(&routes, "PUT", &item, prompt_update).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let new_revision = json(response).await["revision"].as_u64().unwrap();
     assert_eq!(
         request(
             &routes,
@@ -145,9 +216,92 @@ async fn schedules_reject_invalid_requests_and_missing_bots() {
         .status()
         .is_client_error());
     let script = json!({"name":"Script", "enabled":false, "interval_seconds":60, "action":{"kind":"script", "script":"echo hello"}});
-    let response = request(&routes, "POST", &path, script).await;
+    let mut legacy_script = script.clone();
+    legacy_script["action"]["interpreter"] = json!("sh");
+    assert!(confirmed(&routes, "POST", &path, legacy_script.clone())
+        .await
+        .status()
+        .is_client_error());
+    assert_eq!(
+        request(&routes, "POST", &path, script.clone())
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    for value in ["false", "TRUE", "true, true"] {
+        let response = routes
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(&path)
+                    .header("content-type", "application/json")
+                    .header("x-ash-confirm-script", value)
+                    .body(Body::from(script.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+    let cross_origin = routes
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(&path)
+                .header("content-type", "application/json")
+                .header("host", "localhost:3000")
+                .header("origin", "https://example.com")
+                .header("x-ash-confirm-script", "true")
+                .body(Body::from(script.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cross_origin.status(), StatusCode::FORBIDDEN);
+    let mut enabled_script = script;
+    enabled_script["enabled"] = json!(true);
+    let response = confirmed(&routes, "POST", &path, enabled_script).await;
     assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(json(response).await["config"]["action"]["notify"], "none");
+    let script = json(response).await;
+    assert_eq!(script["config"]["action"]["notify"], "none");
+    let item = format!("{path}/{}", script["id"].as_str().unwrap());
+    assert!(confirmed(
+        &routes,
+        "PUT",
+        &item,
+        json!({"config":legacy_script,"expected_revision":script["revision"]})
+    )
+    .await
+    .status()
+    .is_client_error());
+    let mut disabled = script["config"].clone();
+    disabled["enabled"] = json!(false);
+    let mut changed = disabled.clone();
+    changed["action"]["script"] = json!("echo changed");
+    assert_eq!(
+        request(
+            &routes,
+            "PUT",
+            &item,
+            json!({"config":changed,"expected_revision":script["revision"]})
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        request(
+            &routes,
+            "PUT",
+            &item,
+            json!({"config":disabled,"expected_revision":script["revision"]})
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
     assert_eq!(
         request(
             &routes,

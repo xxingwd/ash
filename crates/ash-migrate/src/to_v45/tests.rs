@@ -48,12 +48,15 @@ fn offline_upgrade_unions_tombstones_and_preserves_live_receipts() {
         Err(InspectionError::UnsupportedVersion(to_v44::TARGET_VERSION))
     ));
     drop(guard);
-    assert_eq!(crate::inspect(dir.path()).unwrap().steps, [TARGET_VERSION]);
+    assert_eq!(
+        crate::inspect(dir.path()).unwrap().steps,
+        [TARGET_VERSION, 46, 47]
+    );
     assert_eq!(fs::read(&db_path).unwrap(), before);
     assert!(!backup_path.exists());
     assert_eq!(
         crate::apply(dir.path(), &backup_path).unwrap().steps,
-        [TARGET_VERSION]
+        [TARGET_VERSION, 46, 47]
     );
     let backup = Connection::open(backup_path).unwrap();
     to_v44::verify_layout(&backup).unwrap();
@@ -71,7 +74,10 @@ fn offline_upgrade_unions_tombstones_and_preserves_live_receipts() {
     let mut expected = old_objects.clone();
     expected.remove("session_start_tombstones").unwrap();
     expected.remove("session_starts_tombstone").unwrap();
-    assert_eq!(to_v35::objects(&db).unwrap(), expected);
+    let mut migrated45 = Connection::open_in_memory().unwrap();
+    database::copy(&backup, &mut migrated45).unwrap();
+    upgrade(&mut migrated45).unwrap();
+    assert_eq!(to_v35::objects(&migrated45).unwrap(), expected);
     let fresh = Connection::open_in_memory().unwrap();
     fresh.execute_batch(SCHEMA).unwrap();
     assert_eq!(to_v35::objects(&fresh).unwrap(), expected);

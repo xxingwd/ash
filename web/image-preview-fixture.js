@@ -142,7 +142,7 @@ export async function previewFixture(page, outside) {
       const parsed = JSON.parse(String(raw));
       for (const { method, params = {}, id } of Array.isArray(parsed) ? parsed : [parsed]) {
         let result = null;
-        if (method === 'initialize') result = { protocol_version: 20, instance_id: 'preview-fixture' };
+        if (method === 'initialize') result = { protocol_version: 21, instance_id: 'preview-fixture' };
         else if (method === 'subscription/subscribe' || method === 'subscription/unsubscribe') {
           if (!params.scope || Object.keys(params).length !== 1) throw new Error('Invalid subscription');
           const key = JSON.stringify(params.scope);
