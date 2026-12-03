@@ -5,6 +5,7 @@ import type { Input, InputMode, TurnCursor } from './protocol';
 
 export type DraftInput = { text: string; attachments: ComposerAttachment[]; model?: string };
 type CreateIdentity = { session_id: string; project_id: string; model: string };
+export type LegacyCreationRecord = { revision: string; value: CreateIdentity };
 export type StartRequest = CreateIdentity & { input_item_id: string; input: Input };
 type CopyRequest = { source_session_id: string; session_id: string };
 type BranchParams = { branch_id: string; session_id: string; expected_revision: string };
@@ -181,6 +182,15 @@ function knownKeys(value: Record<string, unknown>, keys: string[]): boolean {
   return Object.keys(value).every((key) => keys.includes(key));
 }
 
+function legacyCreation(value: unknown, projectId: string): value is CreateIdentity {
+  return (
+    object(value) &&
+    knownKeys(value, ['session_id', 'project_id', 'model']) &&
+    strings(value, ['session_id', 'project_id', 'model']) &&
+    value.project_id === projectId
+  );
+}
+
 /** Validation is at the persistence boundary, not a fallback to an empty draft. */
 function validateValue<K extends RecoveryKind>(
   kind: K,
@@ -207,12 +217,7 @@ function validateValue<K extends RecoveryKind>(
         (value.mode === 'followup' || value.mode === 'steer' || value.mode === 'inject');
       break;
     case 'create':
-      if (
-        knownKeys(value, ['session_id', 'project_id', 'model']) &&
-        strings(value, ['session_id', 'project_id', 'model']) &&
-        value.project_id === target
-      )
-        throw new RecoveryError('unsupported');
+      if (legacyCreation(value, target)) throw new RecoveryError('unsupported');
       valid =
         knownKeys(value, ['session_id', 'project_id', 'model', 'input_item_id', 'input']) &&
         strings(value, ['session_id', 'project_id', 'model']) &&
@@ -244,15 +249,19 @@ function stored<K extends RecoveryKind>(kind: K, target: string, value: unknown)
   return { key, revision: value.revision, value: validateValue(kind, target, value.value) };
 }
 
+async function readStored(key: string): Promise<StoredRecord | undefined> {
+  const db = await database();
+  const tx = db.transaction('recovery');
+  const [value] = await Promise.all([tx.store.get(key), tx.done]);
+  return value;
+}
+
 export async function readRecovery<K extends RecoveryKind>(
   kind: K,
   target: string,
 ): Promise<RecoveryRecord<K>> {
   try {
-    const db = await database();
-    const tx = db.transaction('recovery');
-    const [value] = await Promise.all([tx.store.get(`ash.${kind}.${target}`), tx.done]);
-    return stored(kind, target, value);
+    return stored(kind, target, await readStored(`ash.${kind}.${target}`));
   } catch (error) {
     throw storageError(error);
   }
@@ -263,6 +272,56 @@ export function recoveryChange<K extends RecoveryKind>(
   value: RecoveryValues[K] | null,
 ): RecoveryChange<K> {
   return { record, value } as RecoveryChange<K>;
+}
+
+type ProjectCreation =
+  | { kind: 'current'; record: RecoveryRecord<'create'> }
+  | { kind: 'legacy'; record: LegacyCreationRecord };
+
+/** Old requests are exposed for manual reconciliation only, never as a start request. */
+export async function readProjectCreation(projectId: string): Promise<ProjectCreation> {
+  try {
+    const record = await readStored(`ash.create.${projectId}`);
+    if (
+      object(record) &&
+      typeof record.revision === 'string' &&
+      record.revision &&
+      legacyCreation(record.value, projectId)
+    ) {
+      return { kind: 'legacy', record: { revision: record.revision, value: record.value } };
+    }
+    return { kind: 'current', record: stored('create', projectId, record) };
+  } catch (error) {
+    throw storageError(error);
+  }
+}
+
+/** Clear only the reviewed legacy record, never a newer operation or its draft. */
+export async function clearLegacyCreation(projectId: string, expected: LegacyCreationRecord) {
+  try {
+    const db = await database();
+    const tx = db.transaction('recovery', 'readwrite');
+    const revision = newId();
+    try {
+      const key = `ash.create.${projectId}`;
+      const current = await tx.store.get(key);
+      if (current?.revision !== expected.revision || !legacyCreation(current.value, projectId))
+        throw new RecoveryError('conflict');
+      await tx.store.put({ revision, value: null }, key);
+      await tx.done;
+      return { key, revision, value: null } satisfies RecoveryRecord<'create'>;
+    } catch (error) {
+      try {
+        tx.abort();
+      } catch {
+        /* Already aborted. */
+      }
+      await tx.done.catch(() => {});
+      throw error;
+    }
+  } catch (error) {
+    throw storageError(error);
+  }
 }
 
 export async function writeRecovery<K extends RecoveryKind>(

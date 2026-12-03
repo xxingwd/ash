@@ -1,3 +1,5 @@
+import * as AlertDialog from '@kobalte/core/alert-dialog';
+import { discardLegacyCreation } from '../session-view';
 import { Collapsible } from '@kobalte/core/collapsible';
 import { Button } from '@kobalte/core/button';
 import { subscriptions } from '../subscriptions';
@@ -358,6 +360,83 @@ function FilePickerControls() {
     </>
   );
 }
+function LegacyCreationNotice() {
+  const pane = usePane();
+  const [open, setOpen] = createSignal(false);
+  const [busy, setBusy] = createSignal(false);
+  const [error, setError] = createSignal('');
+  const view = () => viewOf(pane.target());
+  let reviewed: ReturnType<NonNullable<ReturnType<typeof view>>['legacyCreation']> = null;
+  let owner: NonNullable<ReturnType<typeof view>> | null = null;
+  return (
+    <Show when={view()?.legacyCreation()}>
+      {(legacy) => (
+        <div class="read-error" role="alert">
+          旧版创建操作结果未知。请先核对会话 {legacy().value.session_id}；草稿已保留，确认前不能发送。{' '}
+          <Button
+            class="text-button"
+            onClick={() => {
+              owner = view();
+              reviewed = legacy();
+              setError('');
+              setOpen(true);
+            }}
+          >
+            核对并清除记录
+          </Button>
+          <AlertDialog.Root
+            open={open()}
+            onOpenChange={(value) => {
+              if (!busy()) setOpen(value);
+            }}
+            translations={{ dismiss: '取消' }}
+          >
+            <AlertDialog.Portal>
+              <AlertDialog.Overlay class="dialog-overlay" />
+              <AlertDialog.Content class="dialog-content">
+                <form
+                  onSubmit={(event) => {
+                    event.preventDefault();
+                    const target = owner;
+                    const record = reviewed;
+                    if (!target || !record || busy()) return;
+                    setBusy(true);
+                    setError('');
+                    void discardLegacyCreation(target, record)
+                      .then(() => setOpen(false))
+                      .catch((cause: unknown) => {
+                        setError(cause instanceof Error ? cause.message : String(cause));
+                      })
+                      .finally(() => setBusy(false));
+                  }}
+                  aria-busy={busy()}
+                >
+                  <AlertDialog.Title>清除旧版创建记录</AlertDialog.Title>
+                  <AlertDialog.Description class="empty-copy">
+                    请先核对会话 {reviewed?.value.session_id}{' '}
+                    的结果。清除只移除本地待确认记录，不会发送消息或删除草稿、会话。
+                  </AlertDialog.Description>
+                  <p class="form-error" role="alert" hidden={!error()}>
+                    {error()}
+                  </p>
+                  <div class="dialog-actions">
+                    <AlertDialog.CloseButton class="secondary-button" disabled={busy()}>
+                      取消
+                    </AlertDialog.CloseButton>
+                    <Button class="secondary-button danger-text" type="submit" disabled={busy()}>
+                      确认清除
+                    </Button>
+                  </div>
+                </form>
+              </AlertDialog.Content>
+            </AlertDialog.Portal>
+          </AlertDialog.Root>
+        </div>
+      )}
+    </Show>
+  );
+}
+
 export function Composer() {
   const pane = usePane();
   const origin = () => paneOrigin(pane);
@@ -442,7 +521,9 @@ export function Composer() {
     const stopping = phase === 'cancelling' || cancelling;
     const stop = stopping || (phase === 'running' && !input && !local.inflight.send);
     const writable =
-      sendReady(local, factsView) && (target.kind === 'project' || (!!factsView && !factsView.stopping));
+      !local.legacyCreation() &&
+      sendReady(local, factsView) &&
+      (target.kind === 'project' || (!!factsView && !factsView.stopping));
     const label = stopping
       ? '正在停止'
       : local.inflight.send
@@ -484,6 +565,7 @@ export function Composer() {
   return (
     <>
       <PendingInputs />
+      <LegacyCreationNotice />
       <form
         onPaste={(event) => {
           const files = Array.from(event.clipboardData?.files ?? []);

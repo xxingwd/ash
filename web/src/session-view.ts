@@ -16,6 +16,9 @@ import {
   type RecoveryRecord,
   type RecoveryValues,
   RecoveryError,
+  readProjectCreation,
+  clearLegacyCreation,
+  type LegacyCreationRecord,
 } from './recovery';
 
 import { composerFromInput, messageInput, type ComposerAttachment } from './composer-input';
@@ -45,7 +48,13 @@ type SessionTarget =
   | { kind: 'session'; id: string };
 
 export type SessionView = ReturnType<typeof createSessionView>;
-function createSessionView(project: Project, sessionId: string | null, recovery: ViewRecovery) {
+function createSessionView(
+  project: Project,
+  sessionId: string | null,
+  recovery: ViewRecovery,
+  legacy: LegacyCreationRecord | null,
+) {
+  const [legacyCreation, setLegacyCreation] = createSignal(legacy);
   const request = recovery.create?.value;
   const [target, setTarget] = createSignal<SessionTarget>(
     sessionId !== null
@@ -97,6 +106,8 @@ function createSessionView(project: Project, sessionId: string | null, recovery:
       return recovery.branch?.value ?? null;
     },
     recovery,
+    legacyCreation,
+    setLegacyCreation,
     saving: Promise.resolve(),
     disposed: false,
     inflight: { send: null, model: null, action: null } as InFlight,
@@ -118,12 +129,17 @@ const forgettingSessions = new Map<string, Promise<void>>();
 async function loadView(project: Project, sessionId: string | null) {
   const [input, create, uncertain, copy, branch] = await Promise.all([
     readRecovery('input', `${project.id}/${sessionId ?? ''}`),
-    sessionId === null ? readRecovery('create', project.id) : null,
+    sessionId === null ? readProjectCreation(project.id) : null,
     sessionId ? readRecovery('uncertain', sessionId) : null,
     sessionId ? readRecovery('copy', sessionId) : null,
     sessionId ? readRecovery('branch', sessionId) : null,
   ]);
-  return createSessionView(project, sessionId, { input, create, uncertain, copy, branch });
+  return createSessionView(
+    project,
+    sessionId,
+    { input, create: create?.kind === 'current' ? create.record : null, uncertain, copy, branch },
+    create?.kind === 'legacy' ? create.record : null,
+  );
 }
 
 function prepareOnce(
@@ -225,6 +241,15 @@ export async function saveOperation<K extends OperationKind>(
   });
   if (view.disposed) throw new Error('会话已删除，不能提交操作。');
   return operationRecord(view, kind).value as RecoveryValues[K];
+}
+
+export function discardLegacyCreation(view: SessionView, expected: LegacyCreationRecord) {
+  return serializeView(view, async () => {
+    if (view.disposed || view.legacyCreation() !== expected) throw new Error('恢复记录已变化，请刷新核对。');
+    const record = await clearLegacyCreation(view.projectId, expected);
+    view.recovery.create = record;
+    view.setLegacyCreation(null);
+  });
 }
 
 export async function saveStart(view: SessionView, request: StartRequest) {

@@ -12,6 +12,7 @@ import {
 } from './recovery';
 import {
   clearOperation,
+  discardLegacyCreation,
   completeSession,
   finishBranch,
   finishStart,
@@ -606,7 +607,7 @@ describe('deleted first-send target', () => {
 });
 
 describe('unsupported creation isolation', () => {
-  it('retains a legacy record and project draft while unrelated sessions open and delete', async () => {
+  it('opens the draft and clears only the reviewed creation after confirmation', async () => {
     const peer = await openDB('ash-recovery', 1, {
       upgrade(db) {
         db.createObjectStore('recovery');
@@ -617,13 +618,52 @@ describe('unsupported creation isolation', () => {
       revision: 'legacy',
       value: { session_id: 'old', project_id: 'p', model: 'fixture/model' },
     };
+    const draft = { revision: 'draft', value: original };
+    const other = { revision: 'other', value: { source_session_id: 's', session_id: 'copy' } };
     await peer.put('recovery', legacy, 'ash.create.p');
-    await peer.put('recovery', { revision: 'draft', value: original }, 'ash.input.p/');
-    expect((await visitSession('unrelated', project)).sessionId).toBe('unrelated');
-    await expect(visitProject(project)).rejects.toMatchObject({ kind: 'unsupported' });
-    await forgetSessionInput('old', 'p');
+    await peer.put('recovery', draft, 'ash.input.p/');
+    await peer.put('recovery', other, 'ash.copy.s');
+    const view = await visitProject(project);
+    expect(composer(view)).toEqual(original);
+    expect(view.target()).toEqual({ kind: 'project' });
+    expect(view.legacyCreation()).toEqual(legacy);
     expect(await peer.get('recovery', 'ash.create.p')).toEqual(legacy);
-    expect((await peer.get('recovery', 'ash.input.p/')).value).toEqual(original);
+    await discardLegacyCreation(view, view.legacyCreation()!);
+    expect(view.legacyCreation()).toBeNull();
+    expect((await peer.get('recovery', 'ash.create.p')).value).toBeNull();
+    expect(await peer.get('recovery', 'ash.input.p/')).toEqual(draft);
+    expect(await peer.get('recovery', 'ash.copy.s')).toEqual(other);
+    expect(composer(view)).toEqual(original);
+  });
+
+  it('refuses stale confirmation after another tab updates the creation', async () => {
+    const peer = await openDB('ash-recovery', 1, {
+      upgrade(db) {
+        db.createObjectStore('recovery');
+      },
+    });
+    peers.push(peer);
+    await peer.put(
+      'recovery',
+      { revision: 'old', value: { session_id: 'old', project_id: 'p', model: 'm' } },
+      'ash.create.p',
+    );
+    const view = await visitProject(project);
+    const expected = view.legacyCreation()!;
+    const newer = {
+      revision: 'new',
+      value: {
+        session_id: 'new',
+        project_id: 'p',
+        model: 'm',
+        input_item_id: 'first',
+        input: messageInput('new', []),
+      },
+    };
+    await peer.put('recovery', newer, 'ash.create.p');
+    await expect(discardLegacyCreation(view, expected)).rejects.toMatchObject({ kind: 'conflict' });
+    expect(await peer.get('recovery', 'ash.create.p')).toEqual(newer);
+    expect(view.legacyCreation()).toBe(expected);
   });
 });
 

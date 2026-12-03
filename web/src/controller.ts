@@ -943,6 +943,7 @@ export function initialize(navigation: NavigationPort): Controller {
     // Only a new session needs a listed project; an existing Bot has a hidden workspace.
     if (
       isExternalBotSession(sessionId) ||
+      !!owner.legacyCreation() ||
       !sendReady(owner, sessionId ? facts.sessions.get(sessionId) : null) ||
       (sessionId === null && !projectRegistry.has(projectId)) ||
       (!pendingStart &&

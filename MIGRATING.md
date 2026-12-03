@@ -48,9 +48,8 @@ RPC 18 → 19 的过程读取切换本身不改变数据库格式。schema 40 �
 
 本版 Web 只读写 IndexedDB 的恢复记录，不再导入或清理旧 localStorage 中的草稿和待确认操作。
 原有 IndexedDB 记录不迁库；提交恢复要求原始 `mode`，缺少该字段的记录保留原样、不自动重试。
-Web 只自动重放带原始输入及 ItemId 的 `session/start` 请求。旧 `ash.create` 空会话未决记录不会自动重试或清除，
-请先关闭同站旧标签页、备份草稿并核对目标会话是否已创建。需要解除项目首发阻塞时，只在浏览器开发者工具中移除
-IndexedDB `ash-recovery` 的 `recovery` 表内对应的 `ash.create.<project_id>` 记录，不要清空数据库或删除 `ash.input.*` 草稿。
+Web 只自动重放带原始输入及 ItemId 的 `session/start` 请求。旧 `ash.create` 空会话未决记录不会自动重试或清除。
+先关闭同站旧标签页并备份草稿；如果新页面提示旧版创建结果未知，核对提示中的会话 ID 后，使用「核对并清除记录」确认解除阻塞。此操作只移除本地待确认记录，不发送请求、不删除草稿或会话。
 从只用 localStorage 的版本升级前，请在旧页面复制未保存草稿并核对待确认操作，再关闭旧标签页。
 主题、布局等轻量偏好仍使用 localStorage。
 

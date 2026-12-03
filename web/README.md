@@ -454,6 +454,7 @@ kinds are `ash.uncertain.*`, `ash.create.*`, `ash.copy.*`, and `ash.branch.*`; t
 operation identities and parameters. `recovery.ts` owns these typed records through `idb`.
 Branch recovery validates the per-action parameters and checks that their target matches the saved
 intent before the request can be retried. Draft and creation records accept only their current fields.
+An older IndexedDB creation containing only session, project and model opens the project draft in a blocked state; after checking the named session, the operator can explicitly clear only that record with a revision-checked confirmation. It is never replayed and the draft is retained.
 Records carrying unknown fields (including the removed ACP `engine_id`) are retained for manual
 recovery and are never retried as native requests. Valid native records keep their shape and parameters.
 `preferences.ts` only handles optional lightweight localStorage preferences such as theme and layout.
