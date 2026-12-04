@@ -886,7 +886,7 @@ The global `prefers-reduced-motion` policy disables CSS animations and transitio
 own any necessary static presentation, such as readable shimmer text. JS/WAAPI effects read the same
 tokens through `src/motion.ts`, honor reduced motion and cancel on cleanup. Never apply global smooth
 scrolling or ease the thumb position: native input, streaming follow, history anchors and reading
-restoration stay immediate. Only an explicit return-to-bottom click animates scroll placement, with
+restoration stay immediate. Only the explicit return-to-bottom button animates scroll placement, with
 per-frame programmatic-scroll markers and cancellation on reader gestures, selection or navigation.
 `src/scroll-motion.ts` owns only the animation clock and interpolation. `conversation-scroll.ts`
 still owns follow/anchor policy, permission to continue, and the placement callback; the executor
@@ -900,6 +900,11 @@ exit animations would retain Kobalte's focus lock during the exit, delaying the 
 composer. Advanced-settings chevrons rotate without animating disclosure height.
 
 Transcript disclosure changes place existing Item nodes without height or Step entrance animations.
+Manual disclosures pause following in the main transcript; expanding does not scroll to reveal
+details there. If closing would clamp the reader's scroll offset, the main transcript adds only the
+missing space at its tail. The padded tail still counts as the bottom for the return button. Content
+growth or scrolling up consumes unused space; scrolling down remains native and does not snap to
+the real end.
 `item-placement.tsx` owns connected node moves; `process-viewport.ts` preserves reader anchors and
 pauses tail-follow on reader gestures. Streaming updates, group merges and completion do not
 transform or clone Step shells. The unused transcript WAAPI module and clipping rules are removed.

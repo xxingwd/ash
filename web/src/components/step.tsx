@@ -16,7 +16,7 @@ import type { ItemOverview, MessageContentView } from '../protocol';
 import { agents, facts } from '../store';
 import { createItemDetail } from '../item-detail';
 import { usePane } from '../session-context';
-import { revealExpansion } from '../reading';
+import { prepareDisclosure, revealProcessExpansion } from '../reading';
 import { formatDuration } from '../format';
 import { Markdown } from './markdown';
 import { ToolDetail } from './tool-call';
@@ -340,10 +340,11 @@ function ProcessItem(props: {
         disabled={emptySummary()}
         open={open()}
         onOpenChange={(value) => {
+          prepareDisclosure(root, value);
           setOpen(value);
           if (value) {
             props.expanded.add(props.item.id);
-            revealExpansion(root);
+            revealProcessExpansion(root);
           } else props.expanded.delete(props.item.id);
         }}
       >

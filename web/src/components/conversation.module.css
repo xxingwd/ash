@@ -1,3 +1,10 @@
+.viewport::after {
+  /* The scroll controller supplies only the measured shortfall in scroll range. */
+  content: '';
+  display: block;
+  block-size: var(--conversation-tail-space, 0px);
+}
+
 .groupTrigger {
   display: inline-flex;
   align-items: center;

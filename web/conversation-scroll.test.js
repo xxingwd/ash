@@ -36,11 +36,13 @@ function tick(elapsed) {
 }
 function Fixture() {
   let host;
+  let tail;
   const makeReading = () => ({ scrollTop: 0, following: false, anchor: undefined });
   const [reading, setReading] = createSignal(makeReading());
   const scroll = createConversationScroll({
     reading,
     host: () => host,
+    tail: () => tail,
     restoreAnchor: () => false,
     onScrollAway: () => {},
   });
@@ -72,6 +74,7 @@ function Fixture() {
       onTouchMove={scroll.pause}
       onKeyDown={event => ['ArrowUp', 'PageUp', 'Home'].includes(event.key) ? scroll.pause() : scroll.interrupt()}>
       <div id="content"><p id="selection">Selection cancels the return animation.</p></div>
+      <div ref={tail} aria-hidden="true" />
     </ScrollArea>
   </>;
 }

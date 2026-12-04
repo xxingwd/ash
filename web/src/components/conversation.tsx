@@ -20,7 +20,7 @@ import { subscriptions } from '../subscriptions';
 import { actions } from '../actions';
 import { openCommandPalette, openProjectDialog } from '../overlays';
 import { createConversationScroll } from '../conversation-scroll';
-import { pauseExpansion } from '../reading';
+import { bindTailPause, prepareDisclosure } from '../reading';
 import { isAssistantText, itemCursor, reconcileTimeline, type TimelineEntry } from '../timeline';
 import { turnStatsLabels } from '../turn-stats';
 import type { ItemCursor, TimelineRow, TurnView } from '../protocol';
@@ -47,6 +47,7 @@ export function Conversation() {
     return ui.surface.kind === 'bots';
   });
   let viewport!: HTMLDivElement;
+  let tail!: HTMLDivElement;
   let list: MessageListControls | undefined;
   const ids = createMemo(() => {
     conversation.version();
@@ -86,6 +87,7 @@ export function Conversation() {
   const scroll = createConversationScroll({
     reading: () => pane.reading(),
     host: () => viewport,
+    tail: () => tail,
     restoreAnchor: (target, offset) => list?.restore(target, offset) ?? false,
     onScrollAway: () => scheduleHistory(),
   });
@@ -165,6 +167,7 @@ export function Conversation() {
       scheduleHistory();
     }),
   );
+  onMount(() => onCleanup(bindTailPause(viewport, scroll.beforeDisclosure)));
   document.addEventListener('selectionchange', scheduleHistory);
   onCleanup(() => {
     document.removeEventListener('selectionchange', scheduleHistory);
@@ -183,13 +186,13 @@ export function Conversation() {
           viewport = node;
           pane.refs.host = node;
         }}
-        class="conversation"
+        class={`conversation ${styles.viewport}`}
         tabIndex={0}
         aria-label="会话历史"
         data-pane={pane.paneId}
         data-session={sessionIdOf(pane.target()) ?? ''}
         onSizeChange={() => {
-          scroll.schedule();
+          scroll.onSizeChange();
           scheduleHistory();
         }}
         onScroll={scroll.onScroll}
@@ -199,10 +202,13 @@ export function Conversation() {
         }}
         onTouchMove={scroll.pause}
         onKeyDown={(event) => {
-          if (event.target === viewport && ['ArrowUp', 'PageUp', 'Home'].includes(event.key)) scroll.pause();
+          if (event.target !== viewport) return;
+          if (['ArrowUp', 'PageUp', 'Home'].includes(event.key)) scroll.pause();
+          if (['ArrowDown', 'PageDown', 'End'].includes(event.key)) scroll.interrupt();
         }}
         onWheel={(event) => {
-          if (!event.ctrlKey && event.deltaY < 0) {
+          if (event.ctrlKey || event.shiftKey) return;
+          if (event.deltaY < 0) {
             scroll.pause();
             scheduleHistory();
           } else if (event.deltaY > 0) scroll.interrupt();
@@ -368,6 +374,7 @@ export function Conversation() {
             render={(id) => <TurnRow id={id} latest={ids().at(-1) === id} />}
           />
         </Show>
+        <div ref={tail} aria-hidden="true" />
       </ScrollArea>
       <ReturnToBottom
         onClick={() => scroll.toBottom()}
@@ -660,7 +667,7 @@ function TurnRow(props: { id: string; latest: boolean }) {
               toggle={hasProcess()}
               open={outerOpen()}
               onToggle={(node) => {
-                pauseExpansion(node);
+                prepareDisclosure(node, false);
                 pane.reading().setDisclosure(outerKey(), !outerOpen());
               }}
             />
@@ -884,7 +891,7 @@ function ProcessGroup(props: {
         aria-label={open() ? '收起过程分组' : '展开过程分组'}
         onClick={(event) => {
           const next = !open();
-          if (next) pauseExpansion(event.currentTarget);
+          prepareDisclosure(event.currentTarget, false);
           pane.reading().setDisclosure(key(), next);
         }}
       >

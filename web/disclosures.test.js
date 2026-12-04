@@ -12,7 +12,7 @@ import {
 const server = await createServer({
   root: fileURLToPath(new URL('.', import.meta.url)),
   configFile: fileURLToPath(new URL('./vite.config.ts', import.meta.url)),
-  server: { host: '127.0.0.1', port: 0, open: false },
+  server: { host: '127.0.0.1', port: 0, open: false, watch: null },
 });
 const frames = (page) =>
   page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
@@ -304,8 +304,125 @@ try {
         await page.close();
       }
     }
+  for (const width of [1440, 375]) await disclosureAtTail(browser, width);
   console.log('Native nested disclosure focus, layout, summary and context updates pass');
 } finally {
   await browser?.close();
   await server.close();
+}
+
+async function disclosureAtTail(browser, width) {
+  const page = await browser.newPage({ viewport: { width, height: 812 }, reducedMotion: 'reduce' });
+  const errors = [];
+  page.on('pageerror', (error) => errors.push(error.message));
+  try {
+    const earlier = conversationTurn('earlier');
+    const live = conversationTurn('tail', {
+      parent: { kind: 'end_of_turn', turn_id: earlier.id },
+      running: true,
+    });
+    const tools = Array.from({ length: 18 }, (_, i) =>
+      conversationItem(live.id, `tail-tool-${i}`, i, {
+        kind: 'tool',
+        call_id: `tail-call-${i}`,
+        name: 'bash',
+        phase: 'finished',
+        description: 'Check scroll position',
+        resource: null,
+        waiting_for_agent: false,
+      }),
+    );
+    await mockTurnConversation(page, {
+      session: { active_turn_id: live.id },
+      turns: [earlier, live],
+      items: [messageItem(earlier.id, 'long-history', 0, paragraphs('History')), ...tools],
+    });
+    await page.goto(server.resolvedUrls.local[0]);
+    const control = page.locator('[data-turn="tail"] [data-process-group] > button');
+    const host = page.locator('#conversation');
+    const back = page.locator('#scroll-bottom');
+    const geometry = () =>
+      control.evaluate((button) => {
+        const host = button.closest('.conversation');
+        return {
+          y: button.getBoundingClientRect().top,
+          top: host.scrollTop,
+          end: host.scrollHeight - host.clientHeight,
+        };
+      });
+    await control.waitFor();
+    await host.evaluate((node) => {
+      node.scrollTop = node.scrollHeight;
+    });
+    await frames(page);
+    const collapsed = await geometry();
+    assert.ok(collapsed.end > 0 && Math.abs(collapsed.top - collapsed.end) <= 1, JSON.stringify(collapsed));
+    await control.click();
+    const process = page.locator('[data-turn="tail"] .process-window');
+    await process.locator('[data-item="tail-tool-17"]').waitFor();
+    await frames(page);
+    assert.ok(Math.abs((await geometry()).y - collapsed.y) <= 1, 'Opening does not move the trigger');
+    await back.click();
+    await frames(page);
+    const expanded = await geometry();
+    assert.ok(expanded.top - collapsed.top > 100, 'The expanded process adds real scrolling space');
+    const samples = await control.evaluate(async (button) => {
+      button.focus({ preventScroll: true });
+      button.click();
+      const ys = [];
+      for (let i = 0; i < 5; i++) {
+        await new Promise((resolve) => requestAnimationFrame(resolve));
+        ys.push(button.getBoundingClientRect().top);
+      }
+      return ys;
+    });
+    await process.waitFor({ state: 'hidden' });
+    const spacerHeight = () => host.evaluate((node) => parseFloat(getComputedStyle(node, '::after').height));
+    assert.ok(
+      samples.every((y) => Math.abs(y - expanded.y) <= 1),
+      `Closing holds the trigger: ${samples}`,
+    );
+    assert.ok((await spacerHeight()) > 100, 'The main viewport temporarily preserves its scroll range');
+    assert.ok(await control.evaluate((button) => button === document.activeElement));
+    await control.press('Enter');
+    await process.locator('[data-item="tail-tool-17"]').waitFor();
+    await frames(page);
+    assert.ok(Math.abs((await geometry()).y - expanded.y) <= 1, 'Reopening consumes the temporary space');
+    await control.press('Enter');
+    await process.waitFor({ state: 'hidden' });
+    await frames(page);
+    const padded = await geometry();
+    const padding = await spacerHeight();
+    assert.equal(await back.getAttribute('aria-hidden'), 'true', 'The padded tail is still the bottom');
+    await host.hover({ position: { x: 10, y: 20 } });
+    await page.mouse.wheel(0, 24);
+    await frames(page);
+    assert.deepEqual(await geometry(), padded, 'A small downward scroll at the tail does not move the view');
+    assert.equal(await spacerHeight(), padding);
+
+    await page.mouse.wheel(0, -48);
+    await frames(page);
+    const partiallyUnpadded = await geometry();
+    assert.ok(Math.abs(partiallyUnpadded.top - (padded.top - 48)) <= 1);
+    assert.ok(Math.abs((await spacerHeight()) - (padding - 48)) <= 1, 'Only unused space is removed');
+    await page.mouse.wheel(0, 24);
+    await frames(page);
+    assert.deepEqual(await geometry(), partiallyUnpadded, 'Reversing near the padded tail does not snap');
+
+    await page.mouse.wheel(0, -(padding + 100));
+    await back.waitFor({ state: 'visible' });
+    const history = await geometry();
+    assert.equal(await spacerHeight(), 0, 'Scrolling back into history safely removes the remaining space');
+    await page.mouse.wheel(0, 24);
+    await frames(page);
+    assert.ok(Math.abs((await geometry()).top - (history.top + 24)) <= 1, 'Scrolling down follows the wheel');
+    await page.mouse.wheel(0, padding + 300);
+    await back.waitFor({ state: 'hidden' });
+    const returned = await geometry();
+    assert.ok(Math.abs(returned.end - collapsed.end) <= 1 && Math.abs(returned.top - returned.end) <= 1);
+    assert.equal(await spacerHeight(), 0, 'Returning to the real bottom removes the temporary space');
+    assert.deepEqual(errors, []);
+  } finally {
+    await page.close();
+  }
 }

@@ -4,7 +4,7 @@ import { Collapsible } from '@kobalte/core/collapsible';
 import { usePane } from '../session-context';
 import { facts, agents } from '../store';
 import { sessionPath } from '../navigation';
-import { revealExpansion } from '../reading';
+import { prepareDisclosure, revealProcessExpansion } from '../reading';
 import { ScrollArea } from './scroll-area';
 import type {
   InputMode,
@@ -170,8 +170,9 @@ export function CollaborationMessage(props: {
       ref={root}
       open={props.open}
       onOpenChange={(open) => {
+        prepareDisclosure(root, open);
         props.setOpen(open);
-        if (open) revealExpansion(root);
+        if (open) revealProcessExpansion(root);
       }}
     >
       <div class={styles.collaboration}>

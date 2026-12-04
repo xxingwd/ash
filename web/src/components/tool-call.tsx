@@ -10,7 +10,7 @@ import { useWorkspace } from '../workspace-context';
 import { editsOf, inspect } from '../inspector';
 import { sessionPath } from '../navigation';
 import { displayToolName, toolResourceText, toolResult } from '../tool-display';
-import { pauseExpansion, revealExpansion } from '../reading';
+import { prepareDisclosure, revealProcessExpansion } from '../reading';
 import { actions } from '../actions';
 import { DetailContent } from './detail-content';
 import { InputPart } from './input-detail';
@@ -124,11 +124,11 @@ export function ToolDetail(props: {
       data-tool={body()?.name}
       open={open()}
       onOpenChange={(value) => {
-        pauseExpansion(card);
+        prepareDisclosure(card, true);
         setOpen(value);
         if (value) {
           props.expanded.add(props.item.id);
-          revealExpansion(card);
+          revealProcessExpansion(card);
         } else props.expanded.delete(props.item.id);
       }}
     >

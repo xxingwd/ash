@@ -89,44 +89,29 @@ export function revealShift(
   return Math.max(0, target);
 }
 
-export function pauseExpansion(node: HTMLElement | null | undefined) {
-  for (const selector of ['.process-window', '.conversation']) {
-    const host = node?.closest<HTMLElement>(selector);
-    if (host) tailPauses.get(host)?.();
+export function prepareDisclosure(node: HTMLElement, pauseProcess: boolean) {
+  const conversation = node.closest<HTMLElement>('.conversation');
+  if (conversation) tailPauses.get(conversation)?.();
+  if (pauseProcess) {
+    const process = node.closest<HTMLElement>('.process-window');
+    if (process) tailPauses.get(process)?.();
   }
 }
 
-export function revealExpansion(node: HTMLElement | null | undefined) {
-  const conversation = node?.closest<HTMLElement>('.conversation');
-  if (!node || !conversation) return;
-  const process = node.closest<HTMLElement>('.process-window');
-  // Reveal the clipped process viewport to the page, not its potentially much taller contents.
-  const areas = (
-    process
-      ? [
-          { node, host: process },
-          { node: process, host: conversation },
-        ]
-      : [{ node, host: conversation }]
-  ).map((area) => ({ ...area, top: area.host.scrollTop }));
-  pauseExpansion(node);
+/** Reveal detail within the process window, never by moving the main transcript. */
+export function revealProcessExpansion(node: HTMLElement) {
+  const host = node.closest<HTMLElement>('.process-window');
+  if (!host) return;
+  const top = host.scrollTop;
   requestAnimationFrame(() => {
-    if (!conversation.isConnected) return;
-    const stale =
+    if (
       !node.isConnected ||
-      areas.some(({ host, top }) => !host.isConnected || host.scrollTop !== top) ||
-      !!window.getSelection()?.toString() ||
-      node.hasAttribute('data-closed');
-    if (!stale) {
-      for (const { node: target, host } of areas) {
-        const revealed = target.getBoundingClientRect();
-        const frame = host.getBoundingClientRect();
-        const shift = revealShift(
-          { top: revealed.top, bottom: revealed.bottom, height: revealed.height },
-          { top: frame.top, bottom: frame.bottom },
-        );
-        if (shift) assignScroll(host, host.scrollTop + shift);
-      }
-    }
+      host.scrollTop !== top ||
+      window.getSelection()?.toString() ||
+      node.hasAttribute('data-closed')
+    )
+      return;
+    const shift = revealShift(node.getBoundingClientRect(), host.getBoundingClientRect());
+    if (shift) assignScroll(host, top + shift);
   });
 }
