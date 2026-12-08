@@ -445,7 +445,7 @@ mod tests {
     }
     fn io_fixture() -> (Connection, SessionId, BranchId) {
         let c = Connection::open_in_memory().unwrap();
-        c.execute_batch("CREATE TABLE sessions(id TEXT PRIMARY KEY); CREATE TABLE branches(id TEXT PRIMARY KEY,session_id TEXT,head TEXT,fork TEXT,rowid_ordered INTEGER NOT NULL DEFAULT 0); CREATE TABLE turns(id TEXT PRIMARY KEY,session_id TEXT,branch_id TEXT,created_at TEXT,state TEXT,state_kind TEXT GENERATED ALWAYS AS (json_extract(state,'$.kind')) VIRTUAL); CREATE INDEX turns_session ON turns(session_id,id); CREATE INDEX turns_session_order ON turns(session_id); CREATE INDEX turns_branch_state ON turns(session_id,branch_id,state_kind); CREATE TABLE items(id TEXT PRIMARY KEY,session_id TEXT,turn_id TEXT,position INTEGER,body TEXT,provider TEXT,kind TEXT GENERATED ALWAYS AS (json_extract(body,'$.kind')) VIRTUAL, UNIQUE(turn_id,position)); CREATE TABLE item_images(item_id TEXT,data BLOB); CREATE TABLE projects(id TEXT,directory TEXT); CREATE TABLE session_workspaces(session_id TEXT,project_id TEXT);").unwrap();
+        c.execute_batch("CREATE TABLE sessions(id TEXT PRIMARY KEY); CREATE TABLE branches(id TEXT PRIMARY KEY,session_id TEXT,head TEXT,fork TEXT,request TEXT NOT NULL DEFAULT '{}',provider_floor TEXT,next_queue INTEGER NOT NULL DEFAULT 0,rowid_ordered INTEGER NOT NULL DEFAULT 0); CREATE TABLE turns(id TEXT PRIMARY KEY,session_id TEXT,branch_id TEXT,created_at TEXT,state TEXT,state_kind TEXT GENERATED ALWAYS AS (json_extract(state,'$.kind')) VIRTUAL); CREATE INDEX turns_session ON turns(session_id,id); CREATE INDEX turns_session_order ON turns(session_id); CREATE INDEX turns_branch_state ON turns(session_id,branch_id,state_kind); CREATE TABLE items(id TEXT PRIMARY KEY,session_id TEXT,turn_id TEXT,position INTEGER,body TEXT,provider TEXT,kind TEXT GENERATED ALWAYS AS (json_extract(body,'$.kind')) VIRTUAL, UNIQUE(turn_id,position)); CREATE TABLE item_images(item_id TEXT,data BLOB); CREATE TABLE projects(id TEXT,directory TEXT); CREATE TABLE session_workspaces(session_id TEXT,project_id TEXT);").unwrap();
         let session = SessionId::new();
         c.execute("INSERT INTO sessions VALUES(?1)", [session.to_string()])
             .unwrap();
@@ -543,7 +543,21 @@ mod tests {
         branch: BranchId,
         position: crate::HistoryPosition,
     ) -> crate::TurnHistoryPage {
-        turn_reads::history(c, branch, position, crate::HistoryLimit::new(2).unwrap()).unwrap()
+        let session = c
+            .query_row(
+                "SELECT session_id FROM branches WHERE id=?1",
+                [branch.to_string()],
+                |row| id(row, "session_id"),
+            )
+            .unwrap();
+        turn_reads::history(
+            c,
+            session,
+            branch,
+            position,
+            crate::HistoryLimit::new(2).unwrap(),
+        )
+        .unwrap()
     }
 
     #[test]
@@ -641,6 +655,7 @@ mod tests {
             assert!(matches!(
                 turn_reads::history(
                     &c,
+                    session,
                     branch,
                     Before { turn_id },
                     crate::HistoryLimit::default()
@@ -713,6 +728,7 @@ mod tests {
         assert!(matches!(
             turn_reads::history(
                 &c,
+                session,
                 branch,
                 crate::HistoryPosition::Latest,
                 crate::HistoryLimit::default(),

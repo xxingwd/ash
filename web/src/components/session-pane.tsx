@@ -1,15 +1,17 @@
-import { createEffect, createMemo, onCleanup, onMount, Show } from 'solid-js';
+import { children, createEffect, createMemo, mapArray, onCleanup, onMount, Show } from 'solid-js';
 import { Conversation } from './conversation';
 import { Composer, ConversationHeader } from './composer';
 import { Notice } from './feedback';
 import { subscriptions } from '../subscriptions';
 import { createPaneBinding, SessionPaneContext, type PaneId, type PaneRefs } from '../session-context';
 import { WorkspaceContext } from '../workspace-context';
-import { projects, header, markSessionRead, type SessionRouteStatus } from '../store';
+import { facts, projects, header, markSessionRead, type SessionRouteStatus } from '../store';
 import type { SessionView } from '../session-view';
 import { actions } from '../actions';
 import { RpcError } from '../rpc';
 import { SessionRouteFeedback } from './session-route-feedback';
+
+const recentTranscriptLimit = 6;
 
 export function SessionPane(props: {
   paneId: PaneId;
@@ -51,13 +53,41 @@ export function SessionPane(props: {
     refs,
   });
   const sessionId = createMemo(() => props.target()?.sessionId ?? null);
-  createEffect(() => {
-    const id = sessionId();
-    if (!id) return;
-    const observation = subscriptions.retain({ kind: 'session', session_id: id });
-    void observation.ready.catch(() => {}); // The shared observation exposes its current failure.
-    onCleanup(observation.release);
+  const selected = createMemo(() => (props.route ? null : props.target()));
+  const recent = createMemo<SessionView[]>((previous) => {
+    projects.version();
+    const current = selected();
+    const valid = previous.filter(
+      (view) =>
+        view !== current &&
+        view.loaded &&
+        !view.disposed &&
+        facts.sessionPresence(view.sessionId!) !== 'deleted',
+    );
+    return current?.sessionId && !current.disposed
+      ? [current, ...valid].slice(0, recentTranscriptLimit)
+      : valid;
+  }, []);
+  // mapArray owns the retained roots; only the selected root's DOM is inserted into the pane.
+  const transcripts = mapArray(recent, (view) => {
+    const active = () => selected() === view;
+    const transcript = createPaneBinding({ paneId: props.paneId, current: () => view, refs: {}, active });
+    createEffect(() => {
+      const id = view.sessionId!;
+      const observation = subscriptions.retain({ kind: 'session', session_id: id });
+      void observation.ready.catch(() => {}); // The shared observation exposes its current failure.
+      onCleanup(observation.release);
+    });
+    const element = children(() => (
+      <SessionPaneContext.Provider value={transcript}>
+        <WorkspaceContext.Provider value={() => view.workspace}>
+          <Conversation />
+        </WorkspaceContext.Provider>
+      </SessionPaneContext.Provider>
+    ));
+    return { view, element };
   });
+  const activeTranscript = createMemo(() => transcripts().find(({ view }) => view === selected()));
   createEffect(() => {
     const id = sessionId();
     const error = id && subscriptions.sessionFailure(id);
@@ -87,15 +117,16 @@ export function SessionPane(props: {
         >
           <ConversationHeader shell={props.paneId === 'primary'} />
           <Notice />
+          {activeTranscript()?.element()}
+          <Show when={!activeTranscript() && !props.route}>
+            <Conversation />
+          </Show>
           <Show
             when={props.route}
             fallback={
-              <>
-                <Conversation />
-                <Show when={!binding.readOnly()}>
-                  <Composer />
-                </Show>
-              </>
+              <Show when={!binding.readOnly()}>
+                <Composer />
+              </Show>
             }
           >
             {(route) => <SessionRouteFeedback kind={route().kind} />}

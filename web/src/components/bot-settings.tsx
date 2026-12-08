@@ -1,3 +1,4 @@
+import { createDelayedLoading } from '../delayed-loading';
 import * as Dialog from '@kobalte/core/dialog';
 import { Button } from '@kobalte/core/button';
 import { TextField } from '@kobalte/core/text-field';
@@ -81,6 +82,7 @@ export function BotAccounts(props: { botId: string }) {
   const [qrMode, setQrMode] = createSignal(false);
   const [accounts, setAccounts] = createSignal<BotAccount[]>();
   const [busy, setBusy] = createSignal(false);
+  const visibleLoading = createDelayedLoading(() => busy() && !accounts());
   const [error, setError] = createSignal('');
   const [message, setMessage] = createSignal('');
   const lifetime = new AbortController();
@@ -205,7 +207,7 @@ export function BotAccounts(props: { botId: string }) {
         <Show
           when={accounts()}
           fallback={
-            <Show when={busy()}>
+            <Show when={visibleLoading()}>
               <p class={styles.help} role="status">
                 正在读取频道账号…
               </p>

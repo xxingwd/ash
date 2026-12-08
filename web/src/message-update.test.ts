@@ -58,6 +58,7 @@ describe('atomic item updates', () => {
       stopping: false,
       usage,
       current_step: null,
+      child_count: 0,
     });
     facts.content('session').installHistory({
       range: {

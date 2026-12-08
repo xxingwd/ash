@@ -44,7 +44,7 @@
   background: transparent;
   color: var(--text);
   text-align: left;
-  font-size: 0.8125rem;
+  font-size: var(--font-size-label);
   touch-action: none;
   user-select: none;
   -webkit-touch-callout: none;
@@ -95,11 +95,7 @@
   background: transparent;
   color: var(--muted);
   text-align: left;
-  font-size: 0.8125rem;
-}
-/* The chevron button already insets its glyph; keep the row padding from adding a second gap. */
-:where(.root) :global(.session-heading):has(:global(.agent-expand)) :global(.session-row) {
-  padding-right: 0;
+  font-size: var(--font-size-label);
 }
 :where(.root) :global(.session-row:hover),
 :where(.root) :global([data-menu-open] .session-row) {
@@ -123,8 +119,7 @@
   top: 50%;
   transform: translateY(-50%);
 }
-:where(.root) :global(.sidebar-add),
-:where(.root) :global(.agent-expand) {
+:where(.root) :global(.sidebar-add) {
   width: 28px;
   height: 28px;
   min-height: 28px;
@@ -141,19 +136,9 @@
   opacity: 1;
   pointer-events: auto;
 }
-:where(.root) :global(.sidebar-add svg),
-:where(.root) :global(.agent-expand svg) {
+:where(.root) :global(.sidebar-add svg) {
   width: 15px;
   height: 15px;
-}
-:where(.root) :global(.agent-expand[aria-expanded='true'] svg) {
-  transform: rotate(90deg);
-}
-:where(.root) :global(.session-heading .icon-button.agent-expand:is(:hover, :focus-visible)) {
-  background: transparent;
-}
-:where(.root) :global(.agent-list) {
-  margin-left: 10px;
 }
 :where(.root) :global(.session-state) {
   display: flex;
@@ -178,7 +163,7 @@
   border-radius: 5px;
   background: transparent;
   color: var(--quiet);
-  font-size: 0.75rem;
+  font-size: var(--font-size-caption);
   text-align: left;
 }
 :where(.root) :global(.more-sessions:hover) {
@@ -222,7 +207,7 @@
   border-radius: 6px;
   background: var(--surface-2);
   color: var(--text);
-  font-size: 0.8125rem;
+  font-size: var(--font-size-label);
   font-weight: 600;
   pointer-events: none;
   z-index: 100;
@@ -231,14 +216,6 @@
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
-}
-@media (prefers-reduced-motion: no-preference) {
-  :where(.root) :global(.agent-expand svg) {
-    transition: transform var(--motion-normal) var(--motion-ease-standard);
-  }
-  :where(.root) :global(.agent-list:not([hidden]) > .session-node) {
-    animation: var(--motion-fade-in);
-  }
 }
 @media (max-width: 1050px), (pointer: coarse) {
   :where(.root) :global(.project-label),
@@ -253,8 +230,7 @@
   .root :global(.session-group > .sidebar-add) {
     top: 0;
   }
-  :where(.root) :global(.sidebar-add),
-  :where(.root) :global(.agent-expand) {
+  :where(.root) :global(.sidebar-add) {
     width: 44px;
     height: 44px;
     min-width: 44px;

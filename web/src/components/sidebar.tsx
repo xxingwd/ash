@@ -32,32 +32,24 @@ import {
   projectRegistry,
   projectOrderBusy,
   projects,
-  sessionChildren,
-  sessionsFor,
+  sessionsByProject,
   ui,
   unread,
   recentSessions,
   visibleSessionIds,
   previewSessionId,
 } from '../store';
-import { sessionOrder } from '../session-order';
 import { subscriptions } from '../subscriptions';
+import { createDelayedLoading } from '../delayed-loading';
 import type { Project } from '../protocol';
 import { SessionGroup } from './session-group';
 import { Icon, Spinner } from './icon';
 import { IconButton } from './icon-button';
-import { Tooltip, TooltipTrigger } from './tooltip';
 import { FileIcon } from './file-icon';
 import { Brand } from './brand';
 import styles from './sidebar.module.css';
 import { toggleSide } from '../layout';
-import {
-  agentExpanded,
-  projectCollapsed,
-  createSessionLimit,
-  setAgentExpanded,
-  setProjectCollapsed,
-} from '../sidebar-state';
+import { projectCollapsed, createSessionLimit, setProjectCollapsed } from '../sidebar-state';
 import { shortcutLabel } from '../shortcuts';
 import { PanelLeftClose } from 'lucide-solid';
 import { botEnabled, botName } from '../bots-api';
@@ -233,6 +225,7 @@ export function Sidebar() {
 }
 function BotMenu() {
   const manager = useBots();
+  const loading = createDelayedLoading(() => manager.listLoading() && !manager.loaded());
   const selectedId = createMemo(() => {
     header.version();
     return ui.surface.kind === 'bots' ? ui.surface.rootId : undefined;
@@ -275,7 +268,7 @@ function BotMenu() {
       <Show
         when={manager.loaded()}
         fallback={
-          <Show when={manager.listLoading()}>
+          <Show when={loading()}>
             <p class="empty-copy" role="status">
               正在加载 Bot…
             </p>
@@ -422,9 +415,7 @@ function RecentSessions() {
           }}
           class="session-list recent-sessions"
         >
-          <For each={visible()}>
-            {(id) => <SessionNode id={id} project={project(id)} instance="recent" />}
-          </For>
+          <For each={visible()}>{(id) => <SessionRow id={id} project={project(id)} />}</For>
         </div>
         <Show when={visible().length < sessions().length}>
           <Button class="more-sessions" onClick={range.more}>
@@ -510,6 +501,13 @@ function createProjectDragSensor(onCancel: () => void) {
 function ProjectList(props: { viewport: () => HTMLDivElement; rangeVersion: number }) {
   const [state, dnd] = useDragDropContext()!;
   const [before, setBefore] = createSignal<string | null | undefined>();
+  const loading = createDelayedLoading(
+    () => !subscriptions.isReady({ kind: 'projects' }) && !subscriptions.isFailed({ kind: 'projects' }),
+  );
+  const groupedSessions = createMemo(() => {
+    projects.version();
+    return sessionsByProject();
+  });
   const directories = createMemo(() => {
     projects.version();
     return ui.projects.map((project) => project.directory);
@@ -598,9 +596,11 @@ function ProjectList(props: { viewport: () => HTMLDivElement; rangeVersion: numb
             <Show
               when={subscriptions.isReady({ kind: 'projects' })}
               fallback={
-                <p class="empty-copy" role="status">
-                  正在加载项目…
-                </p>
+                <Show when={loading()}>
+                  <p class="empty-copy" role="status">
+                    正在加载项目…
+                  </p>
+                </Show>
               }
             >
               <p class="empty-copy">
@@ -612,7 +612,12 @@ function ProjectList(props: { viewport: () => HTMLDivElement; rangeVersion: numb
           }
         >
           {(directory) => (
-            <ProjectGroup directory={directory} rangeVersion={props.rangeVersion} before={before()} />
+            <ProjectGroup
+              directory={directory}
+              rangeVersion={props.rangeVersion}
+              before={before()}
+              groupedSessions={groupedSessions}
+            />
           )}
         </For>
       </div>
@@ -628,7 +633,12 @@ function ProjectList(props: { viewport: () => HTMLDivElement; rangeVersion: numb
   );
 }
 
-function ProjectGroup(props: { directory: string; rangeVersion: number; before?: string | null }) {
+function ProjectGroup(props: {
+  directory: string;
+  rangeVersion: number;
+  before?: string | null;
+  groupedSessions: () => ReturnType<typeof sessionsByProject>;
+}) {
   const project = createMemo(() => {
     projects.version();
     return [...projectRegistry.values()].find((project) => project.directory === props.directory)!;
@@ -653,10 +663,8 @@ function ProjectGroup(props: { directory: string; rangeVersion: number; before?:
     setExpanded(value);
     setProjectCollapsed(props.directory, !value);
   };
-  const sessions = createMemo(() => {
-    projects.version();
-    return sessionsFor(project());
-  });
+  const sessions = () => props.groupedSessions().get(project().id) ?? [];
+
   const visible = createMemo(() => {
     projects.version();
     header.version();
@@ -767,7 +775,7 @@ function ProjectGroup(props: { directory: string; rangeVersion: number; before?:
       >
         <For each={visible()}>
           {(id) => (
-            <SessionNode
+            <SessionRow
               project={project()}
               id={id}
               onArchiveBelow={
@@ -788,120 +796,50 @@ function ProjectGroup(props: { directory: string; rangeVersion: number; before?:
   );
 }
 
-function SessionNode(props: {
+function SessionRow(props: {
   project: Project;
   id: string;
-  instance?: string;
   onArchiveBelow?: (id: string, returnFocus: HTMLElement | null) => void;
 }) {
   const view = createMemo(() => {
     projects.version();
     return facts.sessions.get(props.id);
   });
-  const children = createMemo(() => {
-    projects.version();
-    return sessionChildren(props.id)
-      .map((id) => facts.sessions.get(id)!)
-      .filter((session) => session.project_id === props.project.id)
-      .sort(sessionOrder)
-      .map((session) => session.id);
-  });
-  const selected = () => {
+  const currentSession = () => {
     projects.version();
     header.version();
-    return (ui.surface.kind === 'board' ? previewSessionId() : openedSessionId()) === props.id;
+    return ui.surface.kind === 'board' ? facts.sessions.get(previewSessionId() ?? '') : openedSession();
   };
+  const selected = () => currentSession()?.root_id === props.id;
   const hasUnread = () => {
     projects.version();
     return unread.has(props.id);
   };
-  const label = () => (view()?.parent_id ? view()?.name || 'Agent' : view()?.title || '新会话');
+  const label = () => view()?.title || '新会话';
   const rowTitle = () => {
     const session = view();
     if (!session?.workspace_id || session.workspace_id === props.project.id) return label();
     const workspace = projectRegistry.get(session.workspace_id);
     return `${label()} · 工作区 ${workspace ? projectName(workspace) : session.workspace_id}`;
   };
-  let agentTrigger: HTMLButtonElement | undefined;
-  let agentContent: HTMLDivElement | undefined;
-  const [expanded, setExpanded] = createSignal(agentExpanded(props.project.id, props.id));
-  const changeExpanded = (value: boolean) => {
-    if (!value) focusBeforeCollapse(agentContent, agentTrigger);
-    setExpanded(value);
-    setAgentExpanded(props.project.id, props.id, value);
-  };
-  // Mount descendants on first reveal, then retain their local expansion state.
-  const mounted = createMemo((mounted) => mounted || expanded(), false);
-  const selectionInTree = createMemo(() => {
-    if (props.instance === 'recent') return;
-    projects.version();
-    header.version();
-    let current =
-      ui.surface.kind === 'board' ? facts.sessions.get(previewSessionId() ?? '') : openedSession();
-    const id = current?.id;
-    while (current?.parent_id) {
-      if (current.parent_id === props.id) return id;
-      current = facts.sessions.get(current.parent_id) ?? null;
-    }
-    return undefined;
-  });
-  // Reveal the selected Agent's ancestors in its project, without expanding the Recent copy.
-  createEffect(
-    on(selectionInTree, (value) => {
-      if (value) setExpanded(true);
-    }),
-  );
-  const listId = () => `session-agents-${props.instance ? `${props.instance}-` : ''}${props.id}`;
   return (
-    <Collapsible class="session-node" open={expanded()} onOpenChange={changeExpanded} forceMount>
-      <RowMenu project={props.project} session={props.id} onArchiveBelow={props.onArchiveBelow}>
-        <div class="session-heading" classList={{ selected: selected() }}>
-          <Button
-            onClick={() => actions.navigate(props.project, props.id)}
-            class="session-row"
-            classList={{ selected: selected() }}
-            type="button"
-            data-session={props.id}
-            data-project={props.project.directory}
-            aria-haspopup="menu"
-            aria-current={selected() ? 'true' : undefined}
-            title={rowTitle()}
-          >
-            <span class="session-title">{label()}</span>
-            <SessionStatus view={view()} unread={hasUnread()} />
-          </Button>
-          <Show when={children().length}>
-            <Tooltip content={`${expanded() ? '收起' : '展开'}子 Agent（${children().length}）`}>
-              <TooltipTrigger
-                as={Collapsible.Trigger}
-                ref={agentTrigger}
-                class="icon-button agent-expand"
-                type="button"
-                aria-label={`${expanded() ? '收起' : '展开'} ${label()} 的子 Agent`}
-              >
-                <Icon name="chevron" />
-              </TooltipTrigger>
-            </Tooltip>
-          </Show>
-        </div>
-      </RowMenu>
-      <Collapsible.Content
-        ref={(element) => {
-          agentContent = element;
-          preserveListMoves(element);
-        }}
-        id={listId()}
-        class="agent-list"
-        role="group"
-        aria-label={`${label()} 的子 Agent`}
-        hidden={!expanded()}
-      >
-        <Show when={mounted()}>
-          <For each={children()}>
-            {(id) => <SessionNode project={props.project} id={id} instance={props.instance} />}
-          </For>
-        </Show>
-      </Collapsible.Content>
-    </Collapsible>
+    <RowMenu project={props.project} session={props.id} onArchiveBelow={props.onArchiveBelow}>
+      <div class="session-heading" classList={{ selected: selected() }}>
+        <Button
+          onClick={() => actions.navigate(props.project, props.id)}
+          class="session-row"
+          classList={{ selected: selected() }}
+          type="button"
+          data-session={props.id}
+          data-project={props.project.directory}
+          aria-haspopup="menu"
+          aria-current={selected() ? (currentSession()?.id === props.id ? 'true' : 'location') : undefined}
+          title={rowTitle()}
+        >
+          <span class="session-title">{label()}</span>
+          <SessionStatus view={view()} unread={hasUnread()} />
+        </Button>
+      </div>
+    </RowMenu>
   );
 }

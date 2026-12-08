@@ -1,3 +1,4 @@
+import { createDelayedLoading } from '../delayed-loading';
 import { ResourceHeader } from './resource-header';
 import { IconButton } from './icon-button';
 import { ListCollapse } from 'lucide-solid';
@@ -43,6 +44,11 @@ export function Explorer(props: {
   createEffect(() => {
     for (const path of new Set(['', ...untrack(expanded)])) void load(path);
   });
+  const initialLoading = createDelayedLoading(() => requests().has('') && !trees().has(''));
+  const pendingFolder = createMemo(() =>
+    [...requests().keys()].find((path) => !!path && expanded().has(path) && !trees().has(path)),
+  );
+  const folderLoading = createDelayedLoading(() => !!pendingFolder());
   const rows = createMemo(() => flattenTree('', (path) => trees().get(path)?.entries ?? [], expanded()));
   const toggle = (row: TreeRow) => {
     setExpanded((previous) => {
@@ -91,6 +97,16 @@ export function Explorer(props: {
       <Show when={error()}>
         <p class="resource-error" role="alert">
           {error()}
+        </p>
+      </Show>
+      <Show when={initialLoading()}>
+        <p class="resource-empty" role="status">
+          正在读取文件列表…
+        </p>
+      </Show>
+      <Show when={folderLoading()}>
+        <p class="resource-empty" role="status">
+          正在读取文件夹：{pendingFolder()}
         </p>
       </Show>
       <Show when={trees().has('')}>

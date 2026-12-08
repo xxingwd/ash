@@ -1,6 +1,6 @@
 use super::{
     db, decode, encode, get_project, get_session, id, integer, natural, query, submit_in,
-    Connection, LiveControl, OptionalExtension, Result, Row, Store,
+    Connection, LiveControl, OptionalExtension, Result, Row, Store, ValidatedInput,
 };
 use crate::schedules::{now_ms, ScheduledItem, SCAN_LIMIT};
 use crate::{
@@ -151,7 +151,7 @@ fn queue(
         tx,
         branch,
         item_id,
-        Input::user(text),
+        ValidatedInput::new(Input::user(text))?,
         MessageSource::ScheduledTask {
             schedule_id: value.id,
             scheduled_at: run.scheduled_at,

@@ -5,8 +5,9 @@ import { createEffect, createMemo, createSignal, For, onCleanup, Show, untrack }
 import { actions } from '../actions';
 import { debugTurnMetadata, type DebugState } from '../debug-state';
 import { createDebugReader } from '../debug-reader';
+import { createDelayedLoading } from '../delayed-loading';
 import type { DebugTurn, ItemCursor, ItemPosition } from '../protocol';
-import { conversation, facts, itemContent } from '../store';
+import { conversation, facts } from '../store';
 import { subscriptions } from '../subscriptions';
 import { rpc } from '../rpc';
 import { IconButton } from './icon-button';
@@ -40,6 +41,7 @@ function JsonView(props: { value: unknown; label: string }) {
 export function DebugPanel(props: { sessionId: string | null; active: boolean; state: DebugState }) {
   const reader = createDebugReader(props);
   const busy = () => reader.request().kind === 'loading';
+  const showLoading = createDelayedLoading(busy);
   const error = () => {
     const request = reader.request();
     return request.kind === 'failed' ? request.error : undefined;
@@ -104,7 +106,7 @@ export function DebugPanel(props: { sessionId: string | null; active: boolean; s
           <Show when={reader.index() && !(entries()?.size ?? 0)}>
             <p class="resource-empty">暂无记录</p>
           </Show>
-          <Show when={busy()}>
+          <Show when={showLoading()}>
             <p class="resource-empty" role="status">
               正在读取记录…
             </p>
@@ -186,6 +188,7 @@ function DebugItems(props: {
   const [before, setBefore] = createSignal<ItemCursor | null>(null);
   const [after, setAfter] = createSignal<ItemCursor | null>(null);
   const [busy, setBusy] = createSignal(false);
+  const showLoading = createDelayedLoading(busy);
   const [error, setError] = createSignal('');
   let disposed = false;
   let generation = 0;
@@ -269,7 +272,7 @@ function DebugItems(props: {
           </Button>
         )}
       </Show>
-      <Show when={busy()}>
+      <Show when={showLoading()}>
         <p class="debug-meta" role="status">
           正在读取过程…
         </p>
@@ -281,8 +284,7 @@ function DebugItem(props: { sessionId: string; branchId: string | null; itemId: 
   const open = () => props.state.isExpanded(`item:${props.itemId}`);
   const item = createMemo(() => {
     conversation.version();
-    itemContent.version();
-    const value = facts.content(props.sessionId).items.get(props.itemId);
+    const value = facts.content(props.sessionId).readItem(props.itemId);
     return value?.durability === 'confirmed' ? value : undefined;
   });
   return (
@@ -311,6 +313,7 @@ function DebugItem(props: { sessionId: string; branchId: string | null; itemId: 
 }
 function DebugDetail(props: { sessionId: string; branchId: string | null; itemId: string }) {
   const [busy, setBusy] = createSignal(false);
+  const showLoading = createDelayedLoading(busy);
   const [error, setError] = createSignal('');
   const target = createMemo(() => ({ session: props.sessionId, branch: props.branchId, item: props.itemId }));
   const detail = () => {
@@ -357,7 +360,7 @@ function DebugDetail(props: { sessionId: string; branchId: string | null; itemId
           </Button>
         </p>
       </Show>
-      <Show when={busy() && !detail()}>
+      <Show when={showLoading() && !detail()}>
         <p class="debug-meta">正在读取详情…</p>
       </Show>
       <Show when={detail()}>{(value) => <JsonView value={value()} label="Item 详情" />}</Show>

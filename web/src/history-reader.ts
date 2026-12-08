@@ -33,7 +33,8 @@ export class HistoryReader {
     private readonly observations = subscriptions,
     private readonly publish: (sessionId: string, source: 'refresh' | 'page') => void = () => {},
     private readonly failed: (error: Error) => void = () => {},
-    private readonly publishItems: (sessionId: string, changed: 'body' | 'structure') => void = () => {},
+    private readonly publishStructure: (sessionId: string) => void = () => {},
+    private readonly publishBody?: (publish: () => void) => void,
   ) {}
   error(sessionId: string) {
     this.status[0]();
@@ -163,8 +164,9 @@ export class HistoryReader {
         const changed = this.projection.content(sessionId).installItemOverviews(
           items.filter((item) => fresh(item.id)),
           [...wanted].filter(fresh),
+          this.publishBody,
         );
-        if (changed) this.publishItems(sessionId, changed);
+        if (changed === 'structure') this.publishStructure(sessionId);
       } catch (error) {
         if (!this.current(sessionId, target)) return;
         if (version !== this.versions.get(target.scope)) {

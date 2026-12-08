@@ -114,16 +114,6 @@ try {
       assert.equal(await spawnLink.getAttribute('href'), '/sessions/child');
       const originalLink = await spawnLink.elementHandle();
       publishChild('reviewer');
-      const childToggle = page
-        .locator('.session-node')
-        .filter({ has: page.locator('.session-row[data-session="render-session"]') })
-        .first()
-        .locator('.agent-expand')
-        .first();
-      await childToggle.waitFor({ state: 'attached' });
-      await childToggle.evaluate((node) => node.click());
-      const childRow = page.locator('.session-row[data-session="child"]');
-      await childRow.getByText('reviewer', { exact: true }).waitFor({ state: 'attached' });
       await spawnCard.getByRole('link', { name: 'reviewer', exact: true }).waitFor();
       assert.ok(await originalLink.evaluate((node) => node.isConnected));
       const preview = page.locator('.tool-card[data-tool="spawn_agent"].failed .tool-hint');
@@ -142,8 +132,9 @@ try {
         await preview.evaluate((node) => {
           const name = node.closest('.tool-card-header').querySelector('.tool-name').getBoundingClientRect();
           const hint = node.getBoundingClientRect();
-          const summary = node.closest('.tool-summary-text');
-          const style = getComputedStyle(summary);
+          const summary = node.closest('.tool-preview');
+          const row = node.closest('.tool-card-header');
+          const style = getComputedStyle(node);
           const code = document.createElement('span');
           code.style.fontFamily = 'var(--font-code)';
           document.body.append(code);
@@ -154,8 +145,8 @@ try {
             name.top < hint.bottom &&
             hint.top < name.bottom &&
             style.fontFamily === codeFont &&
-            style.maskImage.includes('gradient') &&
-            (node.scrollWidth > node.clientWidth || summary.scrollWidth > summary.clientWidth)
+            getComputedStyle(row).maskImage.includes('gradient') &&
+            summary.scrollWidth > summary.clientWidth
           );
         }),
         'Long agent message uses the code-font faded summary on the same row',
@@ -201,7 +192,6 @@ try {
           const originalBody = await body.elementHandle();
           await spawnLink.focus();
           publishChild('renamed-reviewer');
-          await childRow.getByText('renamed-reviewer', { exact: true }).waitFor({ state: 'attached' });
           await spawnCard.getByRole('link', { name: 'renamed-reviewer', exact: true }).waitFor();
           assert.ok(
             await originalLink.evaluate((node) => node.isConnected && document.activeElement === node),

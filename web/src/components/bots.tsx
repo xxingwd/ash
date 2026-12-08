@@ -1,3 +1,4 @@
+import { createDelayedLoading } from '../delayed-loading';
 import * as AlertDialog from '@kobalte/core/alert-dialog';
 import * as Dialog from '@kobalte/core/dialog';
 import { Button } from '@kobalte/core/button';
@@ -421,6 +422,8 @@ export function BotManagement(props: { active: boolean; children: JSX.Element })
 
 export function BotInformation(props: { botId: string; sessionRootId: string }) {
   const manager = useBots();
+  const channelsPending = () => manager.listLoading() || manager.channelsLoading();
+  const visibleChannelsLoading = createDelayedLoading(channelsPending);
   const externalRoot = createMemo(() =>
     props.sessionRootId !== props.botId ? props.sessionRootId : undefined,
   );
@@ -463,11 +466,9 @@ export function BotInformation(props: { botId: string; sessionRootId: string }) 
               <Show
                 when={channel()}
                 fallback={
-                  <Show when={!manager.channelsError()}>
+                  <Show when={!manager.channelsError() && (!channelsPending() || visibleChannelsLoading())}>
                     <p class={styles.note} role="status">
-                      {manager.listLoading() || manager.channelsLoading()
-                        ? '正在加载回复去向…'
-                        : '当前回复去向不可用。'}
+                      {channelsPending() ? '正在加载回复去向…' : '当前回复去向不可用。'}
                     </p>
                   </Show>
                 }
@@ -674,6 +675,8 @@ function BotDeliveries(props: { botId: string; channelId?: string; channels: Cha
   const selectedBotId = createMemo(() => props.botId);
   const [items, setItems] = createSignal<ChannelDelivery[]>([]);
   const [loading, setLoading] = createSignal(false);
+  const [loaded, setLoaded] = createSignal(false);
+  const visibleLoading = createDelayedLoading(() => loading() && !loaded());
   const [error, setError] = createSignal('');
   const [retryTarget, setRetryTarget] = createSignal<ChannelDelivery | null>(null);
   const [filter, setFilter] = createSignal('');
@@ -701,6 +704,7 @@ function BotDeliveries(props: { botId: string; channelId?: string; channels: Cha
         more ? [...current, ...page.filter((item) => !current.some((old) => old.id === item.id))] : page,
       );
       setNext(result.next);
+      setLoaded(true);
     } catch (cause) {
       if (!active.signal.aborted && request === active && props.botId === botId)
         setError(requestError(cause));
@@ -714,6 +718,7 @@ function BotDeliveries(props: { botId: string; channelId?: string; channels: Cha
   createEffect(
     on([selectedBotId, filter], () => {
       setItems([]);
+      setLoaded(false);
       setNext(null);
       setRetryTarget(null);
       void load();
@@ -773,14 +778,21 @@ function BotDeliveries(props: { botId: string; channelId?: string; channels: Cha
           {error()}
         </p>
       </Show>
-      <Show when={loading() && !items().length}>
+      <Show when={visibleLoading()}>
         <p class={styles.loadingMessage}>
           <Spinner />
           正在加载投递记录…
         </p>
       </Show>
       <div class={styles.deliveryList}>
-        <For each={items()} fallback={<p class="empty-copy">还没有投递记录。</p>}>
+        <For
+          each={items()}
+          fallback={
+            <Show when={loaded() && !error()}>
+              <p class="empty-copy">还没有投递记录。</p>
+            </Show>
+          }
+        >
           {(delivery) => (
             <article class={styles.delivery} data-delivery={delivery.id}>
               <div class={styles.deliveryHeading}>
@@ -861,6 +873,7 @@ function BotDialog(props: {
   } | null>(null);
   const frozen = () => busy() || pendingCreate() !== null;
   const [busy, setBusy] = createSignal(false);
+  const visibleBusy = createDelayedLoading(busy);
   const [error, setError] = createSignal('');
   const returnFocus = state.opener;
   let saveRequest: AbortController | undefined;
@@ -1019,10 +1032,10 @@ function BotDialog(props: {
                 取消
               </Button>
               <Button class="primary-button" type="submit" disabled={busy()}>
-                <Show when={busy()}>
+                <Show when={visibleBusy()}>
                   <Spinner />
                 </Show>
-                {busy() ? '正在保存…' : pendingCreate() ? '重试创建 Bot' : '保存 Bot'}
+                {visibleBusy() ? '正在保存…' : pendingCreate() ? '重试创建 Bot' : '保存 Bot'}
               </Button>
             </div>
           </form>
@@ -1097,6 +1110,7 @@ function ConfirmAction(props: {
   onCancel: () => void;
   onConfirm: () => void;
 }) {
+  const visibleBusy = createDelayedLoading(() => props.busy);
   return (
     <AlertDialog.Root
       open
@@ -1118,7 +1132,7 @@ function ConfirmAction(props: {
               disabled={props.busy}
               onClick={props.onConfirm}
             >
-              <Show when={props.busy}>
+              <Show when={visibleBusy()}>
                 <Spinner />
               </Show>
               {props.confirmLabel}

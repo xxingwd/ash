@@ -1567,6 +1567,9 @@ async fn deleting_a_running_root_removes_its_children_and_history_after_cancella
     )
     .await
     .unwrap();
+    app.subscribe(observer.id(), Scope::Session { session_id: root })
+        .await
+        .unwrap();
     for id in [root, child_id] {
         send(&app, id, ItemId::new(), "hold".into(), None)
             .await
@@ -1604,11 +1607,12 @@ async fn deleting_a_running_root_removes_its_children_and_history_after_cancella
     while removed.len() < 2 {
         if let Observed::Change { change, scopes, .. } = observer.recv().await.unwrap() {
             if let Change::SessionDeleted { session_id } = change.as_ref() {
+                assert!(scopes.contains(&Scope::Session { session_id: root }));
                 assert_eq!(
-                    scopes,
-                    vec![Scope::Project {
+                    scopes.contains(&Scope::Project {
                         project_id: view.session.project_id
-                    }]
+                    }),
+                    *session_id == root
                 );
                 removed.insert(*session_id);
             }

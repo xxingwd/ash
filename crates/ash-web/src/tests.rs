@@ -705,7 +705,7 @@ async fn model_default_rpcs_require_method_specific_parameters_and_preserve_erro
         &mut socket,
         "init",
         "initialize",
-        object!({"protocol_version":21}),
+        object!({"protocol_version":22}),
     )
     .await;
     assert!(response(&mut socket, "init").await.get("error").is_none());
@@ -820,7 +820,7 @@ async fn project_order_invalidates_navigation_and_model_preferences_remain_priva
             socket,
             "init",
             "initialize",
-            object!({"protocol_version":21}),
+            object!({"protocol_version":22}),
         )
         .await;
         assert!(response(socket, "init").await.get("error").is_none());
@@ -926,12 +926,12 @@ async fn websocket_subscription_is_scope_based_and_send_returns_only_null() {
         &mut socket,
         "init",
         "initialize",
-        object!({ "protocol_version":21}),
+        object!({ "protocol_version":22}),
     )
     .await;
     assert_eq!(
         response(&mut socket, "init").await["result"]["protocol_version"],
-        21
+        22
     );
     send_rpc(
         &mut socket,
@@ -1003,7 +1003,7 @@ async fn input_rpc_requires_a_mode_and_batch_reads_only_inputs_from_the_requeste
         &mut socket,
         "init",
         "initialize",
-        object!({"protocol_version":21}),
+        object!({"protocol_version":22}),
     )
     .await;
     response(&mut socket, "init").await;
@@ -1102,7 +1102,7 @@ async fn archive_rpc_uses_the_explicit_action_and_rejects_legacy_marks() {
         &mut socket,
         "init",
         "initialize",
-        object!({"protocol_version":21}),
+        object!({"protocol_version":22}),
     )
     .await;
     assert!(response(&mut socket, "init").await["error"].is_null());
@@ -1178,7 +1178,7 @@ async fn archive_batch_rpc_rejects_stale_targets_and_publishes_one_project_event
         &mut socket,
         "init",
         "initialize",
-        object!({"protocol_version":21}),
+        object!({"protocol_version":22}),
     )
     .await;
     assert!(response(&mut socket, "init").await.get("error").is_none());
@@ -1279,7 +1279,7 @@ async fn history_limits_apply_only_to_direct_branch_pages_over_rpc() {
         &mut socket,
         "init",
         "initialize",
-        object!({"protocol_version":21}),
+        object!({"protocol_version":22}),
     )
     .await;
     response(&mut socket, "init").await;
@@ -1390,7 +1390,7 @@ async fn jsonrpc_parse_errors_batches_and_notifications_obey_standard_envelopes(
         &mut socket,
         "init",
         "initialize",
-        object!({ "protocol_version":21}),
+        object!({ "protocol_version":22}),
     )
     .await;
     response(&mut socket, "init").await;
@@ -1590,12 +1590,12 @@ async fn websocket_initializes_with_a_same_host_https_origin() {
         &mut socket,
         "init",
         "initialize",
-        object!({"protocol_version": 21}),
+        object!({"protocol_version": 22}),
     )
     .await;
     assert_eq!(
         response(&mut socket, "init").await["result"]["protocol_version"],
-        21
+        22
     );
     socket.close(None).await.unwrap();
     server.abort();
@@ -1645,7 +1645,7 @@ async fn stop_is_processed_while_a_compact_rpc_is_waiting() {
         &mut socket,
         "init",
         "initialize",
-        object!({ "protocol_version":21}),
+        object!({ "protocol_version":22}),
     )
     .await;
     response(&mut socket, "init").await;
@@ -1800,7 +1800,7 @@ async fn oversized_detail_does_not_close_socket_while_batch_is_pending() {
         &mut socket,
         "init",
         "initialize",
-        object!({"protocol_version":21}),
+        object!({"protocol_version":22}),
     )
     .await;
     response(&mut socket, "init").await;
@@ -1957,7 +1957,7 @@ async fn tool_details_load_over_rpc_without_exposing_the_initial_context_baselin
         &mut socket,
         "init",
         "initialize",
-        object!({"protocol_version":21}),
+        object!({"protocol_version":22}),
     )
     .await;
     assert!(response(&mut socket, "init").await.get("error").is_none());
@@ -2113,12 +2113,12 @@ async fn large_utf8_bodies_use_bounded_previews_and_lossless_item_details() {
         &mut socket,
         "init",
         "initialize",
-        object!({"protocol_version":21}),
+        object!({"protocol_version":22}),
     )
     .await;
     assert_eq!(
         response(&mut socket, "init").await["result"]["protocol_version"],
-        21
+        22
     );
     send_rpc(
         &mut socket,
@@ -2312,7 +2312,7 @@ async fn public_message_parts_preserve_images_and_never_expose_provider_continua
         &mut socket,
         "init",
         "initialize",
-        object!({"protocol_version":21}),
+        object!({"protocol_version":22}),
     )
     .await;
     response(&mut socket, "init").await;
@@ -2731,7 +2731,7 @@ async fn bot_rest_uses_owned_workspaces_and_rejects_retired_profile_and_project_
 }
 
 #[tokio::test]
-async fn protocol_twenty_one_rejects_mismatched_versions_and_retired_methods() {
+async fn protocol_twenty_two_rejects_mismatched_versions_and_retired_methods() {
     let directory = tempfile::tempdir().unwrap();
     let app = embedded(directory.path()).await;
     let project = app.projects().await.unwrap()[0].id;
@@ -2740,7 +2740,7 @@ async fn protocol_twenty_one_rejects_mismatched_versions_and_retired_methods() {
         .await
         .unwrap();
     let (mut socket, server) = rpc_server(app.clone()).await;
-    for version in [0, 20, 22] {
+    for version in [0, 20, 21, 23] {
         send_rpc(
             &mut socket,
             "old",
@@ -2754,12 +2754,12 @@ async fn protocol_twenty_one_rejects_mismatched_versions_and_retired_methods() {
         &mut socket,
         "new",
         "initialize",
-        object!({"protocol_version":21}),
+        object!({"protocol_version":22}),
     )
     .await;
     assert_eq!(
         response(&mut socket, "new").await["result"]["protocol_version"],
-        21
+        22
     );
     let external = ash_core::SessionId::new();
     send_rpc(
@@ -3130,7 +3130,7 @@ async fn session_start_returns_stable_receipt_and_rejects_changed_input() {
         &mut socket,
         "init",
         "initialize",
-        object!({"protocol_version":21}),
+        object!({"protocol_version":22}),
     )
     .await;
     assert!(response(&mut socket, "init").await.get("error").is_none());

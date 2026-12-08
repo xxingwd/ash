@@ -1,13 +1,15 @@
 import { Button } from '@kobalte/core/button';
 import { Collapsible } from '@kobalte/core/collapsible';
 import { createEffect, createSignal, For, on, Show } from 'solid-js';
+import { createDelayedLoading } from '../delayed-loading';
 import { loadBuiltinProfiles, useSettingsRequest, type BuiltinProfile } from '../settings-api';
-import { Icon } from './icon';
+import { SettingsDisclosureRow } from './settings-disclosure';
 import styles from './settings-profiles.module.css';
 
 export function ProfilesSettings(props: { active: boolean }) {
   const [profiles, setProfiles] = createSignal<BuiltinProfile[]>();
   const request = useSettingsRequest();
+  const loading = createDelayedLoading(request.busy);
   async function load() {
     const result = await request.run(loadBuiltinProfiles);
     if (result) setProfiles(result.profiles);
@@ -22,8 +24,8 @@ export function ProfilesSettings(props: { active: boolean }) {
   );
 
   return (
-    <>
-      <Show when={request.busy()}>
+    <div aria-busy={request.busy()}>
+      <Show when={loading()}>
         <p class="settings-empty" role="status">
           正在读取内置 Profile…
         </p>
@@ -49,19 +51,16 @@ export function ProfilesSettings(props: { active: boolean }) {
           </ul>
         )}
       </Show>
-    </>
+    </div>
   );
 }
 
 function ProfileDisclosure(props: { profile: BuiltinProfile }) {
   return (
     <Collapsible>
-      <div class="settings-item-row">
-        <Collapsible.Trigger class="settings-item-trigger" type="button">
-          <Icon name="chevron" />
-          <strong>{props.profile.name}</strong>
-        </Collapsible.Trigger>
-      </div>
+      <SettingsDisclosureRow triggerClass="settings-item-trigger">
+        <strong>{props.profile.name}</strong>
+      </SettingsDisclosureRow>
       <Collapsible.Content>
         <dl class={styles.detail}>
           <div>

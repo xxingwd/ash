@@ -1,3 +1,20 @@
+.headerControl {
+  display: inline-flex;
+  align-items: center;
+  min-block-size: var(--transcript-row-height);
+  min-inline-size: 0;
+  max-inline-size: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: start;
+  text-decoration: none;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
 /* The containing process viewport owns vertical scrolling; tool text wraps naturally. */
 .text {
   min-width: 0;

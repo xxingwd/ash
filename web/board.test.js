@@ -60,11 +60,27 @@ const sockets = await mockTurnRpc(page, (call, _socket, rpcState) => {
 async function update(index, changes) {
   sessions[index] = { ...sessions[index], ...changes };
   for (const socket of sockets) {
-    fixtureMetadata(socket).sessions.set(sessions[index].id, sessions[index]);
-    notifyChange(socket, projectSubscription, {
-      kind: 'session_changed',
-      session_id: sessions[index].id,
-    });
+    const session = sessions[index];
+    fixtureMetadata(socket).sessions.set(session.id, session);
+    if (!session.parent_id || 'archived' in changes)
+      notifyChange(socket, projectSubscription, { kind: 'session_changed', session_id: session.root_id });
+    notifyChange(
+      socket,
+      { kind: 'session', session_id: session.root_id },
+      {
+        kind: 'session_changed',
+        session_id: session.id,
+      },
+    );
+    if (session.parent_id)
+      notifyChange(
+        socket,
+        { kind: 'session', session_id: session.id },
+        {
+          kind: 'session_changed',
+          session_id: session.id,
+        },
+      );
   }
 }
 const retains = () => calls.filter((call) => call.method === 'subscription/subscribe').length;
@@ -443,7 +459,11 @@ try {
   const paragraph = await page
     .locator('[data-pane="preview"] [data-item="child-output"] .markdown p')
     .elementHandle();
-  const previewSubscriptions = retains();
+  const previewSubscriptionCount = () =>
+    calls.filter(
+      (call) => call.method === 'subscription/subscribe' && call.params.scope.session_id === 'child',
+    ).length;
+  const previewSubscriptions = previewSubscriptionCount();
   const rootCard = await card.elementHandle();
   await setChecked(childToggle, false);
   await childCard.waitFor({ state: 'detached' });
@@ -469,7 +489,11 @@ try {
   await page.getByRole('textbox', { name: '搜索 Agent' }).fill('');
   await card.waitFor();
   assert.equal(await input.inputValue(), '预览草稿');
-  assert.equal(retains(), previewSubscriptions, 'Filtering does not resubscribe the open preview');
+  assert.equal(
+    previewSubscriptionCount(),
+    previewSubscriptions,
+    'Filtering does not resubscribe the open preview',
+  );
   assert.equal(new URL(page.url()).pathname, '/board/sessions/child');
   console.log('PASS child filtering preserves the preview, draft, search and subscriptions');
   await page.getByRole('tab', { name: '信息', exact: true }).click();
@@ -620,17 +644,8 @@ try {
     .locator('[data-board-project] .agent-card[data-session="child"] .agent-card-status')
     .getByText('等待中', { exact: true })
     .waitFor();
-  const rootExpand = page
-    .locator('[data-sidebar-projects] .project-group .session-row[data-session="root"]')
-    .locator('..')
-    .locator('.agent-expand');
-  if ((await rootExpand.getAttribute('aria-expanded')) === 'false') await rootExpand.click();
-  await page
-    .locator('[data-sidebar-projects] .project-group .session-row')
-    .filter({ hasText: 'worker' })
-    .getByRole('img', { name: '等待中', exact: true })
-    .waitFor();
-  console.log('PASS board filters and shared sidebar/card status show an active wait');
+  assert.equal(await page.locator('[data-sidebar-projects] .session-row[data-session="child"]').count(), 0);
+  console.log('PASS board filters show an active child while the sidebar lists roots');
   const waitTool = page.locator('[data-board-project] .agent-card[data-session="child"] .agent-step-preview');
   const toolNode = await waitTool.elementHandle();
   assert.equal(await page.locator('[data-board-project] .agent-card .tool-card').count(), 0);
@@ -854,13 +869,10 @@ try {
   await page.getByRole('tab', { name: '会话', exact: true }).last().click();
   await page.getByRole('button', { name: '关闭状态侧栏', exact: true }).click();
   await page.setViewportSize({ width: 1440, height: 960 });
-  const rootHeading = page
-    .locator('[data-sidebar-projects] .project-group .session-row[data-session="root"]')
-    .locator('..');
-  await rootHeading.waitFor();
-  const expandRoot = rootHeading.locator('.agent-expand');
-  if ((await expandRoot.getAttribute('aria-expanded')) === 'false') await expandRoot.click();
-  await page.locator('[data-sidebar-projects] .project-group .session-row[data-session="child"]').click();
+  await page.getByRole('link', { name: '项目', exact: true }).click();
+  await page.getByRole('tab', { name: '信息', exact: true }).click();
+  await page.locator('[data-collaboration="child"] .agent-row:visible').click();
+  await page.waitForURL('**/sessions/child');
   await page.locator('#message-input').waitFor();
   assert.equal(await page.locator('#message-input').inputValue(), '切换会话模式草稿');
   assert.equal(

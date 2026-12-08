@@ -1,5 +1,5 @@
-import type { Token, TokensList } from 'marked';
-import { markdownHtml, markdownTokens, repairMarkdown } from './format';
+import type { Token, Tokens, TokensList } from 'marked';
+import { markdownHtml, markdownListHtml, markdownTokens, repairMarkdown } from './format';
 
 export type MarkdownBlock = {
   readonly html: string;
@@ -32,11 +32,23 @@ export function createMarkdownStream() {
   let offset = 0;
   let frozen: MarkdownBlock[] = [];
   let referenceDocument = false;
+  type ListCache = ReturnType<typeof markdownListHtml>['items'];
+  let lists = new Map<number, ListCache>();
 
-  function render(tokens: Token[], streaming: boolean): MarkdownBlock[] {
+  function render(
+    tokens: Token[],
+    streaming: boolean,
+    activeLists?: Map<number, ListCache>,
+  ): MarkdownBlock[] {
     return tokens
       .filter((token) => token.type !== 'space' && token.type !== 'def')
-      .map((token) => ({ streaming, html: markdownHtml([token]) }));
+      .map((token, index) => {
+        if (!activeLists || token.type !== 'list') return { streaming, html: markdownHtml([token]) };
+        const slot = frozen.length + index;
+        const { items, html } = markdownListHtml(token as Tokens.List, lists.get(slot));
+        activeLists.set(slot, items);
+        return { streaming, html };
+      });
   }
 
   return {
@@ -48,6 +60,7 @@ export function createMarkdownStream() {
         offset = 0;
         frozen = [];
         referenceDocument = false;
+        lists.clear();
         return render(markdownTokens(source), false);
       }
       const displaySource = repairMarkdown(text).replace(/\r\n?/g, '\n');
@@ -59,7 +72,8 @@ export function createMarkdownStream() {
         referenceDocument = false;
       }
       previous = source;
-      const tail = source.slice(offset);
+      const lexedOffset = offset;
+      const tail = source.slice(lexedOffset);
       const tokens = markdownTokens(tail);
       if (Object.keys(tokens.links).length) referenceDocument = true;
       if (referenceDocument) {
@@ -74,8 +88,14 @@ export function createMarkdownStream() {
           offset += boundary;
         }
       }
-      const display = markdownTokens(displaySource.slice(offset));
-      return [...frozen, ...render(display, streaming)];
+      const display =
+        displaySource === source && offset === lexedOffset
+          ? tokens
+          : markdownTokens(displaySource.slice(offset));
+      const activeLists = new Map<number, ListCache>();
+      const blocks = render(display, streaming, activeLists);
+      lists = activeLists;
+      return [...frozen, ...blocks];
     },
   };
 }

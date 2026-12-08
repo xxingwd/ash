@@ -27,7 +27,7 @@ use std::{
 use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 use ts_rs::TS;
-const PROTOCOL_VERSION: u64 = 21;
+const PROTOCOL_VERSION: u64 = 22;
 const MAX_BATCH_CALLS: usize = 32;
 const MAX_IN_FLIGHT_REQUESTS: usize = 16;
 type RpcResult = Result<Value, Error>;
@@ -837,6 +837,11 @@ async fn dispatch(c: &Connection, method: &str, params: Params) -> RpcResult {
         "project/sessions" => {
             let p: ProjectParam = parse(params)?;
             let sessions = app.project_sessions(p.project_id).await.map_err(business)?;
+            value(sessions.iter().map(dto::Session::from).collect::<Vec<_>>())
+        }
+        "session/archived" => {
+            let _: Empty = parse(params)?;
+            let sessions = app.archived_sessions().await.map_err(business)?;
             value(sessions.iter().map(dto::Session::from).collect::<Vec<_>>())
         }
         "session/send" => {

@@ -18,6 +18,8 @@ const server = await createServer({
       import { createComponent, createSignal } from 'solid-js';
       import { render } from 'solid-js/web';
       import { GitHistory } from '/src/components/git-history.tsx';
+      import { PreviewPanel } from '/src/components/preview-panel.tsx';
+      import { createResourceView } from '/src/detail-state.ts';
       import '/src/styles.css';
       import '/src/workspace.css';
       const hash = index => index.toString(16).padStart(40, '0');
@@ -28,13 +30,21 @@ const server = await createServer({
       });
       const [commits, setCommits] = createSignal(Array.from({ length: 200 }, (_, i) => commit(i)));
       const [active, setActive] = createSignal(hash(0));
+      const [loading, setLoading] = createSignal(false);
+      const [loaded, setLoaded] = createSignal(true);
+      window.emptyHistory = () => setCommits([]);
+      window.setHistoryLoading = setLoading;
+      window.setHistoryLoaded = setLoaded;
       window.opened = [];
       window.refreshCommits = () => setCommits(commits().map(item => ({ ...item })));
       window.appendCommits = () => setCommits([...commits(), commit(200)]);
       window.removeCommit = index => setCommits(commits().filter(item => item.hash !== hash(index)));
+      const [target, setTarget] = createSignal({ kind: 'file', directory: '/fixture', path: '/fixture/a.txt' });
+      window.selectFile = path => setTarget({ kind: 'file', directory: '/fixture', path });
+      render(() => createComponent(PreviewPanel, { get target() { return target(); }, view: createResourceView() }), document.querySelector('#preview'));
       render(() => createComponent(GitHistory, {
         get commits() { return commits(); }, get active() { return active(); },
-        loading: false, hasMore: false, truncated: false, onLoadMore() {},
+        get loading() { return loading(); }, get loaded() { return loaded(); }, hasMore: false, truncated: false, onLoadMore() {},
         onOpen(commit) { window.opened.push(commit.hash); setActive(commit.hash); },
       }), document.querySelector('#fixture'));
     `
@@ -43,6 +53,7 @@ const server = await createServer({
         server.middlewares.use('/__git-history-test', (_request, response) => {
           response.setHeader('Content-Type', 'text/html');
           response.end(`<!doctype html><html><body>
+          <div id="preview" style="display:flex;flex-direction:column;width:350px;height:160px"></div>
           <button id="before">Before</button>
           <div id="fixture" style="display:flex;flex-direction:column;width:350px;height:240px"></div>
           <button id="after">After</button>
@@ -70,7 +81,60 @@ try {
     const page = await context.newPage();
     const errors = [];
     page.on('pageerror', (error) => errors.push(error.message));
+    let fileRequests = 0;
+    let releaseFile;
+    let markFileArrived;
+    const heldFile = new Promise((resolve) => {
+      releaseFile = resolve;
+    });
+    const fileArrived = new Promise((resolve) => {
+      markFileArrived = resolve;
+    });
+    await page.route('**/api/workspace/file?**', async (route) => {
+      fileRequests++;
+      if (fileRequests === 1) await route.fulfill({ status: 200, body: 'original file' });
+      else {
+        if (route.request().url().includes('path=%2Ffixture%2Fb.txt')) {
+          markFileArrived();
+          await heldFile;
+        }
+        await route.fulfill({
+          status: 500,
+          contentType: 'application/json',
+          body: '{"error":"read failed"}',
+        });
+      }
+    });
     await page.goto(`${server.resolvedUrls.local[0]}__git-history-test`);
+    await page.locator('#preview .source-view').waitFor();
+    const previewNode = await page.locator('#preview .source-view').elementHandle();
+    await page.locator('#preview').getByRole('button', { name: '刷新预览' }).click();
+    await page.locator('#preview').getByRole('alert').waitFor();
+    assert.ok(
+      await previewNode.evaluate((node) => node.isConnected),
+      'Failed refresh keeps the same file viewer',
+    );
+    await page.locator('#preview').getByText('original file', { exact: true }).waitFor();
+    const changedResponse = page.waitForResponse((response) =>
+      response.url().includes('path=%2Ffixture%2Fb.txt'),
+    );
+    await page.evaluate(() => window.selectFile('/fixture/b.txt'));
+    await fileArrived;
+    assert.equal(
+      await page.locator('#preview .source-view').count(),
+      0,
+      'A new target never shows old content while pending',
+    );
+    assert.equal(await page.getByText('正在读取文件…').count(), 0, 'A fast read does not show a loader');
+    await page.getByText('正在读取文件…').waitFor();
+    releaseFile();
+    await changedResponse;
+    await page.locator('#preview').getByRole('alert').waitFor();
+    assert.equal(
+      await page.locator('#preview .source-view').count(),
+      0,
+      'A different failed file never shows the old content',
+    );
     const list = page.getByRole('listbox', { name: '提交历史' });
     await list.getByRole('option').first().waitFor();
     assert.ok((await list.getByRole('option').count()) < 30, 'Long history remains virtualized');
@@ -286,6 +350,33 @@ try {
     await focused(200);
     await page.evaluate(() => window.removeCommit(200));
     await focused(199);
+    await page.evaluate(() => window.emptyHistory());
+    const empty = page.getByText('还没有提交', { exact: true });
+    await empty.waitFor();
+    const emptyNode = await empty.elementHandle();
+    await page.evaluate(() => window.setHistoryLoading(true));
+    assert.ok(
+      await emptyNode.evaluate((node) => node.isConnected),
+      'Refreshing empty history retains its empty state',
+    );
+    await page.waitForTimeout(1100);
+    assert.ok(
+      await emptyNode.evaluate((node) => node.isConnected),
+      'Slow empty refresh retains the same node',
+    );
+    assert.equal(await page.getByText('正在读取提交历史…').count(), 0);
+    await page.evaluate(() => {
+      window.setHistoryLoading(false);
+      window.setHistoryLoaded(false);
+      window.setHistoryLoading(true);
+    });
+    assert.equal(await page.getByText('正在读取提交历史…').count(), 0, 'Fast initial read has no loader');
+    await page.getByText('正在读取提交历史…').waitFor();
+    await page.evaluate(() => {
+      window.setHistoryLoading(false);
+      window.setHistoryLoaded(true);
+    });
+    await empty.waitFor();
     assert.deepEqual(errors, []);
     await context.close();
   }

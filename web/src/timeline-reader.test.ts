@@ -42,6 +42,7 @@ const row: Extract<DirectoryRow, { kind: 'group' }> = {
   end: cursor,
   item_count: 1,
   active: false,
+  tool_preview: null,
   failed: false,
   stats: { coverage: 'complete', tool_calls: 1, edited_files: 0 },
 };
@@ -75,9 +76,14 @@ function setup(open = true, running = true) {
     };
   });
 }
-function setPage() {
-  (facts.content('s') as unknown as { pages: Map<string, unknown[]> }).pages.set('t', [result]);
+function setPage(page: unknown = result) {
+  (facts.content('s') as unknown as { pages: Map<string, unknown[]> }).pages.set('t', [page]);
 }
+const otherCursor: ItemCursor = { turn_id: 't', item_id: 'later', position: 20 };
+const otherResult: TimelinePage = {
+  range: { ...result.range, start: 20, end: 21 },
+  rows: [{ ...row, start: otherCursor, end: otherCursor }],
+};
 beforeEach(() => {
   vi.clearAllMocks();
   mockIdentity.mockReturnValue('observation-1');
@@ -104,6 +110,71 @@ describe('timeline reader', () => {
     conversation.publish();
     expect(mockTimeline).toHaveBeenCalledTimes(1);
   });
+  it('skips anchor when latest contains the same complete group', async () => {
+    setPage();
+    const view = setup();
+    await vi.waitFor(() => expect(view.loading()).toBe(false));
+    expect(mockTimeline.mock.calls.map((args) => (args[3] as { kind: string }).kind)).toEqual(['latest']);
+  });
+  it('skips anchor when latest contains the same direct item', async () => {
+    setPage({ ...result, rows: [{ kind: 'item', cursor }] });
+    mockTimeline.mockResolvedValue({
+      ...result,
+      rows: [
+        { kind: 'item', item: { id: cursor.item_id, turn_id: cursor.turn_id, position: cursor.position } },
+      ],
+    } as TimelinePage);
+    const view = setup();
+    await vi.waitFor(() => expect(view.loading()).toBe(false));
+    expect(mockTimeline).toHaveBeenCalledTimes(1);
+  });
+  for (const [name, latest] of [
+    ['different position', { ...result, rows: [{ ...row, start: { ...cursor, position: 11 } }] }],
+    ['changed group end', { ...result, rows: [{ ...row, end: otherCursor }] }],
+    ['different group start', { ...result, rows: [{ ...row, start: otherCursor }] }],
+    ['missing row', { ...result, rows: [] }],
+    [
+      'different row kind',
+      {
+        ...result,
+        rows: [
+          { kind: 'item', item: { id: cursor.item_id, turn_id: cursor.turn_id, position: cursor.position } },
+        ],
+      },
+    ],
+  ] as const) {
+    it(`reads anchor when latest has ${name}`, async () => {
+      setPage();
+      mockTimeline.mockResolvedValueOnce(latest as unknown as TimelinePage);
+      const view = setup();
+      await vi.waitFor(() => expect(mockTimeline).toHaveBeenCalledTimes(2));
+      await vi.waitFor(() => expect(view.loading()).toBe(false));
+      expect(mockTimeline.mock.calls[1][3]).toEqual({ kind: 'anchor', cursor });
+    });
+  }
+  it('does not start an anchor after the pane is hidden during latest', async () => {
+    setPage();
+    const delayed = pending();
+    mockTimeline.mockReturnValueOnce(delayed.promise);
+    const view = createRoot((cleanup) => {
+      dispose = cleanup;
+      const [active, setActive] = createSignal(true);
+      return {
+        ...createTimelineReader({
+          target: () => ({ observed: 's', session: 's', turn: 't' }),
+          open: () => true,
+          running: () => true,
+          active,
+        }),
+        setActive,
+      };
+    });
+    await vi.waitFor(() => expect(view.loading()).toBe(true));
+    view.setActive(false);
+    delayed.resolve(otherResult);
+    await vi.waitFor(() => expect(view.loading()).toBe(false));
+    expect(mockTimeline).toHaveBeenCalledTimes(1);
+  });
   it('does not start the optional anchor read after its owner is disposed', async () => {
     setPage();
     const publish = vi.spyOn(conversation, 'publish').mockImplementationOnce(() => {
@@ -121,6 +192,7 @@ describe('timeline reader', () => {
   });
   it('retains latest failure without anchor or auto-retry, then retries latest and anchor', async () => {
     setPage();
+    mockTimeline.mockResolvedValue(otherResult);
     mockTimeline.mockRejectedValueOnce(new Error('latest failed'));
     const view = setup();
     await vi.waitFor(() => expect(view.error()).toBe('latest failed'));
@@ -140,7 +212,7 @@ describe('timeline reader', () => {
   });
   it('retries only the anchor when latest succeeds but the anchor fails', async () => {
     setPage();
-    mockTimeline.mockResolvedValueOnce(result).mockRejectedValueOnce(new Error('anchor failed'));
+    mockTimeline.mockResolvedValueOnce(otherResult).mockRejectedValueOnce(new Error('anchor failed'));
     const view = setup();
     await vi.waitFor(() => expect(view.error()).toBe('anchor failed'));
     expect(mockTimeline.mock.calls.map((args) => (args[3] as { kind: string }).kind)).toEqual([
@@ -159,6 +231,7 @@ describe('timeline reader', () => {
   });
   it('refreshes a previously loaded directory after completion while closed and exposes failures', async () => {
     setPage();
+    mockTimeline.mockResolvedValue(otherResult);
     const view = setup(true, true);
     await vi.waitFor(() => expect(mockTimeline).toHaveBeenCalledTimes(2));
     await vi.waitFor(() => expect(view.loading()).toBe(false));

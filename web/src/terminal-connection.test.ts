@@ -48,7 +48,8 @@ function setup(overrides: Partial<Options> = {}) {
     return createTerminalConnection({
       identity: { project_id: 'project', terminal_id: 'terminal' },
       initialize: async () => {},
-      size: () => ({ cols: 100, rows: 30 }),
+      proposedSize: () => ({ cols: 100, rows: 30 }),
+      applySize: () => {},
       output: (_bytes, done) => consumed.push(done),
       connecting: () => {},
       ready: () => {},
@@ -59,10 +60,11 @@ function setup(overrides: Partial<Options> = {}) {
   return { connection, consumed, dispose, listeners };
 }
 
-async function connectReady() {
+function connectReady() {
   const socket = Socket.instances.at(-1)!;
   socket.open();
   socket.receive(JSON.stringify({ type: 'ready' }));
+  socket.receive(JSON.stringify({ type: 'size', cols: 100, rows: 30 }));
   return socket;
 }
 
@@ -94,15 +96,52 @@ it('sends fitted dimensions before ready and keeps early input until ready', asy
   expect(socket.send).toHaveBeenLastCalledWith(input);
 });
 
+it('applies the shared size before its output without proposing it back', async () => {
+  vi.useFakeTimers();
+  const events: (number | { cols: number; rows: number })[] = [];
+  const { connection, dispose } = setup({
+    applySize: (size) => events.push(size),
+    output: (bytes) => events.push(bytes.byteLength),
+  });
+  try {
+    connection.connect();
+    await vi.advanceTimersByTimeAsync(0);
+    const socket = connectReady();
+    socket.receive(new ArrayBuffer(8));
+    socket.receive(JSON.stringify({ type: 'size', cols: 60, rows: 24 }));
+    socket.receive(new ArrayBuffer(12));
+    connection.resize();
+    expect(events).toEqual([{ cols: 100, rows: 30 }, 8, { cols: 60, rows: 24 }, 12]);
+    expect(socket.send.mock.calls).toEqual([[JSON.stringify({ type: 'resize', cols: 100, rows: 30 })]]);
+  } finally {
+    dispose();
+  }
+});
+
+it('rejects output before the shared size of a fresh attachment', async () => {
+  vi.useFakeTimers();
+  const { connection, consumed, dispose } = setup();
+  try {
+    connection.connect();
+    await vi.advanceTimersByTimeAsync(0);
+    const socket = Socket.instances[0];
+    socket.open();
+    socket.receive(JSON.stringify({ type: 'ready' }));
+    socket.receive(new ArrayBuffer(8));
+    expect(connection.state().kind).toBe('error');
+    expect(consumed).toEqual([]);
+  } finally {
+    dispose();
+  }
+});
+
 it('acknowledges consumed output only on the connection that produced it', async () => {
   vi.useFakeTimers();
   const { connection, consumed, dispose } = setup();
   try {
     connection.connect();
     await vi.advanceTimersByTimeAsync(0);
-    const first = Socket.instances[0];
-    first.open();
-    first.receive(JSON.stringify({ type: 'ready' }));
+    const first = connectReady();
     first.receive(new ArrayBuffer(8192));
     expect(first.send).not.toHaveBeenCalledWith(JSON.stringify({ type: 'ack', bytes: 8192 }));
     consumed[0]();
@@ -112,9 +151,7 @@ it('acknowledges consumed output only on the connection that produced it', async
     connection.disconnect();
     connection.connect();
     await vi.advanceTimersByTimeAsync(0);
-    const second = Socket.instances[1];
-    second.open();
-    second.receive(JSON.stringify({ type: 'ready' }));
+    const second = connectReady();
     consumed[1]();
     expect(first.send).not.toHaveBeenCalledWith(JSON.stringify({ type: 'ack', bytes: 200 }));
     expect(second.send).not.toHaveBeenCalledWith(JSON.stringify({ type: 'ack', bytes: 200 }));
@@ -129,10 +166,10 @@ it('resets the retry budget after ready and stops after three failed reattaches'
   try {
     connection.connect();
     await vi.advanceTimersByTimeAsync(0);
-    const initial = await connectReady();
+    const initial = connectReady();
     initial.serverClose();
     await vi.advanceTimersByTimeAsync(500);
-    const recovered = await connectReady();
+    const recovered = connectReady();
     recovered.serverClose();
     await vi.advanceTimersByTimeAsync(500);
     expect(Socket.instances.length).toBe(3); // ready grants a fresh retry budget

@@ -61,6 +61,19 @@ describe('retained resource owners', () => {
     expect(view.reading[0]()).toBe(false);
     expect(view.scroll.top).toBe(80);
   });
+  it('does not reuse a file viewer for the same path in another directory', () => {
+    const details = createDetails();
+    const first = file('note.txt');
+    const second = { ...first, directory: '/another-project' };
+    details.select(first);
+    const firstView = details.view(first);
+    firstView.ready[1](true);
+    firstView.scroll.top = 140;
+    details.select(second);
+    expect(details.selected()).toBe(second);
+    expect(details.view(second).scroll.top).toBe(0);
+    expect(details.view(first)).toBe(firstView);
+  });
   it('clears ready and pending owners so every mounted resource can unmount', () => {
     const details = createDetails();
     details.select(file('ready.txt'));

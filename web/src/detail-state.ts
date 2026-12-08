@@ -1,5 +1,5 @@
 import { createSignal } from 'solid-js';
-import type { PreviewTarget } from './inspector';
+import { previewTargetKey, type PreviewTarget } from './resource-target';
 
 export function createResourceView(line?: number) {
   return {
@@ -28,15 +28,8 @@ export function createDetails() {
     return created;
   };
   const select = (target: PreviewTarget) => {
-    const key = (value: PreviewTarget) =>
-      value.kind === 'url'
-        ? value.url
-        : value.kind === 'edit'
-          ? JSON.stringify([value.kind, value.path, value.edits])
-          : value.kind === 'commit'
-            ? JSON.stringify([value.kind, value.hash])
-            : JSON.stringify([value.kind, value.path, 'staged' in value ? value.staged : null]);
-    const existing = entries().find((entry) => key(entry) === key(target));
+    const key = previewTargetKey(target);
+    const existing = entries().find((entry) => previewTargetKey(entry) === key);
     const entry = existing ?? target;
     if (existing?.kind === 'file' && target.kind === 'file') {
       // Keep the resource owner stable while publishing the new line to its mounted viewer.

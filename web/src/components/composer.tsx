@@ -1,3 +1,4 @@
+import { createDelayedLoading } from '../delayed-loading';
 import * as AlertDialog from '@kobalte/core/alert-dialog';
 import { discardLegacyCreation } from '../session-view';
 import { Collapsible } from '@kobalte/core/collapsible';
@@ -33,6 +34,7 @@ import { bindPrimaryInput, setNotice } from '../overlays';
 import { SidebarToggle } from './sidebar-toggle';
 import { ScrollArea } from './scroll-area';
 import { createListMotion } from '../list-motion';
+import { motionOptions } from '../motion';
 
 function paneOrigin(pane: ReturnType<typeof usePane>) {
   const view = viewOf(pane.target());
@@ -132,6 +134,7 @@ function PendingInputs() {
     return ids;
   });
   const [loading, setLoading] = createSignal(false);
+  const visibleLoading = createDelayedLoading(loading);
   const next = () => {
     queue.version();
     const session = sessionIdOf(pane.target());
@@ -180,6 +183,8 @@ function PendingInputs() {
                   {(id, index) => {
                     const [cancelling, setCancelling] = createSignal(false);
                     const [promoting, setPromoting] = createSignal(false);
+                    const visibleCancelling = createDelayedLoading(cancelling);
+                    const visiblePromoting = createDelayedLoading(promoting);
                     const item = () => {
                       queue.version();
                       return viewOf(pane.target())?.content?.items.get(id);
@@ -279,7 +284,7 @@ function PendingInputs() {
                             onClick={promote}
                             title="在下一次接收输入时补充，不会中断当前生成或工具"
                           >
-                            {promoting() ? '提交中…' : '补充当前任务'}
+                            {visiblePromoting() ? '提交中…' : '补充当前任务'}
                           </Button>
                         </Show>
                         <IconButton
@@ -296,7 +301,7 @@ function PendingInputs() {
                           disabled={disabled()}
                           onClick={cancel}
                         >
-                          <Show when={cancelling()} fallback={<Icon name="close" />}>
+                          <Show when={visibleCancelling()} fallback={<Icon name="close" />}>
                             <Spinner />
                           </Show>
                         </IconButton>
@@ -310,7 +315,7 @@ function PendingInputs() {
         </Collapsible>
         <Show when={next() && expanded()}>
           <Button class="text-button" disabled={loading()} onClick={more}>
-            {loading() ? '读取中…' : '更多待执行消息'}
+            {visibleLoading() ? '读取中…' : '更多待执行消息'}
           </Button>
         </Show>
       </section>
@@ -547,6 +552,10 @@ export function Composer() {
       sending: !!local.inflight.send,
     };
   });
+  const visibleWorking = createDelayedLoading(() => state().working);
+  let form!: HTMLFormElement;
+  let draftReturn: Animation | undefined;
+  onCleanup(() => draftReturn?.cancel());
   createEffect(() => {
     const view = viewOf(pane.target());
     if (!view) return;
@@ -556,7 +565,19 @@ export function Composer() {
     reading.focus = undefined;
     const field = pane.refs.input;
     field?.focus({ preventScroll: true });
-    if (focus === 'end') field?.setSelectionRange(field.value.length, field.value.length);
+    if (focus === 'end' && field) {
+      field.setSelectionRange(field.value.length, field.value.length);
+      draftReturn?.cancel();
+      const timing = motionOptions(form);
+      if (timing.duration)
+        draftReturn = form.animate(
+          [
+            { boxShadow: 'inset 0 0 0 1px color-mix(in srgb, var(--text) 35%, transparent)' },
+            { boxShadow: 'inset 0 0 0 1px transparent' },
+          ],
+          { ...timing, id: 'draft-return' },
+        );
+    }
   });
   onMount(() => {
     if (pane.paneId !== 'primary' || !pane.refs.input) return;
@@ -567,6 +588,7 @@ export function Composer() {
       <PendingInputs />
       <LegacyCreationNotice />
       <form
+        ref={form}
         onPaste={(event) => {
           const files = Array.from(event.clipboardData?.files ?? []);
           if (files.length) {
@@ -683,7 +705,10 @@ export function Composer() {
               aria-label={state().label}
               disabled={state().disabled}
             >
-              <Show when={state().working || state().stop} fallback={<Icon name="send" />}>
+              <Show
+                when={visibleWorking() || (state().stop && !state().working)}
+                fallback={<Icon name={state().stop ? 'stop' : 'send'} />}
+              >
                 <Spinner />
               </Show>
             </IconButton>

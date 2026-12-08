@@ -32,7 +32,7 @@ async function connect(client: RpcClient) {
   const socket = Socket.instances.at(-1)!;
   socket.onopen?.();
   await Promise.resolve();
-  socket.respond({ protocol_version: 21, instance_id: 'test-instance' });
+  socket.respond({ protocol_version: 22, instance_id: 'test-instance' });
   await connected;
   return socket;
 }
@@ -47,7 +47,7 @@ afterEach(() => {
 });
 
 describe('RPC connection boundaries', () => {
-  it('requires protocol v21 and rejects obsolete versions', async () => {
+  it('requires protocol v22 and rejects obsolete versions', async () => {
     for (const protocol_version of [20, 19, 18, 17, 16, 15, 14, 13, 12, 11, 10, 8]) {
       const client = new RpcClient();
       const pending = client.connect();
@@ -55,7 +55,7 @@ describe('RPC connection boundaries', () => {
       const socket = Socket.instances.at(-1)!;
       socket.onopen?.();
       await Promise.resolve();
-      expect(socket.sent.at(-1)).toMatchObject({ method: 'initialize', params: { protocol_version: 21 } });
+      expect(socket.sent.at(-1)).toMatchObject({ method: 'initialize', params: { protocol_version: 22 } });
       socket.respond({ protocol_version, instance_id: 'old-instance' });
       await rejected;
       expect(socket.readyState).toBe(3);

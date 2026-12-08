@@ -192,18 +192,33 @@ export function CollaborationMessage(props: {
   );
 }
 
-export function UserMessageBody(props: {
+type InputBodyProps = {
   sessionId: string;
   itemId: string;
-  source: MessageSource | MessageSourcePreview | null;
-  mode: InputMode | null;
+  source?: MessageSource | MessageSourcePreview | null;
+  mode?: InputMode | null;
   content: readonly MessageContentView[];
-  variant?: 'message' | 'process';
-}) {
-  const pane = usePane();
-  const positions = pane.reading().inputs;
+};
+
+export function UserMessageBubble(
+  props: InputBodyProps & {
+    scroll: 'self' | 'parent';
+    feedback?: JSX.Element;
+  },
+) {
+  return (
+    <div class={styles.bubble}>
+      <InputBody {...props} class={styles.bubbleBody} />
+      <div class={styles.bubbleFeedback}>{props.feedback}</div>
+    </div>
+  );
+}
+
+export function InputBody(props: InputBodyProps & { scroll?: 'self' | 'parent'; class?: string }) {
+  const positions = usePane().reading().inputs;
   const position = positions.get(props.itemId) ?? { top: 0 };
   positions.set(props.itemId, position);
+  const bodyClass = () => `input-body ${styles.inputBody}${props.class ? ` ${props.class}` : ''}`;
   const content = () => (
     <For each={props.content.map((_, index) => index)}>
       {(index) => (
@@ -213,7 +228,7 @@ export function UserMessageBody(props: {
           content={props.content[index]}
           lead={
             index === 0 && props.source ? (
-              <InputLead source={props.source} mode={props.mode} transcript />
+              <InputLead source={props.source} mode={props.mode ?? null} transcript />
             ) : undefined
           }
         />
@@ -222,15 +237,15 @@ export function UserMessageBody(props: {
   );
   return (
     <Show
-      when={props.variant !== 'process'}
+      when={props.scroll === 'self'}
       fallback={
-        <div class="input-body" data-image-gallery>
+        <div class={bodyClass()} data-image-gallery>
           {content()}
         </div>
       }
     >
       <ScrollArea
-        class={`input-body ${styles.message}`}
+        class={`${bodyClass()} ${styles.scrollBody}`}
         position={position}
         data-image-gallery
         tabIndex={0}

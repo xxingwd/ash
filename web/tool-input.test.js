@@ -81,8 +81,7 @@ try {
       await page.goto(server.resolvedUrls.local[0]);
       await waitForApp(page);
       const entry = page.locator('[data-turn="tool-input"]');
-      const group = entry.locator('[data-process-group]');
-      if ((await group.getAttribute('aria-expanded')) === 'false') await group.click();
+      await entry.getByRole('button', { name: '展开过程分组', exact: true }).click();
       const card = entry.locator('[data-item="valid-input"] .tool-card');
       const invalid = entry.locator('[data-item="invalid-input"] .tool-card');
       const scalar = entry.locator('[data-item="scalar-input"] .tool-card');

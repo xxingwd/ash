@@ -1,6 +1,6 @@
 # Turn 内容目录与三层渲染
 
-日期：2026-11-17。范围：harness 工作树的内容读取／渲染，不改变 Turn／Item 持久事实、schema 28 或模型协议。
+历史交付记录（2026-11-17）：harness 工作树的内容读取与渲染，当时未变更 schema 28 或模型协议。现行契约见 [Web 客户端](../web/README.md)与 [Web 协议](../PROTOCOL.md)，后续需求见[路线图](../ROADMAP.md)。
 
 ## 交付
 
@@ -17,7 +17,7 @@
 - 删除被替代的前端 `transcript-items`／`process-groups`／`process-ranges` 分类与分组推断；对应行为由后端 SQL／活动投影测试和真实组件目录回归覆盖，不保留两套分组规则。
 - ItemId 仍持有内容组件；分组仅持有展示身份。重叠组合并继承展开身份，保留退休宿主一个布局交接周期，在已连接父节点之间移动原内容。最终正文使用同一行宿主，不在完成时重建一份。
 - 折叠组不挂载冷成员组件；大组沿用 TanStack 窗口化，保护焦点、选区与阅读锚点。成员需求进入既有共享缓存预算。下一次读取等待同一观察尚未完成的范围释放，等待后重新检查观察与分支。
-- 活动组一旦自动展开，不因工具批次之间短暂无 active 成员而闪烁收起；手动开合优先，Turn 完成后按阅读状态收起。
+- 运行中的分组默认收起，标题预览组内最后一次工具调用及其状态，即使更早的工具仍在运行。点击才读取成员；工具批次更新不会重置手动开合。
 - 工具参数／输出文本由 `tool-call.module.css` 负责自然高度、换行和状态颜色；移除被替代的全局工具文本限高规则。过程容器继续负责限高和覆盖式纵向滚动条，没有新增滚动列。
 
 ## 验证
@@ -54,7 +54,7 @@
 
 Rust 删除同模式双重匹配、恒传 None 的 items_bounded 包装层和死参数、确认后立即被覆盖的位置累加、完整游标匹配已证明的重复 turn 检查；实际范围、权限、取消、暂存位置与租约回归保留。前端重复布尔转换及 disabled 按钮的重复点击判断已删。disposed 经故障注入证明有实际作用：latest 返回与 anchor 续体之间卸载时必须禁止开始新读取；保留关闭状态，并在读取入口拒绝，回归先红后绿。
 
-7 个退役协议浏览器脚本及无效 npm 入口已删除，未迁移的有效场景明确记录在 [审查记录](frontend-turn-review.md)，不以删除代替修复断线问题。清理后 Web 45 文件／445 单测及 51 项 Node helper／lint、typecheck、lint、build 通过；目录全矩阵／失败重试场景和工具 8 组合通过，日志 `/tmp/ash-deslop-final-{tests,lint,build,timeline,tools}.log`。Rust App 443 passed／2 ignored、Web 119 passed，fmt 与 App／Web all-targets Clippy 通过；确认、竞态、观察与崩溃窗口等 38 项集成测试通过。本轮没有访问用户数据库、重启用户服务或提交代码。
+7 个退役协议浏览器脚本及无效 npm 入口已删除；这不代表旧覆盖全部迁移或断线问题已修复。清理后 Web 45 文件／445 单测及 51 项 Node helper／lint、typecheck、lint、build 通过；目录全矩阵／失败重试场景和工具 8 组合通过，日志 `/tmp/ash-deslop-final-{tests,lint,build,timeline,tools}.log`。Rust App 443 passed／2 ignored、Web 119 passed，fmt 与 App／Web all-targets Clippy 通过；确认、竞态、观察与崩溃窗口等 38 项集成测试通过。本轮没有访问用户数据库、重启用户服务或提交代码。
 
 二次清查：Babel AST 逐项核对属性读写后，删除无生产调用的 jumpToItem → jumpTo → history／mountTurn／居中滚动整条链路及 stopFollowing 死 helper，保留 PaneJump、anchor 与 restoreAnchor 的正常阅读恢复；删除 BotOverview 未读 channels 参数、内部 FilePreview 未消费的 path／binary 字段、两个未序列化且无消费者的 Rust ToolInputResponse／ToolResultResponse 旧类型。28 个 CSS Module 未发现其它死本地类；仅额外删除两个项目与 PhotoSwipe 均未读取的 preloader 变量，动态 Git 轨道和第三方 RAII／样式接口保留。
 
@@ -64,4 +64,4 @@ Rust 删除同模式双重匹配、恒传 None 的 items_bounded 包装层和死
 
 ## 未扩大范围
 
-同实例物理断线后的阅读范围重建、Debug 固定页与实时事实的覆盖顺序仍按 `frontend-turn-review.md` 记录，不宣称已解决。未实施已暂缓的 Workflow、共享预算账本、Artifact／验收器、受管 Git worktree 回收或 Gemini 原生协议。未提交或推送代码。
+当时未完成同实例断线后阅读范围恢复的完整验收，Debug 的固定结果与实时状态也不按本文作为现行契约。未实施已暂缓的 Workflow、共享预算账本、Artifact／验收器、受管 Git worktree 回收或 Gemini 原生协议。未提交或推送代码。

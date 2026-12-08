@@ -1,5 +1,14 @@
 import { fileReference } from './resource-target';
-import { Marked, Renderer, Tokenizer, type RendererThis, type Token, type TokenizerThis } from 'marked';
+import {
+  Marked,
+  Parser,
+  Renderer,
+  Tokenizer,
+  type RendererThis,
+  type Token,
+  type Tokens,
+  type TokenizerThis,
+} from 'marked';
 import remend from 'remend';
 import DOMPurify from 'dompurify';
 
@@ -159,12 +168,32 @@ export function markdownTokens(source: string, streaming = false) {
   return parser.lexer(streaming ? repairMarkdown(source) : source);
 }
 
-export function markdownHtml(tokens: Token[]): string {
-  const html = parser.parser(tokens);
+function sanitizeMarkdown(html: string): string {
   // Node characterization tests use the escaped renderer; browsers additionally sanitize output.
   return typeof window === 'undefined'
     ? html
     : DOMPurify.sanitize(html, { ADD_ATTR: ['target', 'tabindex'] });
+}
+
+export function markdownHtml(tokens: Token[]): string {
+  return sanitizeMarkdown(parser.parser(tokens));
+}
+
+type RenderedListItem = { raw: string; html: string };
+
+export function markdownListHtml(list: Tokens.List, previous: readonly RenderedListItem[] = []) {
+  // Marked still resolves the whole list (including nested tokens and reference definitions).
+  // Compare rendered items, not source lines: unchanged source can acquire new markup.
+  const { renderer } = new Parser(parser.defaults);
+  const items = list.items.map((item, index) => {
+    const raw = renderer.listitem(item);
+    const cached = previous[index];
+    return cached?.raw === raw ? cached : { raw, html: sanitizeMarkdown(raw) };
+  });
+  // Only independently sanitized items enter this trusted list shell.
+  const tag = list.ordered ? 'ol' : 'ul';
+  const start = list.ordered && list.start !== 1 ? ` start="${escapeHtml(list.start)}"` : '';
+  return { items, html: `<${tag}${start}>\n${items.map(({ html }) => html).join('')}</${tag}>\n` };
 }
 
 export function markdown(text: unknown, streaming = false): string {

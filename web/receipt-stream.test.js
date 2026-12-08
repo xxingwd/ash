@@ -85,13 +85,21 @@ try {
   await prefix.waitFor();
   const group = entry.locator('[data-process-group]').first();
   await group.getByRole('button', { name: '展开过程分组', exact: true }).click();
-  const viewport = group.locator('.process-window');
-  await viewport.locator('[data-item]').first().waitFor({ state: 'attached' });
+  const viewport = entry.locator('.process-window');
+  await group.locator('[data-item]').first().waitFor({ state: 'attached' });
+  await group.evaluate(async (node) => {
+    const slides = node
+      .getAnimations({ subtree: true })
+      .filter((slide) => slide.effect.getTiming().iterations === 1);
+    await Promise.all(slides.map((slide) => slide.finished));
+  });
   await viewport.evaluate((node) => {
     node.dispatchEvent(new WheelEvent('wheel', { deltaY: -20, bubbles: true }));
     node.scrollTop = 120;
   });
-  await page.waitForFunction(() => document.querySelector('.process-window')?.scrollTop > 0);
+  await page.waitForFunction(
+    () => document.querySelector('[data-turn="stream-turn"] .process-window')?.scrollTop > 0,
+  );
   const scroll = await viewport.evaluate((node) => node.scrollTop);
   await page.locator('#message-input').fill('保留中的草稿');
   await select(prefix);

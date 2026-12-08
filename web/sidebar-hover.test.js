@@ -8,6 +8,7 @@ const browser = await chromium.launch({
   args: ['--no-sandbox'],
 });
 const project = { id: 'hover-project', directory: '/fixture/hover', name: 'Hover', archived: false };
+const sessions = ['current-session', 'hover-session'].map((id) => makeTurnSession(id, project.id));
 
 async function checkGroupChevrons(page, container) {
   for (const trigger of await container.locator('.session-group-heading').all()) {
@@ -40,9 +41,7 @@ try {
         case 'model/list':
           return { current: null, choices: [] };
         case 'subscription/subscribe':
-          rpcState.seed(
-            turnFixture(call.params.scope, [project], [makeTurnSession('hover-session', project.id)]),
-          );
+          rpcState.seed(turnFixture(call.params.scope, [project], sessions));
           return null;
         case 'subscription/unsubscribe':
           return null;
@@ -50,8 +49,37 @@ try {
           throw new Error(`Unexpected hover RPC: ${call.method}`);
       }
     });
-    await page.goto(`${base}/sessions/hover-session`, { waitUntil: 'commit' });
+    await page.goto(`${base}/sessions/current-session`, { waitUntil: 'commit' });
     await page.locator('#project-list .project-heading').waitFor();
+    const recentRow = page.locator('.recent-sessions .session-row[data-session="hover-session"]');
+    const projectRow = page.locator('.project-group .session-row[data-session="hover-session"]');
+    const appearance = (row) =>
+      row.evaluate((node) => ({
+        background: getComputedStyle(node.closest('.session-heading')).backgroundColor,
+        color: getComputedStyle(node).color,
+      }));
+    for (const [hovered, other] of [
+      [recentRow, projectRow],
+      [projectRow, recentRow],
+    ]) {
+      await page.mouse.move(0, 0);
+      await other.focus();
+      const idle = await appearance(hovered);
+      const otherIdle = await appearance(other);
+      await hovered.hover();
+      const active = await appearance(hovered);
+      assert.notEqual(active.background, idle.background, 'Only the hovered row gains a background');
+      assert.notEqual(active.color, idle.color, 'The hovered row gains emphasis');
+      assert.deepEqual(await appearance(other), otherIdle, 'The duplicate keeps its idle style');
+      assert.ok(await other.evaluate((node) => node === document.activeElement));
+      await page.mouse.move(0, 0);
+      assert.deepEqual(await appearance(hovered), idle, 'Leaving restores the hovered row’s idle style');
+    }
+    await page.locator('.project-label').click();
+    assert.equal(await projectRow.isVisible(), false);
+    await recentRow.hover();
+    assert.equal(await projectRow.isVisible(), false);
+    await page.locator('.project-label').click();
 
     for (const surface of ['sidebar', 'board']) {
       if (surface === 'board') {
@@ -109,7 +137,7 @@ try {
     await page.close();
   }
   console.log(
-    'Collapsed group arrows stay visible; expanded arrows and plus buttons retain hover, keyboard and narrow-screen behavior in both themes',
+    'Duplicate rows hover independently; group arrows and plus buttons retain hover, keyboard and narrow-screen behavior in both themes',
   );
 } finally {
   await browser.close();

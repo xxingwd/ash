@@ -69,6 +69,7 @@ beforeEach(() => {
     stopping: false,
     usage: { input_tokens: 0, output_tokens: 0, generation_ms: 0 },
     current_step: null,
+    child_count: 0,
   });
   vi.spyOn(subscriptions, 'debugTurns').mockResolvedValue({
     branch_id: null,

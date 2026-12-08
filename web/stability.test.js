@@ -116,7 +116,7 @@ async function fixture() {
     page,
     (call, _socket, rpcState) => {
       calls.push(call.method);
-      if (call.method === 'initialize') return { protocol_version: 21, instance_id: 'fixture-instance' };
+      if (call.method === 'initialize') return { protocol_version: 22, instance_id: 'fixture-instance' };
       if (call.method === 'model/defaults') return { model: 'fixture/coding', child_model: null };
       if (call.method === 'model/list')
         return {
@@ -181,7 +181,15 @@ async function fixture() {
         return {
           range: range('timeline-range', 0, 3),
           rows: [
-            { kind: 'group', ...group, item_count: 2, stats: turn.stats, active: false, failed: false },
+            {
+              kind: 'group',
+              ...group,
+              item_count: 2,
+              stats: turn.stats,
+              active: false,
+              tool_preview: null,
+              failed: false,
+            },
             { kind: 'item', item: answer },
           ],
         };

@@ -90,5 +90,5 @@ Session 不保证运行能力一致；严格资源选择只会拒绝缺失项，
 - 后续[工作区引用](workspaces.md)独立提供已有 Project 执行位置，不引入通用来源工厂、第二执行后端、可插拔压缩策略或持久 Workflow。
   Workflow／Git 流程和 RESULT-03—05 继续待定。
 
-测试与实际执行结果在 [统一 TODO](../todo.md)／本轮迭代记录中维护；定向示例不是 live-provider 或
+测试与实际执行结果见[迭代记录](iteration-baseline.md)；定向示例不是 live-provider 或
 全平台验证，不操作运行中的服务和用户数据。

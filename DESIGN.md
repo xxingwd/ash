@@ -645,15 +645,12 @@ enter that prefix.
 
 ## Project terminals
 
-`ash-app` owns project terminal identities and a private tmux socket namespace derived from the
-canonical data directory. tmux owns the Shell, screen and history; terminal lists come from live
-tmux sessions, without a second SQLite registry. Explicit creation supplies a `TerminalId`; repeating
-creation of a live identity returns that session. List and attach never create a Shell.
+`ash-app` owns project terminal identities, native PTYs, and the authoritative screen and scrollback.
+Explicit creation supplies a `TerminalId`; repeating creation of a live identity returns that
+session. List and attach do not start a shell, and the live registry is not stored in SQLite.
 
-`ash-web` owns only attach-client PTYs and WebSocket forwarding. Disconnect, refresh, project switches
-and App shutdown release the attach client, leaving the tmux session alive. Reap the attach client
-before dropping portable-pty's writer, whose Drop otherwise sends newline/EOF to the Shell.
-Explicit terminal stop kills the exact project's session; a natural Shell exit also removes it.
-Archiving a project and deleting/archiving Agent sessions preserve terminals. The current project
-remove operation archives; a future permanent project deletion must end its terminals before deleting
-the project. Host/container/tmux-server termination does not replay commands or rebuild sessions.
+`ash-web` attaches to a live terminal at a consistent screen snapshot and forwards input and
+subsequent screen updates. Refresh, disconnect, hide and project switch release only the browser
+attachment. Explicit stop, natural shell exit and normal App shutdown close the terminal.
+Project archive and Agent actions do not stop Web terminals. Restart does not restore or rerun a
+shell, Vim, or SSH. AI command sessions do not share this PTY, its input, or its output.

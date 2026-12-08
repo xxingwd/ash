@@ -4,7 +4,7 @@ import { IconButton } from './icon-button';
 import { Tooltip, TooltipTrigger } from './tooltip';
 import { ToggleButton } from '@kobalte/core/toggle-button';
 import { Show, createEffect, createMemo, createSignal, on, type JSX } from 'solid-js';
-import { createAbortableResource } from '../resource';
+import { createPreviewResource } from '../preview-resource';
 import { readFile } from '../workspace-api';
 import type { ResourceView } from '../detail-state';
 import { type PreviewTarget } from '../inspector';
@@ -21,7 +21,13 @@ function FileContent(props: {
   navigation?: JSX.Element;
   view: ResourceView;
 }) {
-  const [result, { refetch, lastValue }] = createAbortableResource(() => props.target, readFile);
+  const {
+    value: lastValue,
+    error,
+    pending,
+    initialLoading,
+    refetch,
+  } = createPreviewResource(() => props.target, readFile);
   const [reading, setReading] = props.view.reading;
   const [imageError, setImageError] = createSignal(false);
   createEffect(
@@ -33,7 +39,7 @@ function FileContent(props: {
   const text = createMemo(() => lastValue()?.text ?? '');
   createEffect(() => {
     const file = lastValue();
-    if (result.error || (file && !file.image)) props.view.ready[1](true);
+    if (error() || (file && !file.image)) props.view.ready[1](true);
   });
   return (
     <>
@@ -57,7 +63,7 @@ function FileContent(props: {
             </Show>
             <IconButton
               class="icon-button"
-              disabled={result.loading}
+              disabled={pending()}
               aria-label="刷新预览"
               tooltip="刷新预览"
               onClick={() => refetch()}
@@ -78,77 +84,87 @@ function FileContent(props: {
       >
         <ResourceTitle directory={props.target.directory} path={props.target.path} />
       </ResourceHeader>
-      <Show when={!result.error} fallback={<p class="resource-error">{result.error?.message}</p>}>
-        <Show when={lastValue()}>
-          {(file) => (
+      <Show when={error()}>
+        {(failure) => (
+          <p class="resource-error" role="alert">
+            {failure().message}
+          </p>
+        )}
+      </Show>
+      <Show when={initialLoading()}>
+        <p class="resource-empty" role="status">
+          正在读取文件…
+        </p>
+      </Show>
+      <Show when={lastValue()}>
+        {(file) => (
+          <Show
+            when={file().text !== null}
+            fallback={
+              <Show
+                when={file().image}
+                fallback={<p class="resource-empty">二进制文件暂不支持预览，请下载查看。</p>}
+              >
+                {(image) => (
+                  <ScrollArea
+                    position={props.view.scroll}
+                    class="image-preview resource-scroll"
+                    tabIndex={0}
+                    aria-label="图片预览"
+                  >
+                    <img
+                      src={String(image())}
+                      alt={props.target.path}
+                      hidden={imageError()}
+                      onLoad={() => props.view.ready[1](true)}
+                      onError={() => {
+                        setImageError(true);
+                        props.view.ready[1](true);
+                      }}
+                    />
+                    <Show when={imageError()}>
+                      <p class="resource-error">图片无法预览，请下载查看。</p>
+                    </Show>
+                  </ScrollArea>
+                )}
+              </Show>
+            }
+          >
             <Show
-              when={file().text !== null}
+              when={reading() && /\.(md|markdown|html?)$/i.test(props.target.path)}
               fallback={
-                <Show
-                  when={file().image}
-                  fallback={<p class="resource-empty">二进制文件暂不支持预览，请下载查看。</p>}
-                >
-                  {(image) => (
-                    <ScrollArea
-                      position={props.view.scroll}
-                      class="image-preview resource-scroll"
-                      tabIndex={0}
-                      aria-label="图片预览"
-                    >
-                      <img
-                        src={String(image())}
-                        alt={props.target.path}
-                        hidden={imageError()}
-                        onLoad={() => props.view.ready[1](true)}
-                        onError={() => {
-                          setImageError(true);
-                          props.view.ready[1](true);
-                        }}
-                      />
-                      <Show when={imageError()}>
-                        <p class="resource-error">图片无法预览，请下载查看。</p>
-                      </Show>
-                    </ScrollArea>
-                  )}
-                </Show>
+                <FileViewer
+                  position={props.view.scroll}
+                  text={text()}
+                  path={props.target.path}
+                  line={props.view.line[0]()}
+                />
               }
             >
               <Show
-                when={reading() && /\.(md|markdown|html?)$/i.test(props.target.path)}
+                when={/\.html?$/i.test(props.target.path)}
                 fallback={
-                  <FileViewer
+                  <ScrollArea
                     position={props.view.scroll}
-                    text={text()}
-                    path={props.target.path}
-                    line={props.view.line[0]()}
-                  />
+                    class="markdown-preview resource-scroll"
+                    tabIndex={0}
+                    aria-label="Markdown 预览"
+                  >
+                    <Markdown text={text()} directory={props.target.directory} />
+                  </ScrollArea>
                 }
               >
-                <Show
-                  when={/\.html?$/i.test(props.target.path)}
-                  fallback={
-                    <ScrollArea
-                      position={props.view.scroll}
-                      class="markdown-preview resource-scroll"
-                      tabIndex={0}
-                      aria-label="Markdown 预览"
-                    >
-                      <Markdown text={text()} directory={props.target.directory} />
-                    </ScrollArea>
-                  }
-                >
-                  <iframe
-                    class="web-preview html-preview"
-                    title={`HTML 预览：${props.target.path}`}
-                    srcdoc={text()}
-                    sandbox="allow-scripts allow-forms"
-                    referrerPolicy="no-referrer"
-                  />
-                </Show>
+                <iframe
+                  class="web-preview html-preview"
+                  title={`HTML 预览：${props.target.path}`}
+                  srcdoc={text()}
+                  sandbox="allow-scripts allow-forms"
+                  referrerPolicy="no-referrer"
+                />
               </Show>
             </Show>
-          )}
-        </Show>
+          </Show>
+        )}
       </Show>
     </>
   );

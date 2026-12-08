@@ -1,3 +1,4 @@
+import { createDelayedLoading } from '../delayed-loading';
 import { createEffect, on, Show } from 'solid-js';
 import { createAbortableResource } from '../resource';
 import { readPath } from '../workspace-api';
@@ -17,6 +18,7 @@ export function ExplorerPanel(props: {
     () => (props.path ? { directory: props.directory, path: props.path } : false),
     (source, signal) => readPath(source.directory, source.path, signal),
   );
+  const initialLoading = createDelayedLoading(() => entry.loading);
   return (
     <Show
       when={!entry.error}
@@ -26,6 +28,11 @@ export function ExplorerPanel(props: {
         </p>
       }
     >
+      <Show when={initialLoading()}>
+        <p class="resource-empty" role="status">
+          正在读取路径…
+        </p>
+      </Show>
       <Show when={!props.path || entry()}>
         <Show when={props.path ? entry() : { path: props.directory, directory: true }} keyed>
           {(initial) => (

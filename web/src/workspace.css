@@ -114,7 +114,7 @@
   flex-shrink: 0;
   border-radius: 5px;
   color: var(--muted);
-  font-size: 0.75rem;
+  font-size: var(--font-size-caption);
   transition:
     background-color var(--motion-fast) var(--motion-ease-standard),
     color var(--motion-fast) var(--motion-ease-standard);
@@ -254,7 +254,7 @@
   min-height: 30px;
   padding: 2px 4px;
   border-bottom: 1px solid var(--line);
-  font-size: 0.75rem;
+  font-size: var(--font-size-caption);
 }
 .resource-heading > svg {
   width: 14px;
@@ -337,7 +337,7 @@
   overflow: hidden;
   text-overflow: ellipsis;
   color: var(--quiet);
-  font-size: 0.6875rem;
+  font-size: var(--font-size-caption);
 }
 .resource-scroll {
   flex: 1;
@@ -351,7 +351,7 @@
   padding: 16px;
   margin: 0;
   color: var(--muted);
-  font-size: 0.75rem;
+  font-size: var(--font-size-caption);
   line-height: 1.7;
   overflow-wrap: anywhere;
 }
@@ -382,7 +382,7 @@
   padding: 2px 3px;
   background: transparent;
   color: var(--muted);
-  font-size: 0.6875rem;
+  font-size: var(--font-size-caption);
   white-space: nowrap;
 }
 .resource-switch button[data-selected] {
@@ -406,7 +406,7 @@
   padding: 24px;
   text-align: center;
   color: var(--quiet);
-  font-size: 0.75rem;
+  font-size: var(--font-size-caption);
 }
 .resource-blank > svg {
   width: 26px;
@@ -427,7 +427,7 @@
   align-items: center;
   gap: 8px;
   min-width: 0;
-  font-size: 0.8125rem;
+  font-size: var(--font-size-label);
   font-weight: 500;
 }
 .agent-identity > span {
@@ -446,7 +446,7 @@
   flex-shrink: 0;
   gap: 6px;
   color: var(--muted);
-  font-size: 0.75rem;
+  font-size: var(--font-size-caption);
 }
 .agent-meta {
   display: flex;
@@ -455,7 +455,7 @@
   min-width: 0;
   margin-bottom: 8px;
   color: var(--quiet);
-  font-size: 0.75rem;
+  font-size: var(--font-size-caption);
 }
 .agent-meta-text {
   min-width: 0;
@@ -503,7 +503,7 @@
   background: transparent;
   color: var(--muted);
   text-align: left;
-  font-size: 0.8125rem;
+  font-size: var(--font-size-label);
 }
 .agent-row:hover,
 .agent-row.selected {
@@ -513,7 +513,7 @@
 .agent-row small {
   flex-shrink: 0;
   color: var(--quiet);
-  font-size: 0.75rem;
+  font-size: var(--font-size-caption);
 }
 .agent-row > span {
   min-width: 0;
@@ -539,7 +539,7 @@
   border-radius: 0;
   background: transparent;
   color: var(--muted);
-  font-size: 0.75rem;
+  font-size: var(--font-size-caption);
   text-align: left;
 }
 .file-tree-row:hover,
@@ -587,7 +587,7 @@
   min-width: 16px;
   text-align: center;
   color: var(--muted);
-  font-size: 0.6875rem;
+  font-size: var(--font-size-caption);
   font-weight: 500;
 }
 .git-status:is([data-status='D'], [data-status='U']) {
@@ -651,7 +651,7 @@
   color: var(--text);
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: 0.75rem;
+  font-size: var(--font-size-caption);
 }
 .commit-meta {
   display: flex;
@@ -660,14 +660,14 @@
   min-width: 0;
   overflow: hidden;
   color: var(--quiet);
-  font-size: 0.6875rem;
+  font-size: var(--font-size-caption);
   white-space: nowrap;
 }
 .commit-meta code {
   flex-shrink: 0;
   color: var(--muted);
   font-family: var(--font-code);
-  font-size: 0.6875rem;
+  font-size: var(--font-size-caption);
 }
 .commit-author {
   flex: 0 1 auto;
@@ -694,7 +694,7 @@
   color: var(--muted);
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: 0.6875rem;
+  font-size: var(--font-size-caption);
   line-height: 1.4;
 }
 .commit-ref[data-kind='head'] {
@@ -723,7 +723,7 @@
   margin-right: 6px;
   color: var(--quiet);
   font-family: var(--font-code);
-  font-size: 0.6875rem;
+  font-size: var(--font-size-caption);
 }
 /* The subject is a commit's identity; secondary labels yield before it truncates. */
 @container (max-width: 320px) {
@@ -743,7 +743,7 @@
 .commit-limit {
   margin: 4px 6px 8px;
   color: var(--quiet);
-  font-size: 0.6875rem;
+  font-size: var(--font-size-caption);
   text-align: center;
 }
 .source-view,
@@ -760,7 +760,7 @@
   display: inline-flex;
   flex-shrink: 0;
   gap: 6px;
-  font-size: 0.6875rem;
+  font-size: var(--font-size-caption);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
@@ -775,7 +775,7 @@
   padding: 12px;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
-  font: 0.75rem/1.8 var(--font-code);
+  font: var(--font-size-caption)/1.8 var(--font-code);
 }
 .diff-fallback-line {
   display: grid;
@@ -836,6 +836,8 @@
   flex: 1;
   min-width: 0;
   min-height: 0;
+  /* Another attachment may own a larger grid; clip it without scrolling the host. */
+  overflow: clip;
   background: var(--canvas);
   color: var(--text);
 }
@@ -859,7 +861,7 @@
   margin: 0;
   background: var(--canvas);
   color: var(--muted);
-  font-size: 0.75rem;
+  font-size: var(--font-size-caption);
 }
 .terminal-notice {
   display: flex;
@@ -870,7 +872,7 @@
   padding: 0 10px;
   border-top: 1px solid var(--line);
   color: var(--muted);
-  font-size: 0.75rem;
+  font-size: var(--font-size-caption);
 }
 .terminal-notice > span {
   min-width: 0;
@@ -887,7 +889,7 @@
   border-radius: 5px;
   background: transparent;
   color: var(--text);
-  font-size: 0.75rem;
+  font-size: var(--font-size-caption);
 }
 .terminal-reconnect:hover {
   background: var(--surface);
@@ -962,7 +964,7 @@
   .file-tree-row {
     height: 44px;
     min-height: 44px;
-    font-size: 0.8125rem;
+    font-size: var(--font-size-label);
   }
   .workspace-tab,
   .tab-close,

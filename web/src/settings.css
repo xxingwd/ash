@@ -293,48 +293,14 @@
 .provider-section {
   margin-bottom: 0;
 }
-.provider-heading,
-.settings-item-row {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  min-width: 0;
-  padding-block: var(--space-1);
-}
-.provider-heading {
-  padding-right: 0;
-}
-.provider-trigger,
-.settings-item-trigger {
-  display: flex;
-  flex: 1;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-  min-height: var(--control-height);
-  padding: var(--space-1) 0;
-  border: 0;
-  border-radius: var(--control-radius);
-  background: transparent;
-  color: var(--text);
-  text-align: left;
-}
-:is(.provider-trigger, .settings-item-trigger):hover {
-  background: var(--surface);
-}
-:is(.provider-trigger, .settings-item-trigger, .settings-advanced-trigger) > svg {
+.settings-advanced-trigger > svg {
   flex-shrink: 0;
   width: 14px;
   height: 14px;
   color: var(--muted);
 }
-:is(.provider-trigger, .settings-item-trigger, .settings-advanced-trigger)[aria-expanded='true'] > svg {
+.settings-advanced-trigger[aria-expanded='true'] > svg {
   transform: rotate(90deg);
-}
-:is(.provider-trigger, .settings-item-trigger) strong {
-  min-width: 0;
-  overflow-wrap: anywhere;
-  font-weight: 500;
 }
 .provider-trigger > span {
   flex-shrink: 0;
@@ -585,7 +551,7 @@
 }
 .command-option span {
   display: block;
-  font-size: 0.8125rem;
+  font-size: var(--font-size-label);
   overflow-wrap: anywhere;
 }
 .command-option small {
@@ -683,7 +649,7 @@
     padding-block: 12px;
   }
   .font-search {
-    font-size: 1rem;
+    font-size: var(--font-size-title);
   }
   .command-option {
     gap: 8px;
@@ -695,13 +661,11 @@
   .font-trigger,
   .font-option,
   .settings-advanced-trigger,
-  .settings-add-row,
-  .provider-trigger,
-  .settings-item-trigger {
+  .settings-add-row {
     min-height: var(--control-height-touch);
   }
   .font-option {
-    font-size: 1rem;
+    font-size: var(--font-size-title);
   }
   .font-trigger {
     min-width: var(--control-height-touch);

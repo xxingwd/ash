@@ -307,6 +307,10 @@ impl Runtime {
             }
         }
         while self.bot_schedules.join().await.is_some() {}
+        #[cfg(target_os = "linux")]
+        if !crate::agent_terminal::wait_cleanup(self.store.agent_terminals.cancel_all()).await {
+            tracing::warn!("private terminal cleanup is still in progress during shutdown");
+        }
         self.store.observers.lock().shutdown();
         self.resources.close().await;
         let _model_save = self.store.model_save.lock().await;
@@ -1485,6 +1489,8 @@ impl Runtime {
             .lock()
             .disarm(id, crate::GoalDisarmReason::Stop);
         self.bot_schedules.cancel_bot(id);
+        #[cfg(target_os = "linux")]
+        self.store.agent_terminals.cancel_scope(id);
         self.stopping.entry(id).or_default();
         let affected = self
             .active
@@ -1588,6 +1594,10 @@ impl Runtime {
                     .iter()
                     .any(|id| self.store.control.read().branches.contains(id))
             {
+                #[cfg(target_os = "linux")]
+                if !crate::agent_terminal::wait_cleanup(self.store.agent_terminals.cancel_scope(scope)).await {
+                    tracing::warn!(%scope, "private terminal cleanup is still in progress while settling Stop");
+                }
                 let settled = |runtime: &Self| {
                     let mut flags = runtime.store.control.write();
                     flags.scopes.remove(&scope);
@@ -1681,6 +1691,8 @@ impl Runtime {
         self.shutting_down = true;
         self.store.observers.lock().stop_admission();
         self.store.control.write().shutdown = true;
+        #[cfg(target_os = "linux")]
+        self.store.agent_terminals.cancel_all();
         self.store.shutdown.cancel();
         drop(self.store.drain_waits.take());
         self.store.pending_host_waits.lock().clear();

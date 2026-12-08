@@ -46,7 +46,7 @@ const card = (id) => projectCards.locator(`.agent-card[data-session="${id}"]`);
 const sidebar = page.locator('[data-sidebar-projects] .project-group .session-list');
 const order = (host) =>
   host
-    .locator(':scope > .row-menu-anchor > [data-session], :scope > .session-node .session-row')
+    .locator(':scope > .row-menu-anchor > [data-session], :scope > .row-menu-anchor .session-row')
     .evaluateAll((nodes) => nodes.map((n) => n.dataset.session));
 try {
   await page.goto(`${process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:5198'}/board`, {
@@ -56,7 +56,7 @@ try {
   await projectCards.locator('.agent-card').first().waitFor();
   assert.equal(await projectCards.locator('.agent-card').count(), 6);
   assert.equal(await page.locator('[data-board-recent] .agent-card').count(), 6);
-  assert.equal(await page.locator('.recent-sessions > .session-node').count(), 6);
+  assert.equal(await page.locator('.recent-sessions .session-row').count(), 6);
   const boardRecent = page.locator('main .session-group').first();
   const boardProject = projectCards.locator('..').locator('..');
   const sidebarRecent = page.locator('#project-list > .session-group').nth(0);

@@ -7,6 +7,21 @@ export type PreviewTarget =
   | { kind: 'git'; directory: string; path: string; staged: boolean }
   | { kind: 'commit'; directory: string; hash: string; subject: string };
 
+export function previewTargetKey(target: PreviewTarget): string {
+  switch (target.kind) {
+    case 'url':
+      return JSON.stringify([target.kind, target.url]);
+    case 'file':
+      return JSON.stringify([target.kind, target.directory, target.path]);
+    case 'git':
+      return JSON.stringify([target.kind, target.directory, target.path, target.staged]);
+    case 'edit':
+      return JSON.stringify([target.kind, target.directory, target.path, target.edits]);
+    case 'commit':
+      return JSON.stringify([target.kind, target.directory, target.hash]);
+  }
+}
+
 // Parse output paths without treating identifiers, shell commands or URL schemes as files.
 export function fileReference(value: string): { path: string; line?: number } | undefined {
   const text = value.trim();

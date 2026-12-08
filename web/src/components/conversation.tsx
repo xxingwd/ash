@@ -1,4 +1,5 @@
 import {
+  batch,
   children,
   createEffect,
   createMemo,
@@ -12,7 +13,7 @@ import {
   untrack,
 } from 'solid-js';
 import { Button } from '@kobalte/core/button';
-import { facts, conversation, itemContent, header, directoryMutationBlocked, ui } from '../store';
+import { facts, conversation, header, directoryMutationBlocked, ui } from '../store';
 import { usePane } from '../session-context';
 import { disclosureKey } from '../pane-state';
 import { sessionIdOf, directoryOf, projectOf, sessionOf, branchReady, viewOf } from '../pane-target';
@@ -20,16 +21,21 @@ import { subscriptions } from '../subscriptions';
 import { actions } from '../actions';
 import { openCommandPalette, openProjectDialog } from '../overlays';
 import { createConversationScroll } from '../conversation-scroll';
+import { createDelayedLoading } from '../delayed-loading';
 import { bindTailPause, prepareDisclosure } from '../reading';
 import { isAssistantText, itemCursor, reconcileTimeline, type TimelineEntry } from '../timeline';
+import { displayToolName } from '../tool-display';
 import { turnStatsLabels } from '../turn-stats';
 import type { ItemCursor, TimelineRow, TurnView } from '../protocol';
 import { ScrollArea } from './scroll-area';
 import { MessageList, type MessageListControls } from './message-list';
 import { ItemPlacement, type ItemNodes } from './item-placement';
 import { createProcessViewport } from './process-viewport';
+import { createTurnProcessScroll } from './turn-process-scroll';
+import { createDisclosureSlide } from './disclosure-slide';
 import { createTimelineReader, createGroupReader } from '../timeline-reader';
 import { ItemStep } from './step';
+import { ToolRow } from './tool-row';
 import { MessageStatus } from './message-status';
 import { StepCopyButton } from './copy-button';
 import { WithdrawInput } from './withdraw-input';
@@ -41,6 +47,7 @@ import styles from './conversation.module.css';
 
 export function Conversation() {
   const pane = usePane();
+  const active = () => pane.active?.() !== false;
   const ownerId = () => sessionIdOf(pane.target());
   const botMode = createMemo(() => {
     header.version();
@@ -60,10 +67,11 @@ export function Conversation() {
       : [];
   });
   type HistoryRead =
-    | { kind: 'loading'; release?: (restore: boolean) => void }
+    | { kind: 'loading'; direction: 'before' | 'after'; release?: (apply?: () => void) => void }
     | { kind: 'failed'; message: string; direction: 'before' | 'after' };
   const [historyRead, setHistoryRead] = createSignal<HistoryRead>();
   const loading = () => historyRead()?.kind === 'loading';
+  const showHistoryLoading = createDelayedLoading(loading);
   const error = () => {
     const read = historyRead();
     return read?.kind === 'failed' ? read.message : '';
@@ -72,6 +80,9 @@ export function Conversation() {
     const id = sessionIdOf(pane.target());
     return id ? (subscriptions.sessionFailure(id) ?? actions.history.error(id)) : undefined;
   });
+  const showInitialLoading = createDelayedLoading(
+    () => !sessionLoadError() && !!sessionIdOf(pane.target()) && !viewOf(pane.target())?.loaded,
+  );
   const historyTarget = createMemo(() => {
     conversation.version();
     const session = sessionOf(pane.target());
@@ -80,83 +91,76 @@ export function Conversation() {
   });
   const clearHistoryRead = () => {
     const read = historyRead();
-    if (read?.kind === 'loading') read.release?.(false);
+    if (read?.kind === 'loading') read.release?.();
     setHistoryRead(undefined);
   };
   let frame = 0;
   const scroll = createConversationScroll({
-    reading: () => pane.reading(),
+    reading: () => (active() ? pane.reading() : null),
     host: () => viewport,
     tail: () => tail,
     restoreAnchor: (target, offset) => list?.restore(target, offset) ?? false,
     onScrollAway: () => scheduleHistory(),
   });
-  const loadHistory = async (direction: 'before' | 'after') => {
+  const loadHistory = async (direction: 'before' | 'after', cursor: string) => {
     const target = historyTarget();
     const session = sessionOf(pane.target());
-    const cursor = session && facts.content(session.id)[direction]();
-    if (!target || !session || !cursor || loading()) return;
-    const anchor = [...viewport.querySelectorAll<HTMLElement>('.conversation-slot')].find(
-      (node) => node.getBoundingClientRect().bottom > viewport.getBoundingClientRect().top,
-    );
-    const read: HistoryRead = { kind: 'loading', release: list?.hold(anchor) };
+    if (!active() || !target || !session || loading()) return;
+    const read: HistoryRead = { kind: 'loading', direction, release: list?.hold() };
     setHistoryRead(read);
-    // Adding the loading row must not move the reader; hold again after it is in flow
-    // so the eventual page merge is anchored to the position actually being read.
-    read.release?.(true);
-    read.release = list?.hold(anchor);
     let failure: string | undefined;
     try {
       await actions.history.loadPage(session.id, session.selected_branch_id, {
         kind: direction,
         turn_id: cursor,
       });
-      if (historyRead() === read && historyTarget() === target) conversation.publish();
     } catch (error) {
       failure = error instanceof Error ? error.message : String(error);
-    } finally {
-      if (historyRead() === read)
-        requestAnimationFrame(() => {
-          if (historyRead() !== read) return;
-          const current = historyTarget() === target;
-          setHistoryRead(current && failure ? { kind: 'failed', message: failure, direction } : undefined);
-          read.release?.(current);
-          scheduleHistory();
-        });
     }
+    if (historyRead() !== read) return;
+    if (historyTarget() !== target) {
+      clearHistoryRead();
+      return;
+    }
+    const apply = () =>
+      batch(() => {
+        setHistoryRead(failure ? { kind: 'failed', message: failure, direction } : undefined);
+        if (!failure) conversation.publish();
+      });
+    if (read.release) read.release(apply);
+    else apply();
+    scheduleHistory();
   };
   function scheduleHistory() {
-    if (frame) return;
+    if (!active() || frame) return;
     frame = requestAnimationFrame(() => {
       frame = 0;
       const session = sessionIdOf(pane.target());
+      const height = viewport?.clientHeight;
       if (
+        !active() ||
         !session ||
-        !viewport?.clientHeight ||
+        !height ||
         loading() ||
         error() ||
         scroll.dragging() ||
         window.getSelection()?.toString() ||
-        (!facts.content(session).before() && !facts.content(session).after()) ||
         !historyTarget()
       )
         return;
-      const reading = pane.reading();
-      if (
-        facts.content(session).before() &&
-        ((reading.following && viewport.scrollHeight <= viewport.clientHeight + 1) ||
-          (!reading.following && viewport.scrollTop <= Math.min(480, viewport.clientHeight / 2)))
-      )
-        void loadHistory('before');
-      else if (
-        facts.content(session).after() &&
-        viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight <=
-          Math.min(480, viewport.clientHeight / 2)
-      )
-        void loadHistory('after');
+      const top = viewport.scrollTop;
+      const lastTop = viewport.scrollHeight - height;
+      const threshold = Math.min(480, height / 2);
+      const nearBefore = pane.reading().following ? lastTop <= 1 : top <= threshold;
+      const nearAfter = lastTop - top <= threshold;
+      if (!nearBefore && !nearAfter) return;
+      const { before, after } = facts.content(session).historyEdges();
+      if (nearBefore && before) void loadHistory('before', before);
+      else if (nearAfter && after) void loadHistory('after', after);
     });
   }
   createEffect(() => {
+    if (!active()) return;
     conversation.version();
     scheduleHistory();
     scroll.schedule();
@@ -167,11 +171,17 @@ export function Conversation() {
       scheduleHistory();
     }),
   );
-  onMount(() => onCleanup(bindTailPause(viewport, scroll.beforeDisclosure)));
-  document.addEventListener('selectionchange', scheduleHistory);
+  onMount(() => onCleanup(bindTailPause(viewport, () => scroll.beforeDisclosure())));
+  createEffect(() => {
+    if (!active()) return;
+    document.addEventListener('selectionchange', scheduleHistory);
+    onCleanup(() => {
+      document.removeEventListener('selectionchange', scheduleHistory);
+      cancelAnimationFrame(frame);
+      frame = 0;
+    });
+  });
   onCleanup(() => {
-    document.removeEventListener('selectionchange', scheduleHistory);
-    cancelAnimationFrame(frame);
     clearHistoryRead();
   });
   const origin = () => {
@@ -295,14 +305,17 @@ export function Conversation() {
                 class="text-button"
                 onClick={() => {
                   const read = historyRead();
-                  if (read?.kind === 'failed') void loadHistory(read.direction);
+                  const id = sessionIdOf(pane.target());
+                  const cursor =
+                    id && read?.kind === 'failed' && facts.content(id).historyEdges()[read.direction];
+                  if (read?.kind === 'failed' && cursor) void loadHistory(read.direction, cursor);
                 }}
               >
                 重试
               </Button>
             </div>
           </Show>
-          <Show when={loading()}>
+          <Show when={showHistoryLoading() && historyRead()?.direction === 'before'}>
             <TranscriptLoading />
           </Show>
           <Show when={sessionLoadError()}>
@@ -324,12 +337,18 @@ export function Conversation() {
               </div>
             )}
           </Show>
-          <Show when={!sessionLoadError() && sessionIdOf(pane.target()) && !viewOf(pane.target())?.loaded}>
+          <Show when={showInitialLoading()}>
             <p class="resource-empty" role="status">
               <Spinner /> 正在加载会话…
             </p>
           </Show>
-          <Show when={!ids().length && viewOf(pane.target())?.loaded && !pane.readOnly()}>
+          <Show
+            when={
+              !ids().length &&
+              !pane.readOnly() &&
+              (pane.target().kind === 'project' || viewOf(pane.target())?.loaded)
+            }
+          >
             <div class="welcome draft-welcome">
               <AshLogo />
               <h2>想做点什么？</h2>
@@ -373,6 +392,9 @@ export function Conversation() {
             }}
             render={(id) => <TurnRow id={id} latest={ids().at(-1) === id} />}
           />
+          <Show when={showHistoryLoading() && historyRead()?.direction === 'after'}>
+            <TranscriptLoading />
+          </Show>
         </Show>
         <div ref={tail} aria-hidden="true" />
       </ScrollArea>
@@ -397,13 +419,41 @@ function TurnRow(props: { id: string; latest: boolean }) {
     const branch = session && facts.sessions.get(session)?.selected_branch_id;
     return session && branch ? facts.content(session).visibleItemsFor(branch, props.id) : [];
   });
-  const running = () => turn()?.state.kind === 'running';
-  const outerKey = () => disclosureKey(props.id, running());
-  const outerOpen = () => pane.reading().disclosures[outerKey()] ?? running();
   const [protectedOuter, setProtectedOuter] = createSignal(false);
   let outerBody!: HTMLDivElement;
+  const phase = createMemo<{ running: boolean; held: boolean }>(
+    (previous) => {
+      const running = turn()?.state.kind === 'running';
+      if (previous.running === running) return previous;
+      const held =
+        !running &&
+        untrack(() => {
+          if (pane.active?.() === false || !outerBody?.clientHeight) return false;
+          if (protectedOuter() || process.readingAway()) return true;
+          prepareDisclosure(outerBody, false);
+          return false;
+        });
+      return { running, held };
+    },
+    { running: false, held: false },
+  );
+  const running = () => phase().running;
+  const outerKey = () => disclosureKey(props.id, running());
+  const outerOpen = createMemo(() => pane.reading().disclosures[outerKey()] ?? (running() || phase().held));
+  const process = createTurnProcessScroll({
+    id: props.id,
+    reading: pane.reading,
+    active: () => pane.active?.() !== false,
+    open: outerOpen,
+  });
+  const outerSlide = createDisclosureSlide(
+    () => outerBody,
+    outerOpen,
+    () => directoryReady(),
+  );
   onMount(() => {
     const protect = () => {
+      if (pane.active?.() === false) return;
       const selection = window.getSelection();
       setProtectedOuter(
         outerBody.contains(document.activeElement) ||
@@ -432,6 +482,7 @@ function TurnRow(props: { id: string; latest: boolean }) {
     },
     open: outerOpen,
     running,
+    active: pane.active,
   });
   const { pages, rows: directory, load, loading, error: pageError, retry } = reader;
   const members = createMemo(() => items().map(({ id, position }) => ({ id, position })), [], {
@@ -589,8 +640,7 @@ function TurnRow(props: { id: string; latest: boolean }) {
     (id) => {
       const overview = createMemo(() => {
         conversation.version();
-        itemContent.version();
-        return viewOf(pane.target())?.content?.items.get(id);
+        return viewOf(pane.target())?.content?.readItem(id);
       });
       const content = children(() => (
         <Show when={turn() && !!observed() && overview()}>
@@ -628,8 +678,14 @@ function TurnRow(props: { id: string; latest: boolean }) {
             >
               <ProcessGroup
                 turn={turn()!}
+                disclosureRunning={running() || phase().held}
+                viewport={process.viewport}
+                anchor={process.anchor}
+                onLayout={process.schedule}
+                pinGroup={process.pinGroup}
                 row={current() as DirectoryGroup}
                 active={active() && outerOpen()}
+                parentExiting={active() && outerSlide.exiting()}
                 staging={groups().staging}
                 nodes={nodes()}
                 demand={(ids) => demandMembers(id, ids)}
@@ -647,16 +703,20 @@ function TurnRow(props: { id: string; latest: boolean }) {
     !!outerBoundary('before') ||
     !!outerBoundary('after') ||
     groups().current.some((row) => row.id !== finalItem());
+  const showDirectoryLoading = createDelayedLoading(
+    () => outerOpen() && !running() && loading() && !pages().length,
+  );
+  const directoryRows = createMemo(() =>
+    groups()
+      .display.filter((row) => row.id !== finalItem())
+      .map((row) => row.id),
+  );
+  const directoryReady = () => directoryRows().length > 0 || showDirectoryLoading();
+  const directoryVisible = () => ((outerOpen() && hasProcess()) || protectedOuter()) && directoryReady();
   return (
     <Show when={turn()}>
       {(value) => (
         <div class="conversation-entry" data-turn={props.id} aria-busy={running()}>
-          <ItemBoundary
-            cursor={outerOpen() ? outerBoundary('before') : null}
-            loading={loading()}
-            error={pageError()}
-            load={(cursor) => void load({ kind: 'before', cursor })}
-          />
           <Show when={initialInput()}>{(id) => <ItemPlacement ids={[id()]} nodes={nodes()} />}</Show>
           <div
             class="conversation-message assistant-message"
@@ -668,7 +728,11 @@ function TurnRow(props: { id: string; latest: boolean }) {
               open={outerOpen()}
               onToggle={(node) => {
                 prepareDisclosure(node, false);
-                pane.reading().setDisclosure(outerKey(), !outerOpen());
+                const next = !outerOpen();
+                batch(() => {
+                  if (next || (directoryVisible() && !protectedOuter())) outerSlide.play(next);
+                  pane.reading().setDisclosure(outerKey(), next);
+                });
               }}
             />
             <Show when={pageError()}>
@@ -681,19 +745,51 @@ function TurnRow(props: { id: string; latest: boolean }) {
             </Show>
             <div
               ref={outerBody}
-              class={styles.directory}
-              hidden={(!outerOpen() || !hasProcess()) && !protectedOuter()}
+              class={styles.disclosure}
+              hidden={!directoryVisible() && !outerSlide.exiting()}
+              inert={outerSlide.exiting() && !directoryVisible()}
             >
-              <Show when={loading() && !pages().length}>
-                <TranscriptLoading />
-              </Show>
-              <ItemPlacement
-                ids={groups()
-                  .display.filter((row) => row.id !== finalItem())
-                  .map((row) => row.id)}
-                nodes={rowNodes()}
-                staging={groups().staging}
-              />
+              <div class={styles.disclosureTrack}>
+                <ScrollArea
+                  ref={process.setViewport}
+                  class={`process-window ${styles.processWindow}`}
+                  tabIndex={0}
+                  aria-label="执行过程"
+                  onSizeChange={process.schedule}
+                  onScroll={process.onScroll}
+                  onScrollDragChange={process.onDragChange}
+                  onTouchMove={process.pause}
+                  onWheel={(event) => {
+                    if (!event.ctrlKey && !event.shiftKey && event.deltaY < 0) process.pause();
+                  }}
+                  onKeyDown={(event) => {
+                    if (
+                      event.target === event.currentTarget &&
+                      ['ArrowUp', 'PageUp', 'Home'].includes(event.key)
+                    )
+                      process.pause();
+                  }}
+                >
+                  <div class={styles.directory}>
+                    <ItemBoundary
+                      cursor={outerOpen() ? outerBoundary('before') : null}
+                      loading={loading()}
+                      error={pageError()}
+                      load={(cursor) => void load({ kind: 'before', cursor })}
+                    />
+                    <Show when={showDirectoryLoading()}>
+                      <TranscriptLoading />
+                    </Show>
+                    <ItemPlacement ids={directoryRows()} nodes={rowNodes()} staging={groups().staging} />
+                    <ItemBoundary
+                      cursor={outerOpen() ? outerBoundary('after') : null}
+                      loading={loading()}
+                      error={pageError()}
+                      load={(cursor) => void load({ kind: 'after', cursor })}
+                    />
+                  </div>
+                </ScrollArea>
+              </div>
             </div>
             <ItemPlacement
               ids={finalItem() ? [finalItem()!] : []}
@@ -721,12 +817,6 @@ function TurnRow(props: { id: string; latest: boolean }) {
               </div>
             </Show>
           </div>
-          <ItemBoundary
-            cursor={outerOpen() ? outerBoundary('after') : null}
-            loading={loading()}
-            error={pageError()}
-            load={(cursor) => void load({ kind: 'after', cursor })}
-          />
         </div>
       )}
     </Show>
@@ -745,19 +835,21 @@ function ItemBoundary(props: {
   error: string;
   load: (cursor: import('../protocol').ItemCursor) => void;
 }) {
+  const pane = usePane();
   let host!: HTMLDivElement;
   const [near, setNear] = createSignal(false);
   onMount(() => {
     const observer = new IntersectionObserver(
       (entries) => setNear(entries.some((entry) => entry.isIntersecting)),
-      { root: host.closest('.conversation'), rootMargin: '200px' },
+      { root: host.closest('.process-window'), rootMargin: '200px' },
     );
     observer.observe(host);
     onCleanup(() => observer.disconnect());
   });
   createEffect(() => {
     const cursor = props.cursor;
-    if (near() && cursor && !props.loading && !props.error) untrack(() => props.load(cursor));
+    if (pane.active?.() !== false && near() && cursor && !props.loading && !props.error)
+      untrack(() => props.load(cursor));
   });
   return <div ref={host} class={styles.itemBoundary} />;
 }
@@ -843,21 +935,29 @@ type DirectoryGroup = Extract<TimelineRow, { kind: 'group' }> & { id: string; id
 type DisplayRow = Extract<TimelineEntry, { kind: 'item' }> | DirectoryGroup;
 function ProcessGroup(props: {
   turn: TurnView;
+  disclosureRunning: boolean;
+  viewport: ReturnType<typeof createTurnProcessScroll>['viewport'];
+  anchor: () => string | undefined;
+  onLayout: () => void;
+  pinGroup: ReturnType<typeof createTurnProcessScroll>['pinGroup'];
   row: DirectoryGroup;
   active: boolean;
+  parentExiting: boolean;
   staging: boolean;
   nodes: ItemNodes;
   demand: (ids: readonly string[]) => void;
 }) {
   const labels = createMemo(() => turnStatsLabels(props.row.stats, `${props.row.item_count} 条记录`));
   const pane = usePane();
-  const running = () => props.turn.state.kind === 'running';
-  const key = () => disclosureKey(props.row.id, running());
-  const [autoOpen, setAutoOpen] = createSignal(props.row.active);
-  createEffect(() => {
-    if (running() && props.row.active) setAutoOpen(true);
-  });
-  const open = () => pane.reading().disclosures[key()] ?? (running() && autoOpen());
+  const key = () => disclosureKey(props.row.id, props.disclosureRunning);
+  const open = () => pane.reading().disclosures[key()] ?? false;
+  const tool = () => props.row.tool_preview;
+  const toolName = () => {
+    const preview = tool();
+    return preview ? displayToolName(preview.name) : '执行过程';
+  };
+  const description = () => tool()?.description.trim();
+  const overview = () => labels().join(' · ');
   const reader = createGroupReader({
     target: () => {
       const observed = sessionIdOf(pane.target());
@@ -865,17 +965,26 @@ function ProcessGroup(props: {
     },
     group: () => ({ start: props.row.start, end: props.row.end }),
     open,
-    active: () => props.active,
+    active: () => pane.active?.() !== false && props.active,
   });
   const { load, loading, error, before, after, retry } = reader;
+  let frame!: HTMLDivElement;
+  const showGroupLoading = createDelayedLoading(
+    () => props.active && open() && loading() && !props.row.ids.length,
+  );
+  const groupReady = () => props.row.ids.length > 0 || showGroupLoading() || !!error();
+  const slide = createDisclosureSlide(() => frame, open, groupReady);
   const process = createProcessViewport({
-    groupId: () => props.row.id,
+    viewport: props.viewport,
+    anchor: props.anchor,
+    onLayout: props.onLayout,
+    attached: pane.active,
     ids: () => props.row.ids,
     nodes: () => props.nodes,
     active: () => props.active,
     staging: () => props.staging,
     open,
-    reading: () => pane.reading(),
+    present: () => (props.active && (open() || slide.exiting())) || (props.parentExiting && open()),
     loading,
     error,
     before,
@@ -889,39 +998,43 @@ function ProcessGroup(props: {
         class={styles.groupTrigger}
         aria-expanded={open()}
         aria-label={open() ? '收起过程分组' : '展开过程分组'}
+        aria-description={
+          props.row.active
+            ? [toolName(), description()].filter(Boolean).join(' · ')
+            : overview() + (props.row.failed ? ' · 有失败' : '')
+        }
         onClick={(event) => {
           const next = !open();
           prepareDisclosure(event.currentTarget, false);
-          pane.reading().setDisclosure(key(), next);
+          props.pinGroup(event.currentTarget);
+          batch(() => {
+            if (next || (groupReady() && !process.protected())) slide.play(next);
+            pane.reading().setDisclosure(key(), next);
+          });
         }}
       >
-        <span class={styles.groupLabels}>
-          <span classList={{ 'text-shimmer': props.row.active }}>{labels()[0]}</span>
-          <For each={labels().slice(1)}>{(label) => <span>· {label}</span>}</For>
-          <Show when={props.row.failed}>
-            <span class={styles.groupFailure}>· 有失败</span>
-          </Show>
-        </span>
+        <Show
+          when={props.row.active}
+          fallback={
+            <ToolRow>
+              {overview()}
+              <Show when={props.row.failed}>
+                <span class={styles.groupFailure}> · 有失败</span>
+              </Show>
+            </ToolRow>
+          }
+        >
+          <ToolRow active name={toolName()} description={description()} />
+        </Show>
         <Icon name="chevron" class={styles.groupIcon} />
       </Button>
-      <div class={`process-frame ${styles.processFrame}`} hidden={!open() && !process.protected()}>
-        <ScrollArea
-          ref={process.viewportRef}
-          class={`process-window ${styles.processWindow}`}
-          tabIndex={0}
-          aria-label="执行过程"
-          onSizeChange={process.resize}
-          onWheel={(event) => {
-            if (!event.ctrlKey && !event.shiftKey && event.deltaY < 0) process.pause();
-          }}
-          onKeyDown={(event) => {
-            if (event.target === event.currentTarget && ['ArrowUp', 'PageUp', 'Home'].includes(event.key))
-              process.pause();
-          }}
-          onTouchMove={process.pause}
-          onScrollDragChange={process.onDragChange}
-          onScroll={process.onScroll}
-        >
+      <div
+        ref={frame}
+        class={`process-frame ${styles.processFrame} ${styles.disclosure}`}
+        hidden={!(open() && groupReady()) && !slide.exiting() && !process.protected()}
+        inert={!open() && slide.exiting() && !process.protected()}
+      >
+        <div class={styles.disclosureTrack}>
           <Show when={error()}>
             <div class="read-error" role="alert">
               {error()}{' '}
@@ -930,11 +1043,11 @@ function ProcessGroup(props: {
               </Button>
             </div>
           </Show>
-          <Show when={loading() && !props.row.ids.length}>
+          <Show when={showGroupLoading()}>
             <TranscriptLoading />
           </Show>
           <div ref={process.hostRef} />
-        </ScrollArea>
+        </div>
       </div>
     </div>
   );

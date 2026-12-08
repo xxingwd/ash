@@ -63,9 +63,17 @@ impl Workspace {
             full_path,
         })
     }
+}
 
-    pub(crate) fn resolve_dir(&self, requested: &str) -> Result<PathBuf, ToolError> {
-        let candidate = self.path(requested).full_path().to_path_buf();
+/// Resolve an explicit working directory relative to the workspace, or use an absolute path.
+/// This is not a workspace containment check.
+///
+/// # Errors
+///
+/// Returns `ToolError` if the target is inaccessible or is not a directory.
+pub async fn resolve_working_directory(root: &Path, requested: &str) -> Result<PathBuf, ToolError> {
+    let candidate = root.join(requested);
+    run_blocking(move || {
         let resolved = std::fs::canonicalize(&candidate).map_err(|error| {
             ToolError::Execution(format!(
                 "cannot access working directory {}: {error}",
@@ -79,7 +87,8 @@ impl Workspace {
             )));
         }
         Ok(resolved)
-    }
+    })
+    .await
 }
 
 pub(crate) fn compile_overrides(

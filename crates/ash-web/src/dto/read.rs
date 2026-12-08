@@ -544,6 +544,7 @@ pub enum TimelineRow {
         item_count: u64,
         stats: TurnStats,
         active: bool,
+        tool_preview: Option<ash_app::GroupToolPreview>,
         failed: bool,
     },
 }
@@ -559,6 +560,7 @@ impl From<&ash_app::TimelineRow> for TimelineRow {
                 item_count,
                 stats,
                 active,
+                tool_preview,
                 failed,
             } => Self::Group {
                 start: *start,
@@ -566,6 +568,7 @@ impl From<&ash_app::TimelineRow> for TimelineRow {
                 item_count: *item_count,
                 stats: stats.clone(),
                 active: *active,
+                tool_preview: tool_preview.clone(),
                 failed: *failed,
             },
         }
@@ -966,6 +969,11 @@ mod tests {
                     coverage: ash_app::StatsCoverage::Complete,
                 },
                 active: true,
+                tool_preview: Some(ash_app::GroupToolPreview {
+                    name: "bash".into(),
+                    description: "".into(),
+                    phase: ash_app::ItemPhase::Running,
+                }),
                 failed: false,
             }],
         };
@@ -973,6 +981,7 @@ mod tests {
         assert_eq!(json["range"]["start"], 7);
         assert_eq!(json["rows"][0]["kind"], "group");
         assert_eq!(json["rows"][0]["active"], true);
+        assert_eq!(json["rows"][0]["tool_preview"]["name"], "bash");
         let change = ash_app::Change::TimelineChanged {
             session_id: session,
             turn_id: turn,

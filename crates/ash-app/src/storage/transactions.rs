@@ -281,6 +281,14 @@ fn validate_submission_input(request: &SubmissionRequest) -> Result<()> {
 /// Submit within the caller's transaction so host facts and ingress commit together.
 pub fn submit_in(tx: &Transaction<'_>, request: &SubmissionRequest) -> Result<Item> {
     validate_submission_input(request)?;
+    submit_checked_in(tx, request).map(|(item, _)| item)
+}
+
+/// The caller has already validated the input. Returns whether the item is new.
+pub(super) fn submit_checked_in(
+    tx: &Transaction<'_>,
+    request: &SubmissionRequest,
+) -> Result<(Item, bool)> {
     let source_valid = match request.source {
         MessageSource::Assistant => false,
         MessageSource::RequestCancelled { .. } => request.mode == InputMode::Inject,
@@ -299,7 +307,7 @@ pub fn submit_in(tx: &Transaction<'_>, request: &SubmissionRequest) -> Result<It
         if !same {
             return Err(AppError::Conflict.into());
         }
-        return Ok(item);
+        return Ok((item, false));
     }
     writable(tx, &branch)?;
     let occupied: bool = tx
@@ -363,7 +371,7 @@ pub fn submit_in(tx: &Transaction<'_>, request: &SubmissionRequest) -> Result<It
     .map_err(db)?;
     tx.execute("UPDATE sessions SET revision=revision+1,updated_at=CASE WHEN ?2='inject' OR updated_at>=?3 THEN updated_at ELSE ?3 END WHERE id=?1",params![branch.session_id.to_string(),encode(&request.mode)?.trim_matches('"'),request.created_at]).map_err(db)?;
     super::dispatch::ingress(tx, branch.session_id, &request.source, request.mode)?;
-    Ok(item)
+    Ok((item, true))
 }
 
 /// The Pending turns themselves are the queue; there is no delivery ledger.

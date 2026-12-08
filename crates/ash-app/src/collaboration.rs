@@ -572,7 +572,7 @@ mod tests {
                 .submit_user_input(
                     branch,
                     ItemId::new(),
-                    "task".into(),
+                    crate::storage::ValidatedInput::new("task".into()).unwrap(),
                     None,
                     InputMode::Followup,
                     None,

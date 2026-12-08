@@ -133,23 +133,8 @@ try {
         await page.goto(`http://127.0.0.1:${address.port}/__agent-tree-motion`);
         await page.locator('[data-collaboration="root"]').waitFor();
         if (width < 700) await page.evaluate(() => window.treeFixture.openSidebar());
-        const left = page.locator('.project-group .session-row[data-session="root"]').locator('..');
-        await checkDisclosure(
-          page,
-          left.locator('.agent-expand'),
-          page.locator('#session-agents-root'),
-          reducedMotion,
-          false,
-        );
-        // Local child expansion survives closing its ancestor.
-        const childToggle = page
-          .locator('.project-group .session-row[data-session="child"]')
-          .locator('..')
-          .locator('.agent-expand');
-        await childToggle.click();
-        await left.locator('.agent-expand').click();
-        await left.locator('.agent-expand').click();
-        assert.equal(await childToggle.getAttribute('aria-expanded'), 'true');
+        await page.locator('.project-group .session-row[data-session="root"]').waitFor();
+        assert.equal(await page.locator('.project-group .session-row[data-session="child"]').count(), 0);
         if (width < 700) await page.evaluate(() => window.treeFixture.closeSidebar());
         const tree = page.locator('[data-collaboration="root"]');
         await checkDisclosure(

@@ -12,7 +12,14 @@ impl Runtime {
         mode: ash_core::InputMode,
     ) -> Result<()> {
         self.store
-            .submit_user_input(branch_id, item_id, input, in_reply_to, mode, None)
+            .submit_user_input(
+                branch_id,
+                item_id,
+                crate::storage::ValidatedInput::new(input)?,
+                in_reply_to,
+                mode,
+                None,
+            )
             .await?;
         for (id, history_changed) in self.store.input_changes.take() {
             self.publish_committed_input(id, history_changed).await?;
@@ -761,7 +768,7 @@ async fn metadata_scope_latency() {
             Scope::Project {
                 project_id: child.project_id,
             },
-            80,
+            17,
         ),
         (Scope::Session { session_id: root }, 64),
     ];
@@ -886,7 +893,7 @@ async fn project_and_collaboration_reads_keep_distinct_membership() {
         .await
         .unwrap();
     let session = runtime.store.session_collaboration(child.id).await.unwrap();
-    let mut project_ids = [root, child.id, independent.id];
+    let mut project_ids = [root, independent.id];
     project_ids.sort_unstable();
     assert_eq!(
         project
@@ -906,14 +913,15 @@ async fn project_and_collaboration_reads_keep_distinct_membership() {
     );
     for view in session {
         let single = runtime.store.session_header(view.session.id).await.unwrap();
-        let project = project
-            .iter()
-            .find(|member| member.session.id == view.session.id)
-            .unwrap();
         let expected = serde_json::to_value(single).unwrap();
-        assert_eq!(serde_json::to_value(project).unwrap(), expected);
         assert_eq!(serde_json::to_value(&view).unwrap(), expected);
         if view.session.id == root {
+            let root_row = project
+                .iter()
+                .find(|member| member.session.id == root)
+                .unwrap();
+            assert_eq!(serde_json::to_value(root_row).unwrap(), expected);
+            assert_eq!(view.child_count, 1);
             assert_eq!(view.usage, live_usage);
             assert!(view.active_started_at.is_some());
         } else {
@@ -1935,7 +1943,7 @@ async fn tool_interrupt_replay_does_not_pause_or_cancel_the_replacement_turn() {
         .submit_user_input(
             branch,
             ItemId::new(),
-            "replacement".into(),
+            crate::storage::ValidatedInput::new("replacement".into()).unwrap(),
             None,
             ash_core::InputMode::Followup,
             None,

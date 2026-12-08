@@ -110,6 +110,24 @@ const assertRefreshKeepsPanel = async (page, button, request, content) => {
   await page.unroute(request);
   assert.ok(await viewer.evaluate((node) => node.isConnected), 'A completed refresh keeps the same viewer');
 };
+const assertFailedRefreshKeepsPreview = async (page, request, content, failure) => {
+  const viewer = await content.elementHandle();
+  assert.ok(viewer);
+  await page.route(request, (route) =>
+    route.fulfill({
+      status: 500,
+      contentType: 'application/json',
+      body: JSON.stringify({ error: failure }),
+    }),
+  );
+  try {
+    await page.getByRole('button', { name: '刷新预览', exact: true }).click();
+    await page.getByRole('alert').filter({ hasText: failure }).waitFor();
+    assert.ok(await viewer.evaluate((node) => node.isConnected && node.checkVisibility()));
+  } finally {
+    await page.unroute(request);
+  }
+};
 const assertOpenKeepsCurrent = async (open, request, current) => {
   let release;
   const held = new Promise((resolve) => {
@@ -369,7 +387,10 @@ try {
   );
   assert.equal(await page.locator('.workspace-tab-list [role=tab]').count(), initialWorkspaceTabs);
   await source().evaluate((node) => (window.retainedSource = node));
-  await assertRefreshKeepsPanel(page, '刷新预览', '**/api/workspace/file?**', source());
+  const fileRequest = '**/api/workspace/file?**';
+  await assertRefreshKeepsPanel(page, '刷新预览', fileRequest, source());
+  await assertFailedRefreshKeepsPreview(page, fileRequest, source(), 'fixture file failure');
+  assert.equal((await source().locator('[data-content]').first().innerText()).trim(), 'working fixture');
   await page.getByRole('treeitem', { name: 'note.txt', exact: true }).waitFor();
   assert.equal(
     await folder.getAttribute('aria-expanded'),
@@ -496,23 +517,14 @@ try {
     '**/api/workspace/git?**',
     page.getByRole('tree', { name: 'Git 更改' }),
   );
-  await assertRefreshKeepsPanel(page, '刷新预览', '**/api/workspace/git/diff?**', diff());
   const diffRequest = '**/api/workspace/git/diff?**';
-  await page.route(diffRequest, (route) =>
-    route.fulfill({
-      status: 500,
-      contentType: 'application/json',
-      body: JSON.stringify({ error: 'fixture diff failure' }),
-    }),
-  );
-  await page.getByRole('button', { name: '刷新预览', exact: true }).click();
-  await page.locator('.diff-pane:visible [role=alert]').filter({ hasText: 'fixture diff failure' }).waitFor();
+  await assertRefreshKeepsPanel(page, '刷新预览', diffRequest, diff());
+  await assertFailedRefreshKeepsPreview(page, diffRequest, diff(), 'fixture diff failure');
   assert.equal(
-    await page.locator('.diff-pane:visible .diff-summary').count(),
-    0,
-    'A failed refresh clears stale title counts',
+    await page.locator('.diff-pane:visible .diff-summary').getAttribute('aria-label'),
+    '新增 1 行，删除 1 行',
+    'Counts still describe the visible diff when refresh fails',
   );
-  await page.unroute(diffRequest);
   await page.route(diffRequest, (route) =>
     route.fulfill({ contentType: 'application/json', body: JSON.stringify({ diff: '' }) }),
   );

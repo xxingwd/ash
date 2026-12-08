@@ -5,7 +5,7 @@ import { assignScroll } from '../reading';
 
 export type MessageListControls = {
   restore: (target: PaneJump, offset: number) => boolean;
-  hold: (anchor?: HTMLElement) => (restore: boolean) => void;
+  hold: () => (apply?: () => void) => void;
 };
 
 type Slot = {
@@ -30,8 +30,8 @@ export function MessageList(props: {
   const [retained, setRetained] = createSignal<Set<string>>(new Set());
   const [held, setHeld] = createSignal<Set<string>>(new Set());
   let anchor: { node: HTMLElement; top: number; scrollTop: number } | undefined;
-  let anchorShift = 0;
   const updateVisibility = (elements: readonly HTMLElement[]) => {
+    if (pane.active?.() === false) return;
     const host = pane.refs.host!;
     const bounds = host.getBoundingClientRect();
     const overscan = Math.max(600, host.clientHeight);
@@ -48,6 +48,7 @@ export function MessageList(props: {
     });
   };
   const captureAnchor = () => {
+    if (pane.active?.() === false) return;
     const host = pane.refs.host!;
     if (pane.reading().following || (anchor?.node.isConnected && anchor.scrollTop === host.scrollTop)) return;
     const top = host.getBoundingClientRect().top;
@@ -60,9 +61,7 @@ export function MessageList(props: {
     if (!anchor?.node.isConnected || pane.reading().following || anchor.scrollTop !== host.scrollTop) return;
     const delta = anchor.node.getBoundingClientRect().top - anchor.top;
     if (Math.abs(delta) > 0.5) {
-      const before = host.scrollTop;
       assignScroll(host, host.scrollTop + delta);
-      anchorShift += host.scrollTop - before;
       anchor.scrollTop = host.scrollTop;
     }
   };
@@ -97,21 +96,17 @@ export function MessageList(props: {
       anchor = { node, top, scrollTop: host.scrollTop };
       return true;
     },
-    hold: (node) => {
-      const saved = node
-        ? { node, top: node.getBoundingClientRect().top, scrollTop: pane.refs.host!.scrollTop, anchorShift }
-        : undefined;
+    hold: () => {
       setHeld(new Set([...slots].filter(([, slot]) => slot.element.firstElementChild).map(([id]) => id)));
-      return (restore) => {
-        if (!list.isConnected) return;
-        if (restore && saved?.node.isConnected) {
-          const scrollTop = pane.refs.host!.scrollTop;
-          // Preserve reader movement, excluding corrections already applied by the virtual list.
-          const moved = scrollTop - saved.scrollTop - (anchorShift - saved.anchorShift);
-          anchor = { node: saved.node, top: saved.top - moved, scrollTop };
+      return (apply) => {
+        if (apply) {
+          // Capture the live position, including reader movement and loading UI, before committing.
+          anchor = undefined;
+          if (list.isConnected) captureAnchor();
+          apply();
           restoreAnchor();
         }
-        updateVisibility([...held()].flatMap((id) => slots.get(id)?.element ?? []));
+        if (list.isConnected) updateVisibility([...held()].flatMap((id) => slots.get(id)?.element ?? []));
         setHeld(new Set<string>());
       };
     },
@@ -131,6 +126,7 @@ export function MessageList(props: {
     for (const slot of slots.values()) visibility.observe(slot.element);
   };
   const measureMessages = (entries: readonly ResizeObserverEntry[]) => {
+    if (pane.active?.() === false) return;
     if (entries.some((entry) => entry.target === pane.refs.host)) observeVisibility();
     if (!list.clientWidth) return;
     const key = `${list.clientWidth}:${getComputedStyle(list).font}`;
@@ -154,6 +150,7 @@ export function MessageList(props: {
     const host = pane.refs.host!;
     resize.observe(host);
     const retainInteraction = () => {
+      if (pane.active?.() === false) return;
       const ids = new Set<string>();
       const active = document.activeElement?.closest<HTMLElement>('.conversation-slot');
       if (active && list.contains(active)) ids.add(active.dataset.turnKey!);

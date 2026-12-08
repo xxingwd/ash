@@ -55,12 +55,6 @@ export default {
         exceptions: [
           // Truncation owners: alpha masks describe geometry, not theme foreground.
           {
-            file: styles,
-            selector: '.tool-summary-text',
-            prop: 'mask-image',
-            value: 'linear-gradient(to right, #000 calc(100% - 0.55em), transparent)',
-          },
-          {
             file: file('./src/components/sidebar.module.css'),
             selector: ':where(.root) :global(.session-title)',
             prop: 'mask-image',

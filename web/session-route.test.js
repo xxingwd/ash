@@ -103,7 +103,7 @@ async function fixture(browser, settings = {}, extraSessions = []) {
   const handler = async ({ method, params }, connection) => {
     switch (method) {
       case 'initialize':
-        return { protocol_version: 21, instance_id: `independent-fixture-${instance}` };
+        return { protocol_version: 22, instance_id: `independent-fixture-${instance}` };
       case 'model/list':
         return { current: 'fixture/model', choices: [] };
       case 'subscription/unsubscribe':
@@ -112,8 +112,19 @@ async function fixture(browser, settings = {}, extraSessions = []) {
         const scope = params.scope;
         if (scope.kind === 'project')
           publishSession = (view) => {
-            fixtureMetadata(connection).sessions.set(view.id, view);
-            notifyChange(connection, scope, { kind: 'session_changed', session_id: view.id });
+            const sessions = fixtureMetadata(connection).sessions;
+            const previous = sessions.get(view.id);
+            sessions.set(view.id, view);
+            if (!view.parent_id || previous?.archived !== view.archived)
+              notifyChange(connection, scope, { kind: 'session_changed', session_id: view.root_id });
+            notifyChange(
+              connection,
+              { kind: 'session', session_id: view.root_id },
+              {
+                kind: 'session_changed',
+                session_id: view.id,
+              },
+            );
           };
         return null;
       }
@@ -202,8 +213,9 @@ try {
   {
     const { page, gates, calls, errors } = await fixture(browser);
     await page.goto(base + sessionPath);
-    await page.getByText('正在加载会话…', { exact: true }).waitFor();
     await gates.session.started.promise;
+    assert.equal(await page.getByText('正在加载会话…', { exact: true }).count(), 0);
+    await page.getByText('正在加载会话…', { exact: true }).waitFor();
     assert.equal(
       Object.hasOwn(calls.find((call) => call.params?.scope?.kind === 'session').params, 'history_limit'),
       false,
@@ -226,6 +238,25 @@ try {
     );
     assert.equal(calls.filter((call) => call.params?.scope?.session_id === session.id).length, 1);
     assert.ok(calls.some((call) => call.method === 'session/read' && call.params.session_id === session.id));
+    assert.deepEqual(errors, []);
+    await page.close();
+  }
+  {
+    const { page, gates, errors } = await fixture(browser);
+    await page.goto(base + '/board');
+    await gates.projects.started.promise;
+    const empty = page.getByText('没有符合筛选的未归档 Agent。', { exact: true });
+    const loading = page.getByText('正在加载 Agent…', { exact: true });
+    assert.equal(await empty.count(), 0, 'An unresolved project list is not an empty board');
+    assert.equal(await loading.count(), 0, 'Fast initial loading has no transient indicator');
+    await loading.waitFor();
+    gates.projects.release.resolve();
+    await gates.project.started.promise;
+    assert.equal(await empty.count(), 0, 'A project without its sessions is not an empty board');
+    gates.project.release.resolve();
+    await page.locator(`[data-board-project] .agent-card[data-session="${session.id}"]`).waitFor();
+    assert.equal(await loading.count(), 0);
+    assert.equal(await empty.count(), 0);
     assert.deepEqual(errors, []);
     await page.close();
   }
@@ -346,6 +377,7 @@ try {
     const { page, gates, errors, publishSession } = await fixture(browser, {}, extra);
     gates.projects.release.resolve();
     gates.project.release.resolve();
+    gates.session.release.resolve();
     await page.goto(base);
     const recent = page.locator('.recent-sessions');
     const rows = recent.locator('.session-row');

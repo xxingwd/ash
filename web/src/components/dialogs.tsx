@@ -1,9 +1,8 @@
 import { Tooltip, TooltipTrigger } from './tooltip';
-import { createEffect, createSignal, onCleanup, untrack } from 'solid-js';
+import { createEffect, createSignal, onCleanup } from 'solid-js';
 // Kobalte 0.13's compound Dialog/AlertDialog exports mutate the same Root function.
 // Named namespace exports keep ordinary dialogs' Content independent of AlertDialog.
 import * as Dialog from '@kobalte/core/dialog';
-import * as AlertDialog from '@kobalte/core/alert-dialog';
 import { Button } from '@kobalte/core/button';
 import { TextField } from '@kobalte/core/text-field';
 import {
@@ -24,6 +23,7 @@ import { rpc, RpcError } from '../rpc';
 import { facts, projects } from '../store';
 import type { Project } from '../protocol';
 import { Icon } from './icon';
+import { ConfirmDialog } from './confirm-dialog';
 import { shortcutKeys } from '../shortcuts';
 import { For } from 'solid-js';
 
@@ -130,7 +130,6 @@ export function RenameSessionDialog() {
 export function DeleteSessionDialog() {
   const [error, setError] = createSignal('');
   const [busy, setBusy] = createSignal(false);
-  let cancel!: HTMLButtonElement;
   let returnFocus: HTMLElement | null = null;
   createEffect(() => {
     const target = deleteSessionTarget();
@@ -169,55 +168,29 @@ export function DeleteSessionDialog() {
     }
   }
   return (
-    <AlertDialog.Root
+    <ConfirmDialog
+      id="delete-session-dialog"
       open={!!deleteSessionTarget()}
-      onOpenChange={(open) => {
-        if (!open && !busy()) setDeleteSessionTarget(null);
+      busy={busy()}
+      error={error()}
+      title="永久删除会话"
+      confirmLabel="永久删除"
+      busyLabel="正在删除…"
+      danger
+      onClose={() => setDeleteSessionTarget(null)}
+      onCloseAutoFocus={() => {
+        if (settingsOpen()) {
+          const target =
+            returnFocus?.isConnected && returnFocus.checkVisibility()
+              ? returnFocus
+              : document.getElementById('close-settings');
+          target?.focus({ preventScroll: true });
+        } else restoreOverlayFocus(returnFocus);
       }}
-      translations={{ dismiss: '取消' }}
+      onSubmit={submit}
     >
-      <AlertDialog.Portal>
-        <AlertDialog.Overlay class="dialog-overlay" />
-        <AlertDialog.Content
-          id="delete-session-dialog"
-          class="dialog-content"
-          onOpenAutoFocus={(event) => {
-            event.preventDefault();
-            // Focus dispatches DOM events synchronously; do not subscribe this
-            // scope's mount effect to the parent dialog's focus-trap signals.
-            untrack(() => cancel.focus());
-          }}
-          onCloseAutoFocus={(event) => {
-            event.preventDefault();
-            if (settingsOpen()) {
-              const target =
-                returnFocus?.isConnected && returnFocus.checkVisibility()
-                  ? returnFocus
-                  : document.getElementById('close-settings');
-              target?.focus({ preventScroll: true });
-            } else restoreOverlayFocus(returnFocus);
-          }}
-        >
-          <form onSubmit={submit} aria-busy={busy()}>
-            <AlertDialog.Title>永久删除会话</AlertDialog.Title>
-            <AlertDialog.Description class="empty-copy">
-              永久删除“{deleteSessionTarget()?.title}”？会话及其子 Agent 的记录将被删除，无法恢复。
-            </AlertDialog.Description>
-            <p class="form-error" role="alert" hidden={!error()}>
-              {error()}
-            </p>
-            <div class="dialog-actions">
-              <AlertDialog.CloseButton ref={cancel} class="secondary-button" disabled={busy()}>
-                取消
-              </AlertDialog.CloseButton>
-              <Button class="secondary-button danger-text" type="submit" disabled={busy()}>
-                {busy() ? '正在删除…' : '永久删除'}
-              </Button>
-            </div>
-          </form>
-        </AlertDialog.Content>
-      </AlertDialog.Portal>
-    </AlertDialog.Root>
+      永久删除“{deleteSessionTarget()?.title}”？会话及其子 Agent 的记录将被删除，无法恢复。
+    </ConfirmDialog>
   );
 }
 
@@ -225,7 +198,6 @@ export function ArchiveBatchDialog() {
   const [error, setError] = createSignal('');
   const [busy, setBusy] = createSignal(false);
   const [stale, setStale] = createSignal(false);
-  let cancel!: HTMLButtonElement;
   let returnFocus: HTMLElement | null = null;
   createEffect(() => {
     const target = archiveBatchTarget();
@@ -258,48 +230,21 @@ export function ArchiveBatchDialog() {
     }
   }
   return (
-    <AlertDialog.Root
+    <ConfirmDialog
       open={!!archiveBatchTarget()}
-      onOpenChange={(open) => {
-        if (!open && !busy()) setArchiveBatchTarget(null);
-      }}
-      translations={{ dismiss: '取消' }}
+      busy={busy()}
+      disabled={stale()}
+      error={error()}
+      title="批量归档会话"
+      confirmLabel="确认归档"
+      busyLabel="正在归档…"
+      onClose={() => setArchiveBatchTarget(null)}
+      onCloseAutoFocus={() => restoreOverlayFocus(returnFocus)}
+      onSubmit={submit}
     >
-      <AlertDialog.Portal>
-        <AlertDialog.Overlay class="dialog-overlay" />
-        <AlertDialog.Content
-          class="dialog-content"
-          onOpenAutoFocus={(event) => {
-            event.preventDefault();
-            untrack(() => cancel.focus());
-          }}
-          onCloseAutoFocus={(event) => {
-            event.preventDefault();
-            restoreOverlayFocus(returnFocus);
-          }}
-        >
-          <form onSubmit={submit} aria-busy={busy()}>
-            <AlertDialog.Title>批量归档会话</AlertDialog.Title>
-            <AlertDialog.Description class="empty-copy">
-              从「{archiveBatchTarget()?.title}」起，将归档本项目的{' '}
-              {archiveBatchTarget()?.batch.sessions.length}
-              {' 个会话（含未展开的更多会话）'}。可在设置中取消归档。
-            </AlertDialog.Description>
-            <p class="form-error" role="alert" hidden={!error()}>
-              {error()}
-            </p>
-            <div class="dialog-actions">
-              <AlertDialog.CloseButton ref={cancel} class="secondary-button" disabled={busy()}>
-                取消
-              </AlertDialog.CloseButton>
-              <Button class="primary-button" type="submit" disabled={busy() || stale()}>
-                {busy() ? '正在归档…' : '确认归档'}
-              </Button>
-            </div>
-          </form>
-        </AlertDialog.Content>
-      </AlertDialog.Portal>
-    </AlertDialog.Root>
+      从「{archiveBatchTarget()?.title}」起，将归档本项目的 {archiveBatchTarget()?.batch.sessions.length}
+      {' 个会话（含未展开的更多会话）'}。可在设置中取消归档。
+    </ConfirmDialog>
   );
 }
 

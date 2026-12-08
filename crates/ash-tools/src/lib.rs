@@ -15,7 +15,7 @@ use std::{path::PathBuf, sync::Arc};
 
 use crate::path::Workspace;
 
-pub use path::{open_regular, read_limited};
+pub use path::{open_regular, read_limited, resolve_working_directory};
 
 /// Build the default tool set for the given working directory.
 ///

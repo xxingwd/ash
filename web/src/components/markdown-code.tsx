@@ -4,23 +4,25 @@ import { actions } from '../actions';
 import type { CodeHighlighter } from '../highlight';
 import { Icon } from './icon';
 import { IconButton } from './icon-button';
-import { patchMarkdownChildren } from './markdown-dom';
+import { patchMarkdownChildren, patchMarkdownPrefix, readMarkdownCode } from './markdown-dom';
 import { Mermaid } from './mermaid';
 
 /** Owns one code block's async highlighting, controls and optional diagram.
  * The HTML shell can live inside a list/quote; its stable code node is the identity.
  */
 export function MarkdownCode(props: { code: HTMLElement; revision: number; streaming: boolean }) {
-  const source = createMemo(() => (props.revision, props.code.textContent ?? ''));
-  const language = props.code.dataset.language ?? 'text';
-  const streaming = () => (props.revision, props.streaming && props.code.dataset.codeComplete !== 'true');
-  const card = props.code.closest('.code-card')!;
+  const code = props.code;
+  const source = createMemo(() => (props.revision, readMarkdownCode(code)));
+  const language = code.dataset.language ?? 'text';
+  const streaming = () => (props.revision, props.streaming && code.dataset.codeComplete !== 'true');
+  const card = code.closest('.code-card')!;
   const toolbar = card.querySelector<HTMLElement>('[data-code-actions]')!;
   const preview = card.querySelector<HTMLElement>('[data-mermaid-preview]');
   let pending = Promise.resolve();
-  let highlighter: Promise<CodeHighlighter> | undefined;
+  let highlighter: Promise<CodeHighlighter | undefined> | undefined;
+  let stableEnd: ChildNode | null = null;
   createEffect(() => {
-    const text = source();
+    const { text, generation } = source();
     if (language === 'mermaid') return;
     let cancelled = false;
     onCleanup(() => {
@@ -34,15 +36,18 @@ export function MarkdownCode(props: { code: HTMLElement; revision: number; strea
         createCodeHighlighter(language),
       );
       const render = await highlighter;
-      if (cancelled) return;
-      const html = await render(text);
-      if (cancelled || !props.code.isConnected) return;
-      const template = document.createElement('template');
-      template.innerHTML = html;
-      const desired = props.code.cloneNode(false) as HTMLElement;
-      desired.append(template.content);
-      // Force traversal here: the generic rich-text patcher preserves equal code.
-      patchMarkdownChildren(props.code, desired);
+      if (!render || cancelled) return;
+      await render(text, generation, ({ reset, stable, tail }) => {
+        if (cancelled || !code.isConnected) return false;
+        const template = document.createElement('template');
+        // Parse separately so a plain-text line ending and an unfinished line
+        // cannot become one Text node straddling the stable boundary.
+        template.innerHTML = stable;
+        stableEnd = patchMarkdownPrefix(code, template.content, reset ? null : stableEnd);
+        template.innerHTML = tail;
+        patchMarkdownChildren(code, template.content, stableEnd);
+        return true;
+      });
     });
     pending = task.catch(() => {
       /* Missing languages/chunks keep readable source. */
@@ -56,13 +61,15 @@ export function MarkdownCode(props: { code: HTMLElement; revision: number; strea
           data-copy-code
           aria-label="复制代码"
           tooltip="复制代码"
-          onClick={() => actions.copyText(source())}
+          onClick={() => actions.copyText(source().text)}
         >
           <Icon name="copy" />
         </IconButton>
       </Portal>
       <Show when={preview}>
-        {(mount) => <Mermaid mount={mount()} toolbar={toolbar} source={source()} streaming={streaming()} />}
+        {(mount) => (
+          <Mermaid mount={mount()} toolbar={toolbar} source={source().text} streaming={streaming()} />
+        )}
       </Show>
     </>
   );

@@ -26,6 +26,7 @@ const frames = (page) =>
 
 async function checkEdit(delivery) {
   const failed = delivery === 'failure' || delivery === 'unknown';
+  const delayedHistory = delivery === 'delayed-history' || delivery === 'directory-first';
   const page = await browser.newPage({ viewport: { width: 1440, height: 960 } });
   const errors = [],
     calls = [];
@@ -83,9 +84,19 @@ async function checkEdit(delivery) {
     return value;
   };
   const started = Promise.withResolvers(),
-    response = Promise.withResolvers();
-  let requestedBranch, registrySubscription, subscription, socket;
-  await page.addInitScript(() => localStorage.setItem('ash.last-session', JSON.stringify({ id: 'session' })));
+    response = Promise.withResolvers(),
+    historyStarted = Promise.withResolvers(),
+    historyResponse = Promise.withResolvers();
+  let requestedBranch, registrySubscription, projectSubscription, subscription, socket;
+  await page.addInitScript(() => {
+    localStorage.setItem('ash.last-session', JSON.stringify({ id: 'session' }));
+    const animate = Element.prototype.animate;
+    window.draftReturns = 0;
+    Element.prototype.animate = function (keyframes, options) {
+      if (options?.id === 'draft-return') window.draftReturns++;
+      return animate.call(this, keyframes, options);
+    };
+  });
   await mockTurnRpc(
     page,
     async (call, connection, rpcState) => {
@@ -98,6 +109,7 @@ async function checkEdit(delivery) {
         case 'subscription/subscribe': {
           const id = JSON.stringify(call.params.scope);
           if (call.params.scope.kind === 'projects') registrySubscription = id;
+          if (call.params.scope.kind === 'project') projectSubscription = id;
           if (call.params.scope.kind === 'session') {
             subscription = id;
             socket = connection;
@@ -106,6 +118,10 @@ async function checkEdit(delivery) {
           return null;
         }
         case 'session/history': {
+          if (delayedHistory && call.params.branch_id === requestedBranch) {
+            historyStarted.resolve();
+            await historyResponse.promise;
+          }
           const page = snapshot({ kind: 'session', session_id: session.id }).history;
           if (call.params.position.kind === 'anchor') {
             assert.equal(call.params.limit, 1);
@@ -275,6 +291,27 @@ async function checkEdit(delivery) {
       }
       await page.getByText('A newer reply', { exact: true }).waitFor();
     }
+    if (delayedHistory) {
+      if (delivery === 'directory-first') {
+        assert.ok(projectSubscription);
+        seedFixture(socket, snapshot({ kind: 'session', session_id: session.id }));
+        notifyChange(socket, projectSubscription, { kind: 'session_changed', session_id: session.id });
+      } else push();
+      await historyStarted.promise;
+      await page.locator('[data-turn=reply]').waitFor({ state: 'detached' });
+      await frames(page);
+      assert.ok(
+        await page.locator('[data-turn=prefix]').isVisible(),
+        'The shared prefix remains visible while replacement history is pending',
+      );
+      assert.equal(
+        await page.locator('[data-turn=reply]').count(),
+        0,
+        'Withdrawn content is not retained as part of the shared prefix',
+      );
+      if (delivery === 'directory-first') push();
+      historyResponse.resolve();
+    }
     if (delivery === 'push-first') {
       push();
       await page.locator('[data-turn=reply] .user-step').waitFor({ state: 'detached' });
@@ -311,6 +348,11 @@ async function checkEdit(delivery) {
       }
     }
     await frames(page);
+    assert.equal(
+      await page.evaluate(() => window.draftReturns),
+      failed ? 0 : 1,
+      'Only a successful draft restoration animates the composer',
+    );
     const continuity = await page.evaluate(() => {
       const { nodes, removed, observer, top, anchor, anchorTop } = window.editView;
       observer.disconnect();
@@ -346,6 +388,7 @@ async function checkEdit(delivery) {
     console.log(`Branch edit: ${delivery} preserves prefix DOM, reading position and draft ownership`);
   } finally {
     response.resolve();
+    historyResponse.resolve();
     await page.close();
   }
 }
@@ -357,6 +400,8 @@ try {
     'newer-snapshot',
     'newer-branch',
     'response-only',
+    'delayed-history',
+    'directory-first',
     'push-first',
     'response-first',
     'failure',

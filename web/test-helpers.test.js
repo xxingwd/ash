@@ -16,7 +16,7 @@ void test('mock RPC supplies a default handshake and permits explicit overrides'
     const call = (method) =>
       new Promise((resolve) => {
         resolveReply = resolve;
-        receive(JSON.stringify({ jsonrpc: '2.0', id: 1, method, params: { protocol_version: 21 } }));
+        receive(JSON.stringify({ jsonrpc: '2.0', id: 1, method, params: { protocol_version: 22 } }));
       });
     return { call, sockets };
   }
@@ -26,7 +26,7 @@ void test('mock RPC supplies a default handshake and permits explicit overrides'
     return 'handled';
   });
   assert.deepEqual((await ordinary.call('initialize')).result, {
-    protocol_version: 21,
+    protocol_version: 22,
     instance_id: 'fixture-instance',
   });
   assert.equal((await ordinary.call('example')).result, 'handled');
@@ -46,7 +46,14 @@ void test('mock RPC supplies a default handshake and permits explicit overrides'
 
 void test('branch results update metadata without overwriting a newer change', async () => {
   const metadata = new FixtureMetadata();
-  const original = { id: 's', project_id: 'p', root_id: 's', selected_branch_id: 'old', revision: '1' };
+  const original = {
+    id: 's',
+    project_id: 'p',
+    root_id: 's',
+    selected_branch_id: 'old',
+    revision: '1',
+    child_count: 0,
+  };
   const first = { ...original, selected_branch_id: 'new', revision: '2' };
   const newer = { ...first, selected_branch_id: 'other', revision: '3' };
   const branches = [{ id: 'new', session_id: 's', fork: null, head: null }];

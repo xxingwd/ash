@@ -1,4 +1,4 @@
-const protocolVersion = 21;
+const protocolVersion = 22;
 
 export function anchorHistory(page, turnId) {
   const index = page.range.turn_ids.indexOf(turnId);
@@ -49,18 +49,28 @@ export class FixtureMetadata {
       if (!value) throw Object.assign(new Error('not found'), { kind: 'NotFound' });
       return value;
     };
+    const withChildren = (row) => ({
+      ...row,
+      child_count: [...this.sessions.values()].filter(
+        (child) => child.parent_id === row.id && !child.archived,
+      ).length,
+    });
     switch (method) {
       case 'project/list':
         return [...this.projects.values()];
       case 'project/read':
         return found(this.projects.get(params.project_id));
       case 'project/sessions':
-        return [...this.sessions.values()].filter((s) => s.project_id === params.project_id);
+        return [...this.sessions.values()]
+          .filter((s) => s.project_id === params.project_id && !s.parent_id)
+          .map(withChildren);
       case 'session/read':
-        return found(this.sessions.get(params.session_id));
+        return withChildren(found(this.sessions.get(params.session_id)));
+      case 'session/archived':
+        return [...this.sessions.values()].filter((s) => s.archived).map(withChildren);
       case 'session/collaboration': {
         const target = found(this.sessions.get(params.session_id));
-        return [...this.sessions.values()].filter((s) => s.root_id === target.root_id);
+        return [...this.sessions.values()].filter((s) => s.root_id === target.root_id).map(withChildren);
       }
       case 'session/branches': {
         const target = found(this.sessions.get(params.session_id));

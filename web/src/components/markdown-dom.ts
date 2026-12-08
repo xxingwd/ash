@@ -1,6 +1,18 @@
+type CodeSource = { text: string; generation: number };
+const codeSources = new WeakMap<Element, CodeSource>();
+
+export function readMarkdownCode(code: Element): CodeSource {
+  let source = codeSources.get(code);
+  if (!source) {
+    source = { text: code.textContent ?? '', generation: 0 };
+    codeSources.set(code, source);
+  }
+  return source;
+}
+
 // Only rich-text HTML uses a DOM patcher. Solid owns the block order and controls.
 // Text suffix updates preserve selections in an already rendered prefix.
-export function patchMarkdown(node: Node, desired: Node): Node {
+export function patchMarkdown<T extends Node>(node: T, desired: T): T {
   if (node.nodeName !== desired.nodeName) return desired;
   if (node instanceof Text && desired instanceof Text) {
     const current = node.data,
@@ -30,10 +42,15 @@ export function patchMarkdown(node: Node, desired: Node): Node {
   // The code component owns highlighted spans. Keep its existing prefix while
   // exposing new source immediately; the tokenizer later colors only new work.
   if (node.matches('code[data-language]')) {
-    const current = node.textContent ?? '',
-      next = desired.textContent ?? '';
-    if (next.startsWith(current)) {
-      if (next.length > current.length) node.append(document.createTextNode(next.slice(current.length)));
+    const current = readMarkdownCode(node);
+    const text = desired.textContent ?? '';
+    if (text === current.text) return node;
+    const append = text.startsWith(current.text);
+    // A retry can replace the DOM irreversibly even if the text later grows
+    // back to the original value before the async highlighter runs again.
+    codeSources.set(node, { text, generation: current.generation + (append ? 0 : 1) });
+    if (append) {
+      node.append(document.createTextNode(text.slice(current.text.length)));
       return node;
     }
   }
@@ -41,17 +58,24 @@ export function patchMarkdown(node: Node, desired: Node): Node {
   return node;
 }
 
-export function patchMarkdownChildren(node: Node, desired: Node) {
-  const children = [...desired.childNodes];
-  children.forEach((child, index) => {
-    const previous = node.childNodes[index];
-    if (!previous) node.appendChild(child);
+export function patchMarkdownPrefix(node: Node, desired: Node, after: ChildNode | null = null) {
+  for (let child = desired.firstChild; child;) {
+    // Appending or replacing can move this child out of the desired fragment.
+    const next = child.nextSibling;
+    const previous = after ? after.nextSibling : node.firstChild;
+    if (!previous) after = node.appendChild(child);
     else {
-      const next = patchMarkdown(previous, child);
-      if (next !== previous) node.replaceChild(next, previous);
+      after = patchMarkdown(previous, child);
+      if (after !== previous) node.replaceChild(after, previous);
     }
-  });
-  while (node.childNodes.length > children.length) node.lastChild?.remove();
+    child = next;
+  }
+  return after;
+}
+
+export function patchMarkdownChildren(node: Node, desired: Node, after: ChildNode | null = null) {
+  const last = patchMarkdownPrefix(node, desired, after);
+  while (node.lastChild && node.lastChild !== last) node.lastChild.remove();
 }
 
 // Bound native text shaping runs without changing text or wrapping.

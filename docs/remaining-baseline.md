@@ -1,6 +1,6 @@
 # 剩余实施基线：证据与差异去向
 
-审计日期：2026-11-15。范围为 BASE-04／06／07／09 的静态证据映射，不是第二份任务清单，也不是功能全部交付证明。唯一任务状态仍由根 `todo.md` 维护。本次只写本文，没有构建、执行迁移、运行浏览器、启动服务或访问用户数据库；下列测试名表示已检查的源码入口，不表示本次重新运行通过。
+审计日期：2026-11-15。范围为 BASE-04／06／07／09 的静态证据映射，不是第二份任务清单，也不是功能全部交付证明。编号引用均指当时的清单；当前功能需求见[路线图](../ROADMAP.md)。本次只写本文，没有构建、执行迁移、运行浏览器、启动服务或访问用户数据库；下列测试名表示已检查的源码入口，不表示本次重新运行通过。
 
 后续变更：2026-11-17 清理了已无生产调用的 `message-parts.ts` 及退役协议测试；下表保留当时的差异接收记录，不作为当前文件存在性清单，现状见 [内容渲染记录](timeline-rendering.md#无用代码清理)。
 
@@ -40,7 +40,7 @@ BASE-06 可记录为“11 个决策的现状、已选方案及最迟边界明确
 
 ## 3. BASE-04：旧输入验收 → 当前证据与真正剩余边界
 
-以下对应旧输入 A／B／C／D／F 及 E 验收场景（原编号对照保留在 `todo.md` 旧条目逐项表）。同一机制复用测试，不为每条旧文案制造镜像测试。
+以下对应旧输入 A／B／C／D／F 及 E 验收场景（编号对照见 Git 中的历史清单）。同一机制复用测试，不为每条旧文案制造镜像测试。
 
 | 原验收语义 | 当前证据（符号所在文件） | 本次核对后的边界 |
 | --- | --- | --- |
@@ -207,7 +207,7 @@ BASE-06 可记录为“11 个决策的现状、已选方案及最迟边界明确
 | `crates/ash-web/src/terminal/tests.rs` | committed | pending | 旧14个manager/attachment测试需适配App/当前资源名；现App terminal_process_survives_app_restart_and_archive_until_explicit_stop仅覆盖其基础子集。 |
 | `crates/ash-web/src/terminal/tmux.rs` | committed | equivalent / pending | App Terminals替代基本create/list/stop/attach/锁/timeout；旧rename/history/配置和资源命名方案未采用，不能说全部等价。 |
 | `docs/project-terminals-review.md` | committed | pending | 仅旧分支调查/实测记录，不是当前验收；细节与TERM可选需求保留，不复制旧通过结果。 |
-| `todo10.md` | committed | equivalent | 旧任务说明已归唯一todo.md TERM与基线；不重新引入第二任务清单，也不据原勾选判断当前增强交付。 |
+| `todo10.md` | committed | equivalent | 旧任务说明当时已归根清单 TERM 与基线；不重新引入第二任务清单，也不据原勾选判断当前增强交付。 |
 | `web/README.md` | committed | equivalent / pending | 基础生命周期映射App；旧重连/隐藏detach/搜索/OSC/appearance支持说明不能当当前行为，旧回归入口保留。 |
 | `web/package-lock.json` | committed | pending | 旧Search/Ligatures addon依赖未在当前采用；按需求选择并验证，不因有锁项声称已集成。 |
 | `web/package.json` | committed | pending | 旧test:terminal-projects与两addon尚未迁入；当前基础terminal/workspace测试不能替代全部旧矩阵。 |
@@ -297,7 +297,7 @@ BASE-06 可记录为“11 个决策的现状、已选方案及最迟边界明确
 | `docs/context-updates.md` | `M` | 来源声明/工具实际快照/历史事实不授予执行器。 |
 | `docs/iteration-baseline.md` | `M` | 历史和本轮验证分阶段记录；本审计不把其中通过数当本次运行。 |
 | `docs/programmatic-collaboration.md` | `M` | 可信Session句柄、原子收据与workspace接纳。 |
-| `todo.md` | `M` | 唯一任务状态由主线程维护；本审计未修改。 |
+| `todo.md` | `M` | 当时由主线程维护；本审计未修改。 |
 | `crates/ash-agent/src/engine/tests/attempts.rs` | `??` | 并发子任务独占Engine验收；仅登记路径，不读取未完成内容或宣称已通过。 |
 | `crates/ash-agent/tests/tool_declarations.rs` | `??` | ASM06公开词汇回归入口；不以文件存在替代其执行证据。 |
 | `crates/ash-app/examples/harness.rs` | `??` | 离线两个真实定义/工具组合，复用App/Runtime的公开示例。 |

@@ -95,9 +95,13 @@ try {
   await page.getByText('Second body', { exact: true }).waitFor();
   assert.equal(await composer.inputValue(), 'Unsent during a failed read');
   assert.equal(await failure.count(), 0);
-  await page.waitForFunction(
-    (id) => window.__fixtureUnsubscribed?.includes(id),
-    watchers.get(first.id).scopeKey,
+  assert.equal(
+    await page.evaluate(
+      (id) => window.__fixtureUnsubscribed?.includes(id) ?? false,
+      watchers.get(first.id).scopeKey,
+    ),
+    false,
+    'The loaded first transcript retains its observation while detached',
   );
   releaseOldRead.resolve();
   releaseRetry.resolve();

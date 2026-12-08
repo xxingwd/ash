@@ -1,8 +1,8 @@
-# Ash Web 协议 v21
+# Ash Web 协议 v22
 
-客户端与服务端必须同步升级。`initialize` 仅接受版本 21，版本 20 及更早版本不会协商、降级或兼容。准确 JSON 字段及可选值以 `crates/ash-web/src/dto.rs`、`dto/read.rs` 和生成的 `web/src/protocol.ts` 为准；不要手改生成文件。架构见 [DESIGN.md](DESIGN.md)，旧库离线迁移见 [MIGRATING.md](MIGRATING.md)。
+客户端与服务端必须同步升级。`initialize` 仅接受版本 22，版本 21 及更早版本不会协商、降级或兼容。准确 JSON 字段及可选值以 `crates/ash-web/src/dto.rs`、`dto/read.rs` 和生成的 `web/src/protocol.ts` 为准；不要手改生成文件。架构见 [DESIGN.md](DESIGN.md)，旧库离线迁移见 [MIGRATING.md](MIGRATING.md)。
 
-RPC 21 仅支持 Ash 原生会话。升级行为见[迁移指南](MIGRATING.md)。
+RPC 22 仅支持 Ash 原生会话。升级行为见[迁移指南](MIGRATING.md)。
 
 历史变更（RPC 16）：退役右侧栏专用的协作历史投影：快照不再包含 `communications`，不再发送 `communications` 页或 `communication` 事件；`session/communications` 不保留别名，返回 `-32601`。协作输入仍通过会话的队列与 Turn／Item 历史公开，原有协作执行和持久数据不变。
 
@@ -131,7 +131,7 @@ WebSocket；微信用出站 HTTPS 长轮询。飞书和 QQ 的 `transport` 为 `
 
 | 方法 | 参数 → 结果 |
 | --- | --- |
-| `initialize` | `{protocol_version:21}` → `{protocol_version:21,instance_id}` |
+| `initialize` | `{protocol_version:22}` → `{protocol_version:22,instance_id}` |
 | `project/list`、`project/read` | `{}`；`{project_id}` → 项目列表／项目 （只读已提交的导航可见项目，不注册观察） |
 | `project/create`、`project/rename` | `{directory,name?}`；`{project_id,name?}` |
 | `project/reorder`、`project/remove` | `{project_id,before_project_id?}`；`{project_id}` → null |
@@ -140,7 +140,8 @@ WebSocket；微信用出站 HTTPS 长轮询。飞书和 QQ 的 `transport` 为 `
 | `model/defaults`、`model/setDefault`、`model/setChildDefault` | `{}` → defaults；`{model}` → null；子默认可为 null |
 | `session/create`、`session/read` | `{session_id,project_id,profile?,model?}` → null；`{session_id}` → 单个 Session 元数据。`session/read` 为普通只读查询，不注册观察或等待 Runtime，运行状态叠加活动事实 |
 | `session/branches`、`session/collaboration` | `{session_id}` → 该会话分支列表；`{session_id}` → 同根协作会话列表 |
-| `project/sessions` | `{project_id}` → 该项目会话列表 |
+| `project/sessions` | `{project_id}` → 该项目根会话列表 |
+| `session/archived` | `{}` → 归档会话与归档子 Agent |
 | `session/start` | `{session_id,project_id,model,input_item_id,input}` → `{session_id,branch_id,input_item_id}` |
 | `goal/read`、`goal/update`、`goal/arm`、`goal/disarm`、`goal/continuation` | 见 Goal 一节 |
 | `session/send` | `{branch_id,input_item_id,input,in_reply_to?,mode}` → null |
@@ -166,6 +167,11 @@ WebSocket；微信用出站 HTTPS 长轮询。飞书和 QQ 的 `transport` 为 `
 | `session/debugItems` | `{session_id,branch_id?,turn_id,position}` → `ItemPage` |
 | `session/debugItemDetail` | `{session_id,branch_id?,item_id}` → `ItemDetail` |
 | `subscription/unsubscribe` | `{scope}` → null，不取消执行 |
+
+项目作用域的会话状态与删除通知仅涉及根会话。会话作用域同时接收同根的成员变更。Session 的
+`child_count` 是直接、未归档子 Agent 数量。会话详情先读取自身和分支，协作成员独立读取
+`session/collaboration`。成员的后续变更按会话 ID 读取。归档设置响应全局的 `archives_changed`
+提示，通过 `session/archived` 更新列表。
 
 项目排序保存在服务端；`before_project_id:null` 表示末尾，保存后不广播排序事件。模型默认与子默认也不广播，其他客户端在重新读取时获取。新子 Agent 未指定模型时使用子默认，未配置则使用普通默认；修改默认不批量更改已有 Session。
 
@@ -195,7 +201,7 @@ Turn 是输入排队或一次执行的身份；`state.kind` 为 `pending {first_
 
 - history 首屏只投影初始输入，以及最后公开 Item 恰为 assistant Text／Image 时的有界概览（包括空白 Text 终止事实）；不会先读取隐藏 Agent 消息、整个执行过程或图片字节。纯图片仍归过程组，不因首屏提供元数据而直接展开。
 - 已完成 Turn 的整轮复制从 history 的可选 `copy_items`（TurnId → ItemId）取得目标。目标是分支可见前缀内最后一段助手 Text 所在的 Item，即使之后还有工具或图片；若最后一段只有空白则没有目标，不回退到更早的 Text。目标不是正文或目录租约。Turn 收尾后，已加载窗口从重新读取的 `copy_items` 获取对应分支的目标，不覆盖其他分支的固定前缀。点击复制才通过现有 `session/itemDetail` 读取全文。
-- `session/timeline` 返回 `TimelinePage {range,rows}`。row 为 `item {item:ItemOverview}` 或 `group {start,end,item_count,stats,active,failed}`；初始提交、非空 assistant Text、用户 Steer 和已消费的用户 Followup 为直接行，其余相邻公开内容聚合。assistant 纯图片归组，空白消息／思考不制造边界。Followup 提升不改 `submission.original_mode`。
+- `session/timeline` 返回 `TimelinePage {range,rows}`。row 为 `item {item:ItemOverview}` 或 `group {start,end,item_count,stats,active,tool_preview,failed}`；初始提交、非空 assistant Text、用户 Steer 和已消费的用户 Followup 为直接行，其余相邻公开内容聚合。`tool_preview` 为组内最后一次工具调用的 `{name,description,phase}`（按 Item 的位置选择，不按执行阶段排序；phase 使用 `ItemPhase`），没有工具时为 null；`active` 也涵盖思考和摘要。assistant 纯图片归组，空白消息／思考不制造边界。Followup 提升不改 `submission.original_mode`。
 - 分组先按选中分支的精确可见前缀裁切，再对整个可见 Turn 的轻量事实计算；私有位置空洞不是分组边界。目录每页最多 50 行，完整逻辑组不被目录页切碎；直接行共享概览文字预算。组标题不读取工具完整参数／结果。
 - `TimelineRange {session_id,turn_id,start,end,before,after}` 描述本次目录窗口，不证明成员已加载。`start/end` 是目录页的半开位置边界；游标针对完整目录行，anchor 可落在组内。空方向页保留反向边界游标，不等同整个目录为空。
 - `session/groupItems` 的 start/end 是真实公开 Item 的闭区间游标。服务端验证组首、无直接行穿插、当前分支可见性，允许活动组仍有效的旧尾前缀；不会因客户端传入区间而授予可见性。只读取该组中需要的成员页，返回既有 ItemPage。其 ItemRange 半开边界包含本次读取已证明的私有位置空洞，不能用 position 相差一推断缺页。
@@ -248,21 +254,21 @@ The additive RPC methods `terminal/list {project_id}`, `terminal/create {project
 and `terminal/stop {project_id, terminal_id}` use project identity and UUID terminal identity.
 List returns `Terminal[]`; create returns `Terminal {id, project_id, title}`. Create retries with the
 same live identity return the existing terminal; stop of an already-ended terminal is successful.
-Missing projects and cross-project attach targets are rejected. tmux invocation failures remain
-errors rather than an empty catalog; an instance with no live tmux server has an empty list.
+Missing projects and cross-project attach targets are rejected. The live list is empty after an App restart.
 
 `/api/workspace/terminal?project_id=...&terminal_id=...` attaches to an existing terminal.
-The previous directory-based implicit Shell creation is removed. The first frame must be JSON
-`{"type":"resize","cols":100,"rows":30}` (2–500 columns, 1–200 rows), within 5 seconds. Only
-then does the server attach at that geometry and send `{"type":"ready"}`. Binary output uses 8 KiB
-chunks and a 64 KiB unacknowledged window; after xterm consumes bytes, the same connection sends
-`{"type":"ack","bytes":N}`. Zero/over-credit ACK is rejected. A full output window stalled for
-10 seconds or an input enqueue timeout closes only this attach client, not the tmux Shell.
-A WebSocket close releases only its attach client. `{"type":"detached"}` replaces the old `exit`
-control; refresh the live list to distinguish Shell exit from detach. Hidden panels detach, showing
-one reconnects to the existing TerminalId, and unexpected disconnects have three bounded retries.
-Old/new terminal clients and servers must be upgraded together; RPC v21 does not independently
-negotiate this WebSocket resource framing. See [terminal integration](docs/terminal-integration.md).
+The first frame must be JSON `{"type":"resize","cols":100,"rows":30}` (2–500 columns,
+1–200 rows), within 5 seconds. The server sends `{"type":"ready"}`, then
+`{"type":"size","cols":100,"rows":30}` and a binary ANSI screen snapshot. Later binary frames
+are generated display updates, not raw shell output; a new `size` precedes updates at changed
+geometry. The most recently attached browser controls size. Authorized attachments can send binary
+input. Binary output uses chunks of at most 8 KiB and a 64 KiB unacknowledged window. After xterm
+consumes bytes the same connection sends `{"type":"ack","bytes":N}`. Zero/over-credit ACK is rejected.
+A stalled or lagging connection can be closed without blocking or ending the host PTY; reconnect
+gets a fresh snapshot. On terminal exit or explicit stop the server sends `{"type":"detached"}`.
+Hidden panels detach without ending the shell; unexpected disconnects have three bounded retries.
+Deploy client and server together; this WebSocket resource does not negotiate its framing separately
+from RPC. See [terminal integration](docs/terminal-integration.md).
 Use `terminal/stop` for explicit termination, affecting every attached browser.
 Terminal list reads on panel open, project restoration, focus and RPC reconnection refresh local tabs.
 

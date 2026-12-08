@@ -281,13 +281,22 @@ export async function mockTurnConversation(
           let group = [];
           const flush = () => {
             if (!group.length) return;
+            const hasActiveTool = group.some(
+              ({ body }) => body.kind === 'tool' && (body.phase === 'preparing' || body.phase === 'running'),
+            );
+            const latest = group.findLast(({ body }) => body.kind === 'tool')?.body;
             rows.push({
               kind: 'group',
               start: cursor(group[0]),
               end: cursor(group.at(-1)),
               item_count: group.length,
               stats: stats(group),
-              active: group.some((item) => item.durability === 'temporary'),
+              active:
+                hasActiveTool ||
+                group.some(({ body, durability }) => body.kind !== 'tool' && durability === 'temporary'),
+              tool_preview: latest
+                ? { name: latest.name, description: latest.description, phase: latest.phase }
+                : null,
               failed: group.some((item) => item.body.phase === 'failed'),
             });
             group = [];

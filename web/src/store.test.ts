@@ -10,6 +10,7 @@ import {
   projects,
   orderProjects,
   sessionsFor,
+  sessionsByProject,
   ui,
   unread,
   observeView,
@@ -77,12 +78,38 @@ describe('session activity ordering', () => {
     stopping: false,
     usage: { input_tokens: 0, output_tokens: 0, generation_ms: 0 },
     current_step: null,
+    child_count: 0,
     ...extra,
   });
   const order = () => sessionsFor(project).map((s) => s.id);
   afterEach(() => {
     facts.resetInstance();
     unread.clear();
+  });
+
+  it('groups current root sessions by project with the same ordering and titles', () => {
+    const other = { ...project, id: 'other' };
+    const rows = [
+      session('old', '1', { title: '' }),
+      session('running', '0', { active_turn_id: 'run' }),
+      session('recent', '9'),
+      session('child', '9', { parent_id: 'old' }),
+      session('archived', '9', { archived: true }),
+      session('other', '5', { project_id: other.id }),
+    ];
+    for (const row of rows) putSession(row);
+    let grouped = sessionsByProject();
+    expect(grouped.get(project.id)).toEqual(sessionsFor(project));
+    expect(grouped.get(other.id)).toEqual(sessionsFor(other));
+    expect(grouped.get(project.id)?.map((row) => row.id)).toEqual(['running', 'recent', 'old']);
+    expect(grouped.get(project.id)?.at(-1)?.title).toBe('新会话');
+
+    putSession({ ...rows[2], archived: true, revision: '1' });
+    putSession({ ...rows[5], project_id: project.id, revision: '1' });
+    grouped = sessionsByProject();
+    expect(grouped.get(project.id)).toEqual(sessionsFor(project));
+    expect(grouped.get(other.id)).toBeUndefined();
+    expect(grouped.get(project.id)?.map((row) => row.id)).toEqual(['running', 'other', 'old']);
   });
 
   it('prioritizes running sessions and orders each tier by activity regardless of unread results', () => {
@@ -390,6 +417,7 @@ describe('single canonical session state', () => {
       stopping: false,
       usage: { input_tokens: 0, output_tokens: 0, generation_ms: 0 },
       current_step: null,
+      child_count: 0,
     };
     const project = { id: 'p', directory: '/tmp/project', name: null, archived: false };
     projectRegistry.set('p', project);

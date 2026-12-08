@@ -3,7 +3,7 @@ use super::{
     db, decode, encode, get_project, get_session, id, integer, natural, now, transactions, Result,
     Store,
 };
-use crate::goals::{GoalAction, GoalRecord, GoalState, GOAL_BYTES};
+use crate::goals::{GoalAction, GoalRecord, GoalState, ValidatedGoalAction, GOAL_BYTES};
 use crate::Session;
 use ash_core::{
     AppError, BranchId, ByteCount, Input, InputMode, Item, ItemId, MessageSource, Reference,
@@ -281,10 +281,10 @@ pub(super) fn update(
     c: &mut Connection,
     session: SessionId,
     expected: u64,
-    action: GoalAction,
+    action: ValidatedGoalAction,
     updated_by: Option<Reference>,
 ) -> Result<GoalRecord> {
-    let action = action.validate()?;
+    let action = action.into_action();
     let tx = c.transaction().map_err(db)?;
     let current = read(&tx, session)?;
     if current.revision != expected {
@@ -442,10 +442,10 @@ fn update_and_notify(
     c: &mut Connection,
     session: SessionId,
     expected: u64,
-    action: GoalAction,
+    action: ValidatedGoalAction,
     updated_by: Option<Reference>,
 ) -> Result<GoalRecord> {
-    let progress = matches!(action, GoalAction::Progress { .. });
+    let progress = matches!(action.as_action(), GoalAction::Progress { .. });
     let source = match &updated_by {
         Some(Reference::Invocation { target }) => Some(target.turn_id),
         _ => None,
@@ -485,7 +485,7 @@ impl Store {
         action: GoalAction,
         updated_by: Option<Reference>,
     ) -> Result<GoalRecord> {
-        self.write_goal(session, expected, action, updated_by, None)
+        self.write_goal(session, expected, action.validate()?, updated_by, None)
             .await
     }
 
@@ -493,7 +493,7 @@ impl Store {
         &self,
         session: SessionId,
         expected: u64,
-        action: GoalAction,
+        action: ValidatedGoalAction,
         updated_by: Option<Reference>,
         permit: Option<tokio::sync::OwnedSemaphorePermit>,
     ) -> Result<GoalRecord> {
@@ -522,6 +522,7 @@ impl Store {
             let flags = store.control.read();
             let owner = super::tool_owner(c, &flags, &context)?;
             check_root(&owner)?;
+            let action = action.validate()?;
             let source = Reference::Invocation {
                 target: crate::operations::invocation_ref(&context),
             };

@@ -1,7 +1,9 @@
+import { createDelayedLoading } from '../delayed-loading';
 import { IconButton } from './icon-button';
 import { SwitchField } from './switch-field';
 import { FormField } from './form-field';
 import { SettingsAdvanced } from './settings-advanced';
+import { SettingsDisclosureRow } from './settings-disclosure';
 import { TextField } from '@kobalte/core/text-field';
 import { Button } from '@kobalte/core/button';
 import { Collapsible } from '@kobalte/core/collapsible';
@@ -31,6 +33,9 @@ export function ExtensionsSettings(props: { footerMount: HTMLElement | undefined
   const [loaded, setLoaded] = createSignal(false);
   const [saving, setSaving] = createSignal(false);
   const [refreshing, setRefreshing] = createSignal(false);
+  const [installing, setInstalling] = createSignal(false);
+  const loading = createDelayedLoading(() => request.busy() && !loaded());
+  const refreshLoading = createDelayedLoading(refreshing);
   const [tab, setTab] = createSignal('skills');
   const [servers, setServers] = createSignal<EditableServer[]>([]);
   const [savedServers, setSavedServers] = createSignal('');
@@ -147,6 +152,7 @@ export function ExtensionsSettings(props: { footerMount: HTMLElement | undefined
     }
   }
   async function installSkills() {
+    setInstalling(true);
     const result = await request.run(async (signal) => {
       const installed = await api<{ names: string[]; directory: string }>('/api/settings/skills', {
         method: 'POST',
@@ -156,6 +162,7 @@ export function ExtensionsSettings(props: { footerMount: HTMLElement | undefined
       const skills = await api<Skill[]>(skillUrl(), { signal });
       return { installed, skills };
     });
+    setInstalling(false);
     if (result) {
       setSkills(result.skills);
       setInstallOpen(false);
@@ -168,17 +175,15 @@ export function ExtensionsSettings(props: { footerMount: HTMLElement | undefined
       <Show
         when={loaded()}
         fallback={
-          <div class="settings-loading">
-            <Show
-              when={request.busy()}
-              fallback={
-                <Button class="secondary-button" onClick={load}>
-                  重新加载
-                </Button>
-              }
-            >
+          <div class="settings-loading" aria-busy={request.busy()}>
+            <Show when={loading()}>
               <Spinner />
               正在加载扩展…
+            </Show>
+            <Show when={!request.busy() && request.error()}>
+              <Button class="secondary-button" onClick={load}>
+                重新加载
+              </Button>
             </Show>
             <SettingsFeedback {...request} />
           </div>
@@ -209,7 +214,7 @@ export function ExtensionsSettings(props: { footerMount: HTMLElement | undefined
                     disabled={request.busy() || (tab() === 'mcp' && serversDirty())}
                     onClick={refresh}
                   >
-                    <Show when={refreshing()} fallback={<Icon name="refresh" />}>
+                    <Show when={refreshLoading()} fallback={<Icon name="refresh" />}>
                       <Spinner />
                     </Show>
                   </IconButton>
@@ -316,7 +321,7 @@ export function ExtensionsSettings(props: { footerMount: HTMLElement | undefined
                           onClick={installSkills}
                           disabled={!gitUrl().trim()}
                         >
-                          <Show when={request.busy()}>
+                          <Show when={installing()}>
                             <Spinner />
                           </Show>
                           安装技能
@@ -494,28 +499,21 @@ function ExtensionRow(props: {
       onOpenChange={setExpanded}
       forceMount
     >
-      <div class={styles.row}>
-        <Collapsible.Trigger
-          class={styles.trigger}
-          classList={{ [styles.withSummary]: !!props.summary }}
-          type="button"
-          aria-label={`${expanded() ? '收起' : '展开'} ${props.name} 详情`}
-        >
-          <strong class={styles.name}>{props.name}</strong>
-          <Show when={props.summary}>
-            <span class={`skill-summary ${styles.summary}`} aria-hidden="true">
-              {props.summary}
-            </span>
-          </Show>
-          <Icon name="chevron" class={styles.chevron} />
-        </Collapsible.Trigger>
-        <SwitchField
-          label={props.switchLabel}
-          checked={props.enabled}
-          disabled={props.disabled}
-          onChange={props.onToggle}
-        />
-      </div>
+      <SettingsDisclosureRow
+        variant="preview"
+        label={`${expanded() ? '收起' : '展开'} ${props.name} 详情`}
+        summary={props.summary}
+        action={
+          <SwitchField
+            label={props.switchLabel}
+            checked={props.enabled}
+            disabled={props.disabled}
+            onChange={props.onToggle}
+          />
+        }
+      >
+        <strong class={styles.name}>{props.name}</strong>
+      </SettingsDisclosureRow>
       <Collapsible.Content hidden={!expanded()}>{props.children}</Collapsible.Content>
     </Collapsible>
   );

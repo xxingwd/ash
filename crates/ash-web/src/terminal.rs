@@ -1,6 +1,6 @@
-//! Connection-owned tmux attach clients. Shells belong to tmux and survive detach.
+//! Project terminal WebSocket transport; the App owns the PTY and screen.
 use super::{ApiError, WebState};
-use ash_app::TerminalAttachment;
+use ash_app::{TerminalAttachment, TerminalSize};
 use ash_core::{ProjectId, TerminalId};
 use axum::{
     extract::{
@@ -9,13 +9,9 @@ use axum::{
     },
     response::Response,
 };
-use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, PtySize};
 use serde::{Deserialize, Serialize};
-use std::{
-    io::{Read, Write},
-    time::Duration,
-};
-use tokio::{sync::mpsc, time::Instant};
+use std::time::Duration;
+use tokio::time::Instant;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -30,19 +26,10 @@ enum Control {
     Ack { bytes: u32 },
 }
 impl Control {
-    fn size(self) -> Option<PtySize> {
+    fn size(self) -> Option<TerminalSize> {
         match self {
-            Self::Resize { cols, rows }
-                if (2..=500).contains(&cols) && (1..=200).contains(&rows) =>
-            {
-                Some(PtySize {
-                    cols,
-                    rows,
-                    pixel_width: 0,
-                    pixel_height: 0,
-                })
-            }
-            _ => None,
+            Self::Resize { cols, rows } => TerminalSize::new(cols, rows),
+            Self::Ack { .. } => None,
         }
     }
 }
@@ -50,6 +37,7 @@ impl Control {
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Event {
     Ready,
+    Size { cols: u16, rows: u16 },
     Detached,
     Error { message: String },
 }
@@ -73,77 +61,6 @@ impl OutputWindow {
         }
         self.pending -= bytes;
         true
-    }
-}
-enum Command {
-    Write(Vec<u8>),
-    Resize(PtySize),
-}
-struct ChildGuard(Box<dyn ChildKiller + Send + Sync>);
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-    }
-}
-struct Pty {
-    input: mpsc::Sender<Command>,
-    output: mpsc::Receiver<Vec<u8>>,
-}
-impl Pty {
-    fn start(target: TerminalAttachment, size: PtySize) -> anyhow::Result<Self> {
-        let pair = native_pty_system().openpty(size)?;
-        let mut reader = pair.master.try_clone_reader()?;
-        let mut writer = pair.master.take_writer()?;
-        let mut command = CommandBuilder::new("tmux");
-        command.args([
-            "-L",
-            &target.socket_name,
-            "-f",
-            "/dev/null",
-            "attach-session",
-            "-t",
-            &format!("={}", target.session),
-        ]);
-        command.env_remove("TMUX");
-        command.env_remove("TMUX_TMPDIR");
-        command.env("TERM", "xterm-256color");
-        command.env("COLORTERM", "truecolor");
-        // The host may disable log colors; the interactive PTY has its own color support.
-        command.env_remove("NO_COLOR");
-        let mut child = pair.slave.spawn_command(command)?;
-        let guard = ChildGuard(child.clone_killer());
-        drop(pair.slave);
-        let (input, mut commands) = mpsc::channel(32);
-        let (output, received) = mpsc::channel(32);
-        std::thread::spawn(move || {
-            let mut bytes = [0; OUTPUT_CHUNK];
-            while let Ok(count) = reader.read(&mut bytes) {
-                if count == 0 || output.blocking_send(bytes[..count].to_vec()).is_err() {
-                    break;
-                }
-            }
-        });
-        std::thread::spawn(move || {
-            while let Some(command) = commands.blocking_recv() {
-                let result = match command {
-                    Command::Write(bytes) => writer.write_all(&bytes),
-                    Command::Resize(size) => {
-                        pair.master.resize(size).map_err(std::io::Error::other)
-                    }
-                };
-                if result.is_err() {
-                    break;
-                }
-            }
-            // portable-pty's writer sends newline + EOF on drop. Reap the attach
-            // client first, so closing a socket cannot send Ctrl+D to the Shell.
-            drop(guard);
-            let _ = child.wait();
-        });
-        Ok(Self {
-            input,
-            output: received,
-        })
     }
 }
 pub(super) async fn upgrade(
@@ -178,7 +95,7 @@ async fn send_event(socket: &mut WebSocket, event: Event) -> anyhow::Result<()> 
     Ok(())
 }
 
-async fn initial_size(socket: &mut WebSocket) -> Option<PtySize> {
+async fn initial_size(socket: &mut WebSocket) -> Option<TerminalSize> {
     loop {
         match socket.recv().await?.ok()? {
             Message::Text(text) => {
@@ -191,7 +108,6 @@ async fn initial_size(socket: &mut WebSocket) -> Option<PtySize> {
 }
 
 async fn run(mut socket: WebSocket, target: TerminalAttachment, state: WebState) {
-    // Start attach at the fitted client dimensions instead of an intermediate 80x24 PTY.
     let size = tokio::select! {
         _ = state.shutdown.cancelled() => return,
         result = tokio::time::timeout(INITIAL_SIZE_TIMEOUT, initial_size(&mut socket)) => match result {
@@ -202,17 +118,17 @@ async fn run(mut socket: WebSocket, target: TerminalAttachment, state: WebState)
             }
         }
     };
-    let pty = tokio::task::spawn_blocking(move || Pty::start(target, size))
-        .await
-        .map_err(anyhow::Error::from)
-        .and_then(std::convert::identity);
-    let mut pty = match pty {
-        Ok(pty) => pty,
-        Err(error) => {
+    let subscription = tokio::select! {
+        _ = state.shutdown.cancelled() => return,
+        result = tokio::time::timeout(IO_TIMEOUT, target.subscribe(size)) => result,
+    };
+    let mut feed = match subscription {
+        Ok(Ok(feed)) => feed,
+        _ => {
             let _ = send_event(
                 &mut socket,
                 Event::Error {
-                    message: format!("无法启动终端：{error}"),
+                    message: "终端不可用".into(),
                 },
             )
             .await;
@@ -223,56 +139,74 @@ async fn run(mut socket: WebSocket, target: TerminalAttachment, state: WebState)
         return;
     }
     let mut output = OutputWindow::default();
-    // The deadline is armed only while unread output fills the ACK window.
+    let mut frame = feed.snapshot.clone();
+    let mut offset = 0;
+    let mut sent_size = None;
     let mut stalled = None;
+    let mut ended = false;
     loop {
+        if ended && output.pending == 0 {
+            let _ = send_event(&mut socket, Event::Detached).await;
+            break;
+        }
+        if output.readable() && offset < frame.bytes.len() {
+            if sent_size != Some(frame.size) {
+                let TerminalSize { cols, rows } = frame.size;
+                if send_event(&mut socket, Event::Size { cols, rows })
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                sent_size = Some(frame.size);
+            }
+            let next = (offset + OUTPUT_CHUNK).min(frame.bytes.len());
+            let bytes = frame.bytes[offset..next].to_vec();
+            output.pending += bytes.len();
+            offset = next;
+            if !output.readable() {
+                stalled = Some(Instant::now());
+            }
+            tokio::select! {
+                _ = state.shutdown.cancelled() => break,
+                result = tokio::time::timeout(IO_TIMEOUT, socket.send(Message::Binary(bytes.into()))) => {
+                    if !matches!(result, Ok(Ok(()))) { break; }
+                }
+            }
+            continue;
+        }
         tokio::select! {
             _ = state.shutdown.cancelled() => break,
             _ = tokio::time::sleep_until(stalled.unwrap_or_else(Instant::now) + IO_TIMEOUT), if stalled.is_some() => break,
-            bytes = pty.output.recv(), if output.readable() => {
-                let Some(bytes) = bytes else {
-                    let _ = send_event(&mut socket, Event::Detached).await;
-                    break;
-                };
-                output.pending += bytes.len();
-                if !output.readable() {
+            result = feed.updates.recv(), if !ended && output.readable() && offset == frame.bytes.len() => match result {
+                Ok(next) => { frame = next; offset = 0; }
+                // A lagging client reconnects from a fresh authoritative snapshot.
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => break,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                    ended = true;
                     stalled = Some(Instant::now());
                 }
-                tokio::select! {
-                    _ = state.shutdown.cancelled() => break,
-                    result = tokio::time::timeout(IO_TIMEOUT, socket.send(Message::Binary(bytes.into()))) => {
-                        if !matches!(result, Ok(Ok(()))) { break; }
-                    }
-                }
             },
-            message = socket.recv() => {
-                let command = match message {
-                    Some(Ok(Message::Binary(bytes))) => Some(Command::Write(bytes.to_vec())),
-                    Some(Ok(Message::Text(text))) => match serde_json::from_str::<Control>(&text) {
-                        Ok(Control::Ack { bytes }) => {
-                            if !output.acknowledge(bytes) { break; }
-                            stalled = (!output.readable()).then(Instant::now);
-                            None
-                        }
-                        Ok(Control::Resize { cols, rows }) if (2..=500).contains(&cols) && (1..=200).contains(&rows) =>
-                            Some(Command::Resize(PtySize { cols, rows, pixel_width: 0, pixel_height: 0 })),
-                        _ => break,
-                    },
-                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
-                    _ => None,
-                };
-                if let Some(command) = command {
-                    tokio::select! {
-                        _ = state.shutdown.cancelled() => break,
-                        result = tokio::time::timeout(IO_TIMEOUT, pty.input.send(command)) => {
-                            if !matches!(result, Ok(Ok(()))) { break; }
-                        },
-                    }
+            message = socket.recv() => match message {
+                Some(Ok(Message::Binary(bytes))) => {
+                    if !matches!(tokio::time::timeout(IO_TIMEOUT, feed.write(bytes.to_vec())).await, Ok(Ok(()))) { break; }
                 }
+                Some(Ok(Message::Text(text))) => match serde_json::from_str::<Control>(&text) {
+                    Ok(Control::Ack { bytes }) => {
+                        if !output.acknowledge(bytes) { break; }
+                        stalled = (ended || !output.readable()).then_some(Instant::now());
+                    }
+                    Ok(control) => {
+                        let Some(size) = control.size() else { break };
+                        if !matches!(tokio::time::timeout(IO_TIMEOUT, feed.resize(size)).await, Ok(Ok(()))) { break; }
+                    }
+                    Err(_) => break,
+                },
+                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                _ => {}
             },
         }
     }
-    drop(pty);
     let _ = tokio::time::timeout(Duration::from_secs(1), socket.send(Message::Close(None))).await;
 }
 

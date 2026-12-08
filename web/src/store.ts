@@ -27,8 +27,8 @@ function channel() {
 }
 export const header = channel(),
   projects = channel(),
+  archives = channel(),
   conversation = channel(),
-  itemContent = channel(),
   queue = channel(),
   agents = channel();
 // Bot session roots have their own SessionIds but share the owning Bot's workspace.
@@ -262,9 +262,26 @@ export function statusLine(view?: Session | null) {
   const outcome = outcomeLabel(view);
   return outcome ? `${phase} · ${outcome}` : phase;
 }
+const rootSession = (session: Session) => !session.parent_id && !session.archived;
+const sessionSummary = (session: Session) => ({ id: session.id, title: session.title || '新会话' });
+
 export function sessionsFor(project: Project) {
   return [...facts.sessions.values()]
-    .filter((s) => s.project_id === project.id && !s.parent_id && !s.archived)
+    .filter((session) => session.project_id === project.id && rootSession(session))
     .sort(sessionOrder)
-    .map((s) => ({ id: s.id, title: s.title || '新会话' }));
+    .map(sessionSummary);
+}
+
+/** Build project lists in one pass; callers control when the projection is refreshed. */
+export function sessionsByProject() {
+  const groups = new Map<string, Session[]>();
+  for (const session of facts.sessions.values()) {
+    if (!rootSession(session)) continue;
+    let group = groups.get(session.project_id);
+    if (!group) groups.set(session.project_id, (group = []));
+    group.push(session);
+  }
+  return new Map(
+    [...groups].map(([id, group]) => [id, group.sort(sessionOrder).map(sessionSummary)] as const),
+  );
 }

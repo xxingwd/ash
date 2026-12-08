@@ -35,11 +35,20 @@ class Client {
   async unsubscribe(scope: Scope) {
     this.released.push(JSON.stringify(scope));
   }
-  async call(method: string, params: { session_id?: string; project_id?: string } = {}) {
+  async call(method: string, params: { session_id?: string; project_id?: string } = {}): Promise<unknown> {
     if (method === 'session/read') return { id: params.session_id, project_id: 'p' };
     if (method === 'project/read') return { id: params.project_id };
     return [];
   }
+}
+function deferredProject() {
+  let resolve!: (value: { id: string; name: string }) => void;
+  let reject!: (reason: Error) => void;
+  const promise = new Promise<{ id: string; name: string }>((done, fail) => {
+    resolve = done;
+    reject = fail;
+  });
+  return { promise, resolve, reject };
 }
 const snapshot: ScopeFacts = {
   scope: { kind: 'session', session_id: 'agent' },
@@ -48,6 +57,70 @@ const snapshot: ScopeFacts = {
   branches: [],
 };
 describe('metadata invalidation', () => {
+  it('exposes a failed directory read without blocking a later retry', async () => {
+    const client = new Client();
+    client.connected = true;
+    const call = vi.spyOn(client, 'call').mockRejectedValueOnce(new Error('directory unavailable'));
+    const owner = new Subscriptions(client as unknown as RpcClient);
+    const scope = { kind: 'projects' } as const;
+    const handle = owner.retain(scope);
+    await expect(handle.ready).rejects.toThrow('directory unavailable');
+    expect(owner.isFailed(scope)).toBe(true);
+    expect(owner.isReady(scope)).toBe(false);
+    await handle.ready;
+    expect(owner.isFailed(scope)).toBe(false);
+    expect(owner.isReady(scope)).toBe(true);
+    expect(call).toHaveBeenCalledTimes(2);
+    handle.release();
+  });
+  it('opens the conversation before the member snapshot and refreshes only the changed member', async () => {
+    const root = { id: 'r', root_id: 'r', parent_id: null, project_id: 'p', revision: '1' } as Session;
+    const child = { id: 'c', root_id: 'r', parent_id: 'r', project_id: 'p', revision: '1' } as Session;
+    let resolveBaseline!: (rows: Session[]) => void;
+    const baseline = new Promise<Session[]>((resolve) => {
+      resolveBaseline = resolve;
+    });
+    let event!: (change: Change) => void;
+    const call = vi.fn(async (method: string, params: { session_id?: string }) => {
+      if (method === 'session/read') return params.session_id === 'r' ? root : { ...child, revision: '2' };
+      if (method === 'project/read') return { id: 'p' };
+      if (method === 'session/branches') return [];
+      if (method === 'session/collaboration') return baseline;
+      throw new Error(`Unexpected ${method}`);
+    });
+    const client = {
+      connected: true,
+      call,
+      subscribe: async (_scope: Scope, handler: (change: Change) => void) => {
+        event = handler;
+      },
+      unsubscribe: async () => {},
+    };
+    const directory = new SessionDirectory();
+    const owner = new Subscriptions(client as unknown as RpcClient, directory);
+    owner.metadata = (metadata) => directory.installMetadata(metadata);
+    owner.opened = vi.fn();
+    owner.ready = vi.fn();
+    const tree = owner.retainCollaboration('r');
+    const treeReady = tree.ready;
+    await vi.waitFor(() => expect(call).toHaveBeenCalledWith('session/collaboration', { session_id: 'r' }));
+    expect(owner.opened).not.toHaveBeenCalled();
+    const handle = owner.retain({ kind: 'session', session_id: 'r' });
+    await handle.ready;
+    expect(owner.ready).toHaveBeenCalledWith('r');
+    expect(directory.sessions.has('c')).toBe(false);
+    event({ kind: 'session_changed', session_id: 'c' });
+    event({ kind: 'session_changed', session_id: 'c' });
+    resolveBaseline([root, child]);
+    await treeReady;
+    await vi.waitFor(() => expect(directory.sessions.get('c')?.revision).toBe('2'));
+    expect(call.mock.calls.filter(([method]) => method === 'session/collaboration')).toHaveLength(1);
+    expect(call.mock.calls.filter(([, params]) => params.session_id === 'c')).toEqual([
+      ['session/read', { session_id: 'c' }],
+    ]);
+    handle.release();
+    tree.release();
+  });
   it('reissues a stale initial read after a hint and installs only the current rows', async () => {
     let event!: (value: Change) => void;
     const reads: Array<(value: unknown) => void> = [];
@@ -265,6 +338,85 @@ describe('metadata invalidation', () => {
     expect(installed.mock.calls[0][0]).toMatchObject({ projects: [], sessions: [{ id: 'thread' }] });
     handle.release();
   });
+  it.each(['shared', 'invalidated', 'unlisted'] as const)(
+    'shares project reads across project and session scopes (%s)',
+    async (scenario) => {
+      const client = new Client();
+      client.connected = true;
+      const reads: ReturnType<typeof deferredProject>[] = [];
+      vi.spyOn(client, 'call').mockImplementation(async (method) => {
+        if (method === 'session/read') return { id: 's', project_id: 'p', revision: '1' };
+        if (method === 'project/sessions') return [{ id: 's', project_id: 'p' }];
+        if (method !== 'project/read') return [];
+        const pending = deferredProject();
+        reads.push(pending);
+        return pending.promise;
+      });
+      const owner = new Subscriptions(client as unknown as RpcClient);
+      const installed = vi.fn<(value: ScopeFacts) => void>();
+      owner.metadata = installed;
+      const project = owner.retain({ kind: 'project', project_id: 'p' });
+      const session = owner.retain({ kind: 'session', session_id: 's' });
+      const ready = Promise.all([project.ready, session.ready]);
+      await vi.waitFor(() => expect(reads).toHaveLength(1));
+      const fresh = { id: 'p', name: 'fresh' };
+      if (scenario === 'invalidated') {
+        client.calls[0].change({ kind: 'project_changed', project_id: 'p' });
+        reads[0].resolve({ id: 'p', name: 'stale' });
+        await vi.waitFor(() => expect(reads).toHaveLength(2));
+        expect(installed).not.toHaveBeenCalled();
+        reads[1].resolve(fresh);
+      } else if (scenario === 'unlisted') {
+        reads[0].reject(new RpcError('unlisted', 'NotFound'));
+      } else {
+        reads[0].resolve(fresh);
+      }
+      await ready;
+      expect(reads).toHaveLength(scenario === 'invalidated' ? 2 : 1);
+      expect(installed.mock.calls.map(([value]) => value.scope.kind).sort()).toEqual(['project', 'session']);
+      for (const [value] of installed.mock.calls) {
+        expect(value.projects).toEqual(scenario === 'unlisted' ? [] : [fresh]);
+        expect(value.sessions).toMatchObject([{ id: 's' }]);
+      }
+      project.release();
+      session.release();
+    },
+  );
+  it('keeps an old connection response from replacing or clearing a shared project read after reset', async () => {
+    const client = new Client();
+    client.connected = true;
+    const reads: ReturnType<typeof deferredProject>[] = [];
+    const call = vi.spyOn(client, 'call').mockImplementation(async (method) => {
+      if (method === 'session/read') return { id: 's', project_id: 'p', revision: '1' };
+      if (method !== 'project/read') return [];
+      const pending = deferredProject();
+      reads.push(pending);
+      return pending.promise;
+    });
+    const owner = new Subscriptions(client as unknown as RpcClient);
+    const installed = vi.fn<(value: ScopeFacts) => void>();
+    owner.metadata = installed;
+    const project = owner.retain({ kind: 'project', project_id: 'p' });
+    const old = project.ready;
+    await vi.waitFor(() => expect(reads).toHaveLength(1));
+    owner.reset();
+    const next = project.ready;
+    await vi.waitFor(() => expect(reads).toHaveLength(2));
+    reads[0].resolve({ id: 'p', name: 'stale' });
+    await old;
+    expect(installed).not.toHaveBeenCalled();
+    const session = owner.retain({ kind: 'session', session_id: 's' });
+    const both = Promise.all([next, session.ready]);
+    const fresh = { id: 'p', name: 'fresh' };
+    await vi.waitFor(() => expect(call).toHaveBeenCalledWith('session/branches', { session_id: 's' }));
+    reads[1].resolve(fresh);
+    await both;
+    expect(reads).toHaveLength(2);
+    expect(installed).toHaveBeenCalledTimes(2);
+    for (const [value] of installed.mock.calls) expect(value.projects).toEqual([fresh]);
+    project.release();
+    session.release();
+  });
   it('retains session and branch metadata for an unlisted internal workspace', async () => {
     const client = {
       connected: true,
@@ -297,7 +449,7 @@ describe('metadata invalidation', () => {
     });
     handle.release();
   });
-  it('invalidates an in-flight list before delivering a deletion', async () => {
+  it('absorbs deletions while the initial project directory is in flight', async () => {
     let event!: (value: Change) => void;
     const reads: Array<(value: unknown) => void> = [];
     const client = {
@@ -311,22 +463,19 @@ describe('metadata invalidation', () => {
           ? Promise.resolve({ id: 'p' })
           : new Promise((resolve) => reads.push(resolve)),
     };
-    const owner = new Subscriptions(client as unknown as RpcClient);
-    const installed = vi.fn();
-    const change = vi.fn();
-    owner.metadata = installed;
-    owner.change = change;
+    const directory = new SessionDirectory();
+    const owner = new Subscriptions(client as unknown as RpcClient, directory);
+    owner.metadata = (metadata) => directory.installMetadata(metadata);
+    owner.change = (event) => directory.apply(event);
     const handle = owner.retain({ kind: 'project', project_id: 'p' });
     const pending = handle.ready;
     await vi.waitFor(() => expect(reads).toHaveLength(1));
     event({ kind: 'session_deleted', session_id: 'gone' });
-    expect(change).toHaveBeenCalledOnce();
-    reads[0]([{ id: 'gone' }]);
-    await vi.waitFor(() => expect(reads).toHaveLength(2));
-    expect(installed).not.toHaveBeenCalled();
-    reads[1]([]);
+    expect(directory.sessionPresence('gone')).toBe('deleted');
+    reads[0]([{ id: 'gone', revision: '1' }]);
     await pending;
-    expect(installed.mock.calls[0][0].sessions).toEqual([]);
+    expect(reads).toHaveLength(1);
+    expect(directory.sessionPresence('gone')).toBe('deleted');
     handle.release();
   });
   it('ignores metadata that resolves after its scope is released', async () => {

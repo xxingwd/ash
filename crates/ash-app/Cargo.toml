@@ -18,6 +18,8 @@ ash-tools.workspace = true
 anyhow.workspace = true
 futures.workspace = true
 parking_lot = "0.12"
+alacritty_terminal = { version = "0.26.0", default-features = false }
+portable-pty = "0.9.0"
 tokio.workspace = true
 schemars.workspace = true
 serde.workspace = true

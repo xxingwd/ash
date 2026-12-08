@@ -2,13 +2,9 @@
 
 版本：0.4；更新：2026-11-16。明确核心模块与装配、编排、产品的区别；保留 v0.2 对权威范围、刷新、计量、恢复和版本证据的复审约束。
 
-性质：本轮讨论形成的**迁移目标规范**，不是全量能力已交付声明。最小独立内存 SDK 的当前 API、类型化结果、观察和保证范围见 [独立 SDK](embedded-agent.md)，App 完整定义快照与运行时能力注入见 [Harness](harness.md)；其余环境／策略／编排目标仍按任务清单验收。当前运行行为、数据库和公开协议分别以 [DESIGN](../DESIGN.md)、[MIGRATING](../MIGRATING.md)、[PROTOCOL](../PROTOCOL.md) 和 [COLLABORATION](../COLLABORATION.md) 为准。实现某项迁移时，必须同时更新相应生产契约；本文不能用于推断当前 API 已经支持某种行为。
+性质：此前讨论形成的候选架构参考，不是现行契约或实施计划。本文的方案与编号按当时的背景理解；恢复相关工作时重新确认范围和实现。当前 SDK 与装配见[独立 SDK](embedded-agent.md)和 [Harness](harness.md)，后续产品需求见[路线图](../ROADMAP.md)。
 
-执行清单、优先级与阶段状态统一维护在 [todo.md](../todo.md)。本文负责定义与约束，不重复维护实施勾选框。本文中的 MUST／必须是目标约束，SHOULD／应是默认设计选择，“待定”项仍需在对应实现开始前作出具体决策。
-
-**当前排期：Workflow／Git 工作流及其流程验收、版本化 Artifact（FLOW、GIT、RESULT-03—05）标注待定，暂不实施。**本文相关规范仅作候选设计约束，不表示继续实施承诺；恢复前先确认需求和最小范围。已交付 SDK／程序协作与独立共享底座不受影响；Goal、进程内动态协调按各自真实需求评估。任务范围和计数只在根 TODO 维护。
-
-**消息模型目标补充**：2026-11-16 新增的 [TURN-01—07](../todo.md#turn-model) 是下一轮事实模型替换：Session／Branch → Turn → Item，Turn 唯一承载执行生命周期，消息 Item 内含有序 Content；不是在 Assistant Message 上再包 Turn。下文沿用 Message／Part／Delivery／Received 的现有 API、身份和原子边界作为迁移基线，不要求保留同职责的旧容器；具体类型、消费、引用和前缀去向已由 [TURN-01 契约](turn-model.md)落定，旧执行内模型序列已直接更名为 `ModelItem`；存储与 Runtime 仍待 TURN-02—07 切换。输入参数和内部模型投影不等于新增持久 Input／Item 日志；旧验收不能直接算新模型通过。上述待切换状态描述当时的 schema 27／RPC 14 基线；现行实现已完成 Turn／Item 切换，版本与升级操作见[迁移指南](../MIGRATING.md)。
+本文沿用旧 Message／Part 和后来的 Turn／Item 词汇说明执行与持久化边界，不指定下一代会话数据模型。现行行为以 [DESIGN](../DESIGN.md)、[PROTOCOL](../PROTOCOL.md)、[MIGRATING](../MIGRATING.md) 和 [COLLABORATION](../COLLABORATION.md) 为准。后续会话模型与旧路径退役，以尚未实施的[扁平会话设计](flat-session-design.md)和[旧代码清理清单](flat-session-cleanup.md)为准。
 
 ## N01. 目标与适用范围
 
@@ -93,7 +89,7 @@ Harness 选择和组合上述机制及宿主能力，SDK 提供公开交付 API�
 | Environment | 执行使用的目录及实际资源绑定 | 与 Project 的产品归属分开；工作目录不是沙箱 |
 | Artifact | 可用于交付或验收的产物引用 | 必须有来源与版本依据；不能只保存“已完成”文本 |
 
-当前 SDK 以 TurnId 作为执行事实身份，独立嵌入可分配 SessionId／TurnId／PartId 而无需创建 SQLite Session 行。新模型的执行 Turn、内容 Item、精确 Content／Slice 及调用来源引用已在 [Turn 契约](turn-model.md)区分；实际存储／调用边界由 TURN-02—04 实施并验收，不能仅加别名或复制一套日志来回避替换。新增 ID 必须有独立生命周期或寻址需求。
+当前 SDK 以 TurnId 作为执行事实身份，独立嵌入可分配 SessionId／TurnId／PartId 而无需创建 SQLite Session 行。现行执行 Turn、内容 Item、精确 Content／Slice 及调用来源引用见 [Turn 契约](turn-model.md)。新增 ID 必须有独立生命周期或寻址需求。
 
 WorkflowRun、Step、Goal 只有在对应能力实现时才需要具体 Rust 类型或表。本文词汇不预先要求全部公开。
 
@@ -441,4 +437,4 @@ D07／D10 保持 Workflow 待定；D09 等待真实消费者决定，不预建�
 - [OpenAI Agents SDK：编排](https://openai.github.io/openai-agents-python/multi_agent/)：代码与模型共同组织执行。
 - [DeepSeek Goal](https://github.com/deepseek-ai/deepseek-harness/tree/master/packages/goal/goal)、[续跑驱动](https://github.com/deepseek-ai/deepseek-harness/tree/master/packages/goal/goal-round-driver)：目标状态与续跑分离。
 
-更新规范时应同时核对根 TODO 的依赖与验收。某项能力交付后，在对应生产文档中记录实际保证和限制；未交付项继续标为目标，不把实施计划混入已支持功能列表。
+后续是否采用这些方案由实际需求决定。某项能力交付后，在对应生产文档中记录实际保证和限制；未交付项继续标为目标，不把实施计划混入已支持功能列表。

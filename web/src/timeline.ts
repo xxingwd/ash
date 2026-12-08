@@ -43,6 +43,9 @@ export function sameTimeline(a: readonly DirectoryRow[], b: readonly DirectoryRo
         row.end.position === next.end.position &&
         row.item_count === next.item_count &&
         row.active === next.active &&
+        row.tool_preview?.name === next.tool_preview?.name &&
+        row.tool_preview?.description === next.tool_preview?.description &&
+        row.tool_preview?.phase === next.tool_preview?.phase &&
         row.failed === next.failed &&
         row.stats.tool_calls === next.stats.tool_calls &&
         row.stats.edited_files === next.stats.edited_files &&

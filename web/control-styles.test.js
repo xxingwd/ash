@@ -198,7 +198,7 @@ try {
           await page.emulateMedia({ reducedMotion });
           for (const selector of [
             '#status .message-result',
-            '.tool-name',
+            '.tool-card-header',
             '[data-item="summary"] > :first-child',
           ]) {
             const css = await page.locator(selector).evaluate((node) => {

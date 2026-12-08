@@ -328,6 +328,7 @@ impl Store {
                 },
             )?;
             tx.commit().map_err(db)?;
+            store.input_changes.notify_session(owner.id);
             store.notify_input(receipt.agent_id, true);
             Ok(receipt)
         })
@@ -482,6 +483,7 @@ impl Store {
                 },
             )?;
             tx.commit().map_err(db)?;
+            store.input_changes.notify_session(owner.id);
             store.notify_input(receipt.agent_id, true);
             Ok(receipt)
         })

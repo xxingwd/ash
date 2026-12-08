@@ -4,7 +4,7 @@ import { Tooltip, TooltipTrigger } from './tooltip';
 import { ToggleButton } from '@kobalte/core/toggle-button';
 import { Show, createEffect, createMemo, createSignal, type JSX } from 'solid-js';
 import { Columns2, GitCommitHorizontal, Rows2 } from 'lucide-solid';
-import { createAbortableResource } from '../resource';
+import { createPreviewResource } from '../preview-resource';
 import { readDiff } from '../workspace-api';
 import type { ResourceView } from '../detail-state';
 import type { PreviewTarget } from '../inspector';
@@ -19,12 +19,18 @@ export function DiffPanel(props: {
   navigation?: JSX.Element;
   view: ResourceView;
 }) {
-  const [result, { refetch, lastValue }] = createAbortableResource(() => props.target, readDiff);
+  const {
+    value: lastValue,
+    error,
+    pending,
+    initialLoading,
+    refetch,
+  } = createPreviewResource(() => props.target, readDiff);
   const [split, setSplit] = props.view.split;
   const [changes, setChanges] = createSignal<DiffChanges>();
   const text = createMemo(() => lastValue()?.diff ?? '');
   createEffect(() => {
-    if (result.error || lastValue()) props.view.ready[1](true);
+    if (error() || lastValue()) props.view.ready[1](true);
   });
   return (
     <div class="resource-pane diff-pane" data-kind={props.target.kind}>
@@ -48,7 +54,7 @@ export function DiffPanel(props: {
             <Show when={props.target.kind !== 'edit'}>
               <IconButton
                 class="icon-button"
-                disabled={result.loading}
+                disabled={pending()}
                 aria-label="刷新预览"
                 tooltip="刷新预览"
                 onClick={() => refetch()}
@@ -113,28 +119,31 @@ export function DiffPanel(props: {
                 : '工作区'}
         </span>
       </ResourceHeader>
-      <Show
-        when={!result.error}
-        fallback={
+      <Show when={error()}>
+        {(failure) => (
           <p class="resource-error" role="alert">
-            {result.error?.message}
+            {failure().message}
           </p>
-        }
-      >
-        <Show when={lastValue()}>
-          <Show
-            when={props.target.kind === 'commit' && !text()}
-            fallback={
-              <DiffViewer
-                position={props.view.scroll}
-                text={text()}
-                style={split() ? 'split' : 'unified'}
-                onChanges={setChanges}
-              />
-            }
-          >
-            <p class="resource-empty">该提交没有文本差异。</p>
-          </Show>
+        )}
+      </Show>
+      <Show when={initialLoading()}>
+        <p class="resource-empty" role="status">
+          正在读取差异…
+        </p>
+      </Show>
+      <Show when={lastValue()}>
+        <Show
+          when={props.target.kind === 'commit' && !text()}
+          fallback={
+            <DiffViewer
+              position={props.view.scroll}
+              text={text()}
+              style={split() ? 'split' : 'unified'}
+              onChanges={setChanges}
+            />
+          }
+        >
+          <p class="resource-empty">该提交没有文本差异。</p>
         </Show>
       </Show>
     </div>

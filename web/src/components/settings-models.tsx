@@ -1,7 +1,9 @@
+import { createDelayedLoading } from '../delayed-loading';
 import { ScrollArea } from './scroll-area';
 import { IconButton } from './icon-button';
 import { FormField } from './form-field';
 import { SettingsAdvanced } from './settings-advanced';
+import { SettingsDisclosureRow } from './settings-disclosure';
 import { TextField } from '@kobalte/core/text-field';
 import { NumberField } from '@kobalte/core/number-field';
 import { Button } from '@kobalte/core/button';
@@ -63,6 +65,7 @@ export function SettingsFeedback(props: ReturnType<typeof useSettingsRequest>) {
 
 function ModelDefaultsSettings(props: { catalogVersion: number }) {
   const request = useSettingsRequest();
+  const loading = createDelayedLoading(request.busy);
   const [state, setState] = createSignal<{ defaults: ModelDefaults; models: Models }>();
   const options = createMemo(() => {
     const current = state();
@@ -113,7 +116,7 @@ function ModelDefaultsSettings(props: { catalogVersion: number }) {
         <Show
           when={state()}
           fallback={
-            <Show when={request.busy()}>
+            <Show when={loading()}>
               <Spinner />
             </Show>
           }
@@ -163,6 +166,7 @@ function ModelDefaultsSettings(props: { catalogVersion: number }) {
 
 export function ModelsSettings() {
   const request = useSettingsRequest();
+  const loading = createDelayedLoading(request.busy);
   const [providers, setProviders] = createSignal<ProviderDraft[]>([]);
   const [loaded, setLoaded] = createSignal(false);
   const [saving, setSaving] = createSignal(false);
@@ -218,17 +222,15 @@ export function ModelsSettings() {
       <Show
         when={loaded()}
         fallback={
-          <div class="settings-loading">
-            <Show
-              when={request.busy()}
-              fallback={
-                <Button class="secondary-button" onClick={load}>
-                  重新加载
-                </Button>
-              }
-            >
+          <div class="settings-loading" aria-busy={request.busy()}>
+            <Show when={loading()}>
               <Spinner />
               正在加载模型配置…
+            </Show>
+            <Show when={!request.busy() && request.error()}>
+              <Button class="secondary-button" onClick={load}>
+                重新加载
+              </Button>
             </Show>
             <SettingsFeedback {...request} />
           </div>
@@ -337,23 +339,24 @@ function ProviderEditor(props: {
       onOpenChange={setExpanded}
       forceMount
     >
-      <div class="provider-heading">
-        <Collapsible.Trigger class="provider-trigger" type="button">
-          <Icon name="chevron" />
-          <strong>{props.provider.id || '新供应商'}</strong>
-          <span>{props.provider.models.length} 个模型</span>
-        </Collapsible.Trigger>
-        <IconButton
-          portalMount={() => document.getElementById('settings-dialog') ?? undefined}
-          class="icon-button danger-text"
-          type="button"
-          aria-label="移除供应商"
-          tooltip="移除供应商"
-          onClick={props.onRemove}
-        >
-          <Icon name="trash" />
-        </IconButton>
-      </div>
+      <SettingsDisclosureRow
+        triggerClass="provider-trigger"
+        action={
+          <IconButton
+            portalMount={() => document.getElementById('settings-dialog') ?? undefined}
+            class="icon-button danger-text"
+            type="button"
+            aria-label="移除供应商"
+            tooltip="移除供应商"
+            onClick={props.onRemove}
+          >
+            <Icon name="trash" />
+          </IconButton>
+        }
+      >
+        <strong>{props.provider.id || '新供应商'}</strong>
+        <span>{props.provider.models.length} 个模型</span>
+      </SettingsDisclosureRow>
       <Collapsible.Content class={styles.providerContent} hidden={!expanded()}>
         <div class="settings-field-grid">
           <Show when={props.provider.fresh}>
@@ -495,31 +498,32 @@ function ModelEditor(props: {
   const [expanded, setExpanded] = createSignal(!props.model.id);
   return (
     <Collapsible class="model-editor" open={expanded()} onOpenChange={setExpanded} forceMount>
-      <div class="settings-item-row">
-        <Collapsible.Trigger class="settings-item-trigger" type="button">
-          <Icon name="chevron" />
-          <span class="model-identity">
-            <strong>{props.model.name || props.model.id || '新模型'}</strong>
-            <Show when={props.model.name && props.model.name !== props.model.id}>
-              <small>{props.model.id}</small>
-            </Show>
-            <Show when={props.model.endpoint?.trim()}>
-              <small title={props.model.endpoint ?? undefined}>已覆盖请求地址</small>
-            </Show>
-          </span>
-          <span class="model-protocol">{protocols.find((p) => p.id === props.model.protocol)?.label}</span>
-        </Collapsible.Trigger>
-        <IconButton
-          portalMount={() => document.getElementById('settings-dialog') ?? undefined}
-          class="icon-button danger-text"
-          type="button"
-          aria-label="移除模型"
-          tooltip="移除模型"
-          onClick={props.onRemove}
-        >
-          <Icon name="trash" />
-        </IconButton>
-      </div>
+      <SettingsDisclosureRow
+        triggerClass="settings-item-trigger"
+        action={
+          <IconButton
+            portalMount={() => document.getElementById('settings-dialog') ?? undefined}
+            class="icon-button danger-text"
+            type="button"
+            aria-label="移除模型"
+            tooltip="移除模型"
+            onClick={props.onRemove}
+          >
+            <Icon name="trash" />
+          </IconButton>
+        }
+      >
+        <span class="model-identity">
+          <strong>{props.model.name || props.model.id || '新模型'}</strong>
+          <Show when={props.model.name && props.model.name !== props.model.id}>
+            <small>{props.model.id}</small>
+          </Show>
+          <Show when={props.model.endpoint?.trim()}>
+            <small title={props.model.endpoint ?? undefined}>已覆盖请求地址</small>
+          </Show>
+        </span>
+        <span class="model-protocol">{protocols.find((p) => p.id === props.model.protocol)?.label}</span>
+      </SettingsDisclosureRow>
       <Collapsible.Content class={styles.editorContent} hidden={!expanded()}>
         <div class="settings-field-grid">
           <FormField

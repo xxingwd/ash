@@ -197,6 +197,7 @@ impl ProcessRead<'_> {
                     item_count,
                     stats,
                     active,
+                    tool_preview,
                     failed,
                 } => Some(crate::TimelineRow::Group {
                     start,
@@ -204,6 +205,7 @@ impl ProcessRead<'_> {
                     item_count,
                     stats,
                     active,
+                    tool_preview,
                     failed,
                 }),
             })
@@ -320,10 +322,7 @@ impl Store {
             // Capture the live preview before reading SQLite. A concurrent
             // confirmation must not make us discard the only copy of its tail.
             let live = capture_history_preview(&active, session);
-            if transactions::get_branch(c, branch)?.session_id != session {
-                return Err(AppError::Forbidden.into());
-            }
-            let mut page = turn_reads::history(c, branch, position, limit)?;
+            let mut page = turn_reads::history(c, session, branch, position, limit)?;
             let durable_tail = if let Some((turn, _, _, Some(item))) = &live {
                 c.query_row(
                     "SELECT EXISTS(SELECT 1 FROM items WHERE turn_id=?1 AND position>=?2)",
@@ -784,7 +783,28 @@ impl Store {
     pub async fn project_sessions(&self, id: ProjectId) -> Result<Vec<crate::SessionView>> {
         self.read_metadata(None, move |read| {
             get_project(read.db, id)?;
-            select_sessions(read.db, Some(id), None, |session| read.session(session))
+            let roots = query(
+                read.db,
+                "SELECT * FROM sessions WHERE project_id=?1 AND parent_id IS NULL ORDER BY id",
+                [id.to_string()],
+                session,
+            )?;
+            roots.into_iter().map(|root| read.session(root)).collect()
+        })
+        .await
+    }
+    pub async fn archived_sessions(&self) -> Result<Vec<crate::SessionView>> {
+        self.read_metadata(None, |read| {
+            let sessions = query(
+                read.db,
+                "SELECT * FROM sessions WHERE archived=1 ORDER BY id",
+                [],
+                session,
+            )?;
+            sessions
+                .into_iter()
+                .map(|session| read.session(session))
+                .collect()
         })
         .await
     }
@@ -839,6 +859,7 @@ impl MetadataRead<'_> {
         let facts = SessionFacts::read(c, session, running.is_some())?;
         let SessionFacts {
             session,
+            branch,
             workspace_id,
             last_result,
             queued,
@@ -859,7 +880,6 @@ impl MetadataRead<'_> {
             {
                 active_turn_id = Some(turn.id);
                 active_started_at = Some(started_at.clone());
-                let branch = transactions::get_branch(c, session.selected_branch_id)?;
                 current_step = head_preview_in(c, session.id, &branch, true)?;
                 if let Some((_, live_usage, step)) =
                     live.get(&session.id).filter(|(id, _, _)| *id == turn.id)
@@ -888,6 +908,13 @@ impl MetadataRead<'_> {
                 }
             }
         }
+        let child_count = c
+            .query_row(
+                "SELECT count(*) FROM sessions WHERE root_id=?1 AND parent_id=?2 AND archived=0",
+                params![session.root_id.to_string(), session.id.to_string()],
+                |row| row.get(0),
+            )
+            .map_err(db)?;
         Ok(crate::SessionView {
             stopping: stopping.is_stopping(&session),
             session,
@@ -900,12 +927,14 @@ impl MetadataRead<'_> {
             bot_enabled,
             usage,
             current_step,
+            child_count,
         })
     }
 }
 
 struct SessionFacts {
     pub session: Session,
+    pub branch: TurnBranch,
     pub workspace_id: ProjectId,
     pub last_result: Option<TurnResult>,
     pub queued: usize,
@@ -919,19 +948,27 @@ impl SessionFacts {
     fn read(c: &Connection, session: Session, active: bool) -> Result<Self> {
         let id = session.id;
         let branch = transactions::get_branch(c, session.selected_branch_id)?;
+        let workspace_id = workspaces::project_in(c, id)?;
+        let last_result = last_result(c, &branch)?;
+        let queued = queued_count(c, id)?;
+        let bot_enabled = bots::bot_enabled(c, id)?;
+        let dispatch_state = super::dispatch::state(c, id)?;
+        let usage = session_usage(c, id)?;
+        let head_preview = if active {
+            None
+        } else {
+            head_preview(c, id, &branch)?
+        };
         Ok(Self {
             session,
-            workspace_id: workspaces::project_in(c, id)?,
-            last_result: last_result(c, &branch)?,
-            queued: queued_count(c, id)?,
-            bot_enabled: bots::bot_enabled(c, id)?,
-            dispatch_state: super::dispatch::state(c, id)?,
-            usage: session_usage(c, id)?,
-            head_preview: if active {
-                None
-            } else {
-                head_preview(c, id, &branch)?
-            },
+            branch,
+            workspace_id,
+            last_result,
+            queued,
+            bot_enabled,
+            dispatch_state,
+            usage,
+            head_preview,
         })
     }
 }
@@ -1001,6 +1038,208 @@ mod tests {
     use super::*;
     use ash_core::{InputMode, Part};
     use std::time::Duration;
+
+    thread_local! {
+        static BRANCH_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        static TURN_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[tokio::test]
+    async fn running_header_loads_selected_branch_once() {
+        use rusqlite::trace::{TraceEvent, TraceEventCodes};
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).await.unwrap();
+        let session = crate::tests::store_root(&store, dir.path()).await;
+        let branch = store.session(session).await.unwrap().selected_branch_id;
+        store
+            .send_mode(
+                branch,
+                ItemId::new(),
+                "input".into(),
+                None,
+                None,
+                InputMode::Followup,
+            )
+            .await
+            .unwrap();
+        let (_, turn) = store
+            .claim_authorized(branch, StartPermission::Queued)
+            .await
+            .unwrap()
+            .unwrap();
+        let sampled_store = store.clone();
+        let (view, queries) = store
+            .read(move |db| {
+                BRANCH_READS.set(0);
+                db.trace_v2(
+                    TraceEventCodes::SQLITE_TRACE_STMT,
+                    Some(|event| {
+                        if let TraceEvent::Stmt(stmt, _) = event {
+                            if stmt.sql().starts_with("SELECT * FROM branches WHERE id=") {
+                                BRANCH_READS.set(BRANCH_READS.get() + 1);
+                            }
+                        }
+                    }),
+                );
+                let view = sampled_store
+                    .sample_metadata(db, Some(session))
+                    .session(get_session(db, session)?)?;
+                let queries = BRANCH_READS.get();
+                db.trace_v2(TraceEventCodes::empty(), None);
+                Ok((view, queries))
+            })
+            .await
+            .unwrap();
+        assert_eq!(view.active_turn_id, Some(turn.id));
+        assert_eq!(queries, 1);
+        store.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn history_and_debug_reuse_branch_and_turn_reads() {
+        use rusqlite::trace::{TraceEvent, TraceEventCodes};
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).await.unwrap();
+        let session = crate::tests::store_root(&store, dir.path()).await;
+        let branch = store.session(session).await.unwrap().selected_branch_id;
+        store
+            .send_mode(
+                branch,
+                ItemId::new(),
+                "input".into(),
+                None,
+                None,
+                InputMode::Followup,
+            )
+            .await
+            .unwrap();
+        let (_, turn) = store
+            .claim_authorized(branch, StartPermission::Queued)
+            .await
+            .unwrap()
+            .unwrap();
+        let turn = turn.id;
+        let (branches, probes) = store
+            .read(move |db| {
+                BRANCH_READS.set(0);
+                TURN_PROBES.set(0);
+                db.trace_v2(
+                    TraceEventCodes::SQLITE_TRACE_STMT,
+                    Some(|event| {
+                        if let TraceEvent::Stmt(stmt, _) = event {
+                            let sql = stmt.sql();
+                            if sql.starts_with("SELECT * FROM branches WHERE id=") {
+                                BRANCH_READS.set(BRANCH_READS.get() + 1);
+                            }
+                            if sql.starts_with("SELECT EXISTS(SELECT 1 FROM turns WHERE id=") {
+                                TURN_PROBES.set(TURN_PROBES.get() + 1);
+                            }
+                        }
+                    }),
+                );
+                turn_reads::history(
+                    db,
+                    session,
+                    branch,
+                    crate::HistoryPosition::Latest,
+                    crate::HistoryLimit::default(),
+                )?;
+                let branches = BRANCH_READS.get();
+                debug_reads::items(db, session, Some(branch), turn, crate::ItemPosition::Latest)?;
+                let probes = TURN_PROBES.get();
+                db.trace_v2(TraceEventCodes::empty(), None);
+                Ok((branches, probes))
+            })
+            .await
+            .unwrap();
+        assert_eq!(branches, 1);
+        assert_eq!(probes, 0);
+        store.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn history_and_process_reads_preserve_session_and_branch_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).await.unwrap();
+        let first = crate::tests::store_root(&store, dir.path()).await;
+        let second = crate::tests::store_root(&store, dir.path()).await;
+        let branch = store.session(first).await.unwrap().selected_branch_id;
+        let other_branch = store.session(second).await.unwrap().selected_branch_id;
+        let history = |session, branch| {
+            store.history_page(
+                session,
+                branch,
+                crate::HistoryPosition::Latest,
+                crate::HistoryLimit::default(),
+            )
+        };
+        assert!(matches!(
+            history(first, other_branch).await,
+            Err(AshError::App(AppError::Forbidden))
+        ));
+        assert!(matches!(
+            history(first, BranchId::new()).await,
+            Err(AshError::App(AppError::NotFound))
+        ));
+        store
+            .send_mode(
+                other_branch,
+                ItemId::new(),
+                "input".into(),
+                None,
+                None,
+                InputMode::Followup,
+            )
+            .await
+            .unwrap();
+        let (_, other_turn) = store
+            .claim_authorized(other_branch, StartPermission::Queued)
+            .await
+            .unwrap()
+            .unwrap();
+        let cursor = crate::ItemCursor {
+            turn_id: other_turn.id,
+            item_id: ItemId::new(),
+            position: 0,
+        };
+        let group = crate::ItemGroup {
+            start: cursor,
+            end: cursor,
+        };
+        assert!(matches!(
+            store
+                .group_items_page(
+                    first,
+                    first,
+                    branch,
+                    other_turn.id,
+                    group.clone(),
+                    crate::ItemPosition::Latest
+                )
+                .await,
+            Err(AshError::App(AppError::Forbidden))
+        ));
+        assert!(matches!(
+            store
+                .group_items_page(
+                    first,
+                    first,
+                    other_branch,
+                    other_turn.id,
+                    group,
+                    crate::ItemPosition::Latest
+                )
+                .await,
+            Err(AshError::App(AppError::Conflict))
+        ));
+        assert!(matches!(
+            store
+                .debug_items(first, None, other_turn.id, crate::ItemPosition::Latest)
+                .await,
+            Err(AshError::App(AppError::NotFound))
+        ));
+        store.close().await.unwrap();
+    }
 
     #[tokio::test]
     async fn session_header_does_not_read_an_unrelated_child() {

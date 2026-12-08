@@ -84,7 +84,7 @@ try {
       const { id, method, params } = JSON.parse(String(raw));
       switch (method) {
         case 'initialize':
-          send({ id, result: { protocol_version: 21, instance_id: 'same-runtime' } });
+          send({ id, result: { protocol_version: 22, instance_id: 'same-runtime' } });
           break;
         case 'subscription/subscribe':
         case 'subscription/unsubscribe':

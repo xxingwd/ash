@@ -251,7 +251,7 @@ impl Watcher {
     ) -> bool {
         match scope {
             Scope::Projects => false,
-            Scope::Project { project_id } => Some(*project_id) == project,
+            Scope::Project { project_id } => Some(*project_id) == project && session == root,
             Scope::Session { session_id } => {
                 Some(*session_id) == session || (observed_root.is_some() && observed_root == root)
             }
@@ -271,14 +271,16 @@ impl Watcher {
                 let matches = match scope {
                     Scope::Projects => matches!(
                         change,
-                        Change::ProjectChanged { .. } | Change::ProjectsChanged
+                        Change::ProjectChanged { .. }
+                            | Change::ProjectsChanged
+                            | Change::ArchivesChanged
                     ),
                     Scope::Project { project_id } => match change {
                         Change::SessionsChanged {
                             project_id: changed,
                         } => project_id == changed,
                         Change::SessionChanged { .. } | Change::SessionDeleted { .. } => {
-                            Some(*project_id) == project
+                            Self::session_in_scope(scope, *observed_root, project, session, root)
                         }
                         _ => false,
                     },
@@ -532,8 +534,7 @@ mod tests {
         let deleted = Change::SessionDeleted { session_id: child };
         let matches = watcher.matching(&deleted, Some(project_id), Some(child), Some(root));
         assert!(matches.contains(&root_scope));
-        assert!(matches.contains(&project_scope));
-        assert_eq!(matches.len(), 2);
+        assert_eq!(matches.len(), 1);
         let history = Change::HistoryChanged { session_id: child };
         assert!(watcher
             .matching(&history, Some(project_id), Some(child), Some(root))

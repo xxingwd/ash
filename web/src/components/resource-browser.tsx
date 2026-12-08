@@ -1,3 +1,4 @@
+import { createDelayedLoading } from '../delayed-loading';
 import { ToggleButton } from '@kobalte/core/toggle-button';
 import { Tooltip, TooltipTrigger } from './tooltip';
 import { FolderTree } from 'lucide-solid';
@@ -80,6 +81,10 @@ export function ResourceBrowser(props: {
     if (props.browser.details.view(current).ready[0]()) setShown(current);
     else if (shown() && !entries.includes(shown()!)) setShown(undefined);
   });
+  const loading = createDelayedLoading(() => {
+    const current = props.browser.details.selected();
+    return !!current && !props.browser.details.view(current).ready[0]();
+  });
   return (
     <SplitPane
       name={props.name}
@@ -97,6 +102,8 @@ export function ResourceBrowser(props: {
         shown={shown()}
         state={props.browser.details}
         empty={props.empty}
+        pending={!!props.browser.details.selected() && !shown()}
+        loading={loading()}
         navigation={toggle()}
       />
     </SplitPane>

@@ -165,6 +165,7 @@ impl Resources {
         store: &Store,
         catalog: &crate::models::SharedCatalog,
         session: &Session,
+        directory: &std::path::Path,
     ) -> Vec<Arc<dyn Extension>> {
         let mut extensions: Vec<Arc<dyn Extension>> = Vec::new();
         if let Some(builtins) = &self.builtins {
@@ -190,6 +191,16 @@ impl Resources {
                     session,
                 )),
             ]);
+            #[cfg(target_os = "linux")]
+            extensions.push(Arc::new(
+                crate::agent_terminal::AgentTerminalExtension::new(
+                    store.clone(),
+                    directory.to_owned(),
+                    &self.config.data_dir,
+                ),
+            ));
+            #[cfg(not(target_os = "linux"))]
+            let _ = directory;
         }
         extensions.extend(self.extensions.iter().cloned());
         extensions
@@ -203,7 +214,7 @@ impl Resources {
         context_window: usize,
         catalog: &crate::models::SharedCatalog,
     ) -> Result<Agent> {
-        let extensions = self.extensions(store, catalog, &session);
+        let extensions = self.extensions(store, catalog, &session, &directory);
         let include_local_tools = self.builtins.is_some();
         let supplied = self.tools.clone();
         tokio::task::spawn_blocking(move || {

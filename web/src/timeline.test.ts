@@ -20,6 +20,7 @@ const group = (start: number, end: number): Extract<TimelineRow, { kind: 'group'
   item_count: end - start + 1,
   stats: { tool_calls: end - start + 1, edited_files: 0, coverage: 'complete' },
   active: false,
+  tool_preview: null,
   failed: false,
 });
 const answer = (text: string): ItemOverview => ({
@@ -76,6 +77,16 @@ function page(
 }
 
 describe('server-owned timeline directory', () => {
+  it('refreshes a group when its current command phase changes', () => {
+    const current = {
+      ...group(1, 2),
+      tool_preview: { name: 'bash', description: 'pwd', phase: 'preparing' },
+    } as const;
+    expect(sameTimeline([current], [{ ...current, tool_preview: { ...current.tool_preview } }])).toBe(true);
+    expect(
+      sameTimeline([current], [{ ...current, tool_preview: { ...current.tool_preview, phase: 'running' } }]),
+    ).toBe(false);
+  });
   it('inherits the interacted group identity when the server merges consecutive intervals', () => {
     const initial = reconcileTimeline([group(1, 10), group(20, 30)], [], new Set());
     const merged = reconcileTimeline([group(1, 30)], initial, new Set(['group:i20']));

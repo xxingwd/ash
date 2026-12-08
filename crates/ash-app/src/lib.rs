@@ -1,4 +1,6 @@
 mod active_parts;
+#[cfg(target_os = "linux")]
+mod agent_terminal;
 mod app;
 mod bots;
 mod collaboration;
@@ -57,6 +59,6 @@ pub use schedules::{
 };
 pub use settings::{ExtensionConfiguration, McpExtension};
 pub use skills::SkillInstallation;
-pub use terminal::{Terminal, TerminalAttachment};
+pub use terminal::{Terminal, TerminalAttachment, TerminalSize};
 #[cfg(test)]
 mod tests;

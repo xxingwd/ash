@@ -606,28 +606,31 @@ fn bounded_history_rows(
 
 pub(crate) fn history(
     c: &Connection,
+    expected_session: SessionId,
     branch_id: ash_core::BranchId,
     position: crate::HistoryPosition,
     limit: crate::HistoryLimit,
 ) -> Result<crate::TurnHistoryPage> {
     use std::sync::Arc;
-    let (session, head, ordered): (SessionId, Option<TurnHead>, bool) = c
+    let (branch, ordered) = c
         .query_row(
-            "SELECT session_id,head,rowid_ordered FROM branches WHERE id=?1",
+            "SELECT * FROM branches WHERE id=?1",
             [branch_id.to_string()],
-            |r| {
+            |row| {
                 Ok((
-                    id(r, "session_id")?,
-                    r.get::<_, Option<String>>("head")?
-                        .map(decode)
-                        .transpose()?,
-                    r.get("rowid_ordered")?,
+                    super::turns::branch_row(row)?,
+                    row.get::<_, bool>("rowid_ordered")?,
                 ))
             },
         )
         .optional()
         .map_err(db)?
         .ok_or(AppError::NotFound)?;
+    if branch.session_id != expected_session {
+        return Err(AppError::Forbidden.into());
+    }
+    let session = branch.session_id;
+    let head = branch.head;
     let head_cursor = branch_order::endpoint(head.as_ref());
     let visible_cursor = match head.as_ref() {
         Some(TurnHead::Running { turn_id }) => c
@@ -822,7 +825,8 @@ pub(crate) fn materialize_items(
         .collect()
 }
 
-/// The caller must prove the selected branch's visible endpoint and pass its last position.
+/// The caller must verify the turn belongs to the session in this snapshot,
+/// prove the selected branch's visible endpoint, and pass its last position.
 pub(super) fn select_items(
     c: &Connection,
     session: SessionId,
@@ -832,16 +836,6 @@ pub(super) fn select_items(
     temporary: &[crate::ItemCursor],
     bounds: Option<(u64, u64)>,
 ) -> Result<SelectedPage> {
-    let exists: bool = c
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM turns WHERE id=?1 AND session_id=?2)",
-            params![turn.to_string(), session.to_string()],
-            |r| r.get(0),
-        )
-        .map_err(db)?;
-    if !exists {
-        return Err(AppError::NotFound.into());
-    }
     let last = visible_last
         .map(|value| i64::try_from(value).map_err(db))
         .transpose()?;
@@ -1593,7 +1587,7 @@ mod tests {
     #[test]
     fn history_preserves_each_through_item_boundary_and_limits_statistics() {
         let c = Connection::open_in_memory().unwrap();
-        c.execute_batch("CREATE TABLE branches(id TEXT,session_id TEXT,head TEXT,rowid_ordered INTEGER NOT NULL DEFAULT 0); CREATE TABLE turns(id TEXT,session_id TEXT,branch_id TEXT,created_at TEXT,state TEXT); CREATE TABLE items(id TEXT,session_id TEXT,turn_id TEXT,position INTEGER,body TEXT,kind TEXT GENERATED ALWAYS AS (json_extract(body,'$.kind')) VIRTUAL); CREATE TABLE session_workspaces(session_id TEXT,project_id TEXT); CREATE TABLE projects(id TEXT,directory TEXT);").unwrap();
+        c.execute_batch("CREATE TABLE branches(id TEXT,session_id TEXT,head TEXT,fork TEXT,request TEXT NOT NULL DEFAULT '{}',provider_floor TEXT,next_queue INTEGER NOT NULL DEFAULT 0,rowid_ordered INTEGER NOT NULL DEFAULT 0); CREATE TABLE turns(id TEXT,session_id TEXT,branch_id TEXT,created_at TEXT,state TEXT); CREATE TABLE items(id TEXT,session_id TEXT,turn_id TEXT,position INTEGER,body TEXT,kind TEXT GENERATED ALWAYS AS (json_extract(body,'$.kind')) VIRTUAL); CREATE TABLE session_workspaces(session_id TEXT,project_id TEXT); CREATE TABLE projects(id TEXT,directory TEXT);").unwrap();
         let session = SessionId::new();
         let branch = ash_core::BranchId::new();
         let workspace = ProjectId::new();
@@ -1747,6 +1741,7 @@ mod tests {
         );
         let page = history(
             &c,
+            session,
             branch,
             crate::HistoryPosition::Latest,
             crate::HistoryLimit::default(),
@@ -1764,6 +1759,7 @@ mod tests {
         let limit = crate::HistoryLimit::new(1).unwrap();
         let head = history(
             &c,
+            session,
             branch,
             crate::HistoryPosition::Anchor { turn_id: child },
             limit,
@@ -1775,6 +1771,7 @@ mod tests {
         assert_eq!(head.range.copy_items, page.range.copy_items);
         let prefix = history(
             &c,
+            session,
             branch,
             crate::HistoryPosition::Anchor { turn_id: ancestor },
             limit,
@@ -1809,6 +1806,7 @@ mod tests {
         );
         let blank_page = history(
             &c,
+            session,
             branch,
             crate::HistoryPosition::Latest,
             crate::HistoryLimit::default(),
@@ -1840,6 +1838,7 @@ mod tests {
         );
         let image_page = history(
             &c,
+            session,
             branch,
             crate::HistoryPosition::Latest,
             crate::HistoryLimit::default(),

@@ -3,6 +3,8 @@
   /* Absolute rows need the full virtual height to contribute to scrollHeight. */
   flex: none;
   min-width: 0;
+  /* The virtualizer reads the transcript's text-scaled row rhythm. */
+  row-gap: var(--step-gap);
 }
 .virtualItem {
   position: absolute;

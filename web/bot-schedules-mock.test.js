@@ -58,6 +58,10 @@ try {
     let saved;
     let revision = 0;
     let details = 0;
+    let detailStarted;
+    const detailRequest = new Promise((resolve) => (detailStarted = resolve));
+    let releaseDetail;
+    const detailGate = new Promise((resolve) => (releaseDetail = resolve));
     const writes = [];
     await mockTurnRpc(page, (call, _socket, metadata) => {
       switch (call.method) {
@@ -95,6 +99,11 @@ try {
       }
       if (path.endsWith('/schedules/task/runs/123456789')) {
         details++;
+        if (details === 2) {
+          detailStarted();
+          await detailGate;
+          return route.fulfill({ status: 500, json: { error: 'Fixture detail failed' } });
+        }
         return route.fulfill({ json: { ...run, stdout: 'fixture stdout', stderr: 'fixture stderr' } });
       }
       if (path.endsWith('/schedules/task/runs'))
@@ -150,6 +159,13 @@ try {
     await section.getByText('fixture stdout', { exact: true }).waitFor();
     await section.getByText('stderr（已截断）', { exact: true }).waitFor();
     assert.equal(details, 1);
+    await section.getByRole('button', { name: '查看输出' }).click();
+    await detailRequest;
+    assert.equal(await section.getByText('fixture stdout', { exact: true }).isVisible(), true);
+    assert.equal(await section.getByRole('button', { name: '查看输出' }).isDisabled(), true);
+    releaseDetail();
+    await section.getByRole('alert').waitFor();
+    assert.equal(await section.getByText('fixture stdout', { exact: true }).isVisible(), true);
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
     await row.getByRole('button', { name: '编辑' }).click();
     await section.getByRole('textbox', { name: '名称', exact: true }).fill('Edited fixture');

@@ -48,6 +48,7 @@ const sessionBase: Omit<Session, 'revision'> = {
   stopping: false,
   usage: { input_tokens: 0, output_tokens: 0, generation_ms: 0 },
   current_step: null,
+  child_count: 0,
 };
 function wireSession(revision: number) {
   const { model, profile, ...fields } = sessionBase;

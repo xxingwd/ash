@@ -55,7 +55,7 @@ const delivery = (channel_id, text) => ({
 });
 const server = await createServer({
   root: fileURLToPath(new URL('.', import.meta.url)),
-  server: { host: '127.0.0.1', port: 0, open: false },
+  server: { host: '127.0.0.1', port: 0, open: false, watch: { ignored: '**/*' } },
 });
 let browser;
 try {
@@ -83,6 +83,11 @@ try {
   let publishAutomatic;
   let rejectEnable = true;
   let deleted = false;
+  let deliveryStarted;
+  const deliveryRequest = new Promise((resolve) => (deliveryStarted = resolve));
+  let releaseDelivery;
+  const deliveryGate = new Promise((resolve) => (releaseDelivery = resolve));
+  let firstDelivery = true;
   page.on('pageerror', (error) => errors.push(error.message));
   const sessions = () =>
     deleted
@@ -189,7 +194,7 @@ try {
       }
       const result =
         method === 'initialize'
-          ? { instance_id: 'bot-sessions', protocol_version: 21 }
+          ? { instance_id: 'bot-sessions', protocol_version: 22 }
           : method === 'terminal/list'
             ? []
             : method === 'model/list'
@@ -228,7 +233,14 @@ try {
       assert.equal(method, 'GET');
       return route.fulfill({ json: channels });
     }
-    if (path === `/api/bots/${external.id}/deliveries`)
+    if (path === `/api/bots/${external.id}/deliveries`) {
+      if (new URL(request.url()).searchParams.get('state') === 'failed')
+        return route.fulfill({ status: 500, json: { error: 'Fixture delivery read failed' } });
+      if (firstDelivery) {
+        firstDelivery = false;
+        deliveryStarted();
+        await deliveryGate;
+      }
       return route.fulfill({
         json: {
           items: [
@@ -238,6 +250,7 @@ try {
           next: null,
         },
       });
+    }
     if (path === `/api/bots/${automatic.id}/deliveries`)
       return route.fulfill({ json: { items: [], next: null } });
     if (path === loginPath && method === 'POST') {
@@ -294,6 +307,31 @@ try {
   assert.equal(await page.locator('.composer').count(), 0);
   assert.equal(await externalRow.getAttribute('aria-current'), 'true');
   await externalInfo.getByText('c2c:fixture-existing-user', { exact: true }).waitFor();
+  await deliveryRequest;
+  const deliveries = page.getByRole('region', { name: '投递记录', exact: true });
+  assert.equal(await deliveries.getByText('还没有投递记录。').count(), 0, 'pending is not an empty result');
+  assert.equal(
+    await deliveries.getByText('正在加载投递记录…').count(),
+    0,
+    'fast loading is initially silent',
+  );
+  await deliveries.getByText('正在加载投递记录…').waitFor();
+  assert.equal(
+    await deliveries.getByText('还没有投递记录。').count(),
+    0,
+    'slow loading is not an empty result',
+  );
+  assert.equal(await deliveries.getByRole('button', { name: '刷新投递记录' }).isDisabled(), true);
+  releaseDelivery();
+  await externalInfo.getByText('Correct external delivery', { exact: true }).waitFor();
+  await selectField(page, '投递状态', 'failed');
+  await deliveries.getByRole('alert').waitFor();
+  assert.equal(
+    await deliveries.getByText('还没有投递记录。').count(),
+    0,
+    'failed reads are not empty results',
+  );
+  await selectField(page, '投递状态', '');
   await externalInfo.getByText('Correct external delivery', { exact: true }).waitFor();
   await externalInfo.getByText('尚未收到', { exact: true }).waitFor();
   assert.equal(await page.getByText('Never show me', { exact: true }).count(), 0);

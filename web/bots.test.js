@@ -460,7 +460,7 @@ async function mockDeepLink() {
   }
 }
 
-// Transport-only fixture: real Solid components consume RPC 21 metadata reads and change hints.
+// Transport-only fixture: real Solid components consume RPC metadata reads and change hints.
 async function mockRegression() {
   const fixtureBrowser = await chromium.launch({
     executablePath: process.env.ASH_WEB_BROWSER_PATH,
@@ -853,7 +853,7 @@ async function mockRegression() {
       'First empty RPC snapshot cannot be overridden by an old REST-only Bot',
     );
     assert.deepEqual(errors, []);
-    console.log('bots RPC 21 mocked lifecycle regression passed');
+    console.log('bots mocked RPC lifecycle regression passed');
   } finally {
     releaseList?.();
     for (const resolve of modelReplies) resolve(catalog('fixture/cleanup'));

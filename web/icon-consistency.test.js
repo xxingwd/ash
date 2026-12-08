@@ -97,11 +97,14 @@ try {
     socket.onClose(() => terminalClosures++);
     let ready = false;
     socket.onMessage((raw) => {
-      if (typeof raw !== 'string' || JSON.parse(raw).type !== 'resize') return;
+      if (typeof raw !== 'string') return;
+      const message = JSON.parse(raw);
+      if (message.type !== 'resize') return;
       if (!ready) {
         ready = true;
         socket.send(JSON.stringify({ type: 'ready' }));
       }
+      socket.send(JSON.stringify({ type: 'size', cols: message.cols, rows: message.rows }));
       socket.send(Buffer.from('Icon regression terminal fixture\r\n'));
     });
   });

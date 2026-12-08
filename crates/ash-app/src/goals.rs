@@ -79,9 +79,23 @@ fn text(value: String, limit: usize, required: bool) -> Result<String> {
     Ok(value)
 }
 
+#[derive(Serialize)]
+#[serde(transparent)]
+pub(crate) struct ValidatedGoalAction(GoalAction);
+
+impl ValidatedGoalAction {
+    pub(crate) fn as_action(&self) -> &GoalAction {
+        &self.0
+    }
+
+    pub(crate) fn into_action(self) -> GoalAction {
+        self.0
+    }
+}
+
 impl GoalAction {
-    pub(crate) fn validate(self) -> Result<Self> {
-        Ok(match self {
+    pub(crate) fn validate(self) -> Result<ValidatedGoalAction> {
+        Ok(ValidatedGoalAction(match self {
             Self::Create { content } => Self::Create {
                 content: text(content, 16 * 1024, true)?,
             },
@@ -104,7 +118,7 @@ impl GoalAction {
                 }
             }
             action => action,
-        })
+        }))
     }
 
     pub(crate) fn apply(self, current: Option<Goal>) -> Result<Option<Goal>> {
@@ -335,6 +349,19 @@ impl Tool for GoalTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validated_action_serializes_normalized_content_for_admission() {
+        let action = GoalAction::Create {
+            content: "  task  ".into(),
+        }
+        .validate()
+        .unwrap();
+        assert_eq!(
+            serde_json::to_vec(&action).unwrap(),
+            br#"{"kind":"create","content":"task"}"#
+        );
+    }
 
     #[test]
     fn tool_arguments_reject_target_and_caller_fields_instead_of_accepting_model_authority() {

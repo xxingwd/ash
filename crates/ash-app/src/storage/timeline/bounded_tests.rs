@@ -36,9 +36,10 @@ fn timeline_value(selection: SelectedTimeline) -> Value {
                 item_count,
                 stats,
                 active,
+                tool_preview,
                 failed,
             } => json!({"start": start, "end": end, "count": item_count,
-                        "stats": stats, "active": active, "failed": failed}),
+                        "stats": stats, "active": active, "tool_preview": tool_preview, "failed": failed}),
         })
         .collect();
     json!({"range": selection.range, "rows": rows})
@@ -285,6 +286,7 @@ fn directory_and_group_reads_do_not_scan_unrelated_same_turn_prefix() {
         cursor: temporary,
         direct: false,
         active: true,
+        tool_preview: None,
         failed: false,
         tool: None,
     };
@@ -385,6 +387,7 @@ fn live_directory_and_groups_match_exact_across_confirmation_cutoffs_and_holes()
             cursor: next,
             direct: false,
             active: true,
+            tool_preview: None,
             failed: false,
             tool: None,
         },
@@ -392,6 +395,7 @@ fn live_directory_and_groups_match_exact_across_confirmation_cutoffs_and_holes()
             cursor: separator,
             direct: true,
             active: false,
+            tool_preview: None,
             failed: false,
             tool: None,
         },
@@ -399,6 +403,7 @@ fn live_directory_and_groups_match_exact_across_confirmation_cutoffs_and_holes()
             cursor: trailing,
             direct: false,
             active: true,
+            tool_preview: None,
             failed: false,
             tool: None,
         },

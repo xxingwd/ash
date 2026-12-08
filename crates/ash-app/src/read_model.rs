@@ -689,6 +689,13 @@ pub struct ItemGroup {
     pub end: ItemCursor,
 }
 pub type TimelineRange = ItemRange;
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupToolPreview {
+    pub name: String,
+    pub description: String,
+    pub phase: ItemPhase,
+}
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TimelineRow {
@@ -701,6 +708,7 @@ pub enum TimelineRow {
         item_count: u64,
         stats: TurnStats,
         active: bool,
+        tool_preview: Option<GroupToolPreview>,
         failed: bool,
     },
 }

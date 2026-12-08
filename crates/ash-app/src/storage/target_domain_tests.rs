@@ -244,7 +244,9 @@ fn completed_goal_requires_confirmed_precise_references_not_invocation_provenanc
         0,
         GoalAction::Create {
             content: "prove".into(),
-        },
+        }
+        .validate()
+        .unwrap(),
         None,
     )
     .unwrap();
@@ -255,7 +257,9 @@ fn completed_goal_requires_confirmed_precise_references_not_invocation_provenanc
         GoalAction::Complete {
             claim: "done".into(),
             evidence: vec![exact.clone()],
-        },
+        }
+        .validate()
+        .unwrap(),
         Some(invocation),
     )
     .unwrap();
@@ -349,7 +353,9 @@ fn goal_slice_preserves_the_exact_parent_prefix_after_switching_selection() {
         0,
         GoalAction::Create {
             content: "keep the proven prefix".into(),
-        },
+        }
+        .validate()
+        .unwrap(),
         None,
     )
     .unwrap();
@@ -360,7 +366,9 @@ fn goal_slice_preserves_the_exact_parent_prefix_after_switching_selection() {
         GoalAction::Complete {
             claim: "prefix claim".into(),
             evidence: vec![exact.clone()],
-        },
+        }
+        .validate()
+        .unwrap(),
         None,
     )
     .unwrap();

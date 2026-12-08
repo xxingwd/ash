@@ -4,6 +4,7 @@ import * as Dialog from '@kobalte/core/dialog';
 import { Tabs } from '@kobalte/core/tabs';
 import { Combobox } from '@kobalte/core/combobox';
 import { Button } from '@kobalte/core/button';
+import { Slider } from '@kobalte/core/slider';
 import { createEffect, createSignal, For, onCleanup, onMount, Show } from 'solid-js';
 import {
   restoreOverlayFocus,
@@ -22,9 +23,10 @@ import { NotificationsSettings } from './settings-notifications';
 import { Icon } from './icon';
 import { AshLogo } from './brand';
 import { SelectField } from './select-field';
-import { fontGroups, fonts, selectFonts } from '../fonts';
+import { fontGroups, fonts, selectFonts, selectTextScale, textScalePercent, textScaleRange } from '../fonts';
 import { createMediaQuery } from '../media';
 import { assignScroll } from '../reading';
+import sliderStyles from './slider.module.css';
 
 const sections = [
   { id: 'appearance', label: '外观', icon: 'appearance' },
@@ -187,6 +189,27 @@ function AppearanceSettings() {
           ]}
         />
       </label>
+      <Slider
+        class="appearance-field"
+        value={[textScalePercent()]}
+        minValue={textScaleRange.min}
+        maxValue={textScaleRange.max}
+        step={0.1}
+        onChange={([percent]) => selectTextScale(percent)}
+        getValueLabel={({ values: [percent] }) => `${percent}%`}
+      >
+        <Slider.Label as="span">文字大小</Slider.Label>
+        <div class={sliderStyles.control}>
+          <Slider.Track class={sliderStyles.track}>
+            <Slider.Fill class={sliderStyles.fill} />
+            <Slider.Thumb class={sliderStyles.thumb} />
+          </Slider.Track>
+          <Slider.ValueLabel class={sliderStyles.value} aria-hidden="true" />
+          <Button class="text-button" aria-label="重置文字大小" onClick={() => selectTextScale(100)}>
+            重置
+          </Button>
+        </div>
+      </Slider>
       <For each={fontGroups}>{(group) => <FontSelect group={group} />}</For>
       <div class="appearance-preview">
         <strong>字体预览</strong>

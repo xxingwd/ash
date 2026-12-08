@@ -47,6 +47,7 @@ pub struct SessionView {
     pub stopping: bool,
     pub usage: Usage,
     pub current_step: Option<crate::StepPreview>,
+    pub child_count: u32,
 }
 /// Provenance only: a copy owns all its records independently.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -91,6 +92,7 @@ pub enum Change {
         project_id: ProjectId,
     },
     ProjectsChanged,
+    ArchivesChanged,
     SessionChanged {
         session_id: SessionId,
     },

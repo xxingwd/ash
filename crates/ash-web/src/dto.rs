@@ -220,6 +220,7 @@ pub struct Session {
     pub stopping: bool,
     pub usage: Usage,
     pub current_step: Option<StepPreview>,
+    pub child_count: u32,
 }
 impl From<&ash_app::SessionView> for Session {
     fn from(v: &ash_app::SessionView) -> Self {
@@ -251,6 +252,7 @@ impl From<&ash_app::SessionView> for Session {
             stopping: v.stopping,
             usage: v.usage.into(),
             current_step: v.current_step.clone(),
+            child_count: v.child_count,
         }
     }
 }
@@ -498,6 +500,7 @@ pub enum Change {
         project_id: String,
     },
     ProjectsChanged,
+    ArchivesChanged,
     SessionChanged {
         session_id: String,
     },
@@ -542,6 +545,7 @@ impl From<&ash_app::Change> for Change {
                 project_id: project_id.to_string(),
             },
             ash_app::Change::ProjectsChanged => Self::ProjectsChanged,
+            ash_app::Change::ArchivesChanged => Self::ArchivesChanged,
             ash_app::Change::SessionChanged { session_id } => Self::SessionChanged {
                 session_id: session_id.to_string(),
             },
@@ -650,6 +654,7 @@ pub(crate) fn typescript() -> String {
         ItemRange::decl(&config),
         // Directory and group queries expose the same cursor range.
         "type TimelineRange = ItemRange;".into(),
+        ash_app::GroupToolPreview::decl(&config),
         TimelineRow::decl(&config),
         TimelinePage::decl(&config),
         ItemSummary::decl(&config),

@@ -23,6 +23,7 @@ pub(crate) struct Fact {
     active: bool,
     failed: bool,
     tool: Option<(String, Option<ToolResource>, bool)>,
+    tool_preview: Option<crate::GroupToolPreview>,
 }
 
 enum Classification {
@@ -38,9 +39,10 @@ enum Classification {
         active: bool,
     },
     Tool {
-        active: bool,
         failed: bool,
         name: String,
+        description: String,
+        phase: crate::ItemPhase,
         resource: Option<ToolResource>,
         success: bool,
     },
@@ -51,7 +53,7 @@ enum Classification {
     Context,
 }
 fn classify(cursor: ItemCursor, input: Classification) -> Option<Fact> {
-    let (direct, active, failed, tool) = match input {
+    let (direct, active, failed, tool, tool_preview) = match input {
         Classification::Message {
             initial,
             user_direct,
@@ -67,23 +69,38 @@ fn classify(cursor: ItemCursor, input: Classification) -> Option<Fact> {
                 false,
                 false,
                 None,
+                None,
             )
         }
         Classification::Reasoning { visible, active } => {
             if !visible {
                 return None;
             }
-            (false, active, false, None)
+            (false, active, false, None, None)
         }
         Classification::Tool {
-            active,
             failed,
             name,
+            description,
+            phase,
             resource,
             success,
-        } => (false, active, failed, Some((name, resource, success))),
-        Classification::Summary { active, failed } => (false, active, failed, None),
-        Classification::Context => (false, false, false, None),
+        } => (
+            false,
+            matches!(
+                phase,
+                crate::ItemPhase::Preparing | crate::ItemPhase::Running
+            ),
+            failed,
+            Some((name.clone(), resource, success)),
+            Some(crate::GroupToolPreview {
+                name,
+                description,
+                phase,
+            }),
+        ),
+        Classification::Summary { active, failed } => (false, active, failed, None, None),
+        Classification::Context => (false, false, false, None, None),
     };
     Some(Fact {
         cursor,
@@ -91,6 +108,7 @@ fn classify(cursor: ItemCursor, input: Classification) -> Option<Fact> {
         active,
         failed,
         tool,
+        tool_preview,
     })
 }
 
@@ -186,9 +204,14 @@ fn from_body(cursor: ItemCursor, body: &ash_core::ItemBody, active: bool) -> Opt
             let success = matches!(progress, ToolProgress::Finished { result: Ok(_), .. });
             let resource = group_tool_resource(name, preview.resource.as_ref(), success);
             Classification::Tool {
-                active,
                 failed: matches!(progress, ToolProgress::Finished { result: Err(_), .. }),
                 name: name.chars().take(crate::PREVIEW_CHARS).collect(),
+                description: preview
+                    .description
+                    .chars()
+                    .take(crate::preview::PREVIEW_CHARS)
+                    .collect(),
+                phase: crate::ItemPhase::tool(progress),
                 resource,
                 success,
             }
@@ -358,13 +381,14 @@ impl<'a> StoredTurn<'a> {
         // Only stored topology and bounded metadata leave SQLite, never tool input/result or images.
         let sql = format!("SELECT id,position,({SHAPE})=2 AS direct,kind,
             substr(json_extract(body,'$.name'),1,{preview_chars}) AS name,
+            substr(json_extract(body,'$.preview.description'),1,{description_chars}) AS description,
             CASE WHEN json_extract(body,'$.name') IN ('edit','write')
                   AND json_type(body,'$.progress.result.Ok') IS NOT NULL
                   AND length(CAST(coalesce(json_extract(body,'$.preview.resource.path'),json_extract(body,'$.preview.resource.url'),'') AS BLOB))<=4096
                  THEN json_extract(body,'$.preview.resource') END AS resource,
             json_extract(body,'$.progress.kind') AS phase,
             json_type(body,'$.progress.result.Ok') IS NOT NULL AS success
-            FROM items WHERE session_id=?1 AND turn_id=?2 AND position BETWEEN ?3 AND ?4 AND ({SHAPE})>0 ORDER BY position", preview_chars = crate::PREVIEW_CHARS);
+            FROM items WHERE session_id=?1 AND turn_id=?2 AND position BETWEEN ?3 AND ?4 AND ({SHAPE})>0 ORDER BY position", preview_chars = crate::PREVIEW_CHARS, description_chars = crate::preview::PREVIEW_CHARS);
         let mut stmt = self.db.prepare_cached(&sql).map_err(db)?;
         let rows = stmt
             .query_map(
@@ -375,12 +399,13 @@ impl<'a> StoredTurn<'a> {
                     let phase = phase.as_deref();
                     let success: bool = r.get("success")?;
                     let is_tool = kind == "tool";
+                    let active = (is_tool && phase == Some("preparing"))
+                        || (matches!(kind.as_str(), "tool" | "summary")
+                            && phase == Some("running"));
                     Ok(Fact {
                         cursor: self.cursor(r)?,
                         direct: r.get("direct")?,
-                        active: (is_tool && phase == Some("preparing"))
-                            || (matches!(kind.as_str(), "tool" | "summary")
-                                && phase == Some("running")),
+                        active,
                         failed: (is_tool && phase == Some("finished") && !success)
                             || (kind == "summary" && phase == Some("failed")),
                         tool: if is_tool {
@@ -392,6 +417,22 @@ impl<'a> StoredTurn<'a> {
                                     .transpose()?,
                                 success,
                             ))
+                        } else {
+                            None
+                        },
+                        tool_preview: if is_tool {
+                            Some(crate::GroupToolPreview {
+                                name: r.get::<_, Option<String>>("name")?.unwrap_or_default(),
+                                description: r
+                                    .get::<_, Option<String>>("description")?
+                                    .unwrap_or_default(),
+                                phase: match phase {
+                                    Some("preparing") => crate::ItemPhase::Preparing,
+                                    Some("running") => crate::ItemPhase::Running,
+                                    Some("finished") if !success => crate::ItemPhase::Failed,
+                                    _ => crate::ItemPhase::Finished,
+                                },
+                            })
                         } else {
                             None
                         },
@@ -628,12 +669,22 @@ fn group_row(
             stats.tool(name, resource.as_ref(), *success);
         }
     }
+    let tool_preview = facts
+        .iter()
+        .filter_map(|fact| {
+            fact.tool_preview
+                .as_ref()
+                .map(|tool| (fact.cursor.position, tool))
+        })
+        .max_by_key(|(position, _)| *position)
+        .map(|(_, tool)| tool.clone());
     SelectedRow::Group {
         start: span.start,
         end: span.end,
         item_count: facts.len() as u64,
         stats: stats.snapshot(coverage),
         active: facts.iter().any(|fact| fact.active),
+        tool_preview,
         failed: facts.iter().any(|fact| fact.failed),
     }
 }
@@ -646,6 +697,7 @@ pub(crate) enum SelectedRow {
         item_count: u64,
         stats: crate::TurnStats,
         active: bool,
+        tool_preview: Option<crate::GroupToolPreview>,
         failed: bool,
     },
 }
@@ -1063,6 +1115,7 @@ pub(super) fn page(
                 item_count,
                 stats,
                 active,
+                tool_preview,
                 failed,
             } => Ok(TimelineRow::Group {
                 start,
@@ -1070,6 +1123,7 @@ pub(super) fn page(
                 item_count,
                 stats,
                 active,
+                tool_preview,
                 failed,
             }),
             SelectedRow::Item(item) => {
@@ -1598,6 +1652,197 @@ mod tests {
         .unwrap();
         assert!(
             matches!(&page.rows[..], [TimelineRow::Item {..}, TimelineRow::Group {start,end,item_count:3,failed:true,..}] if start.item_id==image.item_id && end.item_id==report.item_id)
+        );
+    }
+
+    #[test]
+    fn active_group_tool_names_the_current_command_without_its_input() {
+        let (c, s, t) = fixture();
+        put(
+            &c,
+            s,
+            t,
+            0,
+            ItemBody::Tool {
+                call_id: ToolCallId::new(),
+                name: "bash".into(),
+                preview: Box::new(ToolPreview {
+                    description: "cargo test".into(),
+                    ..Default::default()
+                }),
+                progress: ToolProgress::Running {
+                    input: serde_json::json!({"private":"secret"}),
+                },
+            },
+        );
+        let result = page(
+            &c,
+            s,
+            t,
+            ItemPosition::Latest,
+            None,
+            Live {
+                items: &[],
+                facts: &[],
+            },
+            (ProjectId::new(), Path::new("/workspace")),
+        )
+        .unwrap();
+        assert!(matches!(
+            &result.rows[..],
+            [TimelineRow::Group { active: true, tool_preview: Some(tool), .. }]
+                if tool.name == "bash" && tool.description == "cargo test" && tool.phase == crate::ItemPhase::Running
+        ));
+        let json = serde_json::to_string(&result).unwrap();
+        assert!(!json.contains("secret"));
+    }
+
+    #[test]
+    fn tool_preview_uses_latest_position_not_fact_order() {
+        let t = TurnId::new();
+        let fact = |position, name: &str, phase| Fact {
+            cursor: ItemCursor {
+                turn_id: t,
+                item_id: ItemId::new(),
+                position,
+            },
+            direct: false,
+            active: true,
+            failed: false,
+            tool: None,
+            tool_preview: Some(crate::GroupToolPreview {
+                name: name.into(),
+                description: String::new(),
+                phase,
+            }),
+        };
+        let latest = fact(9, "latest", crate::ItemPhase::Preparing);
+        let earlier = fact(3, "earlier", crate::ItemPhase::Running);
+        let span = Span {
+            start: earlier.cursor,
+            end: latest.cursor,
+            direct: false,
+        };
+        let selected = group_row(
+            &span,
+            &[latest, earlier],
+            (ProjectId::new(), Path::new("/workspace")),
+            StatsCoverage::Complete,
+        );
+        assert!(
+            matches!(selected, SelectedRow::Group { tool_preview: Some(tool), .. } if tool.name == "latest" && tool.phase == crate::ItemPhase::Preparing)
+        );
+    }
+
+    #[test]
+    fn group_previews_latest_tool_even_when_an_earlier_tool_is_active() {
+        let (c, s, t) = fixture();
+        let tool = |name: &str, progress| ItemBody::Tool {
+            call_id: ToolCallId::new(),
+            name: name.into(),
+            preview: Box::new(ToolPreview {
+                description: format!("{name} argument"),
+                ..Default::default()
+            }),
+            progress,
+        };
+        let running = tool(
+            "running",
+            ToolProgress::Running {
+                input: serde_json::json!({}),
+            },
+        );
+        let finished = |name: &str| {
+            tool(
+                name,
+                ToolProgress::Finished {
+                    input: serde_json::json!({}),
+                    result: Ok(ash_core::ToolOutput::from("ok")),
+                },
+            )
+        };
+        put(&c, s, t, 1, finished("first"));
+        put(&c, s, t, 2, running.clone());
+        put(&c, s, t, 3, finished("last"));
+        let read = |last| {
+            page(
+                &c,
+                s,
+                t,
+                ItemPosition::Latest,
+                last,
+                Live {
+                    items: &[],
+                    facts: &[],
+                },
+                (ProjectId::new(), Path::new("/workspace")),
+            )
+            .unwrap()
+        };
+        assert!(
+            matches!(&read(None).rows[..], [TimelineRow::Group { active: true, tool_preview: Some(p), .. }] if p.name == "last" && p.phase == crate::ItemPhase::Finished)
+        );
+        assert!(
+            matches!(&read(Some(1)).rows[..], [TimelineRow::Group { active: false, tool_preview: Some(p), .. }] if p.name == "first" && p.phase == crate::ItemPhase::Finished)
+        );
+        let live = from_body(
+            ItemCursor {
+                turn_id: t,
+                item_id: ItemId::new(),
+                position: 4,
+            },
+            &running,
+            false,
+        )
+        .unwrap();
+        assert!(
+            live.active,
+            "tool activity follows progress, not part bookkeeping"
+        );
+        assert_eq!(live.tool_preview.unwrap().phase, crate::ItemPhase::Running);
+    }
+
+    #[test]
+    fn group_with_only_finished_tools_shows_latest_result() {
+        let (c, s, t) = fixture();
+        for (position, result) in [
+            (1, Ok(ash_core::ToolOutput::from("ok"))),
+            (2, Err("failed".into())),
+        ] {
+            put(
+                &c,
+                s,
+                t,
+                position,
+                ItemBody::Tool {
+                    call_id: ToolCallId::new(),
+                    name: format!("tool{position}"),
+                    preview: Box::new(ToolPreview {
+                        description: "x".repeat(300),
+                        ..Default::default()
+                    }),
+                    progress: ToolProgress::Finished {
+                        input: serde_json::json!({}),
+                        result,
+                    },
+                },
+            );
+        }
+        let result = page(
+            &c,
+            s,
+            t,
+            ItemPosition::Latest,
+            None,
+            Live {
+                items: &[],
+                facts: &[],
+            },
+            (ProjectId::new(), Path::new("/workspace")),
+        )
+        .unwrap();
+        assert!(
+            matches!(&result.rows[..], [TimelineRow::Group { active: false, failed: true, tool_preview: Some(p), .. }] if p.name == "tool2" && p.phase == crate::ItemPhase::Failed && p.description.len() == crate::preview::PREVIEW_CHARS)
         );
     }
 

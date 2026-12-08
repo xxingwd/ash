@@ -15,24 +15,59 @@ import { Button } from '@kobalte/core/button';
 import type { ItemOverview, MessageContentView } from '../protocol';
 import { agents, facts } from '../store';
 import { createItemDetail } from '../item-detail';
+import { createDelayedLoading } from '../delayed-loading';
 import { usePane } from '../session-context';
 import { prepareDisclosure, revealProcessExpansion } from '../reading';
 import { formatDuration } from '../format';
+import { motionOptions } from '../motion';
 import { Markdown } from './markdown';
 import { ToolDetail } from './tool-call';
-import { agentSourceSessionId, CollaborationMessage, InputPart, UserMessageBody } from './input-detail';
+import {
+  agentSourceSessionId,
+  CollaborationMessage,
+  InputBody,
+  InputPart,
+  UserMessageBubble,
+} from './input-detail';
 import { DetailContent } from './detail-content';
 import { Icon, Spinner } from './icon';
 import styles from './step.module.css';
 
-export function Step(props: { kind: string; children: JSX.Element; actions?: JSX.Element; user?: boolean }) {
+export function Step(props: {
+  kind: string;
+  children: JSX.Element;
+  actions?: JSX.Element;
+  user?: boolean;
+  sent?: () => boolean;
+}) {
+  let content!: HTMLDivElement;
+  onMount(() => {
+    if (!props.sent?.()) return;
+    let animation: Animation | undefined;
+    let disposed = false;
+    queueMicrotask(() => {
+      if (disposed || !content.isConnected) return;
+      const timing = motionOptions(content);
+      if (!timing.duration) return;
+      animation = content.animate([{ translate: '0 var(--space-2)' }, { translate: 'none' }], {
+        ...timing,
+        id: 'sent-message',
+      });
+    });
+    onCleanup(() => {
+      disposed = true;
+      animation?.cancel();
+    });
+  });
   return (
     <div
       class="conversation-step"
       classList={{ 'user-step': props.user, [styles.text]: props.kind === 'text' }}
       data-step={props.kind}
     >
-      <div class="step-content">{props.children}</div>
+      <div class="step-content" ref={content}>
+        {props.children}
+      </div>
       <Show when={props.actions}>
         <div class="step-actions">{props.actions}</div>
       </Show>
@@ -58,7 +93,7 @@ export function ItemStep(props: {
   const [near, setNear] = createSignal(false);
   const [protectedItem, setProtectedItem] = createSignal(false);
   const demand = facts.reader();
-  createEffect(() => demand.use(props.observed, near() || protectedItem() ? [item().id] : []));
+  createEffect(() => demand.use(props.observed, visible() ? [item().id] : []));
   onCleanup(demand.release);
   onMount(() => {
     const observer = new IntersectionObserver(
@@ -67,6 +102,7 @@ export function ItemStep(props: {
     );
     observer.observe(host);
     const protect = () => {
+      if (pane.active?.() === false) return;
       const selection = window.getSelection();
       setProtectedItem(
         host.contains(document.activeElement) ||
@@ -83,7 +119,7 @@ export function ItemStep(props: {
       host.removeEventListener('focusout', protect);
     });
   });
-  const visible = () => near() || protectedItem();
+  const visible = () => pane.active?.() !== false && (near() || protectedItem());
   const childSender = createMemo(() => {
     const value = body();
     // Position zero opens the Turn; later inputs were delivered into an existing Turn.
@@ -108,8 +144,16 @@ export function ItemStep(props: {
         return value.kind;
     }
   };
+  const takeSent = () => {
+    const value = body();
+    const reading = pane.reading();
+    if (value.kind !== 'message' || value.source.kind !== 'user' || reading.sentInput !== item().id)
+      return false;
+    reading.sentInput = undefined;
+    return pane.active?.() !== false;
+  };
   return (
-    <Step kind={kind()} user={inputBubble()} actions={props.actions}>
+    <Step kind={kind()} user={inputBubble()} actions={props.actions} sent={takeSent}>
       <div data-item={item().id} id={pane.itemDomId(item().id)} ref={host}>
         <Switch>
           <Match when={body().kind === 'message'}>
@@ -168,44 +212,49 @@ function MessageItem(props: {
     itemId: props.item.id,
     needed: () => props.visible && !!preview()?.has_detail && (!props.childSender || open()),
   });
+  const showLoading = createDelayedLoading(detail.loading);
   const body = createMemo(() => {
     const full = detail.body();
     return full?.kind === 'message' ? full : preview();
   });
+  const feedback = () => (
+    <>
+      <Show when={showLoading() && !body()?.content.length}>
+        <Spinner />
+      </Show>
+      <ReadError text={detail.error()} retry={detail.retry} />
+    </>
+  );
   const ordinary = () => (
     <Show when={body()}>
       {(message) => (
-        <>
-          <Show
-            when={message().source.kind === 'assistant'}
-            fallback={
-              <UserMessageBody
+        <Show
+          when={message().source.kind === 'assistant'}
+          fallback={
+            <UserMessageBubble
+              sessionId={props.sessionId}
+              itemId={props.item.id}
+              source={message().source}
+              mode={message().submission?.original_mode ?? null}
+              content={message().content}
+              scroll={props.process ? 'parent' : 'self'}
+              feedback={feedback()}
+            />
+          }
+        >
+          <For each={message().content.map((_, index) => index)}>
+            {(index) => (
+              <MessageContent
+                content={message().content[index]}
                 sessionId={props.sessionId}
                 itemId={props.item.id}
-                source={message().source}
-                mode={message().submission?.original_mode ?? null}
-                content={message().content}
-                variant={props.process ? 'process' : 'message'}
+                running={props.running}
+                directory={props.directory}
               />
-            }
-          >
-            <For each={message().content.map((_, index) => index)}>
-              {(index) => (
-                <MessageContent
-                  content={message().content[index]}
-                  sessionId={props.sessionId}
-                  itemId={props.item.id}
-                  running={props.running}
-                  directory={props.directory}
-                />
-              )}
-            </For>
-          </Show>
-          <Show when={detail.loading() && !message().content.length}>
-            <Spinner />
-          </Show>
-          <ReadError text={detail.error()} retry={detail.retry} />
-        </>
+            )}
+          </For>
+          {feedback()}
+        </Show>
       )}
     </Show>
   );
@@ -223,15 +272,8 @@ function MessageItem(props: {
             else props.expanded.delete(props.item.id);
           }}
         >
-          <UserMessageBody
-            sessionId={props.sessionId}
-            itemId={props.item.id}
-            source={null}
-            mode={null}
-            content={body()?.content ?? []}
-            variant="process"
-          />
-          <Show when={detail.loading()}>
+          <InputBody sessionId={props.sessionId} itemId={props.item.id} content={body()?.content ?? []} />
+          <Show when={showLoading()}>
             <Spinner />
           </Show>
           <ReadError text={detail.error()} retry={detail.retry} />
@@ -293,6 +335,7 @@ function ProcessItem(props: {
     itemId: props.item.id,
     needed: () => props.visible && open() && !summaryStatus(),
   });
+  const showLoading = createDelayedLoading(detail.loading);
   const emptySummary = () => {
     const body = summary();
     if (!body || body.text.trim()) return false;
@@ -358,7 +401,7 @@ function ProcessItem(props: {
           </Show>
         </Collapsible.Trigger>
         <DetailContent bodyClass="disclosure-content">
-          <Show when={detail.loading() && !text()}>
+          <Show when={showLoading() && !text()}>
             <Spinner />
           </Show>
           <ReadError text={detail.error()} retry={detail.retry} />

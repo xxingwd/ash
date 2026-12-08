@@ -1,16 +1,29 @@
-import { createMemo, createRenderEffect, createSignal, For, Index } from 'solid-js';
+import {
+  createComputed,
+  createMemo,
+  createRenderEffect,
+  createSignal,
+  For,
+  Index,
+  onCleanup,
+  untrack,
+} from 'solid-js';
 import { inspect } from '../inspector';
 import { createMarkdownStream, type MarkdownBlock } from '../markdown-stream';
 import { useWorkspace } from '../workspace-context';
 import { MarkdownCode } from './markdown-code';
 import { patchMarkdown, splitTextRuns } from './markdown-dom';
+import { createMarkdownTyping, stageMarkdownTail } from './markdown-typing';
 import { createImagePreview } from './image-preview';
 import styles from './markdown.module.css';
 
 /** Rich blocks have no extra layout wrapper: their semantic nodes stay direct
  * children of .markdown. Only changed HTML is patched, never the stable prefix.
  */
-function RichBlock(props: { block: MarkdownBlock }) {
+function RichBlock(props: {
+  block: MarkdownBlock;
+  typing: () => ReturnType<typeof createMarkdownTyping> | undefined;
+}) {
   let roots: Node[] = [],
     revision = 0;
   const [patched, setPatched] = createSignal(0);
@@ -21,9 +34,12 @@ function RichBlock(props: { block: MarkdownBlock }) {
     const template = document.createElement('template');
     template.innerHTML = html();
     splitTextRuns(template.content);
+    const typing = untrack(props.typing);
+    const bindTail = typing && stageMarkdownTail(template.content, roots);
     roots = [...template.content.childNodes].map((node, index) =>
       roots[index] ? patchMarkdown(roots[index], node) : node,
     );
+    typing?.start(bindTail?.(roots) ?? []);
     setNodes(roots);
     setCodes(
       roots.flatMap((node) =>
@@ -53,7 +69,22 @@ export function Markdown(props: {
   const workspace = useWorkspace();
   const preview = createImagePreview();
   const stream = createMarkdownStream();
-  const blocks = createMemo(() => stream.update(props.text, props.streaming));
+  const typing = createMarkdownTyping();
+  const [blocks, setBlocks] = createSignal<readonly MarkdownBlock[]>([]);
+  let previous: string | undefined;
+  let typingIndex = -1;
+  createComputed(() => {
+    const { text, streaming } = props;
+    const next = stream.update(text, streaming);
+    const index = next.length - 1;
+    const animate = streaming && previous !== undefined && text.startsWith(previous) && typing.enabled();
+    // A pending tail must be readable before a new final block takes over.
+    if (!animate || index !== typingIndex) typing.finish();
+    typingIndex = animate ? index : -1;
+    previous = text;
+    setBlocks(next);
+  });
+  onCleanup(typing.cancel);
   return (
     <div
       class={`markdown-host ${preview.class}`}
@@ -86,7 +117,11 @@ export function Markdown(props: {
       <div class="prose markdown">
         {/* Source slots are append-ordered, not reorderable business entities.
             Keep their owners through token type changes and stream completion. */}
-        <Index each={blocks()}>{(block) => <RichBlock block={block()} />}</Index>
+        <Index each={blocks()}>
+          {(block, index) => (
+            <RichBlock block={block()} typing={() => (index === typingIndex ? typing : undefined)} />
+          )}
+        </Index>
       </div>
     </div>
   );

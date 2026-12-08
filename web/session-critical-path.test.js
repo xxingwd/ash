@@ -97,12 +97,21 @@ try {
 
   await clickNewSession(page);
   const input = page.locator('#message-input');
-  await input.fill('First message');
+  const welcome = page.getByRole('heading', { name: '想做点什么？', exact: true });
+  await welcome.waitFor();
+  for (const label of ['排查问题', '改进代码']) {
+    await page.getByRole('button', { name: label, exact: true }).waitFor();
+  }
+  await page.getByRole('button', { name: '了解项目', exact: true }).click();
+  const firstMessage = '帮我了解这个项目的结构和主要功能';
+  assert.equal(await input.inputValue(), firstMessage);
+  assert.ok(await input.evaluate((node) => document.activeElement === node));
+  assert.equal(traffic.calls.filter(({ method }) => method === 'session/start').length, 0);
   await input.press('Enter');
   const request = await firstStarted.promise;
   assert.deepEqual(await readRecoveryValue(page, `ash.create.${project.id}`), request);
-  assert.equal((await readRecoveryValue(page, `ash.input.${project.id}/`)).text, 'First message');
-  assert.equal(await input.inputValue(), 'First message');
+  assert.equal((await readRecoveryValue(page, `ash.input.${project.id}/`)).text, firstMessage);
+  assert.equal(await input.inputValue(), firstMessage);
   const inputNode = await input.elementHandle();
   await row.click({ button: 'right' });
   for (const name of ['重命名', '复制会话', '删除会话']) {
@@ -124,7 +133,8 @@ try {
     traffic.calls.filter(({ method }) => method === 'session/create' || method === 'session/send').length,
     0,
   );
-  assert.equal(await page.getByText('正在加载会话…', { exact: true }).isVisible(), true);
+  await page.getByText('正在加载会话…', { exact: true }).waitFor();
+  assert.equal(await welcome.count(), 0, 'History loading is not an empty conversation');
   snapshotGate.resolve();
   await page.waitForFunction(() => document.querySelector('.conversation-pane')?.dataset.ready === 'true');
   assert.deepEqual(errors, []);
@@ -276,7 +286,7 @@ async function checkLateProjectList() {
   page.on('pageerror', (error) => errors.push(error.message));
   try {
     await page.route('**/api/**', (route) => route.fulfill({ json: {} }));
-    await mockTurnRpc(
+    const traffic = await mockTurnRpc(
       page,
       async ({ method, params }, _socket, rpcState) => {
         if (method === 'model/list') return { current: 'fixture/coding', choices: [] };
@@ -294,13 +304,15 @@ async function checkLateProjectList() {
             await release.promise;
             return [marker];
           }
-          if (call.method === 'session/read') await started.promise;
           return metadata.read(call.method, call.params);
         },
       },
     );
     await page.goto(`${base}/sessions/${fresh.id}`, { waitUntil: 'domcontentloaded', timeout: 30000 });
     await started.promise;
+    const historyCall = traffic.calls.findIndex(({ method }) => method === 'session/history');
+    const directoryCall = traffic.calls.findIndex(({ method }) => method === 'project/sessions');
+    assert.ok(historyCall >= 0 && historyCall < directoryCall);
     await waitForApp(page);
     await page.getByText('Live body', { exact: true }).waitFor();
     const row = page.locator(`[data-sidebar-projects] .session-row[data-session="${fresh.id}"]`);

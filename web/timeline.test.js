@@ -104,6 +104,9 @@ const group = (items, count, calls, edited, active = false) => ({
   item_count: count,
   stats: stats(calls, edited),
   active,
+  tool_preview: active
+    ? { name: items[0].body.name, description: items[0].body.description, phase: 'running' }
+    : null,
   failed: false,
 });
 const itemRow = (item) => ({ kind: 'item', item });
@@ -266,6 +269,7 @@ async function fixture(page, running, scenario = '') {
   };
   const initial = snapshot({ kind: 'session', session_id: session }, running, currentStats);
   if (scenario === 'group-reading') initial.history.items = [input, readingAnswer];
+  if (scenario === 'virtual-tail') initial.history.items = [input];
   if (scenario === 'collaborator-inputs') {
     const root = initial.sessions[0];
     root.queued = 1;
@@ -419,7 +423,7 @@ async function fixture(page, running, scenario = '') {
                 ...range(
                   `timeline-${++serial}`,
                   anchored ? 28 : 0,
-                  partial ? 28 : scenario === 'group-reading' ? 54 : 45,
+                  partial ? 28 : scenario === 'virtual-tail' ? 151 : scenario === 'group-reading' ? 54 : 45,
                 ),
                 before: anchored ? cursor(text) : null,
                 after: partial ? cursor(text) : null,
@@ -469,7 +473,7 @@ async function fixture(page, running, scenario = '') {
             },
             items: selected,
           };
-          if (paging) {
+          if (paging || (virtual && position === 'before')) {
             delayedMembers.set(position, () => send({ id, result: page }));
             continue;
           }
@@ -627,25 +631,24 @@ async function expectMemberRead(requests, position) {
   assert.fail(`expected process members ${position}`);
 }
 
+async function waitForGroupSlide(group) {
+  await group.evaluate(async (node) => {
+    const animations = node.querySelector('.process-frame').getAnimations();
+    await Promise.all(animations.map((animation) => animation.finished));
+  });
+}
+
 async function checkProcessHeight(viewport) {
   const sizes = await viewport.evaluate((node) => {
     const style = getComputedStyle(node);
-    const row = Number.parseFloat(style.lineHeight);
-    const gap = Number.parseFloat(style.rowGap);
-    const lines = 18 * (row + gap) - gap;
-    const screen = 0.54 * window.innerHeight;
     return {
-      lines,
-      screen,
-      row,
-      gap,
+      screen: 0.54 * window.innerHeight,
       cap: Number.parseFloat(style.maxHeight),
       height: node.getBoundingClientRect().height,
       overflows: node.scrollHeight > node.clientHeight,
     };
   });
-  const { lines, screen, row, gap } = sizes;
-  const expected = Math.floor((Math.min(lines, screen) + gap) / (row + gap)) * (row + gap) - gap;
+  const expected = sizes.screen;
   assert.ok(Math.abs(sizes.cap - expected) < 1, `computed process cap: ${JSON.stringify(sizes)}`);
   assert.ok(Math.abs(sizes.height - expected) < 1 && sizes.overflows, 'the long group scrolls at its cap');
   return sizes;
@@ -747,8 +750,9 @@ try {
             running ? /Working.*6 次工具调用/s : /Worked.*7 次工具调用/s,
           );
           assert.equal(await outerStatus.getByRole('timer').count(), 1);
-          const chevron = await outerStatus.evaluate((node) => {
+          const chevron = await outerStatus.evaluate(async (node) => {
             const icon = node.querySelector('svg');
+            await Promise.all(icon.getAnimations().map((animation) => animation.finished));
             return {
               trailing: node.lastElementChild?.lastElementChild === icon,
               rotated: getComputedStyle(icon).transform !== 'none',
@@ -763,6 +767,7 @@ try {
             'the status does not add tokens or a repeated process title',
           );
           for (const heading of await headings.all()) {
+            assert.equal(await heading.getAttribute('aria-expanded'), 'false');
             assert.doesNotMatch(
               await heading.innerText(),
               /执行过程|0 个文件/,
@@ -780,7 +785,10 @@ try {
             );
           }
           if (!running) {
-            const mixedRows = await entry.evaluate((node) => {
+            const mixedRows = await entry.evaluate(async (node) => {
+              // Check resting geometry; the slide test covers the intermediate layout.
+              const disclosure = node.querySelector('[class*="_disclosure_"]');
+              await Promise.all(disclosure.getAnimations().map((animation) => animation.finished));
               const groups = [...node.querySelectorAll('[data-process-group] > button')];
               const step = (id) => node.querySelector(`[data-item="${id}"]`).closest('.conversation-step');
               const rows = [
@@ -828,13 +836,14 @@ try {
             );
             assert.match(await headings.nth(1).innerText(), /2 次工具调用/);
             await entry.getByRole('button', { name: '展开过程分组', exact: true }).first().click();
-            const viewport = entry.locator('.process-window').first();
-            await viewport.locator('[data-item="first-thought-24"]').waitFor();
+            const viewport = entry.locator('.process-window');
+            await entry.locator('[data-process-group]').first().locator('[data-item="first-tool"]').waitFor();
+            await waitForGroupSlide(entry.locator('[data-process-group]').first());
             const portrait = await checkProcessHeight(viewport);
             if (width === 375 && colorScheme === 'light') {
               await page.setViewportSize({ width: 812, height: 375 });
               const landscape = await checkProcessHeight(viewport);
-              assert.ok(landscape.screen < landscape.lines, 'short viewport exercises the 54dvh cap');
+              assert.ok(landscape.height < portrait.height, 'shorter viewport lowers the cap');
               console.log('process viewport height', { portrait, landscape });
               await page.setViewportSize({ width, height: 812 });
             }
@@ -850,6 +859,8 @@ try {
               'summary does not shrink to the loaded subset',
             );
           } else {
+            assert.equal(groupCalls().length, 0, 'running groups do not prefetch members');
+            await headings.nth(2).click();
             const live = entry.locator('[data-item="live-tool"]');
             await live.waitFor();
             if (width === 375 && colorScheme === 'light') {
@@ -1184,10 +1195,11 @@ try {
           () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
         );
         assert.equal(await transcript.getByText('Obsolete history failure').count(), 0);
-        assert.ok(await transcript.getByText('正在加载…', { exact: true }).isVisible());
+        await transcript.getByText('正在加载…', { exact: true }).waitFor();
         mock.failHistory('history-c', 'Current history failure');
         await transcript.getByRole('alert').getByText('Current history failure').waitFor();
       } else if (scenario === 'branch-prefix') {
+        await entry.getByRole('button', { name: '展开过程分组', exact: true }).last().click();
         await entry.locator('[data-item="live-tool"]').waitFor();
         mock.switchPrefix();
         await entry.locator('[data-item="live-tool"]').waitFor({ state: 'detached' });
@@ -1201,12 +1213,15 @@ try {
           'switching to an Item prefix disposes hidden Item owners without dereferencing missing facts',
         );
       } else if (scenario === 'refresh-failure' || scenario === 'completion-failure') {
+        await entry.getByRole('button', { name: '展开过程分组', exact: true }).last().click();
         await entry.locator('[data-item="live-tool"]').waitFor();
         const count = () => mock.calls.filter((call) => call.method === 'session/timeline').length;
         const initial = count();
         mock.failRefresh();
-        if (scenario === 'completion-failure') mock.finishAtomic();
-        else mock.grow();
+        if (scenario === 'completion-failure') {
+          await page.locator('#message-input').focus();
+          mock.finishAtomic();
+        } else mock.grow();
         const failure = entry.locator('.read-error:visible');
         await failure.getByText('Injected latest failure', { exact: false }).waitFor();
         assert.equal(count(), initial + 1, 'failed latest must not issue an anchor read or auto-retry');
@@ -1242,26 +1257,21 @@ try {
       } else if (scenario === 'group-reading') {
         await entry.getByRole('button', { name: '展开执行过程', exact: true }).click();
         const groups = entry.locator('[data-process-group]');
-        const first = groups.nth(0);
-        const second = groups.nth(1);
-        const read = async (group, tail, top) => {
+        const viewport = entry.locator('.process-window');
+        const readAndRestore = async (group, top) => {
           await group.getByRole('button', { name: '展开过程分组' }).click();
-          const viewport = group.locator('.process-window');
-          await viewport.locator(`[data-item="${tail}"]`).waitFor();
-          await viewport.waitFor();
-          await viewport.evaluate((node) => {
-            if (Math.abs(node.scrollHeight - node.clientHeight - node.scrollTop) > 1)
-              throw Error('the initial process page should start at its tail');
-          });
-          return viewport.evaluate(
-            (node, top) =>
+          await group.locator('[data-item]').first().waitFor({ state: 'attached' });
+          await waitForGroupSlide(group);
+          const saved = await group.evaluate(
+            (group, top) =>
               new Promise((resolve) => {
+                const node = group.closest('.process-window');
                 node.addEventListener(
                   'scroll',
                   () =>
                     requestAnimationFrame(() => {
                       const bounds = node.getBoundingClientRect();
-                      const item = [...node.querySelectorAll('[data-item]')].find(
+                      const item = [...group.querySelectorAll('[data-item]')].find(
                         (el) => el.getBoundingClientRect().bottom > bounds.top,
                       );
                       resolve({
@@ -1271,61 +1281,66 @@ try {
                     }),
                   { once: true },
                 );
-                node.scrollTop = top;
+                node.dispatchEvent(new WheelEvent('wheel', { deltaY: -20, bubbles: true }));
+                node.scrollTop += group.getBoundingClientRect().top - node.getBoundingClientRect().top + top;
               }),
             top,
           );
-        };
-        const a = await read(first, 'first-thought-24', 65);
-        const b = await read(second, 'reading-24', 140);
-        for (const [group, saved] of [
-          [first, a],
-          [second, b],
-        ]) {
-          await group.getByRole('button', { name: '收起过程分组' }).click();
-          const viewport = group.locator('.process-window');
+          // Reading history belongs to the Turn, not to two independent group scrollports.
+          await entry.getByRole('button', { name: '收起执行过程', exact: true }).click();
           await viewport.waitFor({ state: 'hidden' });
-          await group.getByRole('button', { name: '展开过程分组' }).click();
+          await entry.getByRole('button', { name: '展开执行过程', exact: true }).click();
           await page.waitForFunction(({ id, offset }) => {
-            const item = document.querySelector(`[data-item="${id}"]`);
+            const item = document.querySelector(
+              `[data-turn="timeline-turn"] [data-process-group] [data-item="${id}"]`,
+            );
             const viewport = item?.closest('.process-window');
             return (
               viewport?.clientHeight > 0 &&
               Math.abs(item.getBoundingClientRect().top - viewport.getBoundingClientRect().top - offset) <= 1
             );
           }, saved);
-        }
+        };
+        await readAndRestore(groups.nth(0), 65);
+        await readAndRestore(groups.nth(1), 140);
       } else if (scenario === 'virtual-tail') {
         await entry.getByRole('button', { name: '展开执行过程', exact: true }).click();
-        await entry.getByRole('button', { name: '展开过程分组' }).click();
+        const group = entry.locator('[data-process-group]');
+        await group.getByRole('button', { name: '展开过程分组' }).click();
         const viewport = entry.locator('.process-window');
         const requests = () => mock.calls.filter((call) => call.method === 'session/groupItems');
-        const tail = viewport.locator('[data-item="virtual-149"]');
-        await tail.waitFor({ state: 'attached' });
-        const virtualHost = await tail.evaluateHandle((node) => node.closest('[data-index]').parentElement);
-        assert.ok(
-          await virtualHost.evaluate((node) => node.isConnected),
-          'the first page is already virtual',
-        );
-        for (const oldest of [50, 0]) {
-          await viewport.focus();
-          await page.keyboard.press('Home');
-          await viewport.locator(`[data-item="virtual-${oldest + 50}"]`).waitFor({ state: 'attached' });
+        const first = group.locator('[data-item="virtual-100"]');
+        await first.waitFor();
+        const virtualHost = await first.evaluateHandle((node) => node.closest('[data-index]').parentElement);
+        for (const [index, oldest] of [50, 0].entries()) {
+          if (index) {
+            await viewport.hover();
+            await page.mouse.wheel(0, -10000);
+          }
+          await expectMemberRead(() => requests().slice(index + 1), 'before');
+          assert.deepEqual(requests()[index + 1].params.position.cursor, cursor(virtualGroup[oldest + 50]));
+          mock.deliverMembers('before');
           await page.waitForFunction(
-            (min) => document.querySelector('.process-window').scrollHeight >= min,
-            (150 - oldest) * 32 - 8,
+            ([host, min]) => host.getBoundingClientRect().height >= min,
+            [virtualHost, (150 - oldest) * 32 - 8],
           );
         }
         assert.deepEqual(
           requests().map((call) => call.params.position.kind),
           ['latest', 'before', 'before'],
         );
-        const geometry = await viewport.evaluate((node) => ({
-          height: node.scrollHeight,
-          spacer: parseFloat(node.querySelector('[class*="virtualList"]').style.height),
+        await waitForGroupSlide(group);
+        const geometry = await virtualHost.evaluate((node) => ({
+          height: node.closest('.process-window').scrollHeight,
+          heading: node.closest('[data-process-group]').firstElementChild.getBoundingClientRect().height,
+          spacer: node.getBoundingClientRect().height,
           mounted: node.querySelectorAll('[data-item]').length,
         }));
-        assert.equal(geometry.height, geometry.spacer);
+        assert.equal(geometry.spacer, 150 * 32 - 8);
+        assert.ok(
+          geometry.height >= geometry.spacer + geometry.heading,
+          'the shared window includes all virtual rows and the group heading',
+        );
         assert.ok(
           await virtualHost.evaluate((node) => node.isConnected && node.querySelector('[data-index]')),
           'prepending pages keeps the same virtual host',
@@ -1334,11 +1349,16 @@ try {
         await viewport.evaluate((node) => {
           node.scrollTop = node.scrollHeight;
         });
-        await viewport.locator('[data-item="virtual-149"]').waitFor({ state: 'attached' });
+        await group.locator('[data-item="virtual-149"]').waitFor({ state: 'attached' });
       } else if (scenario === 'group-stale') {
         await entry.getByRole('button', { name: '展开执行过程', exact: true }).click();
         await entry.getByRole('button', { name: '展开过程分组', exact: true }).first().click();
-        await entry.locator('.process-window').getByRole('status').filter({ hasText: '正在加载' }).waitFor();
+        await entry
+          .locator('[data-process-group]')
+          .first()
+          .getByRole('status')
+          .filter({ hasText: '正在加载' })
+          .waitFor();
         const request = mock.calls.find((call) => call.method === 'session/groupItems');
         assert.equal(request.params.observed_session_id, session);
         assert.equal(request.params.session_id, session);
@@ -1360,11 +1380,10 @@ try {
       } else if (scenario === 'group-tail') {
         await entry.getByRole('button', { name: '展开执行过程', exact: true }).click();
         const group = entry.locator('[data-process-group]').first();
-        const header = group.getByRole('button', { name: '展开过程分组' });
+        const header = group.locator(':scope > button');
         const headingHeight = (await header.boundingBox()).height;
         await header.click();
-        const viewport = group.locator('.process-window');
-        const loading = viewport.getByRole('status', { name: '' }).filter({ hasText: '正在加载' });
+        const loading = group.getByRole('status', { name: '' }).filter({ hasText: '正在加载' });
         await loading.waitFor();
         assert.equal((await loading.boundingBox()).height, headingHeight);
         const requests = () => mock.calls.filter((call) => call.method === 'session/groupItems');
@@ -1374,29 +1393,52 @@ try {
         );
         mock.deliverMembers('latest');
         await loading.waitFor({ state: 'hidden' });
-        await page.waitForFunction(() => {
-          const node = document.querySelector('.process-window');
-          return node?.scrollTop > 0 && node.scrollHeight - node.clientHeight - node.scrollTop <= 1;
+        const firstLoaded = group.locator('[data-item="first-thought-5"]');
+        await firstLoaded.waitFor();
+        const anchored = await header.evaluate((node) => {
+          const port = node.closest('.process-window');
+          return (
+            port.scrollTop === 0 && node.getBoundingClientRect().top >= port.getBoundingClientRect().top - 1
+          );
         });
-        assert.equal(requests().length, 1, 'landing at the tail does not request older members');
-        const firstLoaded = viewport.locator('[data-item="first-thought-5"]');
-        await viewport.hover();
-        await page.mouse.wheel(0, -10000);
-        await page.waitForFunction(() => document.querySelector('.process-window')?.scrollTop === 0);
+        assert.ok(anchored, 'loading group rows leaves the heading at the top');
         await expectMemberRead(requests, 'before');
         assert.deepEqual(requests().at(-1).params.position.cursor, cursor(first[5]));
         const original = await firstLoaded.elementHandle();
-        const relativeTop = (await firstLoaded.boundingBox()).y - (await viewport.boundingBox()).y;
+        // The group header is now part of the scroll range. Read just below it so
+        // the first loaded Item, not the heading, is the visible prepend anchor.
+        const relativeTop = await original.evaluate((item) => {
+          const viewport = item.closest('.process-window');
+          return new Promise((resolve) => {
+            viewport.addEventListener(
+              'scroll',
+              () =>
+                requestAnimationFrame(() => {
+                  resolve(item.getBoundingClientRect().top - viewport.getBoundingClientRect().top);
+                }),
+              { once: true },
+            );
+            viewport.scrollTop += item.getBoundingClientRect().top - viewport.getBoundingClientRect().top + 2;
+          });
+        });
+        assert.ok(Math.abs(relativeTop + 2) <= 1, 'the first loaded row is the active reading anchor');
         mock.deliverMembers('before');
-        const firstTool = viewport.locator('[data-item="first-tool"]');
+        const firstTool = group.locator('[data-item="first-tool"]');
         await firstTool.waitFor({ state: 'attached' });
+        await page.waitForFunction(
+          ([item, offset]) => {
+            const host = item.closest('.process-window');
+            return (
+              host &&
+              Math.abs(item.getBoundingClientRect().top - host.getBoundingClientRect().top - offset) <= 1
+            );
+          },
+          [original, relativeTop],
+        );
         assert.ok(
           await original.evaluate(
             (node) => node.isConnected && node === document.querySelector('[data-item="first-thought-5"]'),
           ),
-        );
-        assert.ok(
-          Math.abs((await firstLoaded.boundingBox()).y - (await viewport.boundingBox()).y - relativeTop) <= 1,
           'prepending a cursor page preserves the same visible row and its offset',
         );
         assert.equal(
@@ -1415,6 +1457,7 @@ try {
           'partial directory cannot hide or duplicate the known final answer',
         );
       } else if (scenario === 'atomic') {
+        await entry.getByRole('button', { name: '展开过程分组', exact: true }).last().click();
         await entry.locator('[data-item="live-tool"]').waitFor();
         assert.equal(
           await entry.locator('[data-item="final-answer"]').count(),
@@ -1428,6 +1471,7 @@ try {
           detail: count('session/itemDetail'),
         };
         assert.ok(initial.timeline > 0 && initial.groups > 0);
+        await page.locator('#message-input').focus();
         mock.finishAtomic();
         await entry.getByRole('button', { name: '展开执行过程', exact: true }).waitFor();
         await entry.getByText('Final assistant answer', { exact: true }).waitFor();

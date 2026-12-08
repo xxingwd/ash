@@ -8,9 +8,10 @@
   --font-code: 'Cascadia Code', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace;
   --conversation-width: 760px;
   --conversation-gutter: 24px;
-  /* The process viewport resolves this length for its compact row estimate. */
-  --transcript-row-height: 1.5rem;
-  --step-gap: 8px;
+  /* One vertical unit for transcript rows and gaps, scaled with the root font. */
+  --transcript-unit: 0.25rem;
+  --transcript-row-height: calc(6 * var(--transcript-unit));
+  --step-gap: calc(2 * var(--transcript-unit));
   /* Shared type scale and control metrics; page styles consume these tokens. */
   --font-size-caption: 0.75rem;
   --font-size-label: 0.8125rem;
@@ -39,6 +40,7 @@
   --motion-ease-standard: ease;
   --motion-ease-enter: cubic-bezier(0.2, 0, 0, 1);
   --motion-ease-exit: ease-in;
+  font-size: var(--text-scale, 100%);
   font-family: var(--font-family);
   font-synthesis: none;
   text-rendering: optimizeLegibility;
@@ -93,10 +95,6 @@ a,
 :where(button, a, [tabindex]):focus-visible {
   outline: 2px solid var(--muted);
   outline-offset: 3px;
-}
-/* Tool rows are flex lines; underlining the link itself would cover the name and fade gutter. */
-a.tool-file {
-  text-decoration: none;
 }
 ::selection {
   background: var(--surface-3);
@@ -191,7 +189,7 @@ html[data-keyboard] .app-shell {
   background: transparent;
   box-shadow: none;
   color: var(--muted);
-  font-size: 0.8125rem;
+  font-size: var(--font-size-label);
   line-height: 1.5;
   text-align: left;
   overflow-wrap: anywhere;
@@ -205,7 +203,7 @@ html[data-keyboard] .app-shell {
 }
 .read-error {
   color: var(--danger);
-  font-size: 0.8125rem;
+  font-size: var(--font-size-label);
   overflow-wrap: anywhere;
 }
 .primary-button,
@@ -298,7 +296,7 @@ html[data-keyboard] .app-shell {
   margin-bottom: 4px;
   background: var(--surface-2);
   color: var(--muted);
-  font-size: 0.8125rem;
+  font-size: var(--font-size-label);
   text-align: left;
 }
 .sidebar-search svg {
@@ -337,7 +335,7 @@ html[data-keyboard] .app-shell {
   background: transparent;
   color: var(--text);
   text-align: left;
-  font-size: 0.875rem;
+  font-size: var(--font-size-body);
 }
 .rail-link:hover {
   background: var(--surface-2);
@@ -368,7 +366,7 @@ html[data-keyboard] .app-shell {
   border-radius: 4px;
   background: transparent;
   color: var(--muted);
-  font-size: 0.8125rem;
+  font-size: var(--font-size-label);
   text-decoration: none;
 }
 .mode-tab[aria-current='page'] {
@@ -397,7 +395,7 @@ html[data-keyboard] .app-shell {
 }
 .board-header h1 {
   margin: 0;
-  font-size: 0.875rem;
+  font-size: var(--font-size-body);
   font-weight: 500;
 }
 .board-header .workspace-toggle {
@@ -406,7 +404,7 @@ html[data-keyboard] .app-shell {
 .board-count,
 .board-stale {
   color: var(--muted);
-  font-size: 0.75rem;
+  font-size: var(--font-size-caption);
 }
 .board-count {
   min-width: 24px;
@@ -487,7 +485,7 @@ html[data-keyboard] .app-shell {
 @media (max-width: 700px), (pointer: coarse) {
   .select-option {
     min-height: 44px;
-    font-size: 1rem;
+    font-size: var(--font-size-title);
   }
 }
 .board-scroll {
@@ -602,7 +600,7 @@ html[data-keyboard] .app-shell {
   background: transparent;
   color: inherit;
   text-align: left;
-  font-size: 0.875rem;
+  font-size: var(--font-size-body);
   font-weight: 600;
   cursor: pointer;
 }
@@ -616,7 +614,7 @@ html[data-keyboard] .app-shell {
 .agent-card-meta,
 .agent-empty {
   color: var(--muted);
-  font-size: 0.75rem;
+  font-size: var(--font-size-caption);
 }
 .agent-card-status {
   display: inline-flex;
@@ -665,7 +663,7 @@ html[data-keyboard] .app-shell {
   }
 }
 .agent-step {
-  --step-font-size: 0.8125rem;
+  --step-font-size: var(--font-size-label);
   min-width: 0;
   min-height: 0;
   overflow: clip;
@@ -684,7 +682,7 @@ html[data-keyboard] .app-shell {
   min-width: 0;
   padding-top: 8px;
   border-top: 1px solid var(--line);
-  font-size: 0.75rem;
+  font-size: var(--font-size-caption);
 }
 .agent-card-meta {
   display: flex;
@@ -726,7 +724,7 @@ html[data-keyboard] .app-shell {
   gap: 8px;
   padding: 16px;
   color: var(--muted);
-  font-size: 0.8125rem;
+  font-size: var(--font-size-label);
   text-align: center;
 }
 .board-missing > svg {
@@ -756,7 +754,7 @@ html[data-keyboard] .app-shell {
   .board-filters .select-trigger,
   .board-search input {
     min-height: 44px;
-    font-size: 1rem;
+    font-size: var(--font-size-title);
   }
   .board-search {
     flex: 1;
@@ -797,7 +795,7 @@ html[data-keyboard] .app-shell {
   text-overflow: ellipsis;
   white-space: nowrap;
   color: var(--muted);
-  font-size: 0.8125rem;
+  font-size: var(--font-size-label);
 }
 .header-separator {
   color: var(--line-strong);
@@ -812,7 +810,7 @@ html[data-keyboard] .app-shell {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: 0.8125rem;
+  font-size: var(--font-size-label);
   font-weight: 500;
 }
 .mobile-toggle {
@@ -865,7 +863,7 @@ html[data-keyboard] .app-shell {
 .welcome p {
   margin: 0;
   color: var(--muted);
-  font-size: 0.875rem;
+  font-size: var(--font-size-body);
   line-height: 1.8;
 }
 .welcome-actions {
@@ -902,7 +900,7 @@ html[data-keyboard] .app-shell {
   border-radius: 6px;
   background: var(--surface);
   color: var(--muted);
-  font-size: 0.75rem;
+  font-size: var(--font-size-caption);
 }
 .suggestion:hover {
   background: var(--surface-2);
@@ -924,7 +922,7 @@ html[data-keyboard] .app-shell {
   border-radius: 7px;
   background: var(--amber-bg);
   color: var(--amber);
-  font-size: 0.8125rem;
+  font-size: var(--font-size-label);
 }
 #notice-text {
   overflow-wrap: anywhere;
@@ -948,6 +946,9 @@ html[data-keyboard] .app-shell {
   max-width: var(--conversation-width);
   margin-inline: auto;
   margin-block-end: var(--step-gap);
+}
+.assistant-message {
+  --markdown-line-height: var(--transcript-row-height);
 }
 .conversation-message:empty {
   display: none;
@@ -1012,9 +1013,6 @@ html[data-keyboard] .app-shell {
 .user-step > .step-content {
   flex: 0 1 auto;
   max-width: 90%;
-  padding: 8px 0 8px 12px;
-  border-radius: 8px;
-  background: var(--surface);
 }
 .user-step > .step-actions {
   justify-content: flex-end;
@@ -1024,12 +1022,10 @@ html[data-keyboard] .app-shell {
   min-height: 24px;
   padding: 4px;
 }
-.input-body,
-.prose,
 .markdown {
   color: var(--text);
-  font-size: var(--step-font-size, 0.875rem);
-  line-height: 1.7;
+  font-size: var(--step-font-size, var(--font-size-body));
+  line-height: var(--markdown-line-height, 1.7);
   overflow-wrap: anywhere;
 }
 .prose {
@@ -1063,10 +1059,10 @@ html[data-keyboard] .app-shell {
   font-size: var(--step-font-size, 1.1875rem);
 }
 .markdown h3 {
-  font-size: var(--step-font-size, 1rem);
+  font-size: var(--step-font-size, var(--font-size-title));
 }
 .markdown :is(h4, h5, h6) {
-  font-size: var(--step-font-size, 0.875rem);
+  font-size: var(--step-font-size, var(--font-size-body));
 }
 .markdown strong {
   font-weight: 600;
@@ -1152,7 +1148,7 @@ html[data-keyboard] .app-shell {
   padding: 4px 8px 4px 14px;
   border-bottom: 1px solid var(--line);
   color: var(--muted);
-  font-size: var(--step-font-size, 0.75rem);
+  font-size: var(--step-font-size, var(--font-size-caption));
   font-weight: 400;
 }
 .code-block {
@@ -1162,7 +1158,7 @@ html[data-keyboard] .app-shell {
   border-radius: 6px;
   background: var(--surface);
   color: var(--text);
-  font: var(--step-font-size, 0.75rem)/1.8 var(--font-code);
+  font: var(--step-font-size, var(--font-size-label))/var(--line-height-description) var(--font-code);
   tab-size: 4;
 }
 .code-card .code-block {
@@ -1186,7 +1182,7 @@ html[data-keyboard] .app-shell {
 .markdown table {
   width: 100%;
   border-collapse: collapse;
-  font-size: var(--step-font-size, 0.8125rem);
+  font-size: var(--step-font-size, var(--font-size-label));
 }
 .markdown :is(th, td) {
   min-width: 100px;
@@ -1205,56 +1201,6 @@ html[data-keyboard] .app-shell {
 .tool-card {
   min-width: 0;
 }
-.tool-card-header {
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
-  min-width: 0;
-  min-height: var(--transcript-row-height);
-  color: var(--muted);
-  font-size: var(--font-size-label);
-  line-height: var(--line-height-body);
-}
-.tool-name.tool-block {
-  display: block;
-  flex: 0 0 auto;
-  max-width: 45%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.tool-block {
-  display: inline-flex;
-  align-items: baseline;
-  gap: 8px;
-  flex: 1;
-  max-width: 100%;
-  min-width: 0;
-  padding: 0;
-  border: 0;
-  border-radius: 4px;
-  background-color: transparent;
-  color: inherit;
-  font: inherit;
-  text-align: left;
-  cursor: pointer;
-}
-.tool-preview {
-  display: flex;
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-}
-.tool-summary-text {
-  display: block;
-  flex: 1 1 auto;
-  min-width: 0;
-  max-width: 100%;
-  overflow: hidden;
-  mask-image: linear-gradient(to right, #000 calc(100% - 0.55em), transparent);
-  white-space: nowrap;
-  font-family: var(--font-code);
-}
 .disclosure-content,
 .tool-card-body {
   display: flex;
@@ -1266,27 +1212,6 @@ html[data-keyboard] .app-shell {
 }
 .tool-card-body > * {
   margin-block: 0;
-}
-.tool-hint {
-  min-width: 0;
-  max-width: 100%;
-  overflow-wrap: anywhere;
-}
-.tool-file {
-  display: block;
-  flex: 0 1 auto;
-  padding: 0;
-  border: 0;
-  background-color: transparent;
-  color: inherit;
-  cursor: pointer;
-  font: inherit;
-  text-align: left;
-  min-width: 0;
-  max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 .tool-output img {
   max-width: 100%;
@@ -1317,16 +1242,15 @@ html[data-keyboard] .app-shell {
 .tool-output .markdown blockquote,
 .tool-output .markdown :is(h1, h2, h3, h4, h5, h6, p, li, strong) {
   color: var(--tool);
-  font-size: var(--step-font-size, 0.8125rem);
+  font-size: var(--step-font-size, var(--font-size-label));
   font-weight: 500;
   line-height: 1.6;
 }
-.tool-hint,
 .tool-section-heading,
 .tool-card-body,
 .disclosure-content {
   color: var(--muted);
-  font-size: var(--step-font-size, 0.8125rem);
+  font-size: var(--step-font-size, var(--font-size-label));
   font-weight: 400;
   line-height: 1.6;
 }
@@ -1355,7 +1279,7 @@ html[data-keyboard] .app-shell {
   border-radius: 7px;
   background: transparent;
   color: var(--muted);
-  font-size: 0.75rem;
+  font-size: var(--font-size-caption);
   font-weight: 500;
   text-align: left;
 }
@@ -1413,7 +1337,7 @@ html[data-keyboard] .app-shell {
   flex-shrink: 0;
   min-width: 20px;
   color: var(--muted);
-  font-size: 0.75rem;
+  font-size: var(--font-size-caption);
   font-variant-numeric: tabular-nums;
   line-height: 1.4;
   text-align: center;
@@ -1423,7 +1347,7 @@ html[data-keyboard] .app-shell {
   min-width: 0;
   overflow: hidden;
   color: var(--muted);
-  font-size: 0.75rem;
+  font-size: var(--font-size-caption);
   line-height: 1.4;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1441,7 +1365,7 @@ html[data-keyboard] .app-shell {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: 0.875rem;
+  font-size: var(--font-size-body);
   line-height: 1.4;
 }
 .pending-input > .icon-button {
@@ -1478,7 +1402,7 @@ html[data-keyboard] .app-shell {
   overflow-y: auto;
   border-radius: 0;
   background: transparent;
-  font-size: 0.875rem;
+  font-size: var(--font-size-body);
   line-height: var(--composer-line);
 }
 .composer textarea:focus {
@@ -1598,7 +1522,7 @@ html[data-keyboard] .app-shell {
   border-radius: 5px;
   cursor: pointer;
   outline: none;
-  font-size: 0.8125rem;
+  font-size: var(--font-size-label);
 }
 .model-option[data-highlighted] {
   background: var(--surface-2);
@@ -1642,7 +1566,7 @@ html[data-keyboard] .app-shell {
   border-radius: 5px;
   background: transparent;
   color: var(--text);
-  font-size: 0.8125rem;
+  font-size: var(--font-size-label);
   text-align: left;
 }
 .context-menu :is(button:hover, [data-highlighted]) {
@@ -1709,7 +1633,7 @@ html[data-keyboard] .dialog-content[data-layout='form'] {
 }
 .dialog-content[data-layout='form'] .dialog-title-row h2 {
   margin: 0;
-  font-size: 1rem;
+  font-size: var(--font-size-title);
   font-weight: 600;
 }
 .dialog-content[data-layout='form'] .dialog-actions {
@@ -1752,13 +1676,13 @@ html[data-keyboard] .dialog-content[data-layout='form'] {
 }
 .empty-copy {
   color: var(--quiet);
-  font-size: 0.75rem;
+  font-size: var(--font-size-caption);
   line-height: 1.7;
   overflow-wrap: anywhere;
 }
 .form-error {
   color: var(--danger);
-  font-size: 0.75rem;
+  font-size: var(--font-size-caption);
   line-height: 1.7;
   overflow-wrap: anywhere;
 }
@@ -1867,7 +1791,7 @@ kbd {
 @media (max-width: 700px) {
   :root {
     --conversation-gutter: 10px;
-    --step-gap: 0.25rem;
+    --step-gap: var(--transcript-unit);
   }
   .conversation-header {
     padding-inline: 10px;
@@ -1888,16 +1812,12 @@ kbd {
     padding: 4px 6px;
   }
   .composer textarea {
-    font-size: 1rem;
+    font-size: var(--font-size-title);
   }
   .composer textarea::placeholder {
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-  }
-  .user-step :is(.input-body, .prose) {
-    font-size: 1rem;
-    line-height: 1.5;
   }
   .welcome {
     gap: 8px;
@@ -1948,9 +1868,6 @@ kbd {
   .pending-input > .icon-button {
     grid-area: 2 / 4;
   }
-  .user-step > .step-content {
-    padding: 6px 10px;
-  }
   .markdown p {
     margin-bottom: 8px;
   }
@@ -1979,13 +1896,13 @@ kbd {
     --workspace-header-height: 48px;
   }
   .composer {
-    --composer-line: 1.5rem;
+    --composer-line: var(--transcript-row-height);
     --composer-control: 2.75rem;
   }
   .composer textarea {
     min-height: var(--composer-line);
     max-height: max(var(--composer-line), min(160px, 30dvh));
-    font-size: 1rem;
+    font-size: var(--font-size-title);
   }
   :is(
     .icon-button,
@@ -2062,24 +1979,6 @@ html[data-keyboard] .composer {
   }
 }
 
-@media (max-width: 1050px), (pointer: coarse) {
-  .tool-block,
-  .tool-file {
-    min-height: 2.75rem;
-    align-items: center;
-  }
-  .tool-file {
-    min-width: 2.75rem;
-  }
-}
-@media (max-width: 700px) {
-  /* Keep links and disclosure buttons finger-sized. */
-  .tool-block,
-  .tool-file {
-    min-height: 44px;
-  }
-}
-
 .composer-attachments {
   display: flex;
   flex-wrap: wrap;
@@ -2121,7 +2020,7 @@ html[data-keyboard] .composer {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: 0.75rem;
+  font-size: var(--font-size-caption);
 }
 .conversation-entry img {
   max-width: 100%;
@@ -2146,7 +2045,7 @@ html[data-keyboard] .composer {
   background: transparent;
   color: var(--muted);
   text-align: left;
-  font-size: 0.875rem;
+  font-size: var(--font-size-body);
 }
 .session-group-heading:hover {
   color: var(--text);
@@ -2198,7 +2097,7 @@ html[data-keyboard] .composer {
   border-radius: 5px;
   background: var(--surface-2);
   color: var(--text);
-  font-size: 0.75rem;
+  font-size: var(--font-size-caption);
   font-weight: 500;
 }
 .board-scroll .more-sessions {

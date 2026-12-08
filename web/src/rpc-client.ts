@@ -110,9 +110,9 @@ export class RpcClient {
       instance_id: string;
       protocol_version: number;
     }>('initialize', {
-      protocol_version: 21,
+      protocol_version: 22,
     });
-    if (initialized.protocol_version !== 21 || !initialized.instance_id) {
+    if (initialized.protocol_version !== 22 || !initialized.instance_id) {
       this.disconnect();
       throw new RpcError('服务协议不匹配，请刷新页面', 'Conflict');
     }

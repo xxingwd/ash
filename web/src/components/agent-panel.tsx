@@ -22,6 +22,7 @@ import {
   isExternalBotSession,
 } from '../store';
 import { actions } from '../actions';
+import { createDelayedLoading } from '../delayed-loading';
 import { creationOrder } from '../session-order';
 import { rpc } from '../rpc';
 import { openPanel } from '../inspector';
@@ -127,6 +128,7 @@ export function AgentPanel(props: {
     agents.version();
     return props.sessionId === null ? undefined : facts.sessions.get(props.sessionId);
   });
+  const loading = createDelayedLoading(() => props.sessionId !== null && !session());
   const botId = createMemo(() => {
     header.version();
     if (!props.showBotInfo || ui.surface.kind !== 'bots' || !props.sessionId) return undefined;
@@ -184,10 +186,22 @@ export function AgentPanel(props: {
         <Show
           when={session()}
           fallback={
-            <div class="resource-blank">
-              <Icon name="workflow" />
-              <span>开始会话后，在这里查看执行状态</span>
-            </div>
+            <Show
+              when={props.sessionId === null}
+              fallback={
+                <Show when={loading()}>
+                  <div class="resource-blank" role="status">
+                    <Spinner />
+                    <span>正在加载会话概览…</span>
+                  </div>
+                </Show>
+              }
+            >
+              <div class="resource-blank">
+                <Icon name="workflow" />
+                <span>开始会话后，在这里查看执行状态</span>
+              </div>
+            </Show>
           }
         >
           {(view) => (

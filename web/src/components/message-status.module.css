@@ -50,6 +50,7 @@
   height: 1em;
   flex: none;
   margin-inline-start: var(--space-1);
+  transition: transform var(--motion-fast) var(--motion-ease-standard);
 }
 .toggle[aria-expanded='true'] .chevron {
   transform: rotate(90deg);

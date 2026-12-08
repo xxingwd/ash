@@ -36,6 +36,8 @@ const [items, setItems] = createSignal([
   ['null','custom','null input', null],
   ['image','custom','image output', null],
   ['unsafe','webfetch','javascript:alert(1)', null],
+  ['delay-fast','custom','fast request', null],
+  ['delay-slow','custom','slow request', null],
 ].map(([id,name,description,resource]) => ({id,turn_id:'turn',position:0,durability:'confirmed',body:{kind:'tool',call_id:id,name,description,resource,phase:id==='bash'?'preparing':id==='failed'?'failed':'finished',waiting_for_agent:false}})));
 const details = new Map(items().map(item => [item.id, {id:item.id,turn_id:'turn',position:0,durability:item.id==='bash'?'temporary':'confirmed',body:{kind:'tool',call_id:item.id,name:item.body.name,input:item.id==='bash'?null:{pattern:'full private parameter'},result:item.id==='bash'?null:item.id==='failed'?{Err:'command exited with 1'}:{Ok:{text:item.id==='web'?'# Retrieved page':'Historical tool output',attachments:[]}}}}]));
 details.get('web').body.result = {Ok:{text:'# Retrieved page\\n\\n~~~text\\n' + Array.from({length:50},(_,i)=>'code line '+i).join('\\n') + '\\n~~~',attachments:[]}};
@@ -44,6 +46,7 @@ details.get('null').body.input = null;
 details.get('image').body.result = {Ok:{text:'',attachments:[{Text:'Image caption'},{Image:{media_type:'image/png',data:[]}}]}};
 window.toolReads = [];
 window.toolReleases = [];
+window.releaseTool = {};
 const attempts = new Map();
 facts.sessions.set('session', {selected_branch_id:'branch'});
 subscriptions.identity = () => 'fixture';
@@ -53,6 +56,7 @@ subscriptions.retainDetail = (_observed, _session, id) => ({
     const attempt = (attempts.get(id) ?? 0) + 1;
     attempts.set(id, attempt);
     if (id === 'retry' && attempt === 1) throw new Error('Temporary detail failure');
+    if (id.startsWith('delay-')) await new Promise(resolve => { window.releaseTool[id] = resolve; });
     facts.content('session').details.put('branch', details.get(id));
     itemContent.publish();
   },
@@ -134,6 +138,36 @@ try {
         [],
         'collapsed previews never read full arguments',
       );
+      if (width === 1440 && colorScheme === 'light') {
+        const fast = page.locator('[data-tool-id="delay-fast"]');
+        await fast.locator('.tool-name').click();
+        await page.waitForFunction(() => !!window.releaseTool['delay-fast']);
+        assert.equal(
+          await fast.locator('.loading-spinner').count(),
+          0,
+          'fast detail read starts without a spinner',
+        );
+        await page.evaluate(() => window.releaseTool['delay-fast']());
+        await fast.locator('.tool-input pre').waitFor();
+        assert.equal(
+          await fast.locator('.loading-spinner').count(),
+          0,
+          'fast detail read completes without a spinner',
+        );
+
+        const slow = page.locator('[data-tool-id="delay-slow"]');
+        await slow.locator('.tool-name').click();
+        await page.waitForFunction(() => !!window.releaseTool['delay-slow']);
+        assert.equal(
+          await slow.locator('.loading-spinner').count(),
+          0,
+          'slow detail has no immediate spinner',
+        );
+        await slow.locator('.loading-spinner').waitFor();
+        await page.evaluate(() => window.releaseTool['delay-slow']());
+        await slow.locator('.tool-input pre').waitFor();
+        assert.equal(await slow.locator('.loading-spinner').count(), 0, 'spinner clears when detail arrives');
+      }
       await bash.locator('.tool-name').click();
       await bash.getByRole('status').getByText('等待执行…').waitFor();
       assert.equal(await bash.locator('.tool-input').count(), 0, 'preparing has no invented input');

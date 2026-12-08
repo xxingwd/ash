@@ -28,7 +28,7 @@
 @media (pointer: coarse), (max-width: 1050px) {
   .text-input,
   :is(.form-field, .dialog-field) > :is(input, textarea) {
-    font-size: 1rem;
+    font-size: var(--font-size-title);
     min-height: var(--control-height-touch);
   }
 }

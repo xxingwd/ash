@@ -7,15 +7,25 @@ The client uses Turn/Item with shared Branch cursors.
 Architecture is in [DESIGN.md](../DESIGN.md). The breaking data boundary is in [MIGRATING.md](../MIGRATING.md).
 
 Project and session subscriptions deliver change hints; directory and collaboration queries return
-flat session summaries. Absence from a project query is not a deletion: only a deletion hint or a
+flat session summaries. The left sidebar lists root sessions in Recent and project groups. Opening a
+child Agent highlights its root in the sidebar. The session subscription supplies the collaboration
+tree in the right pane and the names used in transcript links. The first history read starts before
+the collaboration query. Member changes refresh by ID.
+Absence from a project query is not a deletion: only a deletion hint or a
 `NotFound` for that session can clear its local draft and recovery records. A branch list is installed
-only for the session revision against which it was read. The sidebar, Agent tree, board and Bot
+only for the session revision against which it was read. The Agent tree, board and Bot
 overview share a parent-to-children index derived from the summaries. The index rebuilds
 only when a visible parent-child relation changes, and the board computes descendant counts once
 for all cards. Each view keeps its own order and disclosure state. Bot configuration and channel
 threads keep their separate API.
 The Agent tree links to member sessions; collaboration inputs are read in the receiving session's
 queue or history, not in a second history list in the overview.
+
+Transient request indicators wait one second before appearing. This delay applies only to the
+visual feedback: requests, results, errors, accessibility busy states and duplicate-action guards
+are immediate. Retain valid same-target results through refreshes; show an empty state only after
+that target has returned a successful empty result. `Working` and other actual execution states
+are not request indicators.
 
 The transcript has three independent read levels, without changing Turn/Item storage:
 
@@ -27,10 +37,10 @@ The transcript has three independent read levels, without changing Turn/Item sto
   Private position gaps and directory page boundaries do not split a logical group. Group headings use
   server range statistics, not counts inferred from loaded members or copied from the whole Turn.
 - Opening a group reads only its bounded `session/groupItems` pages. Opening one tool reads its
-  `session/itemDetail`. All expanded groups use the same TanStack virtual list regardless of size or
-  page count. Closing a group removes cold members; focused, selected and reading-anchor members
-  retain their identity. The process viewport owns
-  vertical scrolling; tool input/output wraps at natural height without its own vertical cap.
+  `session/itemDetail`. Expanded groups virtualize against the Turn’s shared process viewport.
+  Closing a group removes cold members; focused, selected and reading-anchor members retain their
+  identity. Thinking, summaries and tool input/output use natural height and share that one vertical
+  scrollport, without their own vertical cap.
 
 Transcript inputs use the same bubble as user messages, with a muted source label for non-user
 inputs. Only input from a verified direct child delivered into an existing Turn uses the compact
@@ -54,29 +64,33 @@ through an anchored history query; opening or paging through the directory, grou
 the outer counts. Canonical token usage remains available for execution accounting, not in the status.
 
 The outer status remains one control with a small trailing chevron when its process can be opened.
-A group has its own compact range summary and trailing chevron, not another full-width status bar
-or separator. Once the directory proves there is no folded content, the status has no disclosure
-and the empty process adds no spacing. Debug retains its separate scope-specific `DebugTurn.stats`.
+An active group uses the same single-line header and left-to-right shimmer as a tool call,
+with a chevron immediately after the text, outside the overflow fade. It previews the last tool by item position without loading
+members, then replaces the preview with group statistics when all members settle. Text fades only
+when it overflows; the chevron never wraps or fades. Once the directory proves there is no folded content, the status has no disclosure and the empty process adds
+no spacing. Debug retains its separate scope-specific `DebugTurn.stats`.
 
-Compact status, group, loading and step headers use the same text-scaled row unit and transcript
-spacing. The process cap fits up to 18 complete compact rows within 54dvh; free scrolling and
-naturally sized expanded content are not snapped to the grid.
+Compact status, group, tool, loading and step headers use the same text-scaled row unit and
+transcript spacing across screen sizes. Standalone controls such as copy and send retain their touch
+sizes. The process viewport grows with its content up to 54dvh, without counting rows or snapping
+scroll positions. The same cap applies to running and completed Turns.
 
 Cold opens request `latest`. The directory supplies the exact group `start`/`end` cursors to
 `session/groupItems`; each result supplies `before`/`after` for edge reads. No extra cursor is needed
-in the per-Turn statistics. A group places its tail after the async page mounts, before checking its
-paging edges. Upward reads prepend through the returned cursor and retain the visible Item and offset.
+in the per-Turn statistics. Opening a group keeps its heading and disclosure control at the reading position; the loaded rows
+appear below it. Group and directory edges page against the shared viewport. Upward reads prepend
+through the returned cursor and retain the visible Item and offset.
 
 Directory and group pages are direct results retained in bounded client windows; no read
 registers a server lease. `timeline_changed` refreshes directory metadata. `items_changed` carries only Item IDs; the client batches visible preview reads through `session/itemOverviews` and refreshes open details separately. Body-only previews of existing
-assistant or reasoning Items and direct detail refreshes publish to Item readers, not to the directory
-or visible-membership projection. New membership, placement, confirmation and display eligibility
+assistant or reasoning Items notify only the mounted readers of those Item IDs in the existing frame batch;
+direct detail refreshes also bypass the directory and visible-membership projection. New membership,
+placement, confirmation and display eligibility
 still invalidate the transcript structure. Overlapping groups inherit pane disclosure identity,
 while ItemId always owns member identity; connected host moves preserve focus and precise selection.
-Each process group remembers its own reading anchor within the pane. The pane also owns the single
-manual disclosure choice per Turn or group and execution phase; defaults apply when no choice exists.
-A running group stays automatically open between tool batches rather than blinking shut whenever no
-member is active for a moment. After reconnect to the same instance and branch, completed transcript
+Each Turn’s shared process viewport remembers its reading anchor within the pane. The pane also owns the single
+manual disclosure choice per Turn or group and execution phase. Groups remain collapsed until opened
+explicitly, including during an active run. After reconnect to the same instance and branch, completed transcript
 history stays visible while ordinary reads revalidate the reading anchor and current tail. Disconnected
 windows are not displayed as adjacent: normal forward pagination at the reading boundary loads the
 intervening Turns, without a background gap traversal. Old reading windows are local and read-only
@@ -96,8 +110,8 @@ regression.
 
 `timeline-reader.ts` owns directory/member requests and explicit retries; a failed tail refresh
 never proceeds to its optional anchor read, and its error remains visible even after the Turn
-collapses. `item-placement.tsx` owns stable node moves; `process-viewport.ts` owns virtualization,
-read anchors and pagination, not subscriptions.
+collapses. `item-placement.tsx` owns stable node moves; `process-viewport.ts` owns group virtualization
+and group paging edges, not subscriptions. `turn-process-scroll.ts` owns the shared viewport’s reading anchor.
 Markdown details select the component's `detail` variant for compact, naturally sized code blocks;
 process/tool ancestors do not override code-block internals.
 
@@ -160,11 +174,16 @@ Shared UI metrics live in `src/styles.css`'s `:root`, separately from the color 
 | Tokens | Default / role |
 | --- | --- |
 | `--font-size-body` / `--font-size-label` / `--font-size-caption` / `--font-size-title` | 14 / 13 / 12 / 16px at the default root size; expressed in rem |
+| `--transcript-unit` / `--transcript-row-height` / `--step-gap` | One text-scaled vertical unit (`0.25rem`); ordinary assistant prose and compact row boxes use six units, with one unit between steps on narrow screens and two on desktop |
 | `--control-height-compact` / `--control-height` / `--control-height-touch` | 30 / 30 / 44px minimum heights; desktop controls share the workspace's compact rhythm and content may grow |
 | `--control-radius` / `--control-padding` | Compact field radius (6px) and padding (4px 8px) |
 | `--field-height` / `--field-radius` / `--field-padding` | Regular inputs: 36px minimum height, 7px radius, 7px 10px padding |
 | `--action-height` | Ordinary primary/secondary actions retain their 32px minimum height |
 | `--field-gap` / `--space-1` … `--space-4` | Label-to-field gap; 4 / 8 / 12 / 16px spacing scale |
+
+Use the shared size for ordinary copy, compact labels, captions and titles instead of restating its
+length. Markdown headings and touch text fields keep their own roles; code uses the compact label
+size with the monospace family. The transcript unit controls layout, not the manual scroll step.
 
 Shared form composition is registered in `src/form-controls.css`. Explicit `.text-input` controls
 and the input/textarea slots of the shared `.form-field` / `.dialog-field` roots own their skin;
@@ -213,8 +232,12 @@ mixed-color overrides. Changing the caption scale in `styles.css` or the quiet c
 `theme-config.ts` updates consumers together. Caption-sized action buttons remain controls,
 not auxiliary copy, and retain their control colors. Expanded Skill descriptions and feedback
 remain 13px. Settings headings use body size (14px), while the font-preview prose retains the
-conversation's 14px body size.
-Narrow-screen settings inputs remain at least 16px, with 44px touch targets.
+conversation's 14px body size at the default scale. **Appearance → Text size (文字大小)** defaults
+to 100% and accepts 50–150% with one decimal place. In-range values apply and save as you
+type, including in other open tabs. Enter or leaving the field clamps out-of-range values. Type 100
+to reset. Shared font sizes and the transcript row unit follow the browser's
+base font size; fixed layout dimensions, touch minimums, and terminal cell sizing remain independent.
+At 100%, narrow-screen settings inputs use at least 16px text; touch targets stay at least 44px.
 Desktop settings keep 13px interface text and compact 30px fields (ordinary primary/secondary
 actions remain 32px), but distinguish control density from
 layout spacing: field labels use a 4px internal gap, field grids own 12px row / 16px column gaps,
@@ -439,9 +462,13 @@ affected project input recovery, but does not prevent unrelated existing session
 the same view and workspace to the server session, clears the submitted draft if unchanged, and frees
 the project's new-session slot. If the destination was already opened, its separate draft remains intact.
 Each view owns its input and pending operations; reading position belongs to its pane, and
-a single `SessionContent` owns server content for each SessionId. Returning to a cached session displays confirmed history from
-the same branch while a fresh subscription revalidates it. This cache shares the bounded history budget
-and does not hold an idle subscription; session and branch changes invalidate stale content. Sending requires the connected, exact session and branch target, not a completed history refresh.
+a single `SessionContent` owns server content for each SessionId. Each mounted pane keeps up to six
+recent transcripts, including the active one. Switching detaches the old transcript DOM without
+unmounting its components if history has loaded. Cached transcripts retain their session observation,
+but do not start pagination or detail reads while detached. Returning reuses their nodes and current
+observation; branch changes and reconnects still revalidate. Least-recently-used eviction releases
+the pane's observation and DOM, but can leave confirmed history in the existing bounded data cache.
+Sending requires the connected, exact session and branch target, not a completed history refresh.
 Drafting remains available offline. Model catalogs load
 on connection and when opening the model selector; changing a session's selected model does not reload the catalog. Default-model and
 model-configuration changes do not broadcast to other clients; they read on their next load or selector open.
@@ -489,7 +516,7 @@ backup. Run `npm run test:recovery` for real-browser IndexedDB failure, multi-ta
 and local-model regressions. With an isolated `browser_fixture` backend and a Vite server proxying to
 it, run `npm run test:recovery-real` to verify lost-acknowledgement identity reuse and cross-tab
 conflicts against production RPC/SQLite. Run `node branch-recovery.test.js` with `ASH_WEB_TEST_URL`
-pointing to an isolated Vite server for real IndexedDB branch retries with mocked RPC v21: explicit
+pointing to an isolated Vite server for real IndexedDB branch retries with mocked RPC v22: explicit
 confirmation reuses the stored parameters, unknown outcomes retain them, and known conflicts unlock
 the composer without clearing the draft. `src/recovery.test.ts` and `src/session-recovery.test.ts`
 test the real request/transaction boundaries with fake-indexeddb.
@@ -540,7 +567,7 @@ activity, not selection: opening an older session in a project neither adds it h
 its Agent tree here. If activity pushes a focused Recent row out of range, it keeps its slot during updates
 while focused. Project lists and board groups still keep the selected session in range.
 Extra rows are not restored after remount. The
-sidebar (including project groups and child-Agent subtrees) and the board use the same ordering:
+sidebar and the board use the same ordering:
 running or stopping sessions first, then descending `updated_at` with stable ID ties. The board
 information panel's Agent tree instead uses ascending `created_at` with stable ID ties, so execution
 activity never moves a node. Unread notifications do not affect ordering. Project lists follow the
@@ -605,8 +632,8 @@ its bottom terminal dock.
 receives that workspace, and `WorkspaceContext` passes its owner to links inside panel content.
 Panels load their code and mount on first display. Switching sessions unmounts the old sidebar
 and releases its subscriptions and requests; passive browser state (tabs, file selection, tree
-expansion, split ratio and preview mode) remains with its panel instance. No extra persistence or
-background components are used for visited sessions. Layout widths remain application preferences;
+expansion, split ratio and preview mode) remains with its panel instance. The transcript cache
+does not keep background workspace panels, Composer instances, or terminal docks. Layout widths remain application preferences;
 PTYs retain their existing project lifecycle.
 
 The server initially returns at most 20 history messages, constrained by byte budgets. After loading
@@ -625,8 +652,13 @@ size changes schedule tail placement, and reader scrolls save their position and
 The transcript and process viewports share tail proximity and drag/selection checks in `reading.ts`.
 They keep separate near-tail tolerances (24 and 1 CSS px), anchors, and paging policies.
 One animation frame reads the latest target and applies pending message navigation before restoration
-or passive following. `Conversation` loads the required history range and discards navigation targets
-absent from a loaded path; `MessageList.mount` materializes the target without scrolling. The controller
+or passive following. `Conversation` only calculates pagination cursors near a paging boundary, and
+gets both cursors from the same ordered history projection. Before committing a page, the message list
+captures the current viewport anchor, then compensates for the inserted history and removed loading row
+together. Reconnect recovery follows indexed
+Turn IDs and parents between loaded pages; disconnected windows stay separate. `Conversation` loads
+the required history range and discards navigation targets absent from a loaded path;
+`MessageList.mount` materializes the target without scrolling. The controller
 centers it within its own viewport through the same marked assignment used for restoration and following,
 so delayed scroll events do not change reading intent. Hidden viewports defer placement and
 do not overwrite saved reading state. Button visibility is reactive measured state, not a shared DOM
@@ -769,8 +801,7 @@ Markdown repair as soon as its own block completes. Opening a process reveals it
 Both manual and automatic compaction show the same live summary block and elapsed timer. Success
 folds the summary; its Markdown content is indented like internal Thinking content while keeping
 summary-specific status styling. Failure and cancellation keep a visible result. Summary progress is not a percentage,
-and unsuccessful compaction never discards history. These describe the retired process layout;
-current coverage and pending migration gaps are listed in [the frontend review](../docs/frontend-turn-review.md).
+and unsuccessful compaction never discards history. These describe the retired process layout; for the current implementation see [Turn rendering](../docs/timeline-rendering.md).
 
 Completed AI replies, including historical messages, offer copying of their last Text part.
 An empty or whitespace-only last Text never falls back to an earlier Text. Only the latest
@@ -837,16 +868,21 @@ adapter belong to `components/image-preview.module.css`; PhotoSwipe owns runtime
 Run `npm run test:image-preview` for an isolated, mocked browser regression (no backend needed).
 Each Markdown instance projects top-level blocks: stable verbatim prefixes at blank-line
 boundaries are retained, while two content tokens remain available for tail grammar changes. Lists
-and quotes remain atomic. Definitions trigger full-document lexing so forward and nested references
-resolve immediately. Remend still runs on the original whole source (its repairs can cross blank
+and quotes remain atomic during lexing. Active top-level lists reuse the sanitized HTML of unchanged
+items; changes to list looseness, links or markup are still reflected. Definitions trigger full-document
+lexing so forward and nested references resolve immediately. Remend still runs on the original whole source (its repairs can cross blank
 lines); a changed repaired prefix invalidates the frozen projection. Completion performs a final
 unrepaired parse without remounting unchanged blocks. Long active lists/code blocks and documents
 with reference definitions may still require whole-tail/document parsing; this is not a fully
 incremental CommonMark parser or an all-input linear-time guarantee.
 Solid keeps the semantic block nodes as direct children of `.markdown`, without layout wrappers.
-Only changed block HTML enters the prefix-preserving DOM patcher. Code blocks own their copy controls,
+Only changed block HTML enters the prefix-preserving DOM patcher. Typing animation runs after parsing
+and sanitizing each received text update. It appends graphemes to the last prose text run without
+reparsing Markdown on animation frames. Structural changes render with the received update; history,
+replacements, completion and reduced motion do not wait for typing. Code blocks own their copy controls,
 serialized async highlighter and optional diagram, including inside lists/quotes; grammar changes
-replace only that code card. A code append retains the highlighted prefix until new tokens arrive.
+replace only that code card. The highlighter updates newly stable code and the unfinished tail without
+walking already stable spans. An append keeps the raw suffix readable while highlighting catches up.
 Fenced `mermaid` blocks render diagrams with a locally bundled, lazy-loaded renderer as soon as the
 actual fence closes, or when their Text finishes. The code toolbar switches
 between diagram and source; copying always keeps the original source. Invalid diagrams keep readable
@@ -892,6 +928,9 @@ per-frame programmatic-scroll markers and cancellation on reader gestures, selec
 still owns follow/anchor policy, permission to continue, and the placement callback; the executor
 never changes reading state and reads the controller's latest target each frame.
 Live message completion updates the existing status text without replaying an entrance animation.
+A fresh local submission moves only its confirmed input bubble upward by one spacing step, without
+fading or changing the message layout. History loads and incoming stream updates do not replay it.
+A successful edit withdrawal briefly highlights the composer edge as focus returns to the draft.
 The return-to-bottom button fades without moving;
 its hidden state is immediately inert and disabled. Tooltip and Toast presence use Kobalte's animation
 lifecycle, without JS unmount timers. The existing shared Kobalte menu/dialog adapters in `styles.css`
@@ -899,14 +938,19 @@ own their public state rules: menus and dialogs fade in but close immediately. I
 exit animations would retain Kobalte's focus lock during the exit, delaying the user's return to the
 composer. Advanced-settings chevrons rotate without animating disclosure height.
 
-Transcript disclosure changes place existing Item nodes without height or Step entrance animations.
-Manual disclosures pause following in the main transcript; expanding does not scroll to reveal
-details there. If closing would clamp the reader's scroll offset, the main transcript adds only the
-missing space at its tail. The padded tail still counts as the bottom for the return button. Content
-growth or scrolling up consumes unused space; scrolling down remains native and does not snap to
-the real end.
-`item-placement.tsx` owns connected node moves; `process-viewport.ts` preserves reader anchors and
-pauses tail-follow on reader gestures. Streaming updates, group merges and completion do not
+Manual transcript and process-group disclosures slide open and closed using a fractional grid track.
+The surrounding transcript follows the changing height; the inner scroll viewport keeps its own cap.
+Exiting content stays mounted for the short slide but does not accept input. Automatic disclosure
+changes and ordinary streaming updates do not replay those fades. Running Turns do not add a
+second loading row while the initial directory read is pending. Manual disclosures pause following
+in the main transcript; expanding does not scroll to reveal details there. If closing would clamp the
+reader's scroll offset, the main transcript adds only the missing space at its tail. Turn completion
+uses the same protection, but leaves the process open while its reader is scrolled away, selecting
+text or focused inside. The final reply remains outside the process viewport. The padded tail
+still counts as the bottom for the return button. Content growth or scrolling up consumes unused
+space; scrolling down remains native and does not snap to the real end.
+`item-placement.tsx` owns connected node moves; `turn-process-scroll.ts` preserves process anchors
+and pauses tail-follow on reader gestures. Streaming updates, group merges and completion do not
 transform or clone Step shells. The unused transcript WAAPI module and clipping rules are removed.
 
 `DetailContent` adapts Kobalte presence for tool results, Thinking, summaries and context details.
@@ -1136,25 +1180,21 @@ See [COLLABORATION.md](../COLLABORATION.md) for the tool contracts.
 ### Conversation process pagination
 
 Current Turn/Item timeline and group pagination are covered by `npm run test:timeline` and the
-isolated real fixture `turn-cutover.test.js`. Known reconnect gaps and legacy coverage awaiting
-migration are recorded in [the frontend review](../docs/frontend-turn-review.md).
+isolated real fixture `turn-cutover.test.js`. Reconnect coverage includes `history-reconnect.test.js`
+and `tool-reconnect.test.js`. Future session behavior is tracked in the [roadmap](../ROADMAP.md).
 
 ### Persistent project terminals
 
-Terminals use host tmux (verified with 3.8). Refresh, connection loss, project switches and Ash restart
-preserve the Shell. The terminal tab's `结束` action ends it; hiding the dock only hides its view.
-A natural Shell exit removes the terminal. Projects share their own terminal list across Agent
-sessions; archiving a project preserves it. `project/remove` currently archives rather than permanently
-deleting. A future permanent project deletion must end its terminals first.
+Terminals use a native PTY owned by the App. Refresh, connection loss and project switches preserve
+live shells. The terminal tab's `结束` action ends it; hiding the dock detaches the view only. A
+natural shell exit removes the terminal. Projects keep their own terminal list across Agent sessions;
+project archive preserves it. Restarting Ash ends these shells and does not replay commands.
 
-The browser stores only selected terminal and dock preferences. Opening/restoring the dock reads the
-live tmux catalog; reconnect attaches by the original identity and does not execute another Shell.
-A disconnected attachment offers `重新连接`. tmux uses `window-size latest`; hidden views do not resize.
-Screen restoration comes from tmux; a new xterm does not receive the entire old local scrollback.
-The extended history/search/OSC/ligature work in todo10 remains separate from this lifecycle change.
+The browser stores only selected terminal and dock preferences. Reconnect attaches to the same live
+identity and restores the host's bounded screen and scrollback. A disconnected attachment offers
+`重新连接`. The last attached browser proposes size; all views render the host geometry. Terminal
+output is not shared with Agent command sessions.
 
-Run `node terminal-persistence.test.js` against an isolated real backend with `ASH_WEB_TEST_URL` and
-`ASH_WEB_TEST_PROJECT_ID`. It covers retained DOM when hiding, refresh, two browser attachments,
-connection loss/reconnect and explicit stop. The Rust regression
-`cargo test -p ash-app terminal_process_survives -- --ignored` requires tmux and checks process identity
-across App restart, archive, idempotent creation and project isolation.
+Use `cargo test -p ash-web --test terminal_protocol` for the isolated real Linux WebSocket fixture.
+`node terminal.test.js` exercises the mock browser attachment contract; `terminal-persistence.test.js`
+uses a real isolated backend to exercise refresh, two attachments, reconnect and explicit stop.

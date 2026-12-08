@@ -30,7 +30,19 @@ async function openTerminal({ deviceScaleFactor = 1, webgl = true } = {}) {
   const connections = [];
   await page.routeWebSocket('**/api/workspace/terminal?*', (socket) => {
     const closed = Promise.withResolvers();
-    const connection = { socket, sizes: [], acks: [], input: '', closed: closed.promise };
+    const connection = {
+      socket,
+      sizes: [],
+      acks: [],
+      input: '',
+      closed: closed.promise,
+      render(cols, rows, marker = 'BOTTOM_ROW') {
+        socket.send(JSON.stringify({ type: 'size', cols, rows }));
+        const snapshot = Buffer.from(`\x1bcRETAINED_OUTPUT\x1b[${rows};1H${marker}`);
+        socket.send(snapshot);
+        return snapshot.byteLength;
+      },
+    };
     socket.onClose(() => closed.resolve());
     connections.push(connection);
     socket.onMessage((raw) => {
@@ -46,7 +58,7 @@ async function openTerminal({ deviceScaleFactor = 1, webgl = true } = {}) {
       assert.equal(message.type, 'resize', 'The first frame provides dimensions before ready');
       if (!connection.sizes.length) socket.send(JSON.stringify({ type: 'ready' }));
       connection.sizes.push(message);
-      socket.send(Buffer.from(`\x1b[2J\x1b[HRETAINED_OUTPUT\x1b[${message.rows};1HBOTTOM_ROW`));
+      connection.render(message.cols, message.rows);
     });
   });
   await page.goto(base);
@@ -57,30 +69,49 @@ async function openTerminal({ deviceScaleFactor = 1, webgl = true } = {}) {
 }
 
 async function checkGeometry(page, connection) {
-  await page.waitForFunction(() => {
-    const host = document.querySelector('.terminal-dock-content:not([hidden]) .terminal-host');
-    const screen = host?.querySelector('.xterm-screen');
-    if (!screen) return false;
-    const h = host.getBoundingClientRect(),
-      s = screen.getBoundingClientRect();
-    const style = getComputedStyle(host.querySelector('.xterm'));
-    const left = s.left - h.left,
-      right = h.right - s.right;
-    const top = s.top - h.top,
-      bottom = h.bottom - s.bottom;
-    return (
-      s.width > 0 &&
-      s.height > 0 &&
-      Math.min(left, right, top, bottom) >= 3.9 &&
-      Math.abs(left - right) < 0.1 &&
-      Math.abs(top - bottom) < 0.1 &&
-      Math.abs(parseFloat(style.paddingTop) - top) < 0.1 &&
-      Math.abs(parseFloat(style.paddingLeft) - left) < 0.1 &&
-      h.bottom <= innerHeight &&
-      h.right <= innerWidth &&
-      document.documentElement.scrollWidth <= innerWidth
-    );
-  });
+  await page
+    .waitForFunction(
+      () => {
+        const host = document.querySelector('.terminal-dock-content:not([hidden]) .terminal-host');
+        const screen = host?.querySelector('.xterm-screen');
+        if (!screen) return false;
+        const h = host.getBoundingClientRect(),
+          s = screen.getBoundingClientRect();
+        const style = getComputedStyle(host.querySelector('.xterm'));
+        const left = s.left - h.left,
+          right = h.right - s.right;
+        const top = s.top - h.top,
+          bottom = h.bottom - s.bottom;
+        return (
+          s.width > 0 &&
+          s.height > 0 &&
+          Math.min(left, right, top, bottom) >= 3.9 &&
+          Math.abs(left - right) < 0.1 &&
+          Math.abs(top - bottom) < 0.1 &&
+          Math.abs(parseFloat(style.paddingTop) - top) < 0.1 &&
+          Math.abs(parseFloat(style.paddingLeft) - left) < 0.1 &&
+          h.bottom <= innerHeight &&
+          h.right <= innerWidth &&
+          document.documentElement.scrollWidth <= innerWidth
+        );
+      },
+      undefined,
+      { timeout: 5000 },
+    )
+    .catch(async (error) => {
+      const geometry = await page.locator('.terminal-host:visible').evaluate((host) => {
+        const xterm = host.querySelector('.xterm');
+        return {
+          host: host.getBoundingClientRect().toJSON(),
+          screen: xterm.querySelector('.xterm-screen').getBoundingClientRect().toJSON(),
+          padding: getComputedStyle(xterm).padding,
+        };
+      });
+      throw new Error(
+        `Terminal geometry did not settle: ${JSON.stringify({ geometry, size: connection.sizes.at(-1) })}`,
+        { cause: error },
+      );
+    });
   assert.ok(connection.sizes.length > 0, 'The PTY receives the fitted dimensions');
   const size = connection.sizes.at(-1);
   const layout = await page.locator('.terminal-host:visible').evaluate((host) => {
@@ -211,8 +242,22 @@ try {
     await context.close();
   }
   const { context, page, connections } = await openTerminal({ webgl: false });
-  await checkGeometry(page, connections[0]);
+  const local = await checkGeometry(page, connections[0]);
   await page.waitForFunction(() => document.querySelector('.xterm-rows').innerText.includes('BOTTOM_ROW'));
+  // Another attachment owns the size now. Apply its size before interpreting its VT coordinates.
+  const shared = { cols: local.cols - 7, rows: local.rows + 2 };
+  const proposed = connections[0].sizes.length;
+  const ackStart = connections[0].acks.length;
+  const expectedBytes = connections[0].render(shared.cols, shared.rows, 'SHARED_界');
+  await page.waitForFunction(({ rows }) => {
+    const lines = document.querySelector('.xterm-rows');
+    return lines?.children.length === rows && lines.lastElementChild.textContent.includes('SHARED_界');
+  }, shared);
+  const deadline = Date.now() + 3000;
+  while (connections[0].acks.length === ackStart && Date.now() < deadline)
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.deepEqual(connections[0].acks.slice(ackStart), [{ type: 'ack', bytes: expectedBytes }]);
+  assert.equal(connections[0].sizes.length, proposed, 'Do not send the canonical size back as a proposal');
   connections[0].socket.send('invalid terminal control');
   await page.locator('.terminal-pane[data-status="error"]').waitFor();
   await page.getByRole('button', { name: '重新连接', exact: true }).click();

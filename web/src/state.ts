@@ -1,6 +1,12 @@
 import type { Branch, Change, Project, Scope, Session } from './protocol';
 
-export type ScopeFacts = { scope: Scope; projects: Project[]; sessions: Session[]; branches: Branch[] };
+export type ScopeFacts = {
+  scope: Scope;
+  projects: Project[];
+  sessions: Session[];
+  branches: Branch[];
+  rowsOnly?: true;
+};
 import { SessionContent } from './session-content';
 
 function visibleParent(session?: Session): string | null {
@@ -97,7 +103,8 @@ export class SessionDirectory {
     const owner =
       scope.kind === 'session' ? metadata.sessions.find((s) => s.id === scope.session_id) : undefined;
     const current = owner && this.sessions.get(owner.id);
-    const acceptBranches = !!owner && (!current || BigInt(owner.revision) >= BigInt(current.revision));
+    const acceptBranches =
+      !metadata.rowsOnly && !!owner && (!current || BigInt(owner.revision) >= BigInt(current.revision));
     for (const session of metadata.sessions) this.putSession(session);
     if (scope.kind === 'session' && acceptBranches && this.sessionPresence(scope.session_id) !== 'deleted') {
       const content = this.content(scope.session_id);

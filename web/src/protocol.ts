@@ -44,6 +44,7 @@ export type Session = {
   stopping: boolean;
   usage: Usage;
   current_step: StepPreview | null;
+  child_count: number;
 };
 export type GoalRecord = {
   session_id: string;
@@ -217,6 +218,7 @@ export type ItemRange = {
   after: ItemCursor | null;
 };
 export type TimelineRange = ItemRange;
+export type GroupToolPreview = { name: string; description: string; phase: ItemPhase };
 export type TimelineRow =
   | { kind: 'item'; item: ItemOverview }
   | {
@@ -226,6 +228,7 @@ export type TimelineRow =
       item_count: number;
       stats: TurnStats;
       active: boolean;
+      tool_preview: GroupToolPreview | null;
       failed: boolean;
     };
 export type TimelinePage = { range: TimelineRange; rows: Array<TimelineRow> };
@@ -363,6 +366,7 @@ export type BranchChange = { session: Session; branches: Array<Branch>; draft: I
 export type Change =
   | { kind: 'project_changed'; project_id: string }
   | { kind: 'projects_changed' }
+  | { kind: 'archives_changed' }
   | { kind: 'session_changed'; session_id: string }
   | { kind: 'sessions_changed'; project_id: string }
   | { kind: 'session_deleted'; session_id: string }

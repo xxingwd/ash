@@ -166,8 +166,12 @@ try {
     await page.locator('[data-item=theme-tool] button.tool-name').click();
     await page.locator('.tool-input pre').waitFor();
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
-    assert.ok(
-      (await page.locator('.tool-card-header').boundingBox()).height >= (size.width <= 700 ? 16 : 44),
+    const rowUnit = await page
+      .locator('.process-window')
+      .evaluate((node) => Number.parseFloat(getComputedStyle(node).lineHeight));
+    assert.equal(
+      (await page.locator('[data-item=theme-tool] .tool-card-header').boundingBox()).height,
+      rowUnit,
     );
     assert.ok((await page.locator('[data-copy-output]').boundingBox()).height >= 44);
     await page.locator('[data-copy-output]').evaluate((node) => node.scrollIntoView({ block: 'center' }));

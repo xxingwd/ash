@@ -35,7 +35,7 @@ async fn fixture() -> Fixture {
     Fixture {
         _directory: directory,
         app: App {
-            terminals: crate::terminal::Terminals::new(&config.data_dir),
+            terminals: Arc::default(),
             config,
             resources,
             catalog: Arc::new(parking_lot::RwLock::new(Catalog {
@@ -249,6 +249,7 @@ async fn history_read_does_not_hold_another_sessions_commit_or_execution_finish(
                     );
                     let page = crate::storage::turn_reads::history(
                         db,
+                        reader,
                         read_branch,
                         crate::HistoryPosition::Latest,
                         crate::HistoryLimit::default(),

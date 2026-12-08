@@ -1,7 +1,7 @@
 import { preserveListMoves } from '../list-moves';
 import { TextField } from '@kobalte/core/text-field';
 import { Button } from '@kobalte/core/button';
-import { createMemo, For, Show } from 'solid-js';
+import { createEffect, createMemo, For, onCleanup, Show } from 'solid-js';
 import { actions } from '../actions';
 import { boardCardStatus, filterAgents } from '../board';
 import { boardFilters, boardStatus, boardStatuses } from '../pane-state';
@@ -22,6 +22,8 @@ import {
   visibleSessionIds,
 } from '../store';
 import { rpc } from '../rpc';
+import { subscriptions } from '../subscriptions';
+import { createDelayedLoading } from '../delayed-loading';
 import { shortNumber, formatDuration } from '../format';
 import { createClock } from '../clock';
 import { StepPreview } from './step-preview';
@@ -54,6 +56,35 @@ export function BoardLayout() {
 }
 
 function AgentBoard() {
+  const roots = createMemo(() => {
+    projects.version();
+    const { showChildren, projectId } = filters();
+    if (!showChildren) return '';
+    return [...facts.sessions.values()]
+      .filter(
+        (row) =>
+          !row.parent_id && row.child_count && !row.archived && (!projectId || row.project_id === projectId),
+      )
+      .map((row) => row.id)
+      .sort()
+      .join(' ');
+  });
+  createEffect(() => {
+    const ids = roots();
+    if (!ids) return;
+    const demand = ids.split(' ').map((id) => subscriptions.retainCollaboration(id));
+    let active = true;
+    onCleanup(() => {
+      active = false;
+      for (const entry of demand) entry.release();
+    });
+    void (async () => {
+      for (const entry of demand) {
+        if (!active) return;
+        await entry.ready.catch((error) => subscriptions.detailError(error));
+      }
+    })();
+  });
   const position = { top: 0 };
   try {
     position.top = Number(sessionStorage.getItem('ash.board.scroll') || 0);
@@ -70,6 +101,18 @@ function AgentBoard() {
       filters(),
     );
   });
+  const directoryScopes = createMemo(() => {
+    projects.version();
+    return [
+      { kind: 'projects' as const },
+      ...ui.projects.map((project) => ({ kind: 'project' as const, project_id: project.id })),
+    ];
+  });
+  const directoryFailed = createMemo(() => directoryScopes().some((scope) => subscriptions.isFailed(scope)));
+  const directoryPending = createMemo(() => directoryScopes().some((scope) => !subscriptions.isReady(scope)));
+  const loading = createDelayedLoading(
+    () => rpc.connected && directoryPending() && !directoryFailed() && !ids().length,
+  );
   const ticking = createMemo(() => ids().some((id) => !!facts.sessions.get(id)?.active_started_at));
   const now = createClock(ticking);
   return (
@@ -77,9 +120,11 @@ function AgentBoard() {
       <header class="board-header">
         <SidebarToggle side="left" />
         <h1>看板</h1>
-        <span class="board-count" aria-label={`${ids().length} 个 Agent`}>
-          {ids().length}
-        </span>
+        <Show when={ids().length || (!directoryPending() && !directoryFailed())}>
+          <span class="board-count" aria-label={`${ids().length} 个 Agent`}>
+            {ids().length}
+          </span>
+        </Show>
         <Show when={!rpc.connected}>
           <span class="board-stale" role="status">
             已断线，状态可能过期
@@ -101,7 +146,18 @@ function AgentBoard() {
         position={position}
       >
         <Show when={!ids().length}>
-          <p class="empty-copy">没有符合筛选的未归档 Agent。</p>
+          <Show
+            when={!directoryPending() && !directoryFailed()}
+            fallback={
+              <Show when={loading()}>
+                <p class="empty-copy" role="status">
+                  正在加载 Agent…
+                </p>
+              </Show>
+            }
+          >
+            <p class="empty-copy">没有符合筛选的未归档 Agent。</p>
+          </Show>
         </Show>
         <BoardGroups ids={ids()} now={now} />
       </ScrollArea>
@@ -256,6 +312,17 @@ function BoardFilters() {
 }
 
 function AgentCard(props: { id: string; now: () => number; descendants?: DescendantCounts }) {
+  const hasChildren = createMemo(() => {
+    projects.version();
+    const row = facts.sessions.get(props.id);
+    return !!row?.child_count && !row.parent_id;
+  });
+  createEffect(() => {
+    if (!hasChildren()) return;
+    const demand = subscriptions.retainCollaboration(props.id);
+    void demand.ready.catch((error) => subscriptions.detailError(error));
+    onCleanup(demand.release);
+  });
   const session = createMemo(() => {
     projects.version();
     return facts.sessions.get(props.id);

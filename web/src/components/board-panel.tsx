@@ -1,6 +1,7 @@
 import { Tabs } from '@kobalte/core/tabs';
 import { createEffect, createMemo, on, Show } from 'solid-js';
 import { actions } from '../actions';
+import { createDelayedLoading } from '../delayed-loading';
 import { revealRight } from '../layout';
 import { boardPreview, facts, header, previewView, projectRegistry } from '../store';
 import { WorkspaceContext } from '../workspace-context';
@@ -26,6 +27,7 @@ export function BoardPanel() {
     if (!project && state.kind === 'project' && !view) return { kind: 'loading' as const };
     return view ? { kind: 'open' as const, view } : { kind: 'loading' as const };
   });
+  const loading = createDelayedLoading(() => preview().kind === 'loading');
   const view = () => {
     const current = preview();
     return current.kind === 'open' ? current.view : null;
@@ -69,18 +71,20 @@ export function BoardPanel() {
               <Show
                 when={view()}
                 fallback={
-                  <div class="board-missing">
-                    <Icon name="message" />
-                    <p>
-                      {preview().kind === 'closed'
-                        ? '选择 Agent 查看会话'
-                        : preview().kind === 'loading'
-                          ? '正在读取会话…'
-                          : preview().failed
-                            ? '无法加载预览，请稍后重试。'
-                            : '找不到该会话或项目。'}
-                    </p>
-                  </div>
+                  <Show when={preview().kind !== 'loading' || loading()}>
+                    <div class="board-missing">
+                      <Icon name="message" />
+                      <p>
+                        {preview().kind === 'closed'
+                          ? '选择 Agent 查看会话'
+                          : preview().kind === 'loading'
+                            ? '正在读取会话…'
+                            : preview().failed
+                              ? '无法加载预览，请稍后重试。'
+                              : '找不到该会话或项目。'}
+                      </p>
+                    </div>
+                  </Show>
                 }
               >
                 <SessionPane paneId="preview" target={view} />

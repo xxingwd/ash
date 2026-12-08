@@ -71,6 +71,8 @@ try {
       const tab = dialog.getByRole('tab', { name: 'Profile', exact: true });
       await tab.click();
       const panel = dialog.getByRole('tabpanel', { name: 'Profile', exact: true });
+      assert.equal(await panel.getByRole('status').count(), 0, 'Short reads do not immediately show loading');
+      assert.equal(await panel.locator('[aria-busy="true"]').count(), 1);
       await panel.getByRole('status').waitFor();
       firstLoad.resolve();
       await panel.getByRole('alert').waitFor();

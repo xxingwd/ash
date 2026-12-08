@@ -59,10 +59,7 @@ async fn run_command(
         .map(crate::timeout::parse_positive_seconds)
         .transpose()?;
     let cwd = match args.cwd {
-        Some(requested) => {
-            let working_dir = Arc::clone(&working_dir);
-            crate::path::run_blocking(move || working_dir.resolve_dir(&requested)).await?
-        }
+        Some(requested) => crate::resolve_working_directory(working_dir.root(), &requested).await?,
         None => working_dir.root().to_path_buf(),
     };
     crate::path::ensure_running(&cancellation, deadline)?;

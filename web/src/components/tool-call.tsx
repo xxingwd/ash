@@ -5,6 +5,7 @@ import { useNavigate } from '@solidjs/router';
 import type { ItemOverview } from '../protocol';
 import { agents, facts } from '../store';
 import { createItemDetail } from '../item-detail';
+import { createDelayedLoading } from '../delayed-loading';
 import { subscriptions } from '../subscriptions';
 import { useWorkspace } from '../workspace-context';
 import { editsOf, inspect } from '../inspector';
@@ -17,6 +18,7 @@ import { InputPart } from './input-detail';
 import { Markdown } from './markdown';
 import { IconButton } from './icon-button';
 import { Icon, Spinner } from './icon';
+import { ToolRow } from './tool-row';
 import styles from './tool-call.module.css';
 
 /** Tool headers use public previews; arguments and results are leased only on demand. */
@@ -47,6 +49,7 @@ export function ToolDetail(props: {
     itemId: props.item.id,
     needed: () => open() && props.visible,
   });
+  const showLoading = createDelayedLoading(read.loading);
   const detail = createMemo(() => {
     const value = read.body();
     return value?.kind === 'tool' ? value : undefined;
@@ -132,53 +135,43 @@ export function ToolDetail(props: {
         } else props.expanded.delete(props.item.id);
       }}
     >
-      <div class="tool-card-header">
-        <Collapsible.Trigger
-          class="tool-name tool-block"
-          classList={{ 'text-shimmer': running() }}
-          aria-busy={running()}
-        >
-          {displayToolName(body()?.name ?? '')}
-        </Collapsible.Trigger>
-        <Show when={resourceText() || body()?.description}>
-          <span class="tool-preview">
-            <Show
-              when={resourceText()}
-              fallback={
-                <span class="tool-hint tool-summary-text" title={body()?.description}>
-                  {body()?.description}
-                </span>
-              }
-            >
-              <Show
-                when={href()}
-                fallback={
-                  <Button
-                    class="tool-file"
-                    disabled={running() || failed() || resource()?.kind !== 'edit'}
-                    onClick={activate}
-                  >
-                    {resourceText()}
-                  </Button>
-                }
+      <ToolRow
+        active={running()}
+        name={
+          <Collapsible.Trigger class={`tool-name tool-block ${styles.headerControl}`} aria-busy={running()}>
+            {displayToolName(body()?.name ?? '')}
+          </Collapsible.Trigger>
+        }
+        description={resourceText() ? undefined : body()?.description}
+      >
+        <Show when={resourceText()}>
+          <Show
+            when={href()}
+            fallback={
+              <Button
+                class={`tool-file ${styles.headerControl}`}
+                disabled={running() || failed() || resource()?.kind !== 'edit'}
+                onClick={activate}
               >
-                {(url) => (
-                  <a
-                    class="tool-file"
-                    href={running() || failed() ? undefined : url()}
-                    aria-disabled={running() || failed() || undefined}
-                    onClick={activate}
-                    target={resource()?.kind === 'url' ? '_blank' : undefined}
-                    rel="noopener noreferrer"
-                  >
-                    {resourceText()}
-                  </a>
-                )}
-              </Show>
-            </Show>
-          </span>
+                {resourceText()}
+              </Button>
+            }
+          >
+            {(url) => (
+              <a
+                class={`tool-file ${styles.headerControl}`}
+                href={running() || failed() ? undefined : url()}
+                aria-disabled={running() || failed() || undefined}
+                onClick={activate}
+                target={resource()?.kind === 'url' ? '_blank' : undefined}
+                rel="noopener noreferrer"
+              >
+                {resourceText()}
+              </a>
+            )}
+          </Show>
         </Show>
-      </div>
+      </ToolRow>
       <Show when={inspectionError() || read.error()}>
         <div class="read-error" role="alert">
           {inspectionError() || read.error()}{' '}
@@ -194,7 +187,7 @@ export function ToolDetail(props: {
         </div>
       </Show>
       <DetailContent bodyClass="tool-card-body">
-        <Show when={read.loading() && !detail()}>
+        <Show when={showLoading() && !detail()}>
           <Spinner />
         </Show>
         <Show when={detail()}>

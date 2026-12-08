@@ -1,3 +1,4 @@
+import { createSignal, getListener, onCleanup } from 'solid-js';
 import { SessionDetails } from './session-details';
 import type {
   Branch,
@@ -9,6 +10,7 @@ import type {
   ItemRange,
   TimelinePage,
   TimelineRange,
+  TurnCursor,
   TurnView,
 } from './protocol';
 import {
@@ -75,6 +77,10 @@ export class SessionContent {
   branchScope: object = {};
   sessionScope: object | undefined;
   private readonly itemIds = new Map<string, Set<string>>();
+  private readonly itemReaders = new Map<
+    string,
+    { version: () => number; publish: () => void; count: number }
+  >();
   private readonly readers = new Map<symbol, Set<string>>();
   private sizes = new WeakMap<object, number>();
   private itemClock = 0;
@@ -98,6 +104,24 @@ export class SessionContent {
         this.trim();
       },
     };
+  }
+  /** Only mounted readers need a signal; the overview still lives in the plain map. */
+  readItem(id: string) {
+    if (getListener()) {
+      let reader = this.itemReaders.get(id);
+      if (!reader) {
+        const [version, setVersion] = createSignal(0);
+        reader = { version, publish: () => setVersion((value) => value + 1), count: 0 };
+        this.itemReaders.set(id, reader);
+      }
+      const subscription = reader;
+      subscription.count++;
+      onCleanup(() => {
+        if (--subscription.count === 0) this.itemReaders.delete(id);
+      });
+      subscription.version();
+    }
+    return this.items.get(id);
   }
   private putTurn(turn: TurnView) {
     if (this.turns.get(turn.id)?.state.kind === 'finished' && turn.state.kind === 'running') return;
@@ -210,6 +234,65 @@ export class SessionContent {
       if (item.durability === 'confirmed' && this.items.get(item.id)?.durability !== 'confirmed')
         this.putItem(item);
   }
+  /** Copy only the loaded, fully visible ancestors of a confirmed edit fork. */
+  retainEditPrefix(branch: string, fork: TurnCursor) {
+    const pages = this.visibleHistoryRanges().filter((entry) => !entry.offline);
+    const full = new Set(
+      pages.flatMap(({ range }) =>
+        range.visible_ends.flatMap((end) => (end?.kind === 'end_of_turn' ? [end.turn_id] : [])),
+      ),
+    );
+    const shared = new Set<string>();
+    // A through-item fork itself needs a new read; start at its parent instead.
+    const boundary = this.turns.get(fork.turn_id);
+    let cursor =
+      fork.kind === 'end_of_turn' ? fork : boundary?.state.kind === 'finished' ? boundary.state.parent : null;
+    while (cursor?.kind === 'end_of_turn' && full.has(cursor.turn_id)) {
+      const turn = this.turns.get(cursor.turn_id);
+      if (turn?.state.kind !== 'finished') break;
+      shared.add(turn.id);
+      cursor = turn.state.parent;
+    }
+    const newest = shared.values().next().value;
+    for (const entry of pages) {
+      const { range } = entry;
+      const visible_ends = range.visible_ends.filter(
+        (end): end is Extract<TurnCursor, { kind: 'end_of_turn' }> =>
+          end?.kind === 'end_of_turn' && shared.has(end.turn_id),
+      );
+      if (!visible_ends.length) continue;
+      const turn_ids = visible_ends.map(({ turn_id }) => turn_id);
+      const ids = new Set(turn_ids);
+      const first = turn_ids[0];
+      const last = turn_ids.at(-1)!;
+      const before = range.before || first !== range.turn_ids[0] ? first : null;
+      const after = last === newest ? null : last;
+      const copy_items = Object.fromEntries(
+        Object.entries(range.copy_items ?? {}).filter(([turn]) => ids.has(turn)),
+      );
+      const key = JSON.stringify([branch, turn_ids, before, after]);
+      if (this.ranges.has(key)) continue;
+      this.ranges.set(key, {
+        sessionId: this.id,
+        range: {
+          ...range,
+          branch_id: branch,
+          visible_cursor: fork,
+          turn_ids,
+          visible_ends,
+          copy_items,
+          before,
+          after,
+        },
+        ids: new Set(
+          [...entry.ids].filter((id) => {
+            const item = this.items.get(id);
+            return item?.durability === 'confirmed' && ids.has(item.turn_id);
+          }),
+        ),
+      });
+    }
+  }
   installHistory(page: HistoryPage, refresh = false) {
     for (const turn of page.turns) {
       const previous = this.turns.get(turn.id);
@@ -271,7 +354,11 @@ export class SessionContent {
       (reader) => reader.has(turnId) || ids.some((id) => reader.has(id)),
     );
   }
-  installItemOverviews(items: readonly ItemOverview[], missing: readonly string[] = []) {
+  installItemOverviews(
+    items: readonly ItemOverview[],
+    missing: readonly string[] = [],
+    publishBody?: (publish: () => void) => void,
+  ) {
     let changed: 'body' | 'structure' | undefined;
     for (const id of missing) if (this.removeTemporaryItem(id)) changed = 'structure';
     for (const item of items) {
@@ -294,7 +381,11 @@ export class SessionContent {
         added = true;
       }
       if (added || !previous || !sameStreamingPlacement(previous, item)) changed = 'structure';
-      else changed ??= 'body';
+      else {
+        changed ??= 'body';
+        const reader = this.itemReaders.get(item.id);
+        if (reader) publishBody?.(reader.publish);
+      }
     }
     return changed;
   }
@@ -526,37 +617,50 @@ export class SessionContent {
     const offline = pages.some((entry) => entry.offline);
     const eligible = pages.filter((entry) => !!entry.offline === offline);
     if (!this.historyAnchor || offline) return eligible;
+    const parentOf = (id: string) => {
+      const state = this.turns.get(id)?.state;
+      return state?.kind === 'running' || state?.kind === 'finished' ? state.parent?.turn_id : undefined;
+    };
+    const byId = new Map<string, Set<(typeof eligible)[number]>>();
+    const byParent = new Map<string, Set<(typeof eligible)[number]>>();
+    const index = (map: typeof byId, id: string, entry: (typeof eligible)[number]) => {
+      let entries = map.get(id);
+      if (!entries) map.set(id, (entries = new Set()));
+      entries.add(entry);
+    };
+    for (const entry of eligible) {
+      for (const id of entry.range.turn_ids) {
+        index(byId, id, entry);
+        const parent = parentOf(id);
+        if (parent) index(byParent, parent, entry);
+      }
+    }
     const connected = new Set([this.historyAnchor]);
+    const pending = [this.historyAnchor];
     const selected = new Set<(typeof eligible)[number]>();
-    let changed = true;
-    while (changed) {
-      changed = false;
-      for (const entry of eligible) {
-        if (selected.has(entry)) continue;
-        const ids = entry.range.turn_ids;
-        const adjacent =
-          ids.some((id) => {
-            const state = this.turns.get(id)?.state;
-            const parent =
-              state?.kind === 'running' || state?.kind === 'finished' ? state.parent?.turn_id : null;
-            return connected.has(id) || (!!parent && connected.has(parent));
-          }) ||
-          [...connected].some((id) => {
-            const state = this.turns.get(id)?.state;
-            const parent =
-              state?.kind === 'running' || state?.kind === 'finished' ? state.parent?.turn_id : null;
-            return !!parent && ids.includes(parent);
-          });
-        if (!adjacent) continue;
-        selected.add(entry);
-        for (const id of ids) connected.add(id);
-        changed = true;
+    for (let i = 0; i < pending.length; i++) {
+      const id = pending[i];
+      const parent = parentOf(id);
+      for (const candidates of [byId.get(id), byParent.get(id), parent && byId.get(parent)]) {
+        if (!candidates) continue;
+        for (const entry of candidates) {
+          if (selected.has(entry)) continue;
+          selected.add(entry);
+          for (const member of entry.range.turn_ids) {
+            if (!connected.has(member)) {
+              connected.add(member);
+              pending.push(member);
+            }
+          }
+        }
       }
     }
     return eligible.filter((entry) => selected.has(entry));
   }
   history() {
-    const pages = this.visibleHistoryRanges();
+    return this.orderedHistory(this.visibleHistoryRanges());
+  }
+  private orderedHistory(pages: ReturnType<SessionContent['visibleHistoryRanges']>) {
     const links = new Map<string, string>();
     const members = new Set<string>();
     for (const { range } of pages) {
@@ -594,21 +698,20 @@ export class SessionContent {
     for (const id of [...members].filter((id) => !seen.has(id)).sort(byCreation)) visit(id);
     return ordered;
   }
-  before() {
-    const first = this.history()[0]?.id;
-    if (!first) return null;
-    return (
-      this.visibleHistoryRanges().find(({ range, offline }) => !offline && range.turn_ids[0] === first)?.range
-        .before ?? null
-    );
-  }
-  after() {
-    const last = this.history().at(-1)?.id;
-    if (!last) return null;
-    return (
-      this.visibleHistoryRanges().findLast(({ range, offline }) => !offline && range.turn_ids.at(-1) === last)
-        ?.range.after ?? null
-    );
+  historyEdges() {
+    const pages = this.visibleHistoryRanges();
+    const history = this.orderedHistory(pages);
+    const first = history[0]?.id;
+    const last = history.at(-1)?.id;
+    return {
+      before: first
+        ? (pages.find(({ range, offline }) => !offline && range.turn_ids[0] === first)?.range.before ?? null)
+        : null,
+      after: last
+        ? (pages.findLast(({ range, offline }) => !offline && range.turn_ids.at(-1) === last)?.range.after ??
+          null)
+        : null,
+    };
   }
   copyItemFor(turnId: string) {
     const range = this.visibleHistoryRanges().findLast(

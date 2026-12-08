@@ -222,10 +222,10 @@ Web 的扩展设置管理 MCP 服务器和禁用技能；MCP 连接、工具和�
 
 ## 架构与迁移计划
 
-全部待办按职责模块统一维护在 [todo.md](todo.md)，执行顺序、产品功能、验收和已完成记录分别列出。
+后续产品需求见 [ROADMAP.md](ROADMAP.md)。会话改造的设计与切换范围见[扁平会话设计](docs/flat-session-design.md)和[旧代码清理清单](docs/flat-session-cleanup.md)，尚未实施。
 
 当前架构见 [DESIGN.md](DESIGN.md)。通用 Agent SDK、可组合 Harness、Git 工作流与 Goal 的
-[目标架构规范](docs/agent-sdk-harness.md) 定义后续职责与契约；规划中的能力尚未全部实现。
+[候选架构参考](docs/agent-sdk-harness.md)记录此前讨论的职责与约束，不是实施清单。
 
 ## 开发检查
 

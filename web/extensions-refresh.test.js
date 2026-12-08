@@ -100,13 +100,21 @@ try {
   await page.getByRole('tab', { name: '扩展', exact: true }).click();
   await skillsTab.click();
   const skill = page.locator('.skill-setting').filter({ hasText: 'alpha-skill' });
-  await skill.locator('strong').click();
+  const skillTrigger = skill.getByRole('button', { name: /^(展开|收起) alpha-skill 详情$/ });
+  await skill.locator('.skill-summary').click();
+  assert.equal(await skillTrigger.getAttribute('aria-expanded'), 'true', 'The preview opens details');
   const skillNode = await skill.elementHandle();
   const descriptionNode = await skill.locator('.skill-description').elementHandle();
   const enable = skill.getByRole('switch');
   await enable.focus();
   await page.keyboard.press('Space');
   assert.equal(await enable.isChecked(), false);
+  assert.equal(
+    await skillTrigger.getAttribute('aria-expanded'),
+    'true',
+    'The switch does not toggle details',
+  );
+  assert.ok(await enable.evaluate((node) => document.activeElement === node), 'Switch keeps keyboard focus');
   await button('添加技能').click();
   const git = page.getByRole('textbox', { name: '技能 Git 地址', exact: true });
   await git.fill('https://example.invalid/draft.git');
@@ -171,6 +179,18 @@ try {
   await button('刷新技能').click();
   await page.waitForFunction(
     () => document.querySelector('#extensions-form')?.getAttribute('aria-busy') === 'true',
+  );
+  assert.equal(
+    await button('刷新技能').locator('.loading-spinner').count(),
+    0,
+    'Fast reads do not flash a spinner',
+  );
+  assert.equal(await button('安装技能').locator('.loading-spinner').count(), 0, 'Refresh is not an install');
+  await button('刷新技能').locator('.loading-spinner').waitFor();
+  assert.equal(
+    await button('安装技能').locator('.loading-spinner').count(),
+    0,
+    'Slow refresh is not an install',
   );
   assert.equal(await page.locator('#extensions-form fieldset').evaluate((node) => node.disabled), true);
   for (const control of [button('刷新技能'), button('保存扩展配置'), enable, git, mcpTab]) {

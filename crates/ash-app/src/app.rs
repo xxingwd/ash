@@ -25,7 +25,7 @@ use tokio::{
 };
 
 pub struct App {
-    pub(crate) terminals: crate::terminal::Terminals,
+    pub(crate) terminals: Arc<crate::terminal::Terminals>,
     instance_id: uuid::Uuid,
     config: Arc<AppConfig>,
     pub(crate) resources: Arc<Resources>,
@@ -88,7 +88,7 @@ impl App {
         let executor = Handle::current();
         let task = executor.spawn(runtime.run(receiver, controls));
         Ok(Self {
-            terminals: crate::terminal::Terminals::new(&std::fs::canonicalize(&config.data_dir)?),
+            terminals: Arc::default(),
             instance_id: uuid::Uuid::new_v4(),
             config,
             resources,
@@ -266,8 +266,8 @@ impl App {
         input: Input,
     ) -> Result<BranchId> {
         self.ensure_open()?;
-        input.validate()?;
-        let bytes = input.byte_len().saturating_add(model.len());
+        let input = crate::storage::ValidatedInput::new(input)?;
+        let bytes = input.as_ref().byte_len().saturating_add(model.len());
         let permit = self.write_budget(bytes)?;
         let catalog = self.catalog.clone();
         let config = self.config.clone();
@@ -597,8 +597,8 @@ impl App {
         mode: ash_core::InputMode,
     ) -> Result<()> {
         self.ensure_open()?;
-        input.validate()?;
-        let permit = self.write_budget(input.byte_len())?;
+        let input = crate::storage::ValidatedInput::new(input)?;
+        let permit = self.write_budget(input.as_ref().byte_len())?;
         self.store
             .submit_user_input(branch_id, item_id, input, in_reply_to, mode, permit)
             .await
@@ -629,6 +629,10 @@ impl App {
     pub async fn project_sessions(&self, id: ProjectId) -> Result<Vec<SessionView>> {
         self.ensure_open()?;
         self.store.project_sessions(id).await
+    }
+    pub async fn archived_sessions(&self) -> Result<Vec<SessionView>> {
+        self.ensure_open()?;
+        self.store.archived_sessions().await
     }
     /// Explicit complete selected history for export and non-interactive consumers.
     pub async fn export_history(&self, session_id: SessionId) -> Result<Vec<(Turn, Vec<Item>)>> {
@@ -899,10 +903,13 @@ impl App {
         let mut task = self.task.lock().await;
         if !self.closing.swap(true, Ordering::AcqRel) {
             if let Some(runtime) = task.take() {
-                *task = Some(
-                    self.executor
-                        .spawn(shutdown_runtime(self.control.clone(), runtime)),
-                );
+                let terminals = self.terminals.clone();
+                let control = self.control.clone();
+                *task = Some(self.executor.spawn(async move {
+                    let (result, ()) =
+                        tokio::join!(shutdown_runtime(control, runtime), terminals.shutdown());
+                    result
+                }));
             }
         }
         let Some(handle) = task.as_mut() else {

@@ -1,4 +1,5 @@
 import { createSignal, Show, type Component } from 'solid-js';
+import { createDelayedLoading } from '../delayed-loading';
 import type { PanelInstance } from '../panels';
 import { createResourceView } from '../detail-state';
 import { createBrowserState } from '../panel-state';
@@ -32,8 +33,19 @@ export function PanelContent(props: {
   selectAgent?: (id: string) => void;
 }) {
   const spec = props.panel.spec;
+  const panel = panels[spec.kind];
+  const showLoading = createDelayedLoading(() => props.active && !panel());
   return (
-    <Show when={panels[spec.kind]()} fallback={<p class="resource-empty">正在加载面板…</p>}>
+    <Show
+      when={panel()}
+      fallback={
+        <Show when={showLoading()}>
+          <p class="resource-empty" role="status">
+            正在加载面板…
+          </p>
+        </Show>
+      }
+    >
       {(component) => (
         <PanelBody
           component={component()}

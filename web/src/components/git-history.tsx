@@ -1,3 +1,4 @@
+import { createDelayedLoading } from '../delayed-loading';
 import { ScrollArea } from './scroll-area';
 import { Button } from '@kobalte/core/button';
 import { Listbox, useListboxContext, type ListboxItemProps } from '@kobalte/core/listbox';
@@ -50,6 +51,7 @@ function commitRefs(commit: GitCommit): CommitRef[] {
 export function GitHistory(props: {
   commits: readonly GitCommit[];
   loading: boolean;
+  loaded: boolean;
   error?: Error;
   hasMore: boolean;
   truncated: boolean;
@@ -57,6 +59,7 @@ export function GitHistory(props: {
   onOpen: (commit: GitCommit) => void;
   onLoadMore: () => void;
 }) {
+  const initialLoading = createDelayedLoading(() => props.loading && !props.loaded);
   // The list remounts after an error, so the scrollport must be reactive.
   const [viewport, setViewport] = createSignal<HTMLDivElement | null>(null);
   // A ref fires before insertion; the virtualizer's observers need the element's window.
@@ -159,7 +162,12 @@ export function GitHistory(props: {
         </p>
       }
     >
-      <Show when={!props.loading || props.commits.length}>
+      <Show when={initialLoading()}>
+        <p class="resource-empty" role="status">
+          正在读取提交历史…
+        </p>
+      </Show>
+      <Show when={props.loaded}>
         <Show
           when={props.commits.length}
           fallback={

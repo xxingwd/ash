@@ -132,7 +132,7 @@ try {
   await dialog.waitFor({ state: 'hidden' });
 
   // Restore the seven-item suffix by choosing the first root after the current session.
-  const children = group.locator('.session-list > .session-node > .row-menu-anchor .session-row');
+  const children = group.locator('.session-list .session-row');
   const firstTarget = await children.nth(1).getAttribute('data-session');
   assert.notEqual(firstTarget, kept);
   const inputNode = await input.elementHandle();

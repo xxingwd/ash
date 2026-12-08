@@ -13,6 +13,7 @@ export type PaneRefs = {
 
 export type PaneBinding = {
   paneId: PaneId;
+  active?: () => boolean;
   domId: (name: string) => string;
   itemDomId: (id: string) => string;
   target: () => PaneTarget;
@@ -33,6 +34,7 @@ export function createPaneBinding(options: {
   paneId: PaneId;
   current: () => SessionView | null;
   refs: PaneRefs;
+  active?: () => boolean;
 }): PaneBinding {
   const target = () => {
     header.version();
@@ -45,6 +47,7 @@ export function createPaneBinding(options: {
   };
   return {
     paneId: options.paneId,
+    active: options.active,
     domId: (name) => paneDomId(options.paneId, name),
     itemDomId: (id) => itemDomId(options.paneId, id),
     target,

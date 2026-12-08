@@ -110,7 +110,7 @@ try {
   assert.equal(await groups.count(), 3, 'direct Steer Items split the process into three groups');
   for (const group of await groups.all())
     await group.getByRole('button', { name: '展开过程分组', exact: true }).evaluate((node) => node.click());
-  await groups.last().locator('.process-window [data-item]').first().waitFor({ state: 'attached' });
+  await groups.last().locator('[data-item]').first().waitFor({ state: 'attached' });
   const order = await entry.evaluate((host) => {
     const groups = [...host.querySelectorAll('[data-process-group]')];
     const nodes = [
@@ -132,24 +132,26 @@ try {
   assert.equal(await page.evaluate(() => getSelection().toString()), '用户补充\n第二行');
   assert.equal(await page.locator('#message-input').inputValue(), '保留中的草稿');
   await page.evaluate(() => getSelection().removeAllRanges());
-  const viewport = groups.first().locator('.process-window');
-  await viewport.locator('[data-item]').first().waitFor({ state: 'attached' });
+  const viewport = entry.locator('.process-window');
+  const firstGroup = groups.first();
+  await viewport.evaluate(async (node) => {
+    const slides = node
+      .getAnimations({ subtree: true })
+      .filter((slide) => slide.effect.getTiming().iterations === 1);
+    await Promise.all(slides.map((slide) => slide.finished));
+  });
   await viewport.evaluate((node) => {
     node.scrollTop = node.scrollHeight;
   });
   await page.waitForFunction(
-    () => document.querySelector('[data-process-group] .process-window')?.scrollTop > 0,
+    () => document.querySelector('[data-turn="receipt-turn"] .process-window')?.scrollTop > 0,
   );
-  await viewport.evaluate((node) => {
-    node.dispatchEvent(new WheelEvent('wheel', { deltaY: -1000, bubbles: true }));
-    node.scrollTop = 0;
-  });
+  await viewport.hover();
+  await page.mouse.wheel(0, -10000);
   await page.waitForFunction(
-    () => document.querySelector('[data-process-group] .process-window')?.scrollTop === 0,
+    () => document.querySelector('[data-turn="receipt-turn"] .process-window')?.scrollTop === 0,
   );
-  await page.waitForFunction(() =>
-    document.querySelector('[data-process-group] .process-window [data-item]'),
-  );
+  await firstGroup.locator('[data-item="before-30"]').waitFor({ state: 'attached' });
   for (let i = 0; i < 100 && !deliverEarlier; i++) await new Promise((resolve) => setTimeout(resolve, 20));
   assert.ok(deliverEarlier, 'the earlier cursor page is requested at the reading edge');
   await selected.evaluate((node) => {
@@ -160,7 +162,7 @@ try {
     getSelection().addRange(range);
   });
   deliverEarlier();
-  await page.waitForFunction(() => document.querySelector('[data-item="before-0"]'));
+  await firstGroup.locator('[data-item="before-0"]').waitFor({ state: 'attached' });
   assert.deepEqual(
     fixture.sockets.calls
       .filter(
@@ -170,15 +172,16 @@ try {
     ['latest', 'before'],
     'reading the first group loads its older cursor page',
   );
-  const anchor = await viewport.evaluate(
-    (node) =>
+  const anchor = await firstGroup.evaluate(
+    (group) =>
       new Promise((resolve) => {
+        const node = group.closest('.process-window');
         node.addEventListener(
           'scroll',
           () =>
             requestAnimationFrame(() => {
               const top = node.getBoundingClientRect().top;
-              const visible = [...node.querySelectorAll('[data-item]')].find(
+              const visible = [...group.querySelectorAll('[data-item]')].find(
                 (item) => item.getBoundingClientRect().bottom > top,
               );
               resolve({ id: visible.dataset.item, offset: visible.getBoundingClientRect().top - top });
@@ -198,7 +201,9 @@ try {
     .getByRole('button', { name: '展开过程分组', exact: true })
     .evaluate((node) => node.click());
   await page.waitForFunction(({ id, offset }) => {
-    const item = document.querySelector(`[data-item="${id}"]`);
+    const item = document.querySelector(
+      `[data-turn="receipt-turn"] [data-process-group] [data-item="${id}"]`,
+    );
     const host = item?.closest('.process-window');
     return host && Math.abs(item.getBoundingClientRect().top - host.getBoundingClientRect().top - offset) < 2;
   }, anchor);

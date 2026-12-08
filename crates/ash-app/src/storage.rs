@@ -177,6 +177,8 @@ pub(crate) struct Store {
     pub(crate) pending_deletions:
         Arc<parking_lot::Mutex<std::collections::HashMap<SessionId, PendingDeletion>>>,
     pub(crate) goal_drivers: Arc<parking_lot::Mutex<crate::goal_driver::GoalDrivers>>,
+    #[cfg(target_os = "linux")]
+    pub(crate) agent_terminals: crate::agent_terminal::AgentTerminalSessions,
     pub(crate) reservations: Arc<
         parking_lot::Mutex<
             std::collections::HashMap<SessionId, crate::runtime::SharedReservations>,
@@ -372,6 +374,8 @@ impl Store {
             control: Default::default(),
             pending_deletions: Default::default(),
             goal_drivers: Default::default(),
+            #[cfg(target_os = "linux")]
+            agent_terminals: Default::default(),
             reservations: Default::default(),
             model_save: Default::default(),
         })
@@ -531,7 +535,7 @@ impl Store {
             let control = store.control.read();
             let tx = c.transaction().map_err(db)?;
             // Replay stays valid even when the original model is no longer configured.
-            if let Some(branch) = start_receipt(&tx, id, project_id, &model, item_id, &input)? {
+            if let Some(branch) = start_receipt(&tx, id, project_id, &model, item_id, input.as_ref())? {
                 return Ok((branch, false));
             }
             if control.shutdown {
@@ -539,7 +543,7 @@ impl Store {
             }
             ensure_session_id_available(&tx, id)?;
             let value = build(id, project_id, &model)?;
-            let input_hash = start_input_hash(&input)?;
+            let input_hash = start_input_hash(input.as_ref())?;
             let branch = value.selected_branch_id;
             create_session_in(&tx, &value, None)?;
             submit_in(&tx, branch, item_id, input, ash_core::MessageSource::User, None, ash_core::InputMode::Followup)?;
@@ -745,6 +749,34 @@ impl Store {
         })
         .await
     }
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn reserve_agent_terminal(
+        &self,
+        context: ash_core::ToolContext,
+        log_root: std::path::PathBuf,
+        launch_shell: Arc<Path>,
+    ) -> std::result::Result<crate::agent_terminal::Registration, ash_core::ToolError> {
+        let store = self.clone();
+        self.call(move |db| {
+            // Run on the writer so archive cannot commit between admission and registration.
+            // The existing live-control lock orders registration against Stop and shutdown.
+            let flags = store.control.read();
+            let owner = tool_owner(db, &flags, &context)?;
+            if owner.archived
+                || (owner.root_id != owner.id && get_session(db, owner.root_id)?.archived)
+            {
+                return Err(AppError::Forbidden.into());
+            }
+            Ok(store
+                .agent_terminals
+                .reserve(owner.id, owner.root_id, &log_root, launch_shell))
+        })
+        .await
+        .map_err(|error| match error {
+            AshError::Cancelled => ash_core::ToolError::Cancelled,
+            other => ash_core::ToolError::Execution(other.to_string()),
+        })?
+    }
     pub async fn set_session_archived(
         &self,
         id: SessionId,
@@ -758,16 +790,25 @@ impl Store {
                 return Err(AppError::Busy.into());
             }
             let tx = c.transaction().map_err(db)?;
-            let root = get_session(&tx, id)?.root_id;
+            let session = get_session(&tx, id)?;
             set_session_archived_in(&tx, id, archived, expected)?;
             tx.commit().map_err(db)?;
             if archived {
+                #[cfg(target_os = "linux")]
+                store.agent_terminals.cancel_scope(id);
                 store
                     .goal_drivers
                     .lock()
-                    .disarm(root, crate::GoalDisarmReason::Inactive);
+                    .disarm(session.root_id, crate::GoalDisarmReason::Inactive);
             }
             store.input_changes.notify_session(id);
+            if let Some(parent) = session.parent_id {
+                store.input_changes.notify_session(parent);
+            }
+            store
+                .observers
+                .lock()
+                .publish(crate::Change::ArchivesChanged, None);
             Ok(())
         })
         .await
@@ -810,6 +851,8 @@ impl Store {
                 set_session_archived_in(&tx, session.id, true, target.expected_revision)?;
             }
             tx.commit().map_err(db)?;
+            #[cfg(target_os = "linux")]
+            store.agent_terminals.cancel_roots(&roots);
             {
                 let mut goals = store.goal_drivers.lock();
                 for root in &roots {
@@ -817,6 +860,10 @@ impl Store {
                 }
             }
             store.input_changes.notify_archived(project_id, roots);
+            store
+                .observers
+                .lock()
+                .publish(crate::Change::ArchivesChanged, None);
             Ok(())
         })
         .await
@@ -906,12 +953,12 @@ impl Store {
         }
     }
     pub async fn delete_session(&self, id: SessionId) -> Result<Vec<Session>> {
-        let observers = self.observers.clone();
+        let store = self.clone();
         self.call(move |c| {
             let tx = c.transaction().map_err(db)?;
             tx.execute_batch("PRAGMA defer_foreign_keys=ON;")
                 .map_err(db)?;
-            get_session(&tx, id)?;
+            let target = get_session(&tx, id)?;
             ensure_no_bot_threads(&tx, id)?;
             let deleted = query(
                 &tx,
@@ -928,7 +975,13 @@ impl Store {
             )
             .map_err(db)?;
             tx.commit().map_err(db)?;
-            observers.lock().deleted(&deleted);
+            store.observers.lock().deleted(&deleted);
+            if let Some(parent) = target.parent_id {
+                store.input_changes.notify_session(parent);
+            }
+            if deleted.iter().any(|session| session.archived) {
+                store.observers.lock().publish(crate::Change::ArchivesChanged, None);
+            }
             Ok(deleted)
         })
         .await
@@ -1458,7 +1511,7 @@ impl Store {
         &self,
         branch: BranchId,
         item_id: ash_core::ItemId,
-        input: Input,
+        input: ValidatedInput,
         reply_to: Option<ash_core::ItemId>,
         mode: ash_core::InputMode,
         permit: Option<tokio::sync::OwnedSemaphorePermit>,
@@ -1519,7 +1572,7 @@ impl Store {
                 &tx,
                 branch,
                 id,
-                input,
+                ValidatedInput::new(input)?,
                 source.map_or(ash_core::MessageSource::User, |source| {
                     ash_core::MessageSource::Agent { source }
                 }),
@@ -1742,22 +1795,16 @@ pub(super) fn submit_in(
     tx: &rusqlite::Transaction<'_>,
     branch: BranchId,
     id: ash_core::ItemId,
-    input: Input,
+    input: ValidatedInput,
     source: ash_core::MessageSource,
     reply_to: Option<ash_core::Reference>,
     mode: ash_core::InputMode,
 ) -> Result<(ash_core::Item, bool)> {
-    let existing: bool = tx
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM items WHERE id=?1)",
-            [id.to_string()],
-            |r| r.get(0),
-        )
-        .map_err(db)?;
     let title = input
+        .as_ref()
         .title()
         .map(|text| text.chars().take(100).collect::<String>());
-    let item = transactions::submit_in(
+    let (item, fresh) = transactions::submit_checked_in(
         tx,
         &transactions::SubmissionRequest {
             branch_id: branch,
@@ -1767,21 +1814,21 @@ pub(super) fn submit_in(
                 format!("ash.turn/{id}").as_bytes(),
             )
             .into(),
-            input,
+            input: input.0,
             source,
             mode,
             reply_to,
             created_at: now(),
         },
     )?;
-    if !existing {
+    if fresh {
         tx.execute(
             "UPDATE sessions SET title=coalesce(title,?2) WHERE id=?1",
             params![item.session_id.to_string(), title],
         )
         .map_err(db)?;
     }
-    Ok((item, !existing))
+    Ok((item, fresh))
 }
 
 fn start_input_hash(input: &Input) -> Result<String> {
@@ -1833,12 +1880,28 @@ fn start_receipt(
     }
 }
 
+/// Standard non-empty message input, checked before it reaches the writer.
+pub(crate) struct ValidatedInput(Input);
+
+impl ValidatedInput {
+    pub(crate) fn new(input: Input) -> Result<Self> {
+        input.validate()?;
+        Ok(Self(input))
+    }
+}
+
+impl AsRef<Input> for ValidatedInput {
+    fn as_ref(&self) -> &Input {
+        &self.0
+    }
+}
+
 pub(crate) struct SessionStart {
     pub(crate) id: SessionId,
     pub(crate) project_id: ProjectId,
     pub(crate) model: String,
     pub(crate) item_id: ash_core::ItemId,
-    pub(crate) input: Input,
+    pub(crate) input: ValidatedInput,
 }
 
 pub(crate) fn new_root(
@@ -1993,7 +2056,7 @@ mod schema_tests {
                         project_id,
                         model: "fixture/model".into(),
                         item_id: ash_core::ItemId::new(),
-                        input: "input".into(),
+                        input: ValidatedInput::new("input".into()).unwrap(),
                     },
                     None,
                     move |id, _, _| Ok(root(id)),
@@ -2381,7 +2444,7 @@ mod session_start_tests {
                     project_id: value.project_id,
                     model: value.config.model.as_str().into(),
                     item_id,
-                    input,
+                    input: ValidatedInput::new(input)?,
                 },
                 None,
                 |_, _, _| Ok(value),
@@ -2418,7 +2481,7 @@ mod session_start_tests {
                         project_id: proposed.project_id,
                         model: proposed.config.model.as_str().into(),
                         item_id: item,
-                        input: input.clone(),
+                        input: ValidatedInput::new(input.clone()).unwrap(),
                     },
                     None,
                     |_, _, _| panic!("replay must skip model validation")
@@ -2435,7 +2498,7 @@ mod session_start_tests {
                         project_id: proposed.project_id,
                         model: "other/model".into(),
                         item_id: item,
-                        input: input.clone(),
+                        input: ValidatedInput::new(input.clone()).unwrap(),
                     },
                     None,
                     |_, _, _| panic!("conflicting replay must skip model validation")
@@ -2496,7 +2559,7 @@ mod session_start_tests {
                         project_id,
                         model: "missing".into(),
                         item_id: ItemId::new(),
-                        input: "hello".into(),
+                        input: ValidatedInput::new("hello".into()).unwrap(),
                     },
                     None,
                     |_, _, _| panic!("deleted ID must not reach model validation")

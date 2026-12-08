@@ -239,5 +239,4 @@ ContextBaseline、摘要和 continuation reset 继续使相关 continuation／�
 这些是确定性本地回归，不等于全 workspace 最终验收或真实 Provider 摘要质量、缓存和计费证据，
 也不替换下列历史基线记录。
 
-实施状态、参数与历史验收记录见 [统一 TODO 的压缩基线](../todo.md#completed)，
-后续策略与真实 Provider 评估见其中的 [压缩模块](../todo.md#module-compaction)。
+历史实现与验证记录见[迭代记录](iteration-baseline.md)；真实 Provider 的摘要质量、缓存和费用仍需独立评估。

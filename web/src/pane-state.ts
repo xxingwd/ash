@@ -24,6 +24,8 @@ export type PaneReading = {
   anchor?: PaneJump & { offset: number };
   /** Composer consumes this and focuses its own input. */
   focus?: 'caret' | 'end';
+  /** The latest fresh submission may animate once when its bubble reaches this pane. */
+  sentInput?: string;
   expanded: Set<string>;
   disclosures: Partial<Record<DisclosureKey, boolean>>;
   setDisclosure: (key: DisclosureKey, open: boolean) => void;

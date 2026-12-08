@@ -1,6 +1,6 @@
 # 执行准备与 Context
 
-本文描述已实现的准备链路，已完成范围与历史验收记录见 [统一 TODO 的回归基线](../todo.md#completed)。
+本文描述已实现的准备链路，历史验收见[迭代记录](iteration-baseline.md)。
 
 App 持有 Instructions、Skills、Mcp 领域模块；协作适配器读取 Runtime 当前事实。模块通过一个
 Extension trait 返回 PrepareOutput，Runner 是唯一协调者。Runtime 不读取规则文件、发现技能

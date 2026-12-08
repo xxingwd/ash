@@ -45,6 +45,7 @@ const session = (id = 's', branch = 'b'): Session => ({
   stopping: false,
   usage,
   current_step: null,
+  child_count: 0,
 });
 const turn = (id: string, parent: string | null = null, branch = 'b', owner = 's'): TurnView => ({
   id,
@@ -500,7 +501,7 @@ describe('reconnect history', () => {
         .visibleItemsFor('b', 'a')
         .map((value) => value.id),
     ).toEqual(['old']);
-    expect(state.content('s').before()).toBeNull();
+    expect(state.content('s').historyEdges().before).toBeNull();
     expect(state.content('s').copyItemFor('a')).toBeUndefined();
     expect(state.content('s').historyRecovering()).toBe(true);
     state.content('s').installHistory(historyPage([oldest, middle], [item('old', 'a')]));
@@ -541,6 +542,7 @@ describe('reconnect history', () => {
               end: cursor,
               item_count: 1,
               active: false,
+              tool_preview: null,
               failed: false,
               stats: { coverage: 'complete', tool_calls: 0, edited_files: 0 },
             },
@@ -727,6 +729,48 @@ describe('history ordering across observations', () => {
     expect(content.history().map((value) => value.id)).toEqual(['m00', 'm01']);
     content.installHistory(historyPage(turns.slice(2, 5)), true);
     expect(content.history().map((value) => value.id)).toEqual(turns.map((value) => value.id));
+  });
+  it('finds recovery edges across reverse-ordered pages without joining a disconnected tail', () => {
+    const state = new SessionDirectory();
+    const turns = path(20);
+    const content = observe(state);
+    const tail = historyPage(turns.slice(18));
+    tail.range.after = 'm19';
+    content.installHistory(tail, true);
+    for (let end = 16; end > 0; end -= 4) {
+      const page = historyPage(turns.slice(end - 4, end));
+      page.range.before = end === 4 ? 'm00' : null;
+      content.installHistory(page, true);
+    }
+    content.acceptHistoryRecovery('m00');
+    expect(content.history().map(({ id }) => id)).toEqual(turns.slice(0, 16).map(({ id }) => id));
+    expect(content.historyEdges()).toEqual({ before: 'm00', after: null });
+    content.installHistory(historyPage(turns.slice(16, 18)), true);
+    expect(content.history().map(({ id }) => id)).toEqual(turns.map(({ id }) => id));
+    expect(content.historyEdges()).toEqual({ before: 'm00', after: 'm19' });
+  });
+  it('keeps loaded complete ancestors across an edit, not the partial fork Turn or its suffix', () => {
+    const state = new SessionDirectory();
+    const turns = path(6);
+    const values = turns.map(({ id }) => item(`${id}-text`, id, 0));
+    const content = observe(state);
+    const oldPage = historyPage(turns.slice(1), values.slice(1));
+    oldPage.range.before = 'm01';
+    content.installHistory(oldPage, true);
+    const fork = { kind: 'through_item', turn_id: 'm04', item_id: 'm04-text' } as const;
+    content.retainEditPrefix('edit', fork);
+    state.putSession(session('s', 'edit'));
+    expect(content.history().map(({ id }) => id)).toEqual(['m01', 'm02', 'm03']);
+    expect(content.historyEdges().before).toBe('m01');
+    expect(content.visibleItemsFor('edit', 'm03')).toEqual([values[3]]);
+    expect(content.visibleItemsFor('edit', 'm04')).toEqual([]);
+    expect(content.visibleItemsFor('edit', 'm05')).toEqual([]);
+    const replacement = historyPage(turns.slice(2, 5), values.slice(2, 5), 'edit');
+    replacement.range.visible_ends[2] = fork;
+    replacement.range.before = 'm02';
+    content.installHistory(replacement, true);
+    expect(content.history().map(({ id }) => id)).toEqual(['m01', 'm02', 'm03', 'm04']);
+    expect(content.historyEdges().before).toBe('m01');
   });
   it('ignores previous branch proofs but retains shared ancestors on a new branch', () => {
     const state = new SessionDirectory(),

@@ -121,10 +121,11 @@ try {
         const entry = page.locator('[data-turn="disclosures"]');
         const groups = entry.locator('[data-process-group]');
         await groups.first().waitFor();
+        const win = entry.locator('.process-window');
+        assert.equal(await win.count(), 1, 'the Turn owns a single process viewport');
+        assert.equal(await win.locator('[data-process-group]').count(), 3, 'all groups share that viewport');
         const firstControl = groups.first().getByRole('button', { name: /过程分组/ });
         if ((await firstControl.getAttribute('aria-expanded')) === 'false') await firstControl.click();
-        const win = groups.first().locator('.process-window');
-        await win.waitFor();
         await win.evaluate((node) => {
           node.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: -50 }));
           node.scrollTop = 0;
@@ -175,6 +176,27 @@ try {
         const markdown = summaryItem.locator('.markdown');
         await markdown.waitFor();
         assert.equal(await trigger.getAttribute('aria-expanded'), 'true');
+        await frames(page);
+        assert.ok(
+          await win.evaluate(
+            (node) => node.scrollHeight > node.clientHeight && node.clientHeight <= innerHeight * 0.54 + 1,
+          ),
+          'the shared viewport still caps the combined height after expanding a second group',
+        );
+        assert.equal(await win.locator('[data-process-group] > .process-frame:visible').count(), 2);
+        assert.deepEqual(
+          await win.evaluate((node) =>
+            Array.from(node.querySelectorAll('*'))
+              .filter(
+                (child) =>
+                  child.scrollHeight > child.clientHeight + 1 &&
+                  /^(auto|scroll|overlay)$/.test(getComputedStyle(child).overflowY),
+              )
+              .map((child) => child.className),
+          ),
+          [],
+          'expanded groups do not create nested vertical scrollports',
+        );
         assert.ok(
           await trigger.evaluate((node) => {
             const content = document.getElementById(node.getAttribute('aria-controls'));
@@ -338,7 +360,10 @@ async function disclosureAtTail(browser, width) {
       items: [messageItem(earlier.id, 'long-history', 0, paragraphs('History')), ...tools],
     });
     await page.goto(server.resolvedUrls.local[0]);
-    const control = page.locator('[data-turn="tail"] [data-process-group] > button');
+    const entry = page.locator('[data-turn="tail"]');
+    const control = entry.locator('.message-status-toggle');
+    const process = entry.locator('.process-window');
+    const firstTool = process.locator('[data-item="tail-tool-0"]');
     const host = page.locator('#conversation');
     const back = page.locator('#scroll-bottom');
     const geometry = () =>
@@ -350,7 +375,10 @@ async function disclosureAtTail(browser, width) {
           end: host.scrollHeight - host.clientHeight,
         };
       });
-    await control.waitFor();
+    await process.locator('[data-process-group] > button').click();
+    await firstTool.waitFor();
+    await control.click();
+    await process.waitFor({ state: 'hidden' });
     await host.evaluate((node) => {
       node.scrollTop = node.scrollHeight;
     });
@@ -358,8 +386,7 @@ async function disclosureAtTail(browser, width) {
     const collapsed = await geometry();
     assert.ok(collapsed.end > 0 && Math.abs(collapsed.top - collapsed.end) <= 1, JSON.stringify(collapsed));
     await control.click();
-    const process = page.locator('[data-turn="tail"] .process-window');
-    await process.locator('[data-item="tail-tool-17"]').waitFor();
+    await firstTool.waitFor();
     await frames(page);
     assert.ok(Math.abs((await geometry()).y - collapsed.y) <= 1, 'Opening does not move the trigger');
     await back.click();
@@ -385,7 +412,7 @@ async function disclosureAtTail(browser, width) {
     assert.ok((await spacerHeight()) > 100, 'The main viewport temporarily preserves its scroll range');
     assert.ok(await control.evaluate((button) => button === document.activeElement));
     await control.press('Enter');
-    await process.locator('[data-item="tail-tool-17"]').waitFor();
+    await firstTool.waitFor();
     await frames(page);
     assert.ok(Math.abs((await geometry()).y - expanded.y) <= 1, 'Reopening consumes the temporary space');
     await control.press('Enter');

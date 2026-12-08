@@ -15,7 +15,7 @@ RPC 20 的订阅按 `{scope}` 登记和退订，ACK 只返回 `null`；不再发
 历史、队列、过程目录、组内项、概览、详情和 Debug 都走各自的直接查询，不注册观察。
 删除观察分页 ACK、`page`、`cancelRead`、`releaseRange`、`history_limit`、基线和详情偏移补丁。
 客户端（含嵌入 Web）、CLI 与服务端必须同步切换；运行时不接受 RPC 19。
-会话架构的隔离验收和已知限制见 [切换清单](docs/session-architecture-todo.md)。
+历史上的会话读取切换见上文；当前会话行为以 [Web 协议](PROTOCOL.md#分页与变化)为准。
 
 schema 45 将 schema 44 的 `session_tombstones` 与 `session_start_tombstones` 合并为前者的并集，删除后者及 `session_starts_tombstone` 触发器；现有首发回执保留。新库直接使用当前 schema SQL 创建；已有 schema 44 须停服并显式离线迁移，正常启动拒绝 44。
 
@@ -1011,6 +1011,22 @@ python3 scripts/migrate-schema14.py --data-dir /path/to/data-dir --apply
 新增 119 条 Received。项目、会话、分支、配置偏好、创建幂等和文件变更逐表一致；消息身份与
 状态、工具参数、Provider 和独立图像字节核对一致。完整性与外键检查通过，后端保持关闭。
 未自动执行待处理输入，模型配置、扩展配置和实际工作目录未修改。
+
+## Native project terminals replace tmux
+
+Save work and explicitly finish existing Ash terminal sessions **before** stopping the old version.
+The new App does not adopt, reconnect to, or kill old tmux shells. If any remain, close them
+explicitly using the old version or the verified Ash-private socket; never kill a default tmux server.
+New Web terminals do not require tmux at runtime. The offline Bot workspace cleanup still checks for
+legacy private tmux sessions and retains candidates when it cannot verify them.
+
+Reload the Web client with the new backend. Browser refresh, tab changes and reconnection preserve
+live terminals; stopping or restarting Ash ends them. Old terminal IDs no longer attach after a
+restart. No database migration is needed and no commands are rerun.
+
+On Linux, new Web terminals default to `/bin/bash` instead of inheriting `SHELL`. To keep a different
+shell, set `ASH_PROJECT_TERMINAL_SHELL` to its absolute executable path in the Ash host environment.
+AI command sessions use a separate `ASH_AGENT_TERMINAL_SHELL` setting; neither changes Bot scripts.
 
 ## Project terminals managed by tmux (2026-11-10)
 

@@ -1,3 +1,4 @@
+import { createDelayedLoading } from '../delayed-loading';
 import { ResourceHeader } from './resource-header';
 import { IconButton } from './icon-button';
 import { Tooltip, TooltipTrigger } from './tooltip';
@@ -51,6 +52,7 @@ export function Git(props: {
     () => (history() ? { directory: props.directory, limit: limit() } : undefined),
     (source, signal) => readGitLog(source.directory, source.limit, signal),
   );
+  const initialLoading = createDelayedLoading(() => git.loading && !status());
   const selectArea = (value: string) => {
     if (!isGitArea(value)) return;
     const leavingHistory = history() && value !== 'history';
@@ -155,6 +157,11 @@ export function Git(props: {
                 </p>
               }
             >
+              <Show when={initialLoading()}>
+                <p class="resource-empty" role="status">
+                  正在读取 Git 状态…
+                </p>
+              </Show>
               <Show when={status()}>
                 <Show
                   when={files().length}
@@ -203,6 +210,7 @@ export function Git(props: {
           <GitHistory
             commits={historyLog()?.commits ?? []}
             loading={log.loading}
+            loaded={historyLog() !== undefined}
             error={log.error}
             hasMore={(historyLog()?.has_more ?? false) && limit() < MAX_LOG}
             truncated={(historyLog()?.has_more ?? false) && limit() >= MAX_LOG}

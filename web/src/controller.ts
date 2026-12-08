@@ -42,9 +42,9 @@ import {
   setProjectOrderBusy,
   orderProjects,
   projects,
+  archives,
   header,
   conversation,
-  itemContent,
   queue,
   agents,
   observeView,
@@ -58,7 +58,6 @@ import {
   type SessionRouteStatus,
 } from './store';
 import { copyText } from './clipboard';
-import { forgetAgent } from './sidebar-state';
 import { setNotice, closeDrawer, drawer } from './overlays';
 import { closeContextMenu } from './components/context-menu';
 import type { Project, Models, BranchChange, Input, TurnCursor } from './protocol';
@@ -131,7 +130,7 @@ export function initialize(navigation: NavigationPort): Controller {
   const projectSubscriptions = new Map<string, ReturnType<typeof subscriptions.retain>>();
   const dirtyDrafts = new Set<SessionView>();
   let draftTimer: ReturnType<typeof setTimeout> | undefined;
-  const dirty = new Set<typeof header>();
+  const dirty = new Set<() => void>();
   function flush() {
     if (disposed) return;
     if (frame !== null) cancelAnimationFrame(frame);
@@ -139,19 +138,25 @@ export function initialize(navigation: NavigationPort): Controller {
     const pending = [...dirty];
     dirty.clear();
     batch(() => {
-      for (const channel of pending) channel.publish();
+      for (const notify of pending) notify();
     });
   }
-  function publish(...selected: [typeof header, ...(typeof header)[]]) {
+  function schedulePublish(...notifications: (() => void)[]) {
     if (disposed) return;
-    for (const channel of selected) dirty.add(channel);
+    for (const notify of notifications) dirty.add(notify);
     if (frame === null) frame = requestAnimationFrame(flush);
+  }
+  function publish(...selected: [typeof header, ...(typeof header)[]]) {
+    schedulePublish(...selected.map((channel) => channel.publish));
   }
   function publishConversation(sessionId: string) {
     if (sessionWatched(sessionId)) publish(header, conversation);
   }
   function publishChange(event: Change) {
     switch (event.kind) {
+      case 'archives_changed':
+        publish(archives);
+        break;
       case 'history_changed':
         publishConversation(event.session_id);
         break;
@@ -173,7 +178,12 @@ export function initialize(navigation: NavigationPort): Controller {
     }
   }
   function refreshQueue(sessionId: string) {
-    void queueReader.invalidate(sessionId).then(confirmInput).catch(report);
+    void queueReader
+      .invalidate(sessionId)
+      .then(confirmInput)
+      .catch((error) => {
+        if (sessionWatched(sessionId)) report(error);
+      });
   }
   function installMetadata(metadata: ScopeFacts) {
     if (metadata.scope.kind === 'projects') {
@@ -181,8 +191,8 @@ export function initialize(navigation: NavigationPort): Controller {
       projectRegistry.clear();
       for (const project of metadata.projects) {
         projectRegistry.set(project.id, project);
-        if (!projectSubscriptions.has(project.id)) void watchProject(project.id).catch(report);
       }
+      if (!starting) void loadSidebar(startup).catch(report);
     }
     const previousBranches = new Map(
       metadata.sessions.map((session) => [session.id, facts.sessions.get(session.id)?.selected_branch_id]),
@@ -194,16 +204,42 @@ export function initialize(navigation: NavigationPort): Controller {
         (previous && BigInt(previous.revision) > BigInt(session.revision))
       )
         continue;
+      const edit = findSessionView(session.id)?.pendingBranch;
+      const content = facts.existingContent(session.id);
+      if (
+        previous &&
+        content &&
+        edit?.action === 'edit' &&
+        session.selected_branch_id === edit.params.branch_id &&
+        previous.selected_branch_id !== session.selected_branch_id
+      ) {
+        const branch = metadata.branches.find(({ id }) => id === session.selected_branch_id);
+        if (branch) {
+          if (branch.fork) content.retainEditPrefix(branch.id, branch.fork);
+        } else {
+          // A directory row can acknowledge our new branch ID before its fork arrives.
+          // The edited Turn's parent precedes the input even for an in-Turn edit.
+          const item = content.items.get(edit.target);
+          const turn = item && content.turns.get(item.turn_id);
+          if (turn?.state.kind === 'finished' && turn.state.parent)
+            content.retainEditPrefix(session.selected_branch_id, turn.state.parent);
+        }
+      }
       observeView(session);
       void notifyCompletion(previous, session);
     }
     facts.installMetadata(metadata);
-    if (metadata.scope.kind === 'session' && !facts.content(metadata.scope.session_id).sessionScope)
+    if (
+      !metadata.rowsOnly &&
+      metadata.scope.kind === 'session' &&
+      subscriptions.observesContent(metadata.scope.session_id) &&
+      !facts.content(metadata.scope.session_id).sessionScope
+    )
       facts.content(metadata.scope.session_id).observe();
     for (const session of metadata.sessions) {
       const previous = previousBranches.get(session.id);
       const current = facts.sessions.get(session.id)?.selected_branch_id;
-      if (subscriptions.identity(session.id) && previous && previous !== current) {
+      if (subscriptions.observesContent(session.id) && previous && previous !== current) {
         refreshQueue(session.id);
         void historyReader.invalidate(session.id);
       }
@@ -220,10 +256,7 @@ export function initialize(navigation: NavigationPort): Controller {
     publishConversation(id);
     const view = sessionViews.get(id);
     const project = view?.projectId ?? findSessionView(id)?.projectId ?? projectId;
-    if (project) {
-      forgetAgent(project, id);
-      forgetReadings(`${project}/${id}`);
-    }
+    if (project) forgetReadings(`${project}/${id}`);
     if (view) dirtyDrafts.delete(view);
     void forgetSessionInput(id, project).catch(report);
     subscriptions.forgetSession(id);
@@ -284,14 +317,12 @@ export function initialize(navigation: NavigationPort): Controller {
       requestAnimationFrame(() => facts.existingContent(sessionId)?.trim());
     },
     report,
-    (sessionId, changed) => {
-      if (changed === 'body') publish(itemContent);
-      else {
-        confirmInput();
-        publishConversation(sessionId);
-        publish(queue);
-      }
+    (sessionId) => {
+      confirmInput();
+      publishConversation(sessionId);
+      publish(queue);
     },
+    schedulePublish,
   );
 
   let recoveryWarning: Error | null = null;
@@ -956,9 +987,13 @@ export function initialize(navigation: NavigationPort): Controller {
     const input: Input =
       owner.uncertain?.input ?? messageInput(owner.composer.message, owner.composer.attachments);
     let messageId: string | null = null;
+    let arrivalId: string | undefined;
     const ticket = {};
     owner.inflight.send = ticket;
     const reading = paneShows(origin.paneId, owner) ? readingFor(origin.paneId, owner.key) : undefined;
+    const markArrival = (id: string) => {
+      if (reading && paneShows(origin.paneId, owner)) reading.sentInput = arrivalId = id;
+    };
     const wasFollowing = !!reading?.following;
     const scrollTop = reading?.scrollTop ?? 0;
     if (reading) reading.following = true;
@@ -982,7 +1017,11 @@ export function initialize(navigation: NavigationPort): Controller {
         if (disposed || owner.disposed || owner.inflight.send !== ticket) return;
         const view = await finishStart(owner, request);
         // If the destination was opened independently, the project now owns its next draft.
-        if (view === owner && !disposed && !view.disposed) showCreatedSession(view, sessionId);
+        if (view === owner && !disposed && !view.disposed) {
+          if (!pendingStart && paneShows(origin.paneId, owner))
+            readingFor(origin.paneId, view.key).sentInput = request.input_item_id;
+          showCreatedSession(view, sessionId);
+        }
         return;
       }
       if (sessionId === null || owner.disposed) return;
@@ -1011,6 +1050,7 @@ export function initialize(navigation: NavigationPort): Controller {
         if (!uncertain && saved?.id === messageId) await clearOperation(owner, 'uncertain', saved);
         throw new Error('分支已变化，请确认目标后重试。');
       }
+      if (!uncertain) markArrival(messageId);
       await rpc.call('session/send', {
         branch_id: branch,
         input_item_id: messageId,
@@ -1020,6 +1060,7 @@ export function initialize(navigation: NavigationPort): Controller {
       await confirmSubmission(owner, messageId);
     } catch (error) {
       if (owner.inflight.send !== ticket) return;
+      if (reading && reading.sentInput === arrivalId) reading.sentInput = undefined;
       const rejected = error instanceof RpcError && error.kind !== 'OutcomeUnknown';
       if (rejected) {
         try {
@@ -1211,6 +1252,7 @@ export function initialize(navigation: NavigationPort): Controller {
     publish(header, projects);
     try {
       await rpc.call('session/delete', { session_id: id, expected_revision: view.revision });
+      if (facts.sessionPresence(id) !== 'deleted') change({ kind: 'session_deleted', session_id: id });
     } finally {
       unlock();
       publish(header, projects);
@@ -1280,11 +1322,12 @@ export function initialize(navigation: NavigationPort): Controller {
       hydrated = true;
       resetNotice();
       const route = resolveRoute(navigation.path(), initialRoute);
-      void loadSidebar(epoch).catch(report);
+      void globalObservation.ready.catch(report);
       void loadModels().catch(report);
       await route;
       if (reconnecting && rpc.connected) await subscriptions.restore('sessions', sessionUnavailable);
       if (!rpc.connected) return;
+      void loadSidebar(epoch).catch(report);
       initialRoute = false;
       restoreTerminals();
       attempts = 0;

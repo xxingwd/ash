@@ -10,8 +10,8 @@ const browser = await chromium.launch({
 const errors = [];
 const fence = (language, source) => `\`\`\`${language}\n${source}\n\`\`\``;
 
-async function conversation(id, source) {
-  const page = await browser.newPage({ viewport: { width: 1440, height: 960 } });
+async function conversation(id, source, options = {}) {
+  const page = await browser.newPage({ viewport: { width: 1440, height: 960 }, ...options });
   page.on('pageerror', (error) => errors.push(error.message));
   const earlier = conversationTurn('earlier');
   const turn = conversationTurn(id, { parent: { kind: 'end_of_turn', turn_id: earlier.id }, running: true });
@@ -121,6 +121,118 @@ async function assertRetained(root) {
 }
 
 try {
+  for (const reducedMotion of ['no-preference', 'reduce']) {
+    const source = '正在输出：';
+    const { page, root, update } = await conversation(`markdown-typing-${reducedMotion}`, source, {
+      reducedMotion,
+      ...(reducedMotion === 'reduce' && { viewport: { width: 375, height: 812 } }),
+    });
+    const paragraph = root.locator('.markdown p');
+    await page.getByText('Earlier completed reply', { exact: true }).waitFor();
+    assert.equal(await paragraph.textContent(), source);
+    await paragraph.evaluate((node) => {
+      window.markdownTyping = [];
+      window.markdownSanitizations = 0;
+      window.earlierItemReads = 0;
+      const get = Map.prototype.get;
+      Map.prototype.get = function (key) {
+        if (key === 'earlier-text') window.earlierItemReads++;
+        return get.call(this, key);
+      };
+      const { parseFromString } = DOMParser.prototype;
+      DOMParser.prototype.parseFromString = function (input, type) {
+        if (type === 'text/html' && String(input).includes('正在输出：')) window.markdownSanitizations++;
+        return parseFromString.call(this, input, type);
+      };
+      new MutationObserver(() => window.markdownTyping.push(node.textContent)).observe(node, {
+        characterData: true,
+        childList: true,
+        subtree: true,
+      });
+    });
+    const full = `${source}中👩‍💻e\u0301文`;
+    update(full);
+    await root.getByText(full, { exact: true }).waitFor();
+    assert.deepEqual(
+      await page.evaluate(() => window.markdownTyping),
+      reducedMotion === 'reduce' ? [full] : [`${source}中`, `${source}中👩‍💻`, `${source}中👩‍💻e\u0301`, full],
+    );
+    assert.equal(
+      await page.evaluate(() => window.markdownSanitizations),
+      1,
+      'One received batch is sanitized once, not once per visible grapheme',
+    );
+    assert.equal(
+      await page.evaluate(() => window.earlierItemReads),
+      0,
+      'A body-only update does not reread an unrelated mounted Item',
+    );
+    await page.close();
+  }
+
+  {
+    // The first combining sequence straddles the 512-code-unit DOM text split.
+    const source = '字'.repeat(511);
+    const { page, root, update } = await conversation('markdown-typing-split', source, {
+      reducedMotion: 'no-preference',
+    });
+    await retainPrefix(root, ['.markdown p']);
+    await root.locator('.markdown p').evaluate((node) => {
+      window.markdownTyping = [];
+      new MutationObserver(() => {
+        const text = node.textContent.slice(511);
+        if (text) window.markdownTyping.push(text);
+      }).observe(node, { characterData: true, childList: true, subtree: true });
+    });
+    const full = `${source}e\u0301👩‍💻文`;
+    update(full);
+    await root.getByText(full, { exact: true }).waitFor();
+    assert.deepEqual(await page.evaluate(() => window.markdownTyping), [
+      'e\u0301',
+      'e\u0301👩‍💻',
+      'e\u0301👩‍💻文',
+    ]);
+    await assertRetained(root);
+    await page.close();
+  }
+
+  {
+    let source = Array.from(
+      { length: 80 },
+      (_, index) => `- Item ${index}: [guide](https://example.com) and **text**`,
+    ).join('\n');
+    const { page, root, update } = await conversation('markdown-list-cache', source);
+    const list = root.locator('.markdown ul');
+    await retainPrefix(root, ['.markdown li', '.markdown li a']);
+    await page.evaluate(() => {
+      window.markdownListSanitizations = [];
+      const { parseFromString } = DOMParser.prototype;
+      DOMParser.prototype.parseFromString = function (input, type) {
+        if (type === 'text/html' && /<li[\s>]/.test(String(input)))
+          window.markdownListSanitizations.push(String(input));
+        return parseFromString.call(this, input, type);
+      };
+    });
+    source += ' appended';
+    update(source);
+    await list.getByText('appended', { exact: false }).waitFor();
+    const sanitized = await page.evaluate(() => window.markdownListSanitizations);
+    assert.equal(sanitized.length, 1, 'One changed list item enters the sanitizer');
+    assert.match(sanitized[0], /Item 79:/);
+    assert.doesNotMatch(sanitized[0], /Item 0:/, 'Stable prefix items are not sanitized again');
+    await assertRetained(root);
+
+    // A blank line makes the existing list loose, changing the markup of earlier items too.
+    source += '\n\n- Read [resolved][docs].\n\n[docs]: https://example.com/docs';
+    update(source);
+    const link = list.getByRole('link', { name: 'resolved' });
+    await link.waitFor();
+    assert.equal(await link.getAttribute('href'), 'https://example.com/docs');
+    assert.equal(await list.locator('li').first().locator('p').count(), 1);
+    assert.equal(await list.locator('li').count(), 81);
+    await page.close();
+  }
+
   {
     const source = `Stable paragraph for selection.\n\n${fence('javascript', 'const answer = 42;')}\n\nGrowing tail`;
     const { page, root, update } = await conversation('markdown-prefix', source);
@@ -155,6 +267,40 @@ try {
     update(`${growing}\`\`\`\n\nFinished code.`, true);
     await root.getByText('Finished code.', { exact: true }).waitFor();
     await assertRetained(root);
+    await page.close();
+  }
+
+  {
+    const lines = Array.from(
+      { length: 200 },
+      (_, index) => `const result${index}: number = transform(input + ${index}) * 2;`,
+    );
+    const source = `\`\`\`typescript\n${lines.join('\n')}\n`;
+    const { page, root, update } = await conversation('markdown-code-prefix', source);
+    const code = root.locator('code[data-language="typescript"]');
+    const colored = code.locator('span[style]');
+    await colored.filter({ hasText: 'result199' }).waitFor();
+    await root.locator('[data-copy-code]').focus();
+    await retainPrefix(root, ['code[data-language] span[style]', '.code-card', 'code', '[data-copy-code]']);
+    await code.evaluate((node) => {
+      const stable = new Set(Array.from(node.querySelectorAll('span[style]')).slice(0, 100));
+      window.markdownPrefixStyleReads = 0;
+      const { getAttribute } = Element.prototype;
+      Element.prototype.getAttribute = function (name) {
+        if (name === 'style' && stable.has(this)) window.markdownPrefixStyleReads++;
+        return getAttribute.call(this, name);
+      };
+    });
+    const appended = 'const finalMarker = 42;';
+    update(`${source}${appended}\n`);
+    await colored.filter({ hasText: 'finalMarker' }).waitFor();
+    assert.equal(
+      await page.evaluate(() => window.markdownPrefixStyleReads),
+      0,
+      'Appending one line does not compare styles on the stable highlighter prefix',
+    );
+    await assertRetained(root);
+    assert.equal(await code.textContent(), `${lines.join('\n')}\n${appended}`);
     await page.close();
   }
 
@@ -215,22 +361,21 @@ try {
     await retainPrefix(root, ['.markdown p']);
     source += '\n| --- | --- |\n| Streaming | Ready |\n\n- First item';
     update(source);
-    await root.locator('table tbody td').first().waitFor();
+    await root.getByText('First item', { exact: true }).waitFor();
     assert.deepEqual(await root.locator('table th').allTextContents(), ['Feature', 'State']);
     assert.deepEqual(await root.locator('table td').allTextContents(), ['Streaming', 'Ready']);
-    await root.getByText('First item', { exact: true }).waitFor();
     await assertRetained(root);
     source += '\n- Second item\n  - Nested item\n\n1. Ordered first\n2. Ordered second';
     update(source);
-    await root.locator('ul ul li').waitFor();
+    await root.getByText('Ordered second', { exact: true }).waitFor();
     assert.equal(await root.locator('ul ul li').textContent(), 'Nested item');
     assert.deepEqual(await root.locator('ol > li').allTextContents(), ['Ordered first', 'Ordered second']);
     await assertRetained(root);
     assert.equal(await root.locator('a').count(), 0, 'An unresolved reference is not an active link');
     source += '\n\n[docs]: https://example.com/streaming "Streaming guide"\n\nReference resolved.';
     update(source);
+    await root.getByText('Reference resolved.', { exact: true }).waitFor();
     const link = root.getByRole('link', { name: 'guide', exact: true });
-    await link.waitFor();
     assert.equal(await link.getAttribute('href'), 'https://example.com/streaming');
     assert.equal(await link.getAttribute('title'), '在侧栏预览网页');
     await assertRetained(root);

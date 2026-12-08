@@ -1,0 +1,33 @@
+.row {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: var(--space-2);
+  min-inline-size: 0;
+  min-block-size: var(--transcript-row-height);
+  color: var(--muted);
+  font-size: var(--font-size-label);
+  line-height: var(--line-height-body);
+  white-space: nowrap;
+}
+.name {
+  min-inline-size: 0;
+  max-inline-size: 45%;
+  overflow: clip;
+}
+.preview {
+  flex: 1;
+  min-inline-size: 0;
+  overflow: hidden;
+}
+.content {
+  display: inline-block;
+  inline-size: max-content;
+}
+.description {
+  font-family: var(--font-code);
+}
+.fade {
+  /* Mask the text shimmer and text together, leaving the sibling disclosure icon intact. */
+  mask-image: linear-gradient(to right, currentColor calc(100% - 0.8em), transparent);
+}

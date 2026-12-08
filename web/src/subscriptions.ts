@@ -25,13 +25,27 @@ type Observation = {
   token: number;
   scope: Scope;
   users: number;
+  contentUsers: number;
+  contentStarted?: boolean;
   registered?: boolean;
   id?: string;
   pending?: Promise<void>;
   failure?: Error;
+  failed?: boolean;
   projects?: Project[];
   version: number;
   metadata?: Promise<void>;
+  root?: string;
+  changedSessions: Set<string>;
+  sessionReads?: Promise<void>;
+};
+type ProjectRead = {
+  result: Promise<Project>;
+  invalidated?: true;
+};
+type MemberRead = {
+  users: number;
+  pending: Promise<void>;
 };
 type DetailDemand = {
   key: string;
@@ -52,6 +66,8 @@ type DetailDemand = {
 export class Subscriptions {
   private readonly desired = new Map<string, Observation>();
   private generation = 0;
+  private readonly projectReads = new Map<string, ProjectRead>();
+  private readonly memberReads = new Map<string, MemberRead>();
   private serial = 0;
   targetBranchScope: (sessionId: string) => object | undefined = () => undefined;
   private readonly detailDemands = new Map<string, DetailDemand>();
@@ -78,6 +94,10 @@ export class Subscriptions {
     const observation = this.desired.get(JSON.stringify(scope));
     return !!observation?.id && !observation.pending && !observation.failure;
   }
+  isFailed(scope: Scope) {
+    this.status[0]();
+    return !!this.desired.get(JSON.stringify(scope))?.failed;
+  }
   sessionFailure(sessionId: string) {
     this.status[0]();
     const key = JSON.stringify({ kind: 'session', session_id: sessionId });
@@ -102,17 +122,36 @@ export class Subscriptions {
     private readonly client: RpcClient,
     readonly directory = new SessionDirectory(),
   ) {}
-  retain(scope: Scope) {
+  retain(scope: Scope, content = true) {
     const key = JSON.stringify(scope);
     let observation = this.desired.get(key);
     if (!observation) {
-      observation = { scope, users: 0, version: 0, token: ++this.serial };
+      observation = {
+        scope,
+        users: 0,
+        contentUsers: 0,
+        version: 0,
+        token: ++this.serial,
+        changedSessions: new Set(),
+      };
       this.desired.set(key, observation);
     }
     observation.users++;
+    const sessionId = scope.kind === 'session' && content ? scope.session_id : undefined;
+    if (sessionId) observation.contentUsers++;
     const current = observation;
     let released = false;
-    const ensure = () => this.ensure(key, current);
+    const ensure = () => {
+      const pending = this.ensure(key, current);
+      if (sessionId && current.registered && !current.contentStarted) {
+        current.contentStarted = true;
+        this.opened(sessionId);
+        if (!current.pending && current.id) this.ready(sessionId);
+      }
+      return content
+        ? pending
+        : pending.then(() => (current.root ? this.memberReads.get(current.root)?.pending : undefined));
+    };
     return {
       get ready() {
         return released ? Promise.resolve() : ensure();
@@ -123,9 +162,19 @@ export class Subscriptions {
       release: () => {
         if (released) return;
         released = true;
+        if (sessionId && --current.contentUsers === 0 && current.contentStarted) {
+          current.contentStarted = false;
+          this.released(sessionId, true);
+        }
         if (--current.users === 0) this.retire(key, current);
       },
     };
+  }
+  retainCollaboration(sessionId: string) {
+    return this.retain({ kind: 'session', session_id: sessionId }, false);
+  }
+  observesContent(sessionId: string) {
+    return !!this.desired.get(JSON.stringify({ kind: 'session', session_id: sessionId }))?.contentStarted;
   }
   forgetSession(id: string) {
     const key = JSON.stringify({ kind: 'session', session_id: id });
@@ -138,8 +187,12 @@ export class Subscriptions {
   private retire(key: string, observation: Observation) {
     if (this.desired.get(key) !== observation) return;
     this.desired.delete(key);
-    if (observation.scope.kind === 'session') {
+    if (observation.scope.kind === 'session' && observation.contentStarted) {
       this.released(observation.scope.session_id, true);
+    }
+    if (observation.root) {
+      const members = this.memberReads.get(observation.root);
+      if (members && --members.users === 0) this.memberReads.delete(observation.root);
     }
     this.publish();
     if (observation.registered && this.client.connected)
@@ -147,6 +200,8 @@ export class Subscriptions {
   }
   reset(reason: 'disconnect' | 'dispose' = 'disconnect') {
     this.generation++;
+    this.projectReads.clear();
+    this.memberReads.clear();
     for (const lease of this.detailDemands.values()) {
       lease.version++;
       lease.pending = undefined;
@@ -157,16 +212,99 @@ export class Subscriptions {
       observation.registered = false;
       observation.pending = undefined;
       observation.metadata = undefined;
+      observation.root = undefined;
+      observation.changedSessions.clear();
+      observation.sessionReads = undefined;
       observation.version++;
       observation.failure = undefined;
+      observation.failed = false;
       observation.projects = undefined;
-      if (observation.scope.kind === 'session') {
+      if (observation.scope.kind === 'session' && observation.contentStarted) {
+        observation.contentStarted = false;
         const id = observation.scope.session_id;
         if (reason === 'disconnect') this.interrupted(id);
         else this.released(id, false);
       }
     }
     this.publish();
+  }
+  private readMembers(observation: Observation) {
+    const scope = observation.scope;
+    if (scope.kind !== 'session') return;
+    const root = this.directory.sessions.get(scope.session_id)?.root_id;
+    if (!root) return;
+    const current = this.memberReads.get(root);
+    if (observation.root !== root) {
+      observation.root = root;
+      if (current) current.users++;
+    }
+    if (current) return current.pending;
+    const known = [...this.directory.sessions.values()].filter((row) => row.root_id === root);
+    const previous = new Map(known.map((row) => [row.id, row]));
+    const members: MemberRead = {
+      users: [...this.desired.values()].filter((member) => member.root === root).length,
+      pending: this.client
+        .call<Session[]>('session/collaboration', { session_id: scope.session_id })
+        .then((rows) => {
+          if (this.memberReads.get(root) !== members) return;
+          const sessions = rows.filter((row) => this.directory.sessions.get(row.id) === previous.get(row.id));
+          this.metadata({ scope, projects: [], sessions, branches: [], rowsOnly: true });
+          const present = new Set(rows.map((row) => row.id));
+          for (const row of known)
+            if (!present.has(row.id) && this.directory.sessions.get(row.id) === row)
+              this.change({ kind: 'session_deleted', session_id: row.id });
+        })
+        .catch((error) => {
+          if (this.memberReads.get(root) !== members) return;
+          this.memberReads.delete(root);
+          this.detailError(error);
+        }),
+    };
+    this.memberReads.set(root, members);
+    return members.pending;
+  }
+  private queueSessionRead(key: string, observation: Observation, sessionId: string) {
+    observation.changedSessions.add(sessionId);
+    if (!observation.id || observation.sessionReads) return;
+    const generation = this.generation;
+    const valid = () => generation === this.generation && this.desired.get(key) === observation;
+    const pending = Promise.resolve()
+      .then(async () => {
+        await observation.pending;
+        await observation.metadata;
+        const root = observation.root && this.memberReads.get(observation.root);
+        if (root) await root.pending;
+        const scope = observation.scope;
+        while (valid() && observation.changedSessions.size) {
+          const id = observation.changedSessions.values().next().value!;
+          observation.changedSessions.delete(id);
+          try {
+            const session = await this.client.call<Session>('session/read', { session_id: id });
+            if (
+              valid() &&
+              (scope.kind === 'project'
+                ? session.project_id === scope.project_id && !session.parent_id
+                : session.root_id === observation.root)
+            )
+              this.metadata({ scope, projects: [], sessions: [session], branches: [], rowsOnly: true });
+          } catch (error) {
+            if (!valid()) return;
+            if (error instanceof RpcError && error.kind === 'NotFound')
+              this.change({ kind: 'session_deleted', session_id: id });
+            else this.detailError(error);
+          }
+        }
+      })
+      .catch((error) => {
+        if (valid()) this.detailError(error);
+      })
+      .finally(() => {
+        if (observation.sessionReads !== pending) return;
+        observation.sessionReads = undefined;
+        const dirty = observation.changedSessions.values().next().value;
+        if (valid() && observation.id && dirty) this.queueSessionRead(key, observation, dirty);
+      });
+    observation.sessionReads = pending;
   }
   identity(sessionId: string) {
     this.status[0]();
@@ -414,6 +552,34 @@ export class Subscriptions {
       for (const lease of this.detailDemands.values())
         if (lease.users && this.identity(lease.observed)) await this.loadDetail(lease);
   }
+  private invalidateProjectRead(projectId: string) {
+    const read = this.projectReads.get(projectId);
+    if (!read) return;
+    read.invalidated = true;
+    this.projectReads.delete(projectId);
+  }
+  private async readProject(projectId: string, current: () => boolean): Promise<Project> {
+    for (;;) {
+      let read = this.projectReads.get(projectId);
+      if (!read) {
+        const started: ProjectRead = {
+          result: Promise.resolve(this.client.call<Project>('project/read', { project_id: projectId })),
+        };
+        this.projectReads.set(projectId, started);
+        const release = () => {
+          if (this.projectReads.get(projectId) === started) this.projectReads.delete(projectId);
+        };
+        void started.result.then(release, release);
+        read = started;
+      }
+      try {
+        const project = await read.result;
+        if (!read.invalidated || !current()) return project;
+      } catch (error) {
+        if (!read.invalidated || !current()) throw error;
+      }
+    }
+  }
   private invalidateMetadata(key: string, observation: Observation) {
     observation.version++;
     if (!observation.id || observation.metadata) return observation.metadata;
@@ -423,6 +589,7 @@ export class Subscriptions {
     const pending = (async () => {
       while (valid()) {
         const version = observation.version;
+        const current = () => valid() && version === observation.version;
         const scope = observation.scope;
         let projects: Project[] = [],
           sessions: Session[] = [],
@@ -431,14 +598,14 @@ export class Subscriptions {
         const known =
           scope.kind === 'project'
             ? [...this.directory.sessions.values()].filter(
-                (session) => session.project_id === scope.project_id,
+                (session) => session.project_id === scope.project_id && !session.parent_id,
               )
             : [];
         try {
           if (scope.kind === 'projects') projects = await this.client.call<Project[]>('project/list');
           else if (scope.kind === 'project') {
             const [project, rows] = await Promise.all([
-              this.client.call<Project>('project/read', { project_id: scope.project_id }).catch((error) => {
+              this.readProject(scope.project_id, current).catch((error) => {
                 if (error instanceof RpcError && error.kind === 'NotFound') return undefined;
                 throw error;
               }),
@@ -464,20 +631,17 @@ export class Subscriptions {
             ).filter((session): session is Session => !!session);
           } else {
             const session = await this.client.call<Session>('session/read', { session_id: scope.session_id });
-            const [rows, paths] = await Promise.all([
-              this.client.call<Session[]>('session/collaboration', { session_id: scope.session_id }),
-              this.client.call<Branch[]>('session/branches', { session_id: scope.session_id }),
-            ]);
+            const paths = await this.client.call<Branch[]>('session/branches', {
+              session_id: scope.session_id,
+            });
             const verified = await this.client.call<Session>('session/read', {
               session_id: scope.session_id,
             });
-            if (session.revision !== verified.revision) continue;
-            sessions = [verified, ...rows.filter((row) => row.id !== verified.id)];
+            if (!current() || session.revision !== verified.revision) continue;
+            sessions = [verified];
             branches = paths;
             try {
-              projects = [
-                await this.client.call<Project>('project/read', { project_id: session.project_id }),
-              ];
+              projects = [await this.readProject(session.project_id, current)];
             } catch (error) {
               if (!(error instanceof RpcError) || error.kind !== 'NotFound') throw error;
             }
@@ -512,9 +676,21 @@ export class Subscriptions {
     if (observation.id) return Promise.resolve();
     const generation = this.generation;
     const valid = () => generation === this.generation && this.desired.get(key) === observation;
+    observation.failed = false;
     observation.pending = (async () => {
       const registering = this.client.subscribe(observation.scope, (event) => {
         if (!valid()) return;
+        const scope = observation.scope;
+        if (event.kind === 'project_changed') this.invalidateProjectRead(event.project_id);
+        if (event.kind === 'projects_changed')
+          for (const projectId of this.projectReads.keys()) this.invalidateProjectRead(projectId);
+        if (
+          event.kind === 'session_changed' &&
+          (scope.kind === 'project' || (scope.kind === 'session' && event.session_id !== scope.session_id))
+        ) {
+          this.queueSessionRead(key, observation, event.session_id);
+          return;
+        }
         if (
           [
             'project_changed',
@@ -528,25 +704,31 @@ export class Subscriptions {
             if (valid()) this.detailError(error);
           });
         } else {
-          if (event.kind === 'session_deleted')
-            void this.invalidateMetadata(key, observation)?.catch((error) => {
-              if (valid()) this.detailError(error);
-            });
+          if (event.kind === 'session_deleted') observation.changedSessions.delete(event.session_id);
           this.change(event);
         }
       });
       observation.registered = true;
-      if (observation.scope.kind === 'session') this.opened(observation.scope.session_id);
+      if (observation.scope.kind === 'session' && observation.contentUsers) {
+        observation.contentStarted = true;
+        this.opened(observation.scope.session_id);
+      }
       await registering;
       if (!valid()) return;
       observation.id = key;
       await this.invalidateMetadata(key, observation);
       if (!valid()) return;
       this.publish();
-      if (observation.scope.kind === 'session') this.ready(observation.scope.session_id);
+      if (observation.scope.kind === 'session') {
+        if (observation.contentStarted) this.ready(observation.scope.session_id);
+        void this.readMembers(observation);
+      }
+      const dirty = observation.changedSessions.values().next().value;
+      if (dirty) this.queueSessionRead(key, observation, dirty);
     })()
       .catch((error: unknown) => {
         if (valid() && this.client.connected) {
+          observation.failed = true;
           if (observation.registered) {
             observation.registered = false;
             void this.client.unsubscribe(observation.scope).catch(() => {});

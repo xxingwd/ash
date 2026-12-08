@@ -40,6 +40,7 @@ function session(id: string, extra: Partial<Session> = {}): Session {
     stopping: false,
     usage: { input_tokens: 0, output_tokens: 0, generation_ms: 0 },
     current_step: null,
+    child_count: 0,
     ...extra,
   };
 }

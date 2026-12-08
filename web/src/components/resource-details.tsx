@@ -8,11 +8,18 @@ export function ResourceDetails(props: {
   state: ReturnType<typeof createDetails>;
   shown?: PreviewTarget;
   empty: string;
+  pending: boolean;
+  loading: boolean;
   navigation?: JSX.Element;
 }) {
   return (
     <>
-      <Show when={!props.shown}>
+      <Show when={props.pending && props.loading}>
+        <p class="resource-empty" role="status">
+          正在读取资源…
+        </p>
+      </Show>
+      <Show when={!props.shown && !props.pending}>
         <p class="resource-empty">{props.empty}</p>
       </Show>
       <For each={props.state.entries()}>

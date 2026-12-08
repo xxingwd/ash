@@ -5,8 +5,12 @@ type State =
   | { kind: 'connecting' }
   | { kind: 'connected' }
   | { kind: 'error'; message: string };
-type Event = { type: 'ready' } | { type: 'detached' } | { type: 'error'; message: string };
 type Size = { cols: number; rows: number };
+type Event =
+  | { type: 'ready' }
+  | ({ type: 'size' } & Size)
+  | { type: 'detached' }
+  | { type: 'error'; message: string };
 
 const MAX_RETRIES = 3;
 const INPUT_LIMIT = 64 * 1024;
@@ -19,6 +23,21 @@ function parseEvent(raw: string): Event {
       case 'ready':
       case 'detached':
         return { type: value.type };
+      case 'size': {
+        const { cols, rows } = value as Partial<Size>;
+        if (
+          typeof cols === 'number' &&
+          Number.isInteger(cols) &&
+          cols >= 2 &&
+          cols <= 500 &&
+          typeof rows === 'number' &&
+          Number.isInteger(rows) &&
+          rows >= 1 &&
+          rows <= 200
+        )
+          return { type: 'size', cols, rows };
+        break;
+      }
       case 'error':
         if ('message' in value && typeof value.message === 'string')
           return { type: 'error', message: value.message };
@@ -31,7 +50,8 @@ function parseEvent(raw: string): Event {
 export function createTerminalConnection(options: {
   identity: { project_id: string; terminal_id: string };
   initialize: () => Promise<void>;
-  size: () => Size | undefined;
+  proposedSize: () => Size | undefined;
+  applySize: (size: Size) => void;
   output: (bytes: Uint8Array, consumed: () => void) => void;
   connecting: () => void;
   ready: () => void;
@@ -100,8 +120,8 @@ export function createTerminalConnection(options: {
   }
   function resize() {
     if (socket?.readyState !== WebSocket.OPEN) return;
-    const size = options.size();
-    if (!size || size.cols < 1 || size.rows < 1) return;
+    const size = options.proposedSize();
+    if (!size) return;
     const next = JSON.stringify({ type: 'resize', cols: size.cols, rows: size.rows });
     if (next === sentSize) return;
     sentSize = next;
@@ -120,6 +140,7 @@ export function createTerminalConnection(options: {
       url.search = new URLSearchParams(options.identity).toString();
       const connection = new WebSocket(url);
       socket = connection;
+      let hasSize = false;
       connection.binaryType = 'arraybuffer';
       timer = setTimeout(() => fail('连接终端超时，请重试。', true), CONNECT_TIMEOUT);
       connection.onopen = () => {
@@ -128,6 +149,10 @@ export function createTerminalConnection(options: {
       connection.onmessage = (event) => {
         if (socket !== connection) return;
         if (event.data instanceof ArrayBuffer) {
+          if (!hasSize) {
+            fail('终端未提供画面尺寸', false);
+            return;
+          }
           const bytes = new Uint8Array(event.data);
           options.output(bytes, () => {
             // A previous xterm write may finish after disconnect or reconnect.
@@ -145,6 +170,11 @@ export function createTerminalConnection(options: {
               setState({ kind: 'connected' });
               sendQueuedInput();
               options.ready();
+              break;
+            case 'size':
+              if (state().kind !== 'connected') throw new Error('终端尚未就绪');
+              hasSize = true;
+              options.applySize({ cols: message.cols, rows: message.rows });
               break;
             case 'detached':
               fail('终端客户端已分离，请重新连接。', false);

@@ -156,10 +156,9 @@ async function liveProcessAndVirtualization(browser) {
     await waitForApp(page);
     const entry = page.locator('[data-turn="live-54"]');
     const group = entry.locator('[data-process-group]').first();
-    const toggle = group.getByRole('button', { name: '展开过程分组', exact: true });
-    if (await toggle.isVisible()) await toggle.click();
-    const viewport = group.locator('.process-window');
-    await viewport.locator('[data-item="thought-40"]').waitFor();
+    await group.getByRole('button', { name: '展开过程分组', exact: true }).click();
+    const viewport = entry.locator('.process-window');
+    await group.locator('[data-item="thought-40"]').waitFor();
     await frames();
     // Activate the overlay as a real reader, then return to its tail before dragging.
     await viewport.hover();
@@ -169,7 +168,7 @@ async function liveProcessAndVirtualization(browser) {
       const host = document.querySelector('[data-turn="live-54"] .process-window');
       return host && host.scrollHeight - host.clientHeight - host.scrollTop <= 1;
     });
-    const thumb = group.locator('.scroll-thumb').first();
+    const thumb = viewport.locator(':scope > .scroll-overlay .scroll-thumb');
     await thumb.hover();
     const box = await thumb.boundingBox();
     assert.ok(box, 'The process scrollbar thumb is visible');
@@ -189,8 +188,8 @@ async function liveProcessAndVirtualization(browser) {
       gap: node.scrollHeight - node.clientHeight - node.scrollTop,
     }));
     assert.ok(dragged.gap > 24, 'Dragging the live process thumb leaves the tail');
-    const visibleId = await viewport.evaluate((node) => {
-      const bounds = node.getBoundingClientRect();
+    const visibleId = await group.evaluate((node) => {
+      const bounds = node.closest('.process-window').getBoundingClientRect();
       return [...node.querySelectorAll('[data-item]')]
         .find((item) => {
           const box = item.getBoundingClientRect();
@@ -201,7 +200,7 @@ async function liveProcessAndVirtualization(browser) {
     const visibleItem = items.find((item) => item.id === visibleId);
     assert.ok(visibleItem, 'A process member is visible after the drag');
     update(2, visibleItem);
-    await viewport.locator(`[data-item="${visibleId}"]`).getByText('2s', { exact: false }).waitFor();
+    await group.locator(`[data-item="${visibleId}"]`).getByText('2s', { exact: false }).waitFor();
     await frames();
     assert.equal(
       await viewport.evaluate((node) => node.scrollTop),
@@ -220,7 +219,7 @@ async function liveProcessAndVirtualization(browser) {
     await page.evaluate(() => {
       const entry = document.querySelector('[data-turn="live-54"]');
       const outside = entry.querySelector('[data-item="live-input"] .prose').firstChild;
-      const inside = entry.querySelector('[data-item="thought-39"] button').firstChild;
+      const inside = entry.querySelector('[data-process-group] [data-item="thought-39"] button').firstChild;
       getSelection().setBaseAndExtent(outside, 0, inside, inside.textContent.length);
       const watched = [outside, inside];
       window.scrollSelection = { outside, inside, end: inside.textContent.length, removals: 0 };
@@ -266,7 +265,7 @@ async function liveProcessAndVirtualization(browser) {
     });
 
     // More than 40 Turns enables MessageList virtualization. Focus protects the body offscreen.
-    const focused = entry.locator('[data-item="thought-40"] button').first();
+    const focused = group.locator('[data-item="thought-40"] button').first();
     await focused.focus();
     const handle = await focused.elementHandle();
     await page.locator('#conversation').evaluate((node) => {

@@ -1,3 +1,4 @@
+import { createDelayedLoading } from '../delayed-loading';
 import { useWorkspace } from '../workspace-context';
 import { Button } from '@kobalte/core/button';
 import { createEffect, onCleanup, onMount, Show, untrack } from 'solid-js';
@@ -28,25 +29,25 @@ export function TerminalPanel(props: {
     focusPending = false;
   let focused: Element | null = null;
   let initialization: Promise<void> | undefined;
-  const fitTerminal = () => {
+  const measureTerminal = () => {
     const element = terminal?.element;
     const screen = element?.querySelector<HTMLElement>('.xterm-screen');
-    if (!terminal || !element || !screen || !fit) return;
-    // Always measure from the minimum inset, never from the previous remainder.
+    if (!terminal || !element || !screen || !fit || !host.clientWidth || !host.clientHeight) return;
+    // Read the stylesheet inset, not the centering remainder from the last layout.
     element.style.removeProperty('padding');
     const inset = parseFloat(getComputedStyle(element).paddingTop);
     const proposed = fit.proposeDimensions();
-    if (!proposed) return;
-    const cellWidth = screen.getBoundingClientRect().width / terminal.cols;
-    if (cellWidth <= 0) return;
-    // xterm 6 overlays its scrollbar; FitAddon still reserves a scrollbar gutter.
-    const cols = Math.min(500, Math.max(2, Math.floor((host.clientWidth - inset * 2) / cellWidth)));
-    const rows = Math.min(200, Math.max(1, proposed.rows));
-    if (terminal.cols !== cols || terminal.rows !== rows) terminal.resize(cols, rows);
     const bounds = screen.getBoundingClientRect();
+    const cellWidth = bounds.width / terminal.cols;
     const horizontal = Math.max(inset, (host.clientWidth - bounds.width) / 2);
     const vertical = Math.max(inset, (host.clientHeight - bounds.height) / 2);
     element.style.padding = `${vertical}px ${horizontal}px`;
+    if (!proposed || cellWidth <= 0) return;
+    // xterm 6 overlays its scrollbar; FitAddon still reserves a scrollbar gutter.
+    return {
+      cols: Math.min(500, Math.max(2, Math.floor((host.clientWidth - inset * 2) / cellWidth))),
+      rows: Math.min(200, Math.max(1, proposed.rows)),
+    };
   };
   async function initialize() {
     const [{ Terminal }, { FitAddon }, { WebLinksAddon }] = await Promise.all([
@@ -59,7 +60,7 @@ export function TerminalPanel(props: {
     terminal = new Terminal({
       fontSize: 13,
       fontFamily: getComputedStyle(host).getPropertyValue('--font-code'),
-      scrollback: 5000,
+      scrollback: 1000,
       cursorBlink: true,
       allowProposedApi: false,
     });
@@ -93,9 +94,14 @@ export function TerminalPanel(props: {
         initialization = undefined;
         throw cause;
       })),
-    size: () => {
-      fitTerminal();
-      return terminal ? { cols: terminal.cols, rows: terminal.rows } : undefined;
+    proposedSize: measureTerminal,
+    applySize: ({ cols, rows }) => {
+      // An empty write orders the resize between the preceding and following VT bytes.
+      terminal?.write('', () => {
+        if (disposed || !terminal) return;
+        terminal.resize(cols, rows);
+        measureTerminal();
+      });
     },
     output: (bytes, consumed) => {
       if (terminal) terminal.write(bytes, consumed);
@@ -114,6 +120,7 @@ export function TerminalPanel(props: {
     const state = connection.state();
     return state.kind === 'disconnected' ? 'idle' : state.kind;
   };
+  const connecting = createDelayedLoading(() => status() === 'connecting');
   const error = () => {
     const state = connection.state();
     return state.kind === 'error' ? state.message : '';
@@ -122,7 +129,6 @@ export function TerminalPanel(props: {
     cancelAnimationFrame(frame);
     frame = requestAnimationFrame(() => {
       if (disposed || !host.clientWidth || !host.clientHeight) return;
-      fitTerminal();
       connection.resize();
     });
   };
@@ -198,7 +204,7 @@ export function TerminalPanel(props: {
   return (
     <div class="resource-pane terminal-pane" data-status={status()} aria-busy={status() === 'connecting'}>
       <div class="terminal-host" ref={host} classList={{ 'terminal-inactive': status() === 'idle' }} />
-      <Show when={status() === 'connecting'}>
+      <Show when={connecting()}>
         <p class="terminal-connecting" role="status">
           <Spinner /> 正在连接终端…
         </p>

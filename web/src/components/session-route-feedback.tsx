@@ -2,21 +2,25 @@ import { A } from '@solidjs/router';
 import { Button } from '@kobalte/core/button';
 import { Show } from 'solid-js';
 import { actions } from '../actions';
+import { createDelayedLoading } from '../delayed-loading';
 import type { SessionRouteStatus } from '../store';
 import { Icon, Spinner } from './icon';
 import { ScrollArea } from './scroll-area';
 import styles from './session-route-feedback.module.css';
 
 export function SessionRouteFeedback(props: { kind: SessionRouteStatus['kind'] }) {
+  const loading = createDelayedLoading(() => props.kind === 'loading');
   return (
     <ScrollArea>
       <div class={styles.state}>
         <Show
           when={props.kind !== 'loading'}
           fallback={
-            <p class={styles.loading} role="status">
-              <Spinner /> 正在加载会话…
-            </p>
+            <Show when={loading()}>
+              <p class={styles.loading} role="status">
+                <Spinner /> 正在加载会话…
+              </p>
+            </Show>
           }
         >
           <span class={styles.mark} aria-hidden="true">

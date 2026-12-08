@@ -16,6 +16,7 @@ const documents = [
   '> - a\n| a | ',
   'Heading\n---\n\n| A | B |\n|---|---|\n| one | two |\n\nEnd',
   '- a\n\n- b\n\n  continuation\n\n  1. nested\n  2. second\n\nEnd',
+  '3. [x] [guide][id]\n4. `src/app.ts` and **bold**\n\n   - nested\n\n[id]: https://example.com',
   '> quote\n>\n> - nested\n> - list\n\nEnd',
   '```rust\nlet literal = "**<script>**";\n```\n\nEnd',
   '~~~mermaid\nflowchart LR\n A --> B\n~~~~\n\nAfter\n\nMore',
@@ -71,6 +72,22 @@ test('frozen blocks keep identity and later chunks lex only the remaining tail',
       lexer.mock.calls.every(([text]) => text.length < 100),
       'Stable prose is not passed back to Marked',
     );
+  } finally {
+    lexer.mockRestore();
+  }
+});
+
+test('an unrepaired active list reuses its first lexing pass', () => {
+  const stream = createMarkdownStream();
+  const source = '- **First**\n- Second\n- Third';
+  stream.update(source, true);
+  const lexer = vi.spyOn(format, 'markdownTokens');
+  try {
+    const next = `${source} item`;
+    assert.equal(lexer.mock.calls.length, 0);
+    const rendered = projected(stream, next, true);
+    assert.deepEqual(lexer.mock.calls, [[next]]);
+    assert.equal(rendered, format.markdown(next, true));
   } finally {
     lexer.mockRestore();
   }

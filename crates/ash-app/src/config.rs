@@ -19,3 +19,16 @@ impl Default for AppConfig {
         }
     }
 }
+
+#[cfg(unix)]
+pub(crate) fn terminal_shell(variable: &str) -> std::io::Result<PathBuf> {
+    let shell =
+        std::env::var_os(variable).map_or_else(|| PathBuf::from("/bin/bash"), PathBuf::from);
+    if !shell.is_absolute() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{variable} must be an absolute executable path"),
+        ));
+    }
+    Ok(shell)
+}

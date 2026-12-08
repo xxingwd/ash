@@ -1,3 +1,4 @@
+import { createDelayedLoading } from '../delayed-loading';
 import { Button } from '@kobalte/core/button';
 import { TextField } from '@kobalte/core/text-field';
 import { createSignal, For, onCleanup, onMount, Show } from 'solid-js';
@@ -65,7 +66,7 @@ function History(props: { botId: string; schedule: Schedule }) {
     if (busy()) return;
     setBusy(true);
     setError('');
-    setDetail(undefined);
+    if (detail()?.scheduled_at !== at) setDetail(undefined);
     try {
       const result = await loadRun(props.botId, props.schedule.id, at, lifetime.signal);
       lifetime.signal.throwIfAborted();
@@ -148,6 +149,7 @@ export function BotSchedules(props: { botId: string }) {
   onCleanup(() => lifetime.abort());
   const [schedules, setSchedules] = createSignal<Schedule[]>();
   const [busy, setBusy] = createSignal(false);
+  const visibleLoading = createDelayedLoading(() => busy() && !schedules());
   const [error, setError] = createSignal('');
   const [editing, setEditing] = createSignal<Schedule | null>();
   const [history, setHistory] = createSignal<Schedule>();
@@ -293,7 +295,7 @@ export function BotSchedules(props: { botId: string }) {
       <Show
         when={schedules()}
         fallback={
-          <Show when={busy()}>
+          <Show when={visibleLoading()}>
             <p role="status">正在读取任务…</p>
           </Show>
         }

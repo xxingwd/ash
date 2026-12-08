@@ -1,19 +1,19 @@
 import { batch, createEffect, createMemo, createSignal, onCleanup, untrack, type Accessor } from 'solid-js';
-import type { ItemCursor, ItemPosition } from './protocol';
+import type { ItemCursor, ItemPosition, TimelinePage } from './protocol';
 import { facts, conversation } from './store';
 import { subscriptions } from './subscriptions';
-import { sameTimeline, timelineStart } from './timeline';
+import { sameTimeline, timelineStart, type DirectoryRow } from './timeline';
 
 type Target = { observed: string; session: string; turn: string };
 type ReadState =
   | { kind: 'idle' }
   | { kind: 'loading'; position: ItemPosition }
   | { kind: 'failed'; position: ItemPosition; message: string };
-type ReadOutcome = 'loaded' | 'failed' | 'skipped';
+type ReadOutcome<T> = { kind: 'loaded'; page: T } | { kind: 'failed' | 'skipped' };
 
-function createPageRead(
+function createPageRead<T>(
   target: Accessor<Target | undefined>,
-  request: (target: Target, position: ItemPosition, current: () => boolean) => Promise<unknown>,
+  request: (target: Target, position: ItemPosition, current: () => boolean) => Promise<T>,
 ) {
   const [state, setState] = createSignal<ReadState>({ kind: 'idle' });
   let serial = 0;
@@ -44,31 +44,31 @@ function createPageRead(
     disposed = true;
     serial++;
   });
-  const load = async (position: ItemPosition): Promise<ReadOutcome> => {
+  const load = async (position: ItemPosition): Promise<ReadOutcome<T>> => {
     const value = target();
-    if (disposed || !value || !ready() || state().kind === 'loading') return 'skipped';
+    if (disposed || !value || !ready() || state().kind === 'loading') return { kind: 'skipped' };
     const identity = key();
     const ticket = ++serial;
     const current = () => serial === ticket && key() === identity;
     setState({ kind: 'loading', position });
     try {
-      await request(value, position, current);
-      if (!current()) return 'skipped';
+      const page = await request(value, position, current);
+      if (!current()) return { kind: 'skipped' };
       // Publish the installed page and unlock its reader together; otherwise an open
       // group can observe idle with a stale empty range and request latest again.
       batch(() => {
         conversation.publish();
         setState({ kind: 'idle' });
       });
-      return 'loaded';
+      return { kind: 'loaded', page };
     } catch (failure) {
-      if (!current()) return 'skipped';
+      if (!current()) return { kind: 'skipped' };
       setState({
         kind: 'failed',
         position,
         message: failure instanceof Error ? failure.message : String(failure),
       });
-      return 'failed';
+      return { kind: 'failed' };
     }
   };
   return {
@@ -84,14 +84,38 @@ function createPageRead(
   };
 }
 
+function coversOldest(page: TimelinePage, oldest: DirectoryRow): boolean {
+  const sameCursor = (a: ItemCursor, b: ItemCursor) =>
+    a.turn_id === b.turn_id && a.item_id === b.item_id && a.position === b.position;
+  return page.rows.some((row) => {
+    if (row.kind === 'group' && oldest.kind === 'group')
+      return sameCursor(row.start, oldest.start) && sameCursor(row.end, oldest.end);
+    if (row.kind === 'item' && oldest.kind === 'item')
+      return sameCursor(
+        { turn_id: row.item.turn_id, item_id: row.item.id, position: row.item.position },
+        oldest.cursor,
+      );
+    return false;
+  });
+}
+
 /** Owns directory IO and recovery, independently of disclosure and DOM placement. */
 export function createTimelineReader(options: {
   target: Accessor<Target | undefined>;
   open: Accessor<boolean>;
   running: Accessor<boolean>;
+  active?: Accessor<boolean>;
 }) {
-  const read = createPageRead(options.target, (target, position, current) =>
-    subscriptions.timeline(target.observed, target.session, target.turn, position, current),
+  const read = createPageRead(
+    options.target,
+    (target, position, current) =>
+      subscriptions.timeline(
+        target.observed,
+        target.session,
+        target.turn,
+        position,
+        current,
+      ) as Promise<TimelinePage>,
   );
   const pages = createMemo(() => {
     conversation.version();
@@ -117,8 +141,8 @@ export function createTimelineReader(options: {
     attempted = revision();
     const oldest = pages()[0]?.rows[0];
     const result = await read.load({ kind: 'latest' });
-    if (result !== 'loaded') return;
-    if (oldest && pages()[0]?.range.before)
+    if (result.kind !== 'loaded' || options.active?.() === false) return;
+    if (oldest && pages()[0]?.range.before && !coversOldest(result.page, oldest))
       await read.load({ kind: 'anchor', cursor: timelineStart(oldest) });
   };
   createEffect(() => {
@@ -126,6 +150,7 @@ export function createTimelineReader(options: {
     const key = revision();
     const completed = !options.running() && pages().length > 0;
     if (
+      options.active?.() === false ||
       !target ||
       !read.ready() ||
       pages().some((entry) => entry.cached) ||

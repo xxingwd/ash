@@ -92,8 +92,6 @@ await page.addInitScript(() => {
     localStorage.setItem('ash.last-session', JSON.stringify({ id: 'root' }));
 });
 const row = (id) => page.locator(`[data-sidebar-projects] .project-group .session-row[data-session="${id}"]`);
-const toggle = (id) => row(id).locator('..').locator('.agent-expand');
-const children = (id) => page.locator(`#session-agents-${id}`);
 const selected = (id) =>
   page.waitForFunction(
     (id) =>
@@ -579,7 +577,6 @@ async function checkProjectOrder() {
   const originalGroup = await groups.first().elementHandle();
   const originalSession = await row('root').elementHandle();
   const originalHandle = await handle.elementHandle();
-  const expanded = await toggle('root').getAttribute('aria-expanded');
   const subscriptionsBefore = navigations;
   const startDrag = async () => {
     await handle.scrollIntoViewIfNeeded();
@@ -664,11 +661,6 @@ async function checkProjectOrder() {
   assert.ok(
     await originalHandle.evaluate((node) => node === document.activeElement),
     'The project title keeps focus while saving',
-  );
-  assert.equal(
-    await toggle('root').getAttribute('aria-expanded'),
-    expanded,
-    'Agent expansion survives project reordering',
   );
   assert.equal(
     await otherLabel.getAttribute('aria-expanded'),
@@ -885,12 +877,8 @@ try {
   );
   await projectLabel.click();
   await row('root').waitFor();
-  assert.equal(
-    await children('root').isVisible(),
-    false,
-    'Agents still start collapsed after restoring the project',
-  );
-  assert.equal(await toggle('other').count(), 0, 'Leaf sessions have no expansion control');
+  assert.equal(await page.locator('#project-list .agent-expand').count(), 0);
+  assert.equal(await row('child').count(), 0);
   assert.deepEqual(
     await page
       .locator('[data-sidebar-projects] .project-group .session-list')
@@ -906,9 +894,7 @@ try {
   await checkPlusButtons();
   const rootOrder = () =>
     page
-      .locator(
-        '[data-sidebar-projects] .project-group > .session-list > .session-node > .row-menu-anchor .session-row',
-      )
+      .locator('[data-sidebar-projects] .project-group .session-row')
       .evaluateAll((nodes) => nodes.map((node) => node.dataset.session));
   assert.deepEqual(
     await rootOrder(),
@@ -930,9 +916,8 @@ try {
   }
   await page.waitForFunction(
     () =>
-      document.querySelector(
-        '[data-sidebar-projects] .project-group > .session-list > .session-node .session-row',
-      )?.dataset.session === 'other',
+      document.querySelector('[data-sidebar-projects] .project-group .session-row')?.dataset.session ===
+      'other',
   );
   assert.deepEqual(await rootOrder(), ['other', 'root'], 'Activity updates move an existing root to the top');
   assert.equal(
@@ -945,7 +930,6 @@ try {
     true,
     'Reordering preserves existing row identity',
   );
-  assert.equal(await children('root').isVisible(), false, 'Reordering does not reset Agent expansion');
   assert.match(
     await activeOption().innerText(),
     /实现侧栏/,
@@ -979,6 +963,7 @@ try {
   await page.reload({ waitUntil: 'commit' });
 
   await selected('root');
+  await row('other').waitFor();
   assert.deepEqual(
     await rootOrder(),
     ['other', 'root'],
@@ -986,231 +971,39 @@ try {
   );
   await row('root').click();
   await selected('root');
-  assert.equal(
-    await children('root').isVisible(),
-    false,
-    'Clicking the session title does not expand Agents',
-  );
-  const before = navigations;
-  await toggle('root').click();
-  await row('child').waitFor();
-  assert.deepEqual(
-    await children('root')
-      .locator(':scope > .session-node > .row-menu-anchor .session-row')
-      .evaluateAll((nodes) => nodes.map((node) => node.dataset.session)),
-    ['child', 'sibling'],
-    'Child Agents use activity order with stable ID ties',
-  );
-  const child = sessions.find((session) => session.id === 'child');
-  child.updated_at = '2026-10-22T00:00:00.000000000Z';
-  child.name = '活动更新';
-  for (const socket of sockets) {
-    fixtureMetadata(socket).sessions.set(child.id, child);
-    notifyChange(socket, projectSubscription, { kind: 'session_changed', session_id: child.id });
-  }
-  await page.waitForFunction(
-    () =>
-      document.querySelector('[data-sidebar-projects] .project-group .session-row[data-session="child"]')
-        ?.title === '活动更新',
-  );
-  assert.deepEqual(
-    await children('root')
-      .locator(':scope > .session-node > .row-menu-anchor .session-row')
-      .evaluateAll((nodes) => nodes.map((node) => node.dataset.session)),
-    ['child', 'sibling'],
-    'Activity updates use the shared child activity order',
-  );
-  assert.deepEqual(await rootOrder(), ['other', 'root'], 'Child activity does not promote its root');
-  assert.equal(navigations, before, 'Expansion never switches the active session');
-  assert.equal(await row('grandchild').isVisible(), false, 'Nested Agents remain collapsed');
-  await row('other').click();
-  await selected('other');
+  const collaboration = page.getByRole('region', { name: '协作成员' });
+  await page.getByRole('tab', { name: '信息', exact: true }).click();
+  const grandchild = collaboration.locator('[data-collaboration="grandchild"] > .agent-member .agent-row');
+  await grandchild.click();
+  await page.waitForURL('**/sessions/grandchild');
+  assert.equal(await row('root').getAttribute('aria-current'), 'location');
+  assert.equal(await row('child').count(), 0);
+  assert.equal(await row('grandchild').count(), 0);
   await page.reload({ waitUntil: 'commit' });
+  await collaboration.locator('[data-collaboration="grandchild"] .agent-row.selected').waitFor();
+  assert.equal(await row('root').getAttribute('aria-current'), 'location');
 
-  await selected('other');
-  assert.equal(
-    await toggle('root').getAttribute('aria-expanded'),
-    'true',
-    'A manually expanded Agent tree survives reload when an unrelated session is selected',
-  );
-  assert.equal(await row('child').isVisible(), true);
-  await toggle('root').click();
-  assert.equal(await toggle('root').getAttribute('aria-expanded'), 'false');
-  await page.reload({ waitUntil: 'commit' });
-
-  await selected('other');
-  assert.equal(
-    await toggle('root').getAttribute('aria-expanded'),
-    'false',
-    'A manually collapsed Agent tree survives reload when an unrelated session is selected',
-  );
-  assert.equal(await row('child').isVisible(), false);
-  const recentRoot = page.locator('#project-list .recent-sessions').getByRole('button', {
-    name: /实现侧栏 的子 Agent$/,
-  });
-  assert.equal(await recentRoot.getAttribute('aria-expanded'), 'false');
-  await toggle('root').click();
-  await row('child').click();
-  await selected('child');
-  assert.equal(
-    await recentRoot.getAttribute('aria-expanded'),
-    'false',
-    'Selecting a project Agent does not expand its duplicate in Recent',
-  );
-  assert.equal(await toggle('root').getAttribute('aria-expanded'), 'true');
-  assert.equal(
-    await toggle('child').getAttribute('aria-expanded'),
-    'false',
-    'Selecting an Agent does not expand its children',
-  );
-  await toggle('child').focus();
-  await page.keyboard.press('Space');
-  await row('grandchild').waitFor();
-  const grandchildNode = await row('grandchild').elementHandle();
-  await toggle('root').click();
-  assert.equal(await row('grandchild').isVisible(), false);
-  assert.equal(
-    await grandchildNode.evaluate((node) => node.isConnected),
-    true,
-    'Collapsing an ancestor retains mounted descendants',
-  );
-  await toggle('root').click();
-  assert.equal(await toggle('child').getAttribute('aria-expanded'), 'true');
-  assert.equal(
-    await grandchildNode.evaluate(
-      (node) =>
-        node ===
-        document.querySelector(
-          '[data-sidebar-projects] .project-group .session-row[data-session="grandchild"]',
-        ),
-    ),
-    true,
-    'Reopening an ancestor preserves nested expansion and row identity',
-  );
-  await toggle('child').hover();
-  const controls = await page.evaluate(() =>
-    ['.new-session', '.agent-expand'].flatMap((selector) =>
-      [...document.querySelectorAll(`[data-sidebar-projects] .project-group ${selector}`)].map((node) => {
-        const box = node.getBoundingClientRect(),
-          icon = node.querySelector('svg'),
-          style = getComputedStyle(node);
-        return {
-          selector,
-          width: box.width,
-          height: box.height,
-          padding: style.padding,
-          icon: icon.getBoundingClientRect().width,
-          stroke: getComputedStyle(icon).strokeWidth,
-        };
-      }),
-    ),
-  );
-  assert.equal(controls.length, 3);
-  assert.deepEqual(
-    controls[1],
-    { ...controls[0], selector: '.agent-expand' },
-    'Root Agent expand matches the project plus button',
-  );
-  assert.deepEqual(
-    controls[2],
-    { ...controls[0], selector: '.agent-expand' },
-    'Nested Agent expand matches the project plus button',
-  );
-  assert.equal(
-    await toggle('child').evaluate((node) => getComputedStyle(node).backgroundColor),
-    'rgba(0, 0, 0, 0)',
-    'Agent expand hover does not paint a button box',
-  );
-  await row('grandchild').click();
-  await selected('grandchild');
-  await toggle('root').click();
-  await row('sibling').dispatchEvent('click');
-  await selected('sibling');
-  assert.equal(
-    await row('sibling').isVisible(),
-    true,
-    'Changing selection within a collapsed tree reveals its path',
-  );
-  await row('grandchild').click();
-  await selected('grandchild');
-
-  await row('grandchild').focus();
-  await toggle('root').dispatchEvent('click');
-  assert.equal(await row('grandchild').isVisible(), false);
-  assert.equal(
-    await toggle('root').evaluate((node) => node === document.activeElement),
-    true,
-    'Collapsing an Agent moves focus out of its hidden descendants',
-  );
-  await toggle('root').click();
-  await row('grandchild').focus();
+  await row('root').focus();
   await projectLabel.dispatchEvent('click');
   assert.equal(
-    await page.locator('[data-sidebar-projects] .project-group .session-list').first().first().isVisible(),
+    await page.locator('[data-sidebar-projects] .project-group .session-list').first().isVisible(),
     false,
   );
-  assert.equal(
-    await projectLabel.evaluate((node) => node === document.activeElement),
-    true,
-    'Collapsing a project moves focus out of its hidden sessions',
-  );
+  assert.ok(await projectLabel.evaluate((node) => node === document.activeElement));
   await projectLabel.click();
-  await toggle('child').click();
-  await toggle('root').click();
-  await page.reload({ waitUntil: 'commit' });
-
-  await selected('grandchild');
-  assert.equal(
-    await toggle('root').getAttribute('aria-expanded'),
-    'true',
-    'Reload reveals the selected Agent ancestry',
-  );
-  assert.equal(await toggle('child').getAttribute('aria-expanded'), 'true');
-  await toggle('root').click();
-  const late = makeTurnSession('late', project.id, {
-    parent_id: 'root',
-    root_id: 'root',
-    name: 'echo',
-    title: '新增子任务',
-  });
-  sessions.push(late);
-  for (const socket of sockets) {
-    fixtureMetadata(socket).sessions.set(late.id, late);
-    notifyChange(socket, projectSubscription, { kind: 'session_changed', session_id: late.id });
-  }
-  await toggle('root').hover();
-  await page.getByRole('tooltip').getByText('展开子 Agent（3）', { exact: true }).waitFor();
-  await page.mouse.move(10, 10);
-  assert.equal(
-    await toggle('root').getAttribute('aria-expanded'),
-    'false',
-    'Live status changes preserve deliberate collapse',
-  );
-  await toggle('root').click();
-  await row('late').waitFor();
   await mkdir(new URL('../tmp/ui-review/', import.meta.url), { recursive: true });
   await page.screenshot({
-    path: new URL('../tmp/ui-review/sidebar-agents-desktop.png', import.meta.url).pathname,
+    path: new URL('../tmp/ui-review/sidebar-root-desktop.png', import.meta.url).pathname,
   });
-  await toggle('root').click();
   await page.setViewportSize({ width: 375, height: 812 });
   await page.locator('#toggle-projects').click();
   await page.locator('.drawer-projects').waitFor();
   await checkPlusButtons();
-  const mobile = await toggle('root').boundingBox();
-  assert.ok(mobile.width >= 44 && mobile.height >= 44);
-  const mobileBefore = navigations;
-  await toggle('root').click();
-  await row('child').waitFor();
-  assert.equal(navigations, mobileBefore);
-  assert.equal(
-    await page.locator('.drawer-projects').isVisible(),
-    true,
-    'Expanding Agents keeps the mobile drawer open',
-  );
+  assert.ok((await row('root').boundingBox()).height >= 44);
+  assert.equal(await row('child').count(), 0);
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
   await page.screenshot({
-    path: new URL('../tmp/ui-review/sidebar-agents-mobile.png', import.meta.url).pathname,
+    path: new URL('../tmp/ui-review/sidebar-root-mobile.png', import.meta.url).pathname,
   });
   await row('root').click();
   await selected('root');
@@ -1218,7 +1011,7 @@ try {
   await checkProjectOrder();
   assert.deepEqual(errors, []);
   console.log(
-    'Compact sidebar, nested Agent continuity, immediate mouse/touch project dragging, cancellation, busy gating, keyboard menus, native touch scrolling and edge scrolling pass',
+    'Root session sidebar, collaboration navigation, immediate mouse/touch project dragging, cancellation, busy gating, keyboard menus, native touch scrolling and edge scrolling pass',
   );
 } finally {
   await browser.close();
