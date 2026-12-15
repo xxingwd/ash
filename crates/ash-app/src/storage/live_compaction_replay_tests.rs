@@ -61,7 +61,7 @@ fn live_compaction_replays_exact_provider_tailed_cut_and_its_copy() {
         )
         .unwrap();
     owner
-        .run_tool(&c, execution, item(11), json!({"a":1,"b":2}))
+        .run_tool(execution, item(11), json!({"a":1,"b":2}))
         .unwrap();
     owner
         .confirm_tool_response(

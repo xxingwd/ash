@@ -75,8 +75,6 @@ const QUEUE_WINDOW: usize = 6;
 
 /// An ordered owner seeded from a durable cut with no live outputs or reservations.
 pub struct SessionOwner {
-    scope: BranchScope,
-    execution: Option<ExecutionId>,
     execution_started: Option<std::time::Instant>,
     confirmed_reply: Option<String>,
     pub(super) publication: SessionPublication,
@@ -279,8 +277,6 @@ impl SessionOwner {
             },
         )?;
         Ok(Self {
-            scope,
-            execution: branch.execution,
             execution_started: None,
             confirmed_reply: None,
             publication,
@@ -357,7 +353,7 @@ impl SessionOwner {
     pub fn open(&mut self, c: &Connection, target: BranchScope) -> Result<OpeningWatch> {
         self.check_scope(target)?;
         let selected = branch(c, target)?;
-        if selected.execution != self.execution {
+        if selected.execution != self.publication.execution() {
             return Err(AppError::Conflict.into());
         }
         let elapsed_ms = if let Some(cut) = selected.head {
@@ -367,7 +363,10 @@ impl SessionOwner {
         } else {
             None
         };
-        Ok(self.publication.open(target)?.with_tail_elapsed(elapsed_ms))
+        Ok(self
+            .publication
+            .open_current()?
+            .with_tail_elapsed(elapsed_ms))
     }
 
     pub(super) fn catalog_summary(
@@ -395,7 +394,7 @@ impl SessionOwner {
             .current_messages()
             .last()
             .map(|live| &live.item);
-        summary::read(c, self.scope, session, current, stopping)
+        summary::read(c, self.publication.scope(), session, current, stopping)
     }
 
     pub(crate) fn open_text_view(
@@ -473,7 +472,7 @@ impl SessionOwner {
         version: u64,
     ) -> Result<QueuePage> {
         self.publication.check_valid()?;
-        let scope = self.scope;
+        let scope = self.publication.scope();
         let branch = branch(c, scope)?;
         if after.branch_id != scope.branch_id
             || after.version != version
@@ -521,8 +520,8 @@ impl SessionOwner {
         queue_changed: bool,
     ) -> Result<Publication> {
         self.publication.check_valid()?;
-        let selected = branch(tx, self.scope)?;
-        if selected.execution != self.execution {
+        let selected = branch(tx, self.publication.scope())?;
+        if selected.execution != self.publication.execution() {
             return Err(AppError::Conflict.into());
         }
         let current = self
@@ -533,7 +532,7 @@ impl SessionOwner {
         let commit = if queue_changed {
             queue_commit(
                 tx,
-                self.scope,
+                self.publication.scope(),
                 selected,
                 self.text_summaries,
                 current,
@@ -542,7 +541,7 @@ impl SessionOwner {
         } else {
             summary::decorate(
                 tx,
-                self.scope,
+                self.publication.scope(),
                 Commit::Metadata,
                 self.text_summaries,
                 current,
@@ -554,9 +553,9 @@ impl SessionOwner {
 
     pub(super) fn stage_pause(&self, tx: &Transaction<'_>) -> Result<Option<Publication>> {
         self.publication.check_valid()?;
-        let scope = self.scope;
+        let scope = self.publication.scope();
         let mut branch = branch(tx, scope)?;
-        if branch.execution != self.execution {
+        if branch.execution != self.publication.execution() {
             return Err(AppError::Conflict.into());
         }
         if !super::dispatch::set(tx, scope.session_id, DispatchState::Paused)? {
@@ -639,7 +638,7 @@ impl SessionOwner {
         prepare: impl FnOnce(&Connection, BranchScope, Option<Cut>, &Input) -> Result<T>,
     ) -> Result<(ExecutionId, ClaimedInput, Input, T)> {
         self.check_scope(target)?;
-        if self.execution.is_some() || self.stopping {
+        if self.publication.execution().is_some() || self.stopping {
             return Err(AppError::Busy.into());
         }
         let execution = ExecutionId(Uuid::new_v4());
@@ -652,7 +651,6 @@ impl SessionOwner {
                 summaries,
             )
         })?;
-        self.execution = Some(execution);
         self.execution_started = Some(std::time::Instant::now());
         Ok((execution, claim, input, prefix))
     }
@@ -693,7 +691,7 @@ impl SessionOwner {
     /// output is not reconstructed; position reservations are not reused.
     pub fn recover(c: &mut Connection, scope: BranchScope) -> Result<Self> {
         let mut session = Self::load(c, scope)?;
-        if let Some(execution) = session.execution {
+        if let Some(execution) = session.publication.execution() {
             session.finish(c, execution, ExecutionOutcome::Interrupted)?;
         }
         Ok(session)
@@ -792,10 +790,6 @@ impl SessionOwner {
             _ => false,
         };
         self.retire_execution();
-        self.reasoning.clear();
-        self.tools.clear();
-        self.stopping = false;
-        self.reserved.clear();
         Ok(wake)
     }
 
@@ -843,14 +837,12 @@ impl SessionOwner {
     /// `from_bytes` is the UTF-8 length of the caller's current draft, not a character count.
     pub fn append_assistant_delta(
         &mut self,
-        c: &Connection,
         execution: ExecutionId,
         id: ItemId,
         from_bytes: usize,
         delta: &str,
     ) -> Result<()> {
         self.check_streaming(execution)?;
-        active_branch(c, self.scope, execution)?;
         Ok(self.publication.publish_live(
             execution,
             LiveUpdate::Delta {
@@ -1113,13 +1105,11 @@ impl SessionOwner {
 
     pub(crate) fn progress_reasoning(
         &mut self,
-        c: &Connection,
         execution: ExecutionId,
         id: ItemId,
         progress: ReasoningProgress<'_>,
     ) -> Result<()> {
         self.check_streaming(execution)?;
-        active_branch(c, self.scope, execution)?;
         let draft = self
             .reasoning
             .get_mut(&id)
@@ -1162,23 +1152,21 @@ impl SessionOwner {
         self.check_scope(scope)?;
         self.publication.check_valid()?;
         let selected = branch(c, scope)?;
-        if let Some(draft) = self
-            .reasoning
-            .get(&item)
-            .filter(|_| self.execution.is_some() && self.execution == selected.execution)
-        {
-            return Ok(Some(ItemDetail::Reasoning(ReasoningDetail {
-                text: draft.text.clone(),
-                elapsed_seconds: draft
-                    .finished_elapsed
-                    .unwrap_or_else(|| draft.started.elapsed().as_secs()),
-            })));
-        }
-        if self.live_compaction(item, selected.execution) {
-            return Ok(Some(ItemDetail::Summary(SummaryDetail::Empty)));
-        }
-        if let Some(tool) = self.live_tool_detail(item, selected.execution) {
-            return Ok(Some(ItemDetail::Tool(tool)));
+        if selected.execution.is_some() && selected.execution == self.publication.execution() {
+            if let Some(draft) = self.reasoning.get(&item) {
+                return Ok(Some(ItemDetail::Reasoning(ReasoningDetail {
+                    text: draft.text.clone(),
+                    elapsed_seconds: draft
+                        .finished_elapsed
+                        .unwrap_or_else(|| draft.started.elapsed().as_secs()),
+                })));
+            }
+            if self.live_compaction(item) {
+                return Ok(Some(ItemDetail::Summary(SummaryDetail::Empty)));
+            }
+            if let Some(tool) = self.live_tool_detail(item) {
+                return Ok(Some(ItemDetail::Tool(tool)));
+            }
         }
         let key = item.to_string();
         let (owner, at, kind) = c.query_row(
@@ -1251,7 +1239,7 @@ impl SessionOwner {
         if capacity == 0 {
             return Ok(None);
         }
-        let scope = self.scope;
+        let scope = self.publication.scope();
         let mut stmt = c.prepare(&format!("{PENDING} AND (q.mode IN ('steer','inject') OR q.promoted_for=?3) ORDER BY q.queue_order LIMIT ?4")).map_err(db)?;
         let mut rows = stmt
             .query(params![
@@ -1391,7 +1379,7 @@ impl SessionOwner {
     }
 
     pub fn release_reservation(&mut self, execution: ExecutionId, item: ItemId) {
-        if self.execution == Some(execution) && self.reserved.contains(&item) {
+        if self.publication.execution() == Some(execution) && self.reserved.contains(&item) {
             self.reserved.clear();
         }
     }
@@ -1459,13 +1447,7 @@ impl SessionOwner {
     }
 
     pub(super) fn check_scope(&self, target: BranchScope) -> Result<()> {
-        if target.session_id != self.scope.session_id {
-            return Err(AppError::NotFound.into());
-        }
-        if target.branch_id != self.scope.branch_id {
-            return Err(AppError::Conflict.into());
-        }
-        Ok(())
+        Ok(self.publication.check_scope(target)?)
     }
 
     fn check_streaming(&self, execution: ExecutionId) -> Result<()> {
@@ -1487,7 +1469,11 @@ impl SessionOwner {
     }
 
     fn retire_execution(&mut self) {
-        self.execution = None;
+        self.reasoning.clear();
+        self.tools.clear();
+        self.compaction = None;
+        self.stopping = false;
+        self.reserved.clear();
         self.execution_started = None;
         self.confirmed_reply = None;
         self.inbox_closed = false;
@@ -1500,13 +1486,13 @@ impl SessionOwner {
         execution: ExecutionId,
     ) -> Result<()> {
         self.publication.check_valid()?;
-        if self.execution == Some(execution) {
+        if self.publication.execution() == Some(execution) {
             self.stop_claims(execution)?;
             self.cancellation.cancel();
             return Ok(());
         }
         let finished: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM branch_marks WHERE branch_id=?1 AND execution_id=?2 AND kind='closed')",
-            params![self.scope.branch_id.to_string(), execution.0.to_string()], |r| r.get(0)).map_err(db)?;
+            params![self.publication.scope().branch_id.to_string(), execution.0.to_string()], |r| r.get(0)).map_err(db)?;
         if finished {
             Ok(())
         } else {
@@ -1578,11 +1564,12 @@ impl SessionOwner {
 
     pub(super) fn stage_resume(&self, tx: &Transaction<'_>) -> Result<Option<Publication>> {
         self.publication.check_valid()?;
-        let Some(dispatch) = stage_dispatch(tx, self.scope, DispatchState::Resume)? else {
+        let Some(dispatch) = stage_dispatch(tx, self.publication.scope(), DispatchState::Resume)?
+        else {
             return Ok(None);
         };
-        let mut branch = branch(tx, self.scope)?;
-        if branch.execution != self.execution {
+        let mut branch = branch(tx, self.publication.scope())?;
+        if branch.execution != self.publication.execution() {
             return Err(AppError::Conflict.into());
         }
         branch.dispatch = dispatch;
@@ -1591,7 +1578,14 @@ impl SessionOwner {
             .current_messages()
             .last()
             .map(|live| &live.item);
-        let commit = queue_commit(tx, self.scope, branch, self.text_summaries, current, false)?;
+        let commit = queue_commit(
+            tx,
+            self.publication.scope(),
+            branch,
+            self.text_summaries,
+            current,
+            false,
+        )?;
         Ok(Some(self.publication.plan_commit(commit)?))
     }
 
@@ -1628,7 +1622,7 @@ impl SessionOwner {
         resume: bool,
     ) -> Result<Publication> {
         self.publication.check_valid()?;
-        let scope = self.scope;
+        let scope = self.publication.scope();
         let changed = if !enabled {
             stage_dispatch(tx, scope, DispatchState::Paused)?
         } else if resume {
@@ -1637,7 +1631,7 @@ impl SessionOwner {
             None
         };
         let branch = branch(tx, scope)?;
-        if branch.execution != self.execution {
+        if branch.execution != self.publication.execution() {
             return Err(AppError::Conflict.into());
         }
         let current = self
@@ -1661,7 +1655,7 @@ impl SessionOwner {
     }
 
     fn check_execution(&self, execution: ExecutionId) -> Result<()> {
-        if self.execution != Some(execution) {
+        if self.publication.execution() != Some(execution) {
             return Err(AppError::Conflict.into());
         }
         Ok(())

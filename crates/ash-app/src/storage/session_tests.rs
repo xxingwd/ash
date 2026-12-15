@@ -644,10 +644,10 @@ async fn text_journey_keeps_ack_draft_and_fixed_history_distinct() {
     let (mut repo, after, old_page, catchup) = store
         .call(move |c| {
             assert!(matches!(
-                repo.append_assistant_delta(c, execution, output, 1, "wrong"),
+                repo.append_assistant_delta(execution, output, 1, "wrong"),
                 Err(AshError::App(AppError::Conflict))
             ));
-            repo.append_assistant_delta(c, execution, output, 3, "完成")?;
+            repo.append_assistant_delta(execution, output, 3, "完成")?;
             assert!(matches!(repo.finish(c, execution, ExecutionOutcome::Done), Err(AshError::App(AppError::Busy))));
             assert!(matches!(
                 repo.settle_assistant_text(c, execution, output, 3),
@@ -845,6 +845,40 @@ async fn rejected_start_leaves_queue_intact_and_cannot_invent_a_grant() {
     pending(&mut watch);
 }
 
+#[test]
+fn another_execution_cannot_append_to_a_live_draft_at_the_right_offset() {
+    let Fixture {
+        mut c,
+        selected,
+        execution,
+        ..
+    } = Fixture::new();
+    let mut owner = SessionOwner::load(&mut c, selected).unwrap();
+    let draft = ItemId::new();
+    owner
+        .start_assistant_text(&mut c, execution, draft, "a")
+        .unwrap();
+    let stale = ExecutionId(Uuid::new_v4());
+    assert!(matches!(
+        owner.append_assistant_delta(stale, draft, 1, "late"),
+        Err(AshError::App(AppError::Conflict))
+    ));
+    owner
+        .append_assistant_delta(execution, draft, 1, "b")
+        .unwrap();
+    assert_eq!(
+        owner
+            .publication
+            .live_message(draft)
+            .unwrap()
+            .item
+            .text
+            .text
+            .as_ref(),
+        "ab"
+    );
+}
+
 #[tokio::test]
 async fn cancel_retains_exposed_text_and_old_execution_cannot_touch_its_replacement() {
     let Fixture {
@@ -870,7 +904,7 @@ async fn cancel_retains_exposed_text_and_old_execution_cannot_touch_its_replacem
     let mut watch = repo.open(&c, selected).unwrap().start_after_snapshot();
     repo.stop_claims(execution).unwrap();
     assert!(matches!(
-        repo.append_assistant_delta(&c, execution, output, 6, "late"),
+        repo.append_assistant_delta(execution, output, 6, "late"),
         Err(AshError::App(AppError::Busy))
     ));
     assert!(matches!(
@@ -1380,13 +1414,13 @@ fn ordered_response_rolls_back_all_interleaved_output_until_the_end_commits() {
         .start_assistant_text(&mut c, execution, text2, "after")
         .unwrap();
     owner
-        .progress_reasoning(&c, execution, thought2, ReasoningProgress::Finish(2))
+        .progress_reasoning(execution, thought2, ReasoningProgress::Finish(2))
         .unwrap();
     owner
-        .progress_reasoning(&c, execution, thought1, ReasoningProgress::Finish(1))
+        .progress_reasoning(execution, thought1, ReasoningProgress::Finish(1))
         .unwrap();
     owner
-        .run_tool(&c, execution, tool, serde_json::json!({"a":1,"b":2}))
+        .run_tool(execution, tool, serde_json::json!({"a":1,"b":2}))
         .unwrap();
     let results = [(tool, Ok(ToolOutput::from("3")))];
     let response_id = ItemId::new();

@@ -377,7 +377,7 @@ fn compaction_rebases_trusted_context_and_uses_complete_tool_results() {
             .unwrap();
         fixture
             .owner
-            .run_tool(&fixture.c, execution, item, json!({"a": a, "b": b}))
+            .run_tool(execution, item, json!({"a": a, "b": b}))
             .unwrap();
         (item, Ok(ToolOutput::from(output.to_owned())))
     });
@@ -743,7 +743,7 @@ fn compaction_rejects_a_closed_tool_batch_with_a_missing_member() {
             .unwrap();
         fixture
             .owner
-            .run_tool(&fixture.c, execution, item, json!({"a": a, "b": b}))
+            .run_tool(execution, item, json!({"a": a, "b": b}))
             .unwrap();
         (item, Ok(ToolOutput::from(output.to_owned())))
     });
@@ -796,7 +796,7 @@ fn live_boundary(fixture: &mut Fixture) -> (ExecutionId, Cut, Position) {
         .unwrap();
     fixture
         .owner
-        .run_tool(&fixture.c, execution, id, json!({"a":1,"b":2}))
+        .run_tool(execution, id, json!({"a":1,"b":2}))
         .unwrap();
     fixture
         .owner

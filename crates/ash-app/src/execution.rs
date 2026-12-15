@@ -534,9 +534,8 @@ impl Host {
             } => {
                 let at = self.part_index(part_id)?;
                 let id = item_id(&self.output[at]);
-                self.edit(move |c, repo, execution| {
+                self.edit(move |_, repo, execution| {
                     repo.progress_reasoning(
-                        c,
                         execution,
                         id,
                         ReasoningProgress::Finish(elapsed_seconds),
@@ -576,8 +575,8 @@ impl Host {
         let delta = text.clone();
         if matches!(part.body.output(), Some(ItemBody::Reasoning { .. })) {
             let result = self
-                .edit(move |c, repo, execution| {
-                    repo.progress_reasoning(c, execution, id, ReasoningProgress::Append(&delta))
+                .edit(move |_, repo, execution| {
+                    repo.progress_reasoning(execution, id, ReasoningProgress::Append(&delta))
                 })
                 .await;
             if matches!(result, Err(AshError::App(AppError::PayloadTooLarge))) {
@@ -587,8 +586,8 @@ impl Host {
             result?;
         } else {
             let from = assistant_text(part).ok_or(AppError::Conflict)?.len();
-            self.edit(move |c, repo, execution| {
-                repo.append_assistant_delta(c, execution, id, from, &delta)
+            self.edit(move |_, repo, execution| {
+                repo.append_assistant_delta(execution, id, from, &delta)
             })
             .await?;
         }
@@ -660,7 +659,7 @@ impl Host {
                     .is_ok_and(|original| original == input) =>
             {
                 let (id, input) = (item_id(&part), input.clone());
-                self.edit(move |c, repo, execution| repo.run_tool(c, execution, id, input))
+                self.edit(move |_, repo, execution| repo.run_tool(execution, id, input))
                     .await?;
             }
             (

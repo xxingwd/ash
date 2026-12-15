@@ -114,7 +114,7 @@ impl SessionOwner {
         start: Start,
     ) -> Result<Option<ManualCompact>> {
         self.check_scope(scope)?;
-        if self.execution.is_some() || self.stopping {
+        if self.publication.execution().is_some() || self.stopping {
             return Err(AppError::Busy.into());
         }
         let execution = ExecutionId(Uuid::new_v4());
@@ -156,7 +156,6 @@ impl SessionOwner {
             return Ok(None);
         };
         self.compaction = Some(draft);
-        self.execution = Some(execution);
         self.execution_started = Some(std::time::Instant::now());
         Ok(Some(ManualCompact {
             execution,
@@ -223,8 +222,6 @@ impl SessionOwner {
             Ok(WriteDecision::Commit { value: (), publication })
         })?;
         self.retire_execution();
-        self.stopping = false;
-        self.compaction = None;
         Ok(phase)
     }
 
@@ -338,10 +335,8 @@ impl SessionOwner {
         self.compaction.as_ref().is_some_and(|draft| draft.live)
     }
 
-    pub(super) fn live_compaction(&self, id: ItemId, active: Option<ExecutionId>) -> bool {
-        active.is_some()
-            && active == self.execution
-            && self.compaction.as_ref().is_some_and(|d| d.item.id == id)
+    pub(super) fn live_compaction(&self, id: ItemId) -> bool {
+        self.compaction.as_ref().is_some_and(|d| d.item.id == id)
     }
 }
 

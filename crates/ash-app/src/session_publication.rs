@@ -933,10 +933,6 @@ impl State {
                 .latest_live_position()
                 .is_some_and(|last| last >= position)
             || self.history_head >= Some(position)
-            || self
-                .live
-                .last_key_value()
-                .is_some_and(|(&last, _)| last >= position)
             || self.live_position(live.item.id).is_some()
             || self.queue_contains(live.item.id)
         {
@@ -1581,15 +1577,32 @@ impl SessionPublication {
     }
 
     /// Register and capture the baseline in one operation on the ordered owner.
-    /// The caller has already checked access to the requested session and branch.
-    pub fn open(&mut self, target: BranchScope) -> Result<OpeningWatch> {
-        self.check_valid()?;
+    pub(crate) fn execution(&self) -> Option<ExecutionId> {
+        self.state.execution_id
+    }
+
+    pub(crate) fn scope(&self) -> BranchScope {
+        self.scope
+    }
+
+    pub(crate) fn check_scope(&self, target: BranchScope) -> Result<()> {
         if target.session_id != self.scope.session_id {
             return Err(AppError::NotFound);
         }
         if target.branch_id != self.scope.branch_id {
             return Err(AppError::Conflict);
         }
+        Ok(())
+    }
+
+    /// The caller has already checked access to the requested session and branch.
+    pub fn open(&mut self, target: BranchScope) -> Result<OpeningWatch> {
+        self.check_scope(target)?;
+        self.open_current()
+    }
+
+    pub(crate) fn open_current(&mut self) -> Result<OpeningWatch> {
+        self.check_valid()?;
         let stream = register(&mut self.watches)?;
         Ok(OpeningWatch {
             snapshot: Snapshot {

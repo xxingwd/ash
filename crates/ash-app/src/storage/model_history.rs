@@ -1325,7 +1325,7 @@ fn ordered_replay_does_not_invent_a_response_end_at_a_fixed_cut() {
             )
             .unwrap();
         owner
-            .run_tool(&c, execution, id(n), serde_json::json!({}))
+            .run_tool(execution, id(n), serde_json::json!({}))
             .unwrap();
         owner
             .start_assistant_text(&mut c, execution, id(n + 1), "interleaved")

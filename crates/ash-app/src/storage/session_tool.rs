@@ -96,13 +96,11 @@ impl SessionOwner {
 
     pub(crate) fn run_tool(
         &mut self,
-        c: &Connection,
         execution: ExecutionId,
         id: ItemId,
         input: Value,
     ) -> Result<()> {
         self.check_streaming(execution)?;
-        active_branch(c, self.scope, execution)?;
         let tool = self
             .tools
             .iter_mut()
@@ -142,14 +140,10 @@ impl SessionOwner {
         Ok((cut, through.ok_or(AppError::Conflict)?))
     }
 
-    pub(super) fn live_tool_detail(
-        &self,
-        id: ItemId,
-        active: Option<ExecutionId>,
-    ) -> Option<ToolDetail> {
+    pub(super) fn live_tool_detail(&self, id: ItemId) -> Option<ToolDetail> {
         self.tools
             .iter()
-            .find(|tool| tool.item.id == id && active.is_some() && active == self.execution)
+            .find(|tool| tool.item.id == id)
             .map(|tool| ToolDetail {
                 input: tool.input.clone(),
                 result: None,
