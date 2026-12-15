@@ -126,7 +126,7 @@ impl SessionOwner {
             };
             tx.execute("UPDATE sessions SET execution_id=?2,execution_branch_id=?3,started_at=?4,consumed_through=NULL WHERE id=?1",
                 params![scope.session_id.to_string(), execution.0.to_string(), scope.branch_id.to_string(), super::super::now()]).map_err(db)?;
-            let position = reserve_output(tx, scope, execution, item_id)?;
+            let position = reserve_output(tx, scope, &current, item_id)?;
             tx.execute("INSERT INTO items(id,session_id,branch_id,kind,visibility,body) VALUES (?1,?2,?3,'summary','private','null')",
                 params![item_id.to_string(), scope.session_id.to_string(), scope.branch_id.to_string()]).map_err(db)?;
             let break_before = boundaries::after_close(tx, scope, Some(covered), None)?;
@@ -250,7 +250,7 @@ impl SessionOwner {
                 return Err(AppError::Conflict.into());
             }
             model_history::require_live_compaction_cut(tx, scope, execution, covered, through)?;
-            let position = reserve_output(tx, scope, execution, id)?;
+            let position = reserve_output(tx, scope, &branch, id)?;
             tx.execute("INSERT INTO items(id,session_id,branch_id,kind,visibility,body) VALUES (?1,?2,?3,'summary','private','null')",
                 params![id.to_string(), scope.session_id.to_string(), scope.branch_id.to_string()]).map_err(db)?;
             let item = SummaryItem { id, position, phase: SummaryPhase::Running, break_before: false };

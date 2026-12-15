@@ -158,10 +158,6 @@ pub(super) fn require_live_compaction_cut(
     covered: Cut,
     through: Position,
 ) -> Result<()> {
-    let selected = super::active_branch(c, scope, execution)?;
-    if selected.head != Some(covered) || selected.history_head != Some(through) {
-        return Err(AppError::Conflict.into());
-    }
     let projection = scan(c, scope, Some(covered))?;
     if projection.tool_boundary != Some((covered, scope.branch_id))
         || projection.public_head != Some(through)

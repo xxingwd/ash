@@ -643,9 +643,8 @@ impl SessionOwner {
             let updated = tx.execute("UPDATE sessions SET consumed_through=?2 WHERE id=?1 AND consumed_through IS NULL",
                 params![scope.session_id.to_string(), integer(at.get())?]).map_err(db)?;
             if updated != 1 { return Err(AppError::Conflict.into()); }
-            append_mark(tx, scope, &branch, execution, "input_accepted", None, None)?;
+            let accepted = append_mark(tx, scope, &branch, execution, "input_accepted", None, None)?;
             if head.position != at {
-                let accepted = active_branch(tx, scope, execution)?.head.ok_or(AppError::Conflict)?;
                 model_history::validate_context_replay(tx, scope, accepted, execution, at)?;
             }
             Ok(WriteDecision::Commit { value: (), publication: Commit::Execution {
@@ -773,7 +772,7 @@ impl SessionOwner {
         self.check_streaming(execution)?;
         let summaries = self.text_summaries;
         self.publication.write(c, |tx, scope| {
-            let at = reserve_output(tx, scope, execution, id)?;
+            let at = reserve_output(tx, scope, &active_branch(tx, scope, execution)?, id)?;
             let item = MessageText {
                 id,
                 position: at,
@@ -944,8 +943,9 @@ impl SessionOwner {
                 messages: vec![],
                 queue: None,
             };
+            let through = branch.history_head;
             if let Some(update) = update {
-                let mut branch = active_branch(tx, scope, execution)?;
+                branch.advance(head)?;
                 let item = context::insert_updates(
                     tx,
                     scope,
@@ -960,7 +960,7 @@ impl SessionOwner {
                 publication = context::with_update(publication, execution, item);
             }
             Ok(WriteDecision::Commit {
-                value: (head, branch.history_head),
+                value: (head, through),
                 publication: with_output(execution, items, publication),
             })
         })?;
@@ -1046,7 +1046,7 @@ impl SessionOwner {
         check_reasoning_size(text.len())?;
         let started = std::time::Instant::now();
         let item = self.publication.write(c, |tx, scope| {
-            let position = reserve_output(tx, scope, execution, id)?;
+            let position = reserve_output(tx, scope, &active_branch(tx, scope, execution)?, id)?;
             // Reserve the global identity without storing or positioning a live body.
             tx.execute("INSERT INTO items(id,session_id,branch_id,kind,visibility,body) VALUES (?1,?2,?3,'reasoning','private','null')",
                 params![id.to_string(), scope.session_id.to_string(), scope.branch_id.to_string()]).map_err(db)?;
@@ -1278,8 +1278,8 @@ impl SessionOwner {
                 }
                 messages.push(position_input(tx, scope, &mut branch, entry)?.1);
             }
-            let receipt = branch.next_position;
-            append_mark(tx, scope, &branch, execution, "inputs_received", None, None)?;
+            let receipt =
+                append_mark(tx, scope, &branch, execution, "inputs_received", None, None)?;
             let at = branch.history_head.ok_or(AppError::Conflict)?;
             let changed = tx
                 .execute(
@@ -1298,18 +1298,18 @@ impl SessionOwner {
                 queue: Some(queue),
             };
             if let Some(update) = context_update {
-                let mut after_receipt = active_branch(tx, scope, execution)?;
+                branch.advance(receipt)?;
                 let item = context::insert_updates(
                     tx,
                     scope,
-                    &mut after_receipt,
+                    &mut branch,
                     execution,
                     context::Anchor::Inbox {
-                        received_mark_position: receipt,
+                        received_mark_position: receipt.position,
                     },
                     update,
                 )?;
-                context::validate_accepted(tx, scope, &after_receipt, execution)?;
+                context::validate_accepted(tx, scope, &branch, execution)?;
                 publication = context::with_update(publication, execution, item);
             }
             summary::stage(
@@ -1634,6 +1634,18 @@ pub(super) struct Branch {
     history_head: Option<Position>,
     next_position: Position,
     queue_version: u64,
+}
+
+impl Branch {
+    // Private marks and response boundaries advance the write position only.
+    fn advance(&mut self, head: Cut) -> Result<()> {
+        self.head = Some(head);
+        self.next_position = head
+            .position
+            .checked_add(1)
+            .ok_or_else(|| db("flat position exhausted"))?;
+        Ok(())
+    }
 }
 
 fn position(r: &Row<'_>, name: &str) -> rusqlite::Result<Option<Position>> {
@@ -2343,13 +2355,11 @@ fn position_input(
         params![session, owner, span_id.to_string(), integer(at.get())?, next],
         |r| natural(r, "queue_version"),
     ).map_err(db)?;
-    branch.head = Some(Cut {
+    branch.advance(Cut {
         span: span_id,
         position: at,
-    });
+    })?;
     branch.history_head = Some(at);
-    branch.next_position =
-        Position::new(branch.next_position.get() + 1).ok_or(AppError::Conflict)?;
     Ok((
         ClaimedInput {
             id,
@@ -2399,10 +2409,9 @@ fn insert_message(
 fn reserve_output(
     tx: &Transaction<'_>,
     scope: BranchScope,
-    execution: ExecutionId,
+    branch: &Branch,
     id: ItemId,
 ) -> Result<Position> {
-    let branch = active_branch(tx, scope, execution)?;
     let exists = tx
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM items WHERE id=?1)",
@@ -2736,7 +2745,7 @@ fn append_mark(
     kind: &str,
     result: Option<&str>,
     elapsed_ms: Option<u64>,
-) -> Result<()> {
+) -> Result<Cut> {
     let at = branch.next_position;
     let span = append_span(tx, scope, branch.head, at)?;
     let session = scope.session_id.to_string();
@@ -2745,7 +2754,7 @@ fn append_mark(
         params![owner, integer(at.get())?, kind, execution.0.to_string(), result, elapsed_ms.map(integer).transpose()?]).map_err(db)?;
     tx.execute("UPDATE branches SET head_span_id=?3, head_position=?4, next_position=?5, history_head=?6 WHERE session_id=?1 AND id=?2",
         params![session, owner, span.to_string(), integer(at.get())?, successor(at)?, branch.history_head.map(|p| integer(p.get())).transpose()?]).map_err(db)?;
-    Ok(())
+    Ok(Cut { span, position: at })
 }
 
 fn finish(

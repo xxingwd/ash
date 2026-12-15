@@ -83,7 +83,7 @@ impl SessionOwner {
     ) -> Result<()> {
         self.check_streaming(execution)?;
         let item = self.publication.write(c, |tx, scope| {
-            let position = reserve_output(tx, scope, execution, id)?;
+            let position = reserve_output(tx, scope, &active_branch(tx, scope, execution)?, id)?;
             tx.execute("INSERT INTO items(id,session_id,branch_id,kind,visibility,body) VALUES (?1,?2,?3,'tool','private','null')",
                 params![id.to_string(), scope.session_id.to_string(), scope.branch_id.to_string()]).map_err(db)?;
             let name: Arc<str> = name.into();

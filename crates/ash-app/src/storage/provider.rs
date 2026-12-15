@@ -119,7 +119,7 @@ pub(super) fn write(
     {
         return Err(AppError::Forbidden.into());
     }
-    let at = reserve_output(tx, scope, execution, response.id)?;
+    let at = reserve_output(tx, scope, branch, response.id)?;
     let span = append_span(tx, scope, branch.head, at)?;
     tx.execute(
         "INSERT INTO items(id,session_id,branch_id,position,kind,visibility,body,provider,response_budget)

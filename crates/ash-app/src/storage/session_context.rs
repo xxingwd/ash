@@ -192,7 +192,7 @@ impl SessionOwner {
             {
                 return Err(AppError::Conflict.into());
             }
-            let (item, span) = insert(tx, scope, &branch, execution, id, &body)?;
+            let (item, span) = insert(tx, scope, &branch, id, &body)?;
             let position = item.position;
             let publication = if private {
                 set_private_head(tx, scope, span, position)?;
@@ -243,7 +243,7 @@ pub(super) fn insert_updates(
             reset_continuation: update.reset_continuation,
         },
     };
-    let (item, span) = insert(tx, scope, branch, execution, update.id, &body)?;
+    let (item, span) = insert(tx, scope, branch, update.id, &body)?;
     if body.effect.private() {
         set_private_head(tx, scope, span, item.position)?;
         branch.head = Some(Cut {
@@ -355,7 +355,6 @@ fn insert(
     tx: &Transaction<'_>,
     scope: BranchScope,
     branch: &Branch,
-    execution: ExecutionId,
     id: ItemId,
     body: &Body,
 ) -> Result<(ContextItem, Uuid)> {
@@ -379,7 +378,7 @@ fn insert(
         }
     }
     let private = body.effect.private();
-    let position = reserve_output(tx, scope, execution, id)?;
+    let position = reserve_output(tx, scope, branch, id)?;
     let item = ContextItem {
         id,
         position,
