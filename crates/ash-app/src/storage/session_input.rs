@@ -119,15 +119,6 @@ impl PendingInput<'_> {
 }
 
 impl SessionOwner {
-    pub(super) fn delivery_branch(&self, tx: &Transaction<'_>) -> Result<Branch> {
-        self.publication.check_valid()?;
-        let selected = branch(tx, self.publication.scope())?;
-        if selected.execution != self.publication.execution() {
-            return Err(AppError::Conflict.into());
-        }
-        Ok(selected)
-    }
-
     pub(super) fn stage_input(
         &self,
         tx: &Transaction<'_>,
@@ -135,22 +126,14 @@ impl SessionOwner {
         pending: PendingInput<'_>,
         stopping: bool,
     ) -> Result<(Publication, bool)> {
-        let wake = pending.enqueue(
-            tx,
-            self.publication.scope(),
-            &mut selected,
-            &now(),
-            self.text_summaries,
-        )?;
+        let scope = self.publication.scope();
+        let wake = pending.enqueue(tx, scope, &mut selected, &now(), self.text_summaries)?;
         let commit = summary::decorate(
             tx,
-            self.publication.scope(),
-            Commit::Queue(queue(tx, self.publication.scope(), &selected)?),
+            scope,
+            Commit::Queue(queue(tx, scope, &selected)?),
             self.text_summaries,
-            self.publication
-                .current_messages()
-                .last()
-                .map(|live| &live.item),
+            self.publication.latest_message(),
             stopping,
         )?;
         Ok((self.publication.plan_commit(commit)?, wake))

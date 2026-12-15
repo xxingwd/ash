@@ -76,21 +76,26 @@ pub(super) fn state(c: &Connection, session: SessionId) -> Result<DispatchState>
 }
 pub(super) fn set(c: &Connection, session: SessionId, value: DispatchState) -> Result<bool> {
     // Distinguish an unchanged session from a missing one without changing revision.
-    let previous = state(c, session)?;
-    if previous == value {
-        return Ok(false);
-    }
-    persist(c, session, value)?;
-    Ok(true)
+    let mut previous = state(c, session)?;
+    update(c, session, &mut previous, value)
 }
 
-fn persist(c: &Connection, session: SessionId, value: DispatchState) -> Result<()> {
+pub(super) fn update(
+    c: &Connection,
+    session: SessionId,
+    current: &mut DispatchState,
+    value: DispatchState,
+) -> Result<bool> {
+    if *current == value {
+        return Ok(false);
+    }
     c.execute(
         "UPDATE sessions SET dispatch_state=?2 WHERE id=?1",
         params![session.to_string(), value.as_str()],
     )
     .map_err(db)?;
-    Ok(())
+    *current = value;
+    Ok(true)
 }
 
 pub(super) fn queue(
@@ -98,11 +103,7 @@ pub(super) fn queue(
     session: SessionId,
     current: &mut DispatchState,
 ) -> Result<()> {
-    if *current != DispatchState::Queued {
-        persist(tx, session, DispatchState::Queued)?;
-        *current = DispatchState::Queued;
-    }
-    Ok(())
+    update(tx, session, current, DispatchState::Queued).map(drop)
 }
 
 pub(super) fn stop_roots(c: &Connection, root: SessionId) -> Result<Vec<SessionId>> {

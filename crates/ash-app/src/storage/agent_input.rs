@@ -87,7 +87,7 @@ impl SessionOwner {
         source_item: ItemId,
     ) -> Result<(Publication, bool)> {
         self.check_scope(target)?;
-        let selected = self.delivery_branch(tx)?;
+        let selected = self.current_branch(tx)?;
         let source = source(sender, source_item);
         let pending =
             selected.prepare_input(item, source, input, InputMode::Steer, self.stopping)?;
@@ -103,7 +103,7 @@ impl SessionOwner {
         reply: Option<&str>,
         stopping: bool,
     ) -> Result<(Publication, bool)> {
-        let selected = self.delivery_branch(tx)?;
+        let selected = self.current_branch(tx)?;
         let stopping = stopping || self.stopping;
         let input = report.input(reply);
         let pending = report.pending(&selected, &input, stopping)?;

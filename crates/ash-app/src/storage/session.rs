@@ -352,10 +352,7 @@ impl SessionOwner {
     /// and selection are checked on the writer before capturing the watch cut.
     pub fn open(&mut self, c: &Connection, target: BranchScope) -> Result<OpeningWatch> {
         self.check_scope(target)?;
-        let selected = branch(c, target)?;
-        if selected.execution != self.publication.execution() {
-            return Err(AppError::Conflict.into());
-        }
+        let selected = self.current_branch(c)?;
         let elapsed_ms = if let Some(cut) = selected.head {
             let owner = span(c, target, cut)?.owner;
             boundaries::read_close(c, owner, integer(cut.position.get())?)?
@@ -389,11 +386,7 @@ impl SessionOwner {
         if !self.text_summaries {
             return Err(AppError::StorageUnavailable.into());
         }
-        let current = self
-            .publication
-            .current_messages()
-            .last()
-            .map(|live| &live.item);
+        let current = self.publication.latest_message();
         summary::read(c, self.publication.scope(), session, current, stopping)
     }
 
@@ -438,11 +431,7 @@ impl SessionOwner {
             return Err(AppError::Conflict.into());
         }
         let summaries = self.text_summaries;
-        let current = self
-            .publication
-            .current_messages()
-            .last()
-            .map(|live| live.item.clone());
+        let current = self.publication.latest_message().cloned();
         self.publication.write(c, |tx, scope| {
             let submitted = super::now();
             let Some((selected, wake)) =
@@ -498,11 +487,7 @@ impl SessionOwner {
         if self.compaction.is_some() || self.inbox_closed || self.reserved.contains(&item) {
             return Err(AppError::Conflict.into());
         }
-        let current = self
-            .publication
-            .current_messages()
-            .last()
-            .map(|live| live.item.clone());
+        let current = self.publication.latest_message().cloned();
         self.publication.write(c, |tx, scope| {
             let branch = active_branch(tx, scope, execution)?;
             let previous = tx.query_row("SELECT promoted_for FROM queue WHERE session_id=?1 AND branch_id=?2 AND item_id=?3 AND mode='followup'",
@@ -514,61 +499,45 @@ impl SessionOwner {
         })
     }
 
+    fn current_branch(&self, c: &Connection) -> Result<Branch> {
+        self.publication.check_valid()?;
+        let selected = branch(c, self.publication.scope())?;
+        if selected.execution != self.publication.execution() {
+            return Err(AppError::Conflict.into());
+        }
+        Ok(selected)
+    }
+
     pub(super) fn stage_catalog_metadata(
         &self,
         tx: &Transaction<'_>,
         queue_changed: bool,
     ) -> Result<Publication> {
-        self.publication.check_valid()?;
-        let selected = branch(tx, self.publication.scope())?;
-        if selected.execution != self.publication.execution() {
-            return Err(AppError::Conflict.into());
-        }
-        let current = self
-            .publication
-            .current_messages()
-            .last()
-            .map(|live| &live.item);
+        self.plan_metadata(tx, self.current_branch(tx)?, queue_changed, false)
+    }
+
+    fn plan_metadata(
+        &self,
+        tx: &Transaction<'_>,
+        branch: Branch,
+        queue_changed: bool,
+        stopping: bool,
+    ) -> Result<Publication> {
+        let scope = self.publication.scope();
+        let current = self.publication.latest_message();
         let commit = if queue_changed {
-            queue_commit(
-                tx,
-                self.publication.scope(),
-                selected,
-                self.text_summaries,
-                current,
-                false,
-            )?
+            queue_commit(tx, scope, branch, self.text_summaries, current, stopping)?
         } else {
             summary::decorate(
                 tx,
-                self.publication.scope(),
+                scope,
                 Commit::Metadata,
                 self.text_summaries,
                 current,
-                false,
+                stopping,
             )?
         };
         Ok(self.publication.plan_commit(commit)?)
-    }
-
-    pub(super) fn stage_pause(&self, tx: &Transaction<'_>) -> Result<Option<Publication>> {
-        self.publication.check_valid()?;
-        let scope = self.publication.scope();
-        let mut branch = branch(tx, scope)?;
-        if branch.execution != self.publication.execution() {
-            return Err(AppError::Conflict.into());
-        }
-        if !super::dispatch::set(tx, scope.session_id, DispatchState::Paused)? {
-            return Ok(None);
-        }
-        branch.dispatch = DispatchState::Paused;
-        let current = self
-            .publication
-            .current_messages()
-            .last()
-            .map(|live| &live.item);
-        let commit = queue_commit(tx, scope, branch, self.text_summaries, current, true)?;
-        Ok(Some(self.publication.plan_commit(commit)?))
     }
 
     /// Start an already-authorized execution and claim its first input in one write.
@@ -614,7 +583,7 @@ impl SessionOwner {
             // The accepted queue is retained, but an unprojectable prefix is
             // not eligible workload. Pause on this writer before another
             // admission or Drain can observe the failed grant.
-            self.update_dispatch(c, DispatchState::Paused)?;
+            self.pause_unprojectable(c)?;
         }
         result
     }
@@ -950,9 +919,8 @@ impl SessionOwner {
         }
         let reply = if response.ends_response && self.tools.is_empty() {
             self.publication
-                .current_messages()
-                .last()
-                .map(|live| agent_input::report_excerpt(&live.item.text.text))
+                .latest_message()
+                .map(|item| agent_input::report_excerpt(&item.text.text))
         } else {
             None
         };
@@ -1521,11 +1489,7 @@ impl SessionOwner {
         if self.reserved.contains(&item) {
             return Err(AppError::Busy.into());
         }
-        let current = self
-            .publication
-            .current_messages()
-            .last()
-            .map(|live| live.item.clone());
+        let current = self.publication.latest_message().cloned();
         self.publication.write(c, |tx, scope| {
             let receipt = submitted_input(tx, scope, item, None)?;
             let removed = tx
@@ -1562,45 +1526,39 @@ impl SessionOwner {
         })
     }
 
-    pub(super) fn stage_resume(&self, tx: &Transaction<'_>) -> Result<Option<Publication>> {
-        self.publication.check_valid()?;
-        let Some(dispatch) = stage_dispatch(tx, self.publication.scope(), DispatchState::Resume)?
-        else {
-            return Ok(None);
-        };
-        let mut branch = branch(tx, self.publication.scope())?;
-        if branch.execution != self.publication.execution() {
-            return Err(AppError::Conflict.into());
-        }
-        branch.dispatch = dispatch;
-        let current = self
-            .publication
-            .current_messages()
-            .last()
-            .map(|live| &live.item);
-        let commit = queue_commit(
-            tx,
-            self.publication.scope(),
-            branch,
-            self.text_summaries,
-            current,
-            false,
-        )?;
-        Ok(Some(self.publication.plan_commit(commit)?))
+    pub(super) fn stage_pause(&self, tx: &Transaction<'_>) -> Result<Option<Publication>> {
+        self.stage_dispatch(tx, DispatchState::Paused)
     }
 
-    fn update_dispatch(&mut self, c: &mut Connection, dispatch: DispatchState) -> Result<()> {
-        let current = self
-            .publication
-            .current_messages()
-            .last()
-            .map(|live| live.item.clone());
+    pub(super) fn stage_resume(&self, tx: &Transaction<'_>) -> Result<Option<Publication>> {
+        self.stage_dispatch(tx, DispatchState::Resume)
+    }
+
+    fn stage_dispatch(
+        &self,
+        tx: &Transaction<'_>,
+        target: DispatchState,
+    ) -> Result<Option<Publication>> {
+        let mut branch = self.current_branch(tx)?;
+        if !change_dispatch(tx, self.publication.scope(), &mut branch.dispatch, target)? {
+            return Ok(None);
+        }
+        self.plan_metadata(tx, branch, true, target.is_paused())
+            .map(Some)
+    }
+
+    fn pause_unprojectable(&mut self, c: &mut Connection) -> Result<()> {
+        let current = self.publication.latest_message().cloned();
         self.publication.write(c, |tx, scope| {
-            let Some(dispatch) = stage_dispatch(tx, scope, dispatch)? else {
-                return Ok(WriteDecision::Rollback(()));
-            };
             let mut branch = branch(tx, scope)?;
-            branch.dispatch = dispatch;
+            if !super::dispatch::update(
+                tx,
+                scope.session_id,
+                &mut branch.dispatch,
+                DispatchState::Paused,
+            )? {
+                return Ok(WriteDecision::Rollback(()));
+            }
             Ok(WriteDecision::Commit {
                 value: (),
                 publication: queue_commit(
@@ -1621,37 +1579,16 @@ impl SessionOwner {
         enabled: bool,
         resume: bool,
     ) -> Result<Publication> {
-        self.publication.check_valid()?;
+        let mut branch = self.current_branch(tx)?;
         let scope = self.publication.scope();
         let changed = if !enabled {
-            stage_dispatch(tx, scope, DispatchState::Paused)?
+            change_dispatch(tx, scope, &mut branch.dispatch, DispatchState::Paused)?
         } else if resume {
-            stage_dispatch(tx, scope, DispatchState::Resume)?
+            change_dispatch(tx, scope, &mut branch.dispatch, DispatchState::Resume)?
         } else {
-            None
+            false
         };
-        let branch = branch(tx, scope)?;
-        if branch.execution != self.publication.execution() {
-            return Err(AppError::Conflict.into());
-        }
-        let current = self
-            .publication
-            .current_messages()
-            .last()
-            .map(|live| &live.item);
-        let commit = if changed.is_some() {
-            queue_commit(tx, scope, branch, self.text_summaries, current, !enabled)?
-        } else {
-            summary::decorate(
-                tx,
-                scope,
-                Commit::Metadata,
-                self.text_summaries,
-                current,
-                !enabled,
-            )?
-        };
-        Ok(self.publication.plan_commit(commit)?)
+        self.plan_metadata(tx, branch, changed, !enabled)
     }
 
     fn check_execution(&self, execution: ExecutionId) -> Result<()> {
@@ -1662,11 +1599,12 @@ impl SessionOwner {
     }
 }
 
-fn stage_dispatch(
+fn change_dispatch(
     tx: &Transaction<'_>,
     scope: BranchScope,
+    current: &mut DispatchState,
     mut dispatch: DispatchState,
-) -> Result<Option<DispatchState>> {
+) -> Result<bool> {
     let mut refreshed = false;
     if dispatch == DispatchState::Resume {
         // Only items present at this Resume can use its passive start grant.
@@ -1679,7 +1617,7 @@ fn stage_dispatch(
             dispatch = DispatchState::Idle;
         }
     }
-    Ok((super::dispatch::set(tx, scope.session_id, dispatch)? || refreshed).then_some(dispatch))
+    Ok(super::dispatch::update(tx, scope.session_id, current, dispatch)? || refreshed)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -1636,6 +1636,10 @@ impl SessionPublication {
         self.state.retry
     }
 
+    pub(crate) fn latest_message(&self) -> Option<&MessageText> {
+        self.state.live.last_key_value().map(|(_, live)| &live.item)
+    }
+
     pub(crate) fn current_messages(&self) -> impl Iterator<Item = &LiveMessage> {
         self.state.live.values()
     }

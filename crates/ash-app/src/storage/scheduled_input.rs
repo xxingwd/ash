@@ -45,7 +45,7 @@ impl SessionOwner {
         mode: InputMode,
     ) -> Result<ScheduledInputStage> {
         self.check_scope(scope)?;
-        let selected = self.delivery_branch(tx)?;
+        let selected = self.current_branch(tx)?;
         if !matches!(mode, InputMode::Followup | InputMode::Inject) {
             return Err(AppError::Conflict.into());
         }
