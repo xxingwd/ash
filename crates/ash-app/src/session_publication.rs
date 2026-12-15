@@ -1576,7 +1576,6 @@ impl SessionPublication {
         })
     }
 
-    /// Register and capture the baseline in one operation on the ordered owner.
     pub(crate) fn execution(&self) -> Option<ExecutionId> {
         self.state.execution_id
     }
@@ -1597,12 +1596,13 @@ impl SessionPublication {
 
     /// The caller has already checked access to the requested session and branch.
     pub fn open(&mut self, target: BranchScope) -> Result<OpeningWatch> {
+        self.check_valid()?;
         self.check_scope(target)?;
         self.open_current()
     }
 
+    /// Register and capture the snapshot in the same writer job that validated the branch.
     pub(crate) fn open_current(&mut self) -> Result<OpeningWatch> {
-        self.check_valid()?;
         let stream = register(&mut self.watches)?;
         Ok(OpeningWatch {
             snapshot: Snapshot {
