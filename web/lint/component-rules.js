@@ -27,7 +27,7 @@ const geometry = new Set([
   'margin-bottom', // ScrollArea compensates its measured native layout gap.
   '--left-width',
   '--right-width',
-  '--tree-ratio',
+  '--navigation-size', // SplitPane applies the user-adjustable navigation width.
 ]);
 const keyName = (node) => (node.type === 'Identifier' ? node.name : node.value);
 const isStatic = (node) =>

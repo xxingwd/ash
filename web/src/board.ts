@@ -1,6 +1,6 @@
-import type { Session } from './protocol';
-import { agentStatus, agentStatuses } from './agent-status';
-import { sessionOrder } from './session-order';
+import type { SessionSummary } from './session-wire';
+import { agentStatuses } from './agent-status';
+import { recentActivityOrder } from './session-order';
 import { displayToolName } from './tool-display';
 
 export const boardStatuses = { all: '全部状态', ...agentStatuses } as const;
@@ -23,45 +23,41 @@ const cardStatuses = {
   completed: { label: '已完成', icon: 'check' },
   failed: { label: '执行失败', icon: 'alert' },
   cancelled: { label: '已取消', icon: 'stop' },
-  interrupted: { label: '已中断', icon: 'alert' },
   limited: { label: '达到上限', icon: 'alert' },
-  yielded: { label: '已让出', icon: 'workflow' },
   idle: { label: '空闲', icon: 'queue' },
 } as const satisfies Record<string, { label: string; icon: BoardIcon }>;
 
 export type BoardCardStatusKind = keyof typeof cardStatuses;
 export type BoardCardStatus = { kind: BoardCardStatusKind } & (typeof cardStatuses)[BoardCardStatusKind];
 
-/** Effective card state from session facts; callers may override active phase labels. */
-export function boardCardStatus(session: Session): BoardCardStatus {
-  let kind: BoardCardStatusKind = 'idle';
-  if (session.stopping) {
-    kind = 'stopping';
-  } else if (session.active_turn_id) {
-    kind = agentStatus(session) === 'attention' ? 'waiting' : 'running';
-  } else {
-    const result = session.last_result;
-    switch (result?.kind) {
-      case 'stopped':
-        kind = result.reason === 'max_tokens' ? 'limited' : 'completed';
-        break;
-      case 'truncated':
-        kind = 'limited';
-        break;
-      case 'failed':
-      case 'cancelled':
-      case 'interrupted':
-      case 'yielded':
-        kind = result.kind;
-        break;
-      case undefined:
-        kind = 'idle';
-    }
-  }
+type CatalogActivity = Pick<SessionSummary, 'status' | 'current_step'>;
+
+function catalogStatus(session: CatalogActivity) {
+  const body = session.current_step?.body;
+  if (session.status === 'running' && body?.kind === 'tool' && body.waiting_for_agent) return 'attention';
+  return session.status === 'idle' ? 'idle' : 'running';
+}
+
+export function catalogSessionOrder<T extends Pick<SessionSummary, 'status' | 'id' | 'updated_at'>>(
+  a: T,
+  b: T,
+) {
+  return Number(a.status === 'idle') - Number(b.status === 'idle') || recentActivityOrder(a, b);
+}
+
+/** Current execution takes precedence over the previous settled result. */
+export function boardCardStatus(session: SessionSummary): BoardCardStatus {
+  const result = session.last_result;
+  let kind: BoardCardStatusKind;
+  if (session.status === 'stopping') kind = 'stopping';
+  else if (session.status === 'running')
+    kind = catalogStatus(session) === 'attention' ? 'waiting' : 'running';
+  else if (result?.kind === 'stopped') kind = result.reason.kind === 'max_tokens' ? 'limited' : 'completed';
+  else kind = result?.kind ?? 'idle';
   return { kind, ...cardStatuses[kind] };
 }
 
-function searchableText(session: Session) {
+function searchableText(session: SessionSummary) {
   const body = session.current_step?.body;
   const step =
     body?.kind === 'tool'
@@ -74,20 +70,20 @@ function searchableText(session: Session) {
   return [session.title, session.name, step].filter(Boolean).join('\n').toLowerCase();
 }
 
-function matches(session: Session, filters: BoardFilters, query: string) {
+function matches(session: SessionSummary, filters: BoardFilters, query: string) {
   return (
-    (filters.showChildren || !session.parent_id) &&
+    (session.parent_id === null || filters.showChildren) &&
     (!filters.projectId || session.project_id === filters.projectId) &&
-    (filters.status === 'all' || agentStatus(session) === filters.status) &&
+    (filters.status === 'all' || catalogStatus(session) === filters.status) &&
     (!query || searchableText(session).includes(query))
   );
 }
 
 /** Stable IDs preserve cards while priority or activity changes. */
-export function filterAgents(sessions: readonly Session[], filters: BoardFilters): string[] {
+export function filterAgents(sessions: readonly SessionSummary[], filters: BoardFilters): string[] {
   const query = filters.query.trim().toLowerCase();
   return sessions
     .filter((session) => !session.archived && matches(session, filters, query))
-    .sort(sessionOrder)
+    .sort(catalogSessionOrder)
     .map((session) => session.id);
 }

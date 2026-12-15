@@ -5,7 +5,8 @@ use axum::{
     extract::{Query, State},
     http::{header, HeaderValue},
     response::{IntoResponse, Response},
-    Json,
+    routing::{get, post},
+    Json, Router,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -18,6 +19,18 @@ use tokio::{
     process::Command,
 };
 use tokio_util::sync::CancellationToken;
+
+pub(super) fn routes(router: Router<WebState>) -> Router<WebState> {
+    router
+        .route("/api/workspace/tree", get(tree))
+        .route("/api/workspace/path", get(path_info))
+        .route("/api/workspace/file", get(file))
+        .route("/api/workspace/git", get(git_status))
+        .route("/api/workspace/git/log", get(git_log))
+        .route("/api/workspace/git/commit", get(git_commit))
+        .route("/api/workspace/git/diff", get(git_diff))
+        .route("/api/workspace/edit-diff", post(edit_diff))
+}
 
 const MAX_BYTES: usize = 2 * 1024 * 1024;
 const DEADLINE: Duration = Duration::from_secs(10);
@@ -509,8 +522,8 @@ pub(super) async fn git_status(
     }))
 }
 const LOG_FORMAT: &str = "--format=%H%x00%P%x00%an%x00%ct%x00%D%x00%s";
-// One page stays well below the 2 MiB output limit; history beyond it is truncated by the client.
-const MAX_LOG: usize = 1000;
+// Bound each response, independently of how far back in history it starts.
+const MAX_LOG_PAGE_SIZE: usize = 1000;
 #[derive(Serialize)]
 pub(super) struct GitCommit {
     hash: String,
@@ -524,7 +537,7 @@ pub(super) struct GitCommit {
 pub(super) struct GitLog {
     root: PathBuf,
     commits: Vec<GitCommit>,
-    has_more: bool,
+    next_cursor: Option<String>,
 }
 #[derive(Serialize)]
 pub(super) struct GitCommitDetail {
@@ -568,11 +581,30 @@ pub(super) struct GitLogRequest {
     directory: PathBuf,
     #[serde(default)]
     limit: Option<usize>,
+    cursor: Option<String>,
 }
+
+fn parse_log_cursor(cursor: &str) -> Option<(&str, i32)> {
+    let (revision, offset) = cursor.split_once(':')?;
+    if !matches!(revision.len(), 40 | 64)
+        || !revision.bytes().all(|byte| byte.is_ascii_hexdigit())
+        || !offset.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    // Git accepts a signed 32-bit integer for --skip.
+    Some((revision, offset.parse().ok()?))
+}
+
 pub(super) async fn git_log(
     State(state): State<WebState>,
     Query(query): Query<GitLogRequest>,
 ) -> Result<Json<GitLog>, ApiError> {
+    let cursor = query
+        .cursor
+        .as_deref()
+        .map(|cursor| parse_log_cursor(cursor).ok_or_else(|| read_error("无效的历史游标")))
+        .transpose()?;
     let (_, directory) = ResourceRequest {
         directory: query.directory,
         path: PathBuf::new(),
@@ -580,22 +612,33 @@ pub(super) async fn git_log(
     .resolve(&state)
     .await?;
     let root = git_root(&state, &directory).await?;
-    let limit = query.limit.unwrap_or(50).clamp(1, MAX_LOG);
-    // An empty repository has no HEAD; that is an empty history, not a failure.
-    let head = git_run(
-        &state,
-        &root,
-        &["rev-parse", "--verify", "--quiet", "HEAD"],
-        None,
-    )
-    .await?;
-    if !head.success {
-        return Ok(Json(GitLog {
-            root,
-            commits: Vec::new(),
-            has_more: false,
-        }));
-    }
+    let limit = query.limit.unwrap_or(50).clamp(1, MAX_LOG_PAGE_SIZE);
+    let head;
+    let (revision, offset) = match cursor {
+        Some(cursor) => cursor,
+        None => {
+            // Resolve HEAD once so every page walks the same history, even if HEAD moves.
+            head = git_run(
+                &state,
+                &root,
+                &["rev-parse", "--verify", "--quiet", "HEAD"],
+                None,
+            )
+            .await?;
+            if !head.success {
+                return Ok(Json(GitLog {
+                    root,
+                    commits: Vec::new(),
+                    next_cursor: None,
+                }));
+            }
+            (
+                std::str::from_utf8(&head.bytes).map_err(read_error)?.trim(),
+                0,
+            )
+        }
+    };
+    let skip = format!("--skip={offset}");
     let count = format!("--max-count={}", limit + 1);
     let output = git(
         &state,
@@ -606,18 +649,28 @@ pub(super) async fn git_log(
             "--no-show-signature",
             "--decorate=short",
             LOG_FORMAT,
+            &skip,
             &count,
+            revision,
+            "--",
         ],
         None,
     )
     .await?;
     let mut commits = parse_log(&output);
-    let has_more = commits.len() > limit;
-    commits.truncate(limit);
+    let next_cursor = if commits.len() > limit {
+        commits.truncate(limit);
+        let next_offset = offset
+            .checked_add(limit as i32)
+            .ok_or_else(|| read_error("Git 历史偏移超出范围"))?;
+        Some(format!("{revision}:{next_offset}"))
+    } else {
+        None
+    };
     Ok(Json(GitLog {
         root,
         commits,
-        has_more,
+        next_cursor,
     }))
 }
 #[derive(Deserialize)]
@@ -854,3 +907,7 @@ mod tests {
 #[cfg(test)]
 #[path = "workspace/file_tests.rs"]
 mod file_tests;
+
+#[cfg(test)]
+#[path = "workspace/session_tests.rs"]
+mod session_tests;

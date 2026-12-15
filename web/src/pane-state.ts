@@ -2,7 +2,7 @@ import { createStore } from 'solid-js/store';
 import { boardStatus, type BoardFilters } from './board';
 export { boardStatus, boardStatuses, type BoardStatus, type BoardFilters } from './board';
 import { writePreference } from './preferences';
-import type { PaneId } from './pane-target';
+export type PaneId = 'primary' | 'preview';
 
 export const historyPageSize = 40;
 export const historyBatchSize = 5;

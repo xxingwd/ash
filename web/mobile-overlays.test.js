@@ -1,13 +1,8 @@
-import { chromium } from 'playwright';
 import assert from 'node:assert/strict';
-import { mockTextConversation, setTheme, waitForApp } from './test-helpers.js';
+import { launchBrowser } from './test-fixtures/browser.js';
 
-// Layout-only regression: all settings reads/writes are intercepted; no fixture data is changed.
-const browser = await chromium.launch({
-  executablePath: process.env.ASH_WEB_BROWSER_PATH,
-  args: ['--no-sandbox'],
-});
-const page = await browser.newPage({ viewport: { width: 1440, height: 960 } });
+// Exercise the standard App without touching a running backend or configuration.
+const { browser, page, serve } = await launchBrowser('src/main.tsx');
 const errors = [];
 page.on('pageerror', (error) => errors.push(error.message));
 const skills = Array.from({ length: 48 }, (_, index) => ({
@@ -15,6 +10,7 @@ const skills = Array.from({ length: 48 }, (_, index) => ({
   description: `Skill ${index}: a description long enough to exercise a real scrolling settings panel.`,
 }));
 let saves = 0;
+await serve();
 await page.route('**/api/settings/**', async (route) => {
   const path = new URL(route.request().url()).pathname;
   let json;
@@ -51,14 +47,91 @@ async function closeWithEscape(overlay) {
 }
 
 try {
-  await mockTextConversation(page, 'Mobile overlay regression');
-  await page.goto(process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:8092');
-  await waitForApp(page);
+  const project = { id: 'project', directory: '/fixture', name: 'Fixture project', archived: false };
+  const session = {
+    id: 'session',
+    root_id: 'session',
+    parent_id: null,
+    project_id: project.id,
+    selected_branch_id: 'branch',
+    name: 'Overlay fixture session',
+    title: null,
+    model: 'fixture/model',
+    archived: false,
+    created_at: '2026-12-08T00:00:00Z',
+    updated_at: '2026-12-08T00:00:00Z',
+    usage: { input_tokens: 0, output_tokens: 0, generation_ms: 0 },
+    queued: 0,
+    child_count: 0,
+    current_step: null,
+    status: 'idle',
+    active_started_at: null,
+    last_result: null,
+  };
+  const calls = [];
+  await page.routeWebSocket('**/rpc', (socket) => {
+    socket.onMessage((raw) => {
+      const { id, method, params } = JSON.parse(raw);
+      calls.push(method);
+      const reply = (result) => socket.send(JSON.stringify({ jsonrpc: '2.0', id, result }));
+      switch (method) {
+        case 'initialize':
+          return reply({ protocol_version: 22, instance_id: 'overlay-fixture', host_resources: true });
+        case 'model/list':
+          return reply({ current: session.model, choices: [] });
+        case 'model/defaults':
+          return reply({ model: session.model, child_model: null });
+        case 'session/read':
+          return reply({ ...session, revision: '1' });
+        case 'watch/close':
+          return reply(null);
+        case 'watch/open':
+          if (params.kind === 'catalog') {
+            return reply({
+              watch_id: 'catalog',
+              seq: '0',
+              bots: [],
+              projects: [project],
+              sessions: [session],
+            });
+          }
+          assert.deepEqual(params, {
+            kind: 'session',
+            session_id: session.id,
+            branch_id: session.selected_branch_id,
+          });
+          return reply({
+            watch_id: 'session',
+            seq: '0',
+            live_items: [],
+            state: {
+              session,
+              revision: '1',
+              history_head: null,
+              tail_closed: true,
+              execution_id: null,
+              held_input_ids: [],
+              retry: null,
+              members: [],
+              tasks: [],
+              queue: { paused: false, total: 0, version: '0', next: null, entries: [] },
+            },
+          });
+        default:
+          assert.fail(`Unexpected overlay RPC ${method}`);
+      }
+    });
+  });
+  await page.goto('https://flat.test/sessions/session');
+  const composer = page.locator('#message-input');
+  await composer.fill('Keep the underlying conversation draft');
+  const draft = await composer.elementHandle();
   const settings = page.locator('#settings-dialog');
   const panels = page.locator('.settings-panels');
   const save = page.getByRole('button', { name: '保存扩展配置', exact: true });
   for (const theme of ['light', 'dark']) {
-    await setTheme(page, theme);
+    await page.emulateMedia({ colorScheme: theme });
+    await page.waitForFunction((color) => document.documentElement.dataset.theme === color, theme);
     for (const viewport of [
       { width: 320, height: 568 },
       { width: 375, height: 812 },
@@ -174,7 +247,10 @@ try {
 
   await page.setViewportSize({ width: 375, height: 812 });
   await page.locator('#toggle-projects').click();
-  await page.locator('.drawer-projects .session-row.selected').first().click({ button: 'right' });
+  const projectDrawer = page.locator('.drawer-projects');
+  const sessionRow = projectDrawer.locator('.session-row[data-session="session"]').first();
+  const opener = await sessionRow.elementHandle();
+  await sessionRow.click({ button: 'right' });
   await page.getByRole('menuitem', { name: '删除会话', exact: true }).click();
   const confirmation = page.getByRole('alertdialog', { name: '永久删除会话', exact: true });
   await confirmation.waitFor({ state: 'visible' });
@@ -185,10 +261,10 @@ try {
   );
   await page.keyboard.press('Escape');
   await confirmation.waitFor({ state: 'detached' });
-  if (await page.locator('.drawer-projects').isVisible()) {
-    await page.waitForFunction(() => document.activeElement?.closest('.drawer-projects'));
-    await closeWithEscape(page.locator('.drawer-projects'));
-  }
+  assert.ok(await projectDrawer.isVisible(), 'Escape dismisses the confirmation, not the drawer beneath it');
+  await page.waitForFunction((row) => row === document.activeElement, opener);
+  await closeWithEscape(projectDrawer);
+  await page.waitForFunction(() => document.activeElement?.id === 'toggle-projects');
 
   await page.keyboard.press('Control+,');
   await settings.waitFor({ state: 'visible' });
@@ -220,7 +296,16 @@ try {
   });
   await page.waitForFunction(() => !document.documentElement.hasAttribute('data-keyboard'));
   assert.deepEqual(await settings.boundingBox(), { x: 0, y: 0, width: 375, height: 812 });
+  await settings.getByRole('tab', { name: '快捷键', exact: true }).click();
+  await settings.getByRole('tab', { name: '扩展', exact: true }).click();
+  assert.equal(await input.inputValue(), 'keyboard-server', 'Switching categories does not discard a draft');
   assert.equal(saves, 0, 'Layout checks never submit configuration');
+  assert.equal(calls.filter((method) => method === 'watch/open').length, 2);
+  assert.ok(
+    await draft.evaluate(
+      (node) => node.isConnected && node.value === 'Keep the underlying conversation draft',
+    ),
+  );
   assert.deepEqual(errors, []);
   console.log(
     'Mobile settings/drawer layout, footer reachability, keyboard viewport and short confirmations passed',

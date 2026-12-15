@@ -321,8 +321,13 @@ async fn fetch_public(
     client: &Client,
     url: Url,
     cancellation: &CancellationToken,
-) -> Result<String, ToolError> {
-    fetch_with(client, url, cancellation, true).await
+) -> Result<ash_core::ToolOutput, ToolError> {
+    let (text, url) = fetch_with(client, url, cancellation, true).await?;
+    let receipt = Some(Box::new(ash_core::ToolResource::Url { url: url.into() }));
+    Ok(ash_core::ToolOutput {
+        receipt,
+        ..text.into()
+    })
 }
 
 fn preview(input: &serde_json::Value) -> ash_core::ToolPreview {
@@ -340,7 +345,9 @@ async fn fetch(
     url: Url,
     cancellation: &CancellationToken,
 ) -> Result<String, ToolError> {
-    fetch_with(client, url, cancellation, false).await
+    fetch_with(client, url, cancellation, false)
+        .await
+        .map(|(text, _)| text)
 }
 
 async fn fetch_with(
@@ -348,7 +355,7 @@ async fn fetch_with(
     url: Url,
     cancellation: &CancellationToken,
     require_public: bool,
-) -> Result<String, ToolError> {
+) -> Result<(String, Url), ToolError> {
     if require_public {
         validate_public_url(&url)?;
     }
@@ -420,7 +427,7 @@ async fn fetch_with(
         }
 
         let content = if html {
-            html_to_markdown(text, page_url, cancellation).await?
+            html_to_markdown(text, page_url.clone(), cancellation).await?
         } else {
             text
         };
@@ -430,7 +437,7 @@ async fn fetch_with(
                     .into(),
             ));
         }
-        return Ok(format_success(status, content));
+        return Ok((format_success(status, content), page_url));
     }
 }
 
@@ -1040,7 +1047,13 @@ mod tests {
         .unwrap()
         .unwrap();
 
-        assert!(output.contains("proxied"));
+        assert!(output.text.contains("proxied"));
+        assert_eq!(
+            output.receipt.as_deref(),
+            Some(&ash_core::ToolResource::Url {
+                url: "http://public.example/page".into()
+            })
+        );
         assert!(requests
             .recv()
             .await

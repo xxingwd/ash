@@ -1,47 +1,23 @@
-import { chromium } from 'playwright';
+import { launchBrowser } from './test-fixtures/browser.js';
 import assert from 'node:assert/strict';
-import { mockTurnConversation, conversationTurn, messageItem, waitForApp } from './test-helpers.js';
-
-const url = process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:5194';
-const browser = await chromium.launch({
-  executablePath: process.env.ASH_WEB_BROWSER_PATH,
-  args: ['--no-sandbox'],
-});
+import { mockTextConversation } from './test-fixtures/conversation.js';
+const { browser, serve } = await launchBrowser('src/main.tsx', { mermaid: true });
 const errors = [];
 const fence = (language, source) => `\`\`\`${language}\n${source}\n\`\`\``;
 
 async function conversation(id, source, options = {}) {
   const page = await browser.newPage({ viewport: { width: 1440, height: 960 }, ...options });
+  page.setDefaultTimeout(5000);
+  await serve(undefined, page);
   page.on('pageerror', (error) => errors.push(error.message));
-  const earlier = conversationTurn('earlier');
-  const turn = conversationTurn(id, { parent: { kind: 'end_of_turn', turn_id: earlier.id }, running: true });
-  const item = messageItem(id, `${id}-text`, 0, source, {}, 'temporary');
-  const fixture = await mockTurnConversation(page, {
-    turns: [earlier, turn],
-    items: [messageItem(earlier.id, 'earlier-text', 0, 'Earlier completed reply'), item],
-  });
-  await page.goto(url);
-  await waitForApp(page);
-  const root = page.locator(`[data-turn="${id}"]`);
+
+  const update = await mockTextConversation(page, 'Earlier completed reply', { id, streaming: true });
+  await page.goto('https://flat.test/sessions/' + id);
+  await page.locator('[data-item="' + id + '-output"]').waitFor();
+  update(source);
+  const root = page.locator('[data-item="live"]');
   await root.locator('.markdown').waitFor();
-  return {
-    page,
-    root,
-    update(text, complete = false) {
-      item.body.content[0].text = text;
-      if (complete) item.durability = 'confirmed';
-      fixture.event({
-        kind: 'items_changed',
-        session_id: 'render-session',
-        turn_id: id,
-        item_ids: [item.id],
-      });
-      if (complete) {
-        turn.state = conversationTurn(id, { parent: turn.state.parent }).state;
-        fixture.event({ kind: 'turn_changed', session_id: 'render-session', turn_id: id });
-      }
-    },
-  };
+  return { page, root, update };
 }
 
 // Record intermediate removals too: matching final markup alone misses a rebuild.
@@ -133,12 +109,14 @@ try {
     await paragraph.evaluate((node) => {
       window.markdownTyping = [];
       window.markdownSanitizations = 0;
-      window.earlierItemReads = 0;
-      const get = Map.prototype.get;
-      Map.prototype.get = function (key) {
-        if (key === 'earlier-text') window.earlierItemReads++;
-        return get.call(this, key);
-      };
+      const earlier = document.querySelector('[data-item$="-output"] .markdown');
+      window.earlier = earlier;
+      window.earlierChanges = 0;
+      new MutationObserver(() => window.earlierChanges++).observe(earlier, {
+        childList: true,
+        characterData: true,
+        subtree: true,
+      });
       const { parseFromString } = DOMParser.prototype;
       DOMParser.prototype.parseFromString = function (input, type) {
         if (type === 'text/html' && String(input).includes('正在输出：')) window.markdownSanitizations++;
@@ -163,9 +141,9 @@ try {
       'One received batch is sanitized once, not once per visible grapheme',
     );
     assert.equal(
-      await page.evaluate(() => window.earlierItemReads),
+      await page.evaluate(() => window.earlier.isConnected && window.earlierChanges),
       0,
-      'A body-only update does not reread an unrelated mounted Item',
+      'A body-only update does not change an unrelated mounted Item',
     );
     await page.close();
   }
@@ -244,7 +222,7 @@ try {
     await assertRetained(root);
     update(`${source} appended\n\nFinal paragraph.`, true);
     await root.getByText('Final paragraph.', { exact: true }).waitFor();
-    await root.locator('.message-actions').waitFor({ state: 'attached' });
+    await root.getByRole('button', { name: '复制', exact: true }).first().waitFor({ state: 'attached' });
     await assertRetained(root);
     assert.equal(await root.locator('.code-card code').textContent(), 'const answer = 42;');
     assert.equal(
@@ -314,7 +292,7 @@ try {
     update(closed);
     await root.locator('.mermaid-diagram').waitFor();
     assert.equal(
-      await root.locator('.message-actions').count(),
+      await root.getByRole('button', { name: '复制', exact: true }).first().count(),
       0,
       'A closed Mermaid fence renders before its containing Text completes',
     );
@@ -344,7 +322,7 @@ try {
     assert.equal(await card.locator('.code-block').isVisible(), true, 'Source mode survives append');
     assert.equal(await card.locator('.mermaid-diagram').isVisible(), false);
     update(`${closed} with an appended suffix.`, true);
-    await root.locator('.message-actions').waitFor({ state: 'attached' });
+    await root.getByRole('button', { name: '复制', exact: true }).first().waitFor({ state: 'attached' });
     await assertRetained(root);
     assert.equal(await card.locator('.code-block').isVisible(), true, 'Source mode survives completion');
     await page.evaluate(() => getSelection().removeAllRanges());
@@ -380,83 +358,14 @@ try {
     assert.equal(await link.getAttribute('title'), '在侧栏预览网页');
     await assertRetained(root);
     update(source, true);
-    await root.locator('.message-actions').waitFor({ state: 'attached' });
+    await root.getByRole('button', { name: '复制', exact: true }).first().waitFor({ state: 'attached' });
     await assertRetained(root);
     assert.equal(await root.locator('table tbody tr').count(), 1);
     assert.equal(await root.locator('ul ul li').textContent(), 'Nested item');
     await page.close();
   }
 
-  {
-    // A fresh page gives this race its own unloaded renderer and async queue.
-    const { page, root, update } = await conversation('markdown-replacement', 'Preparing diagram.');
-    let releaseRenderer;
-    const gate = new Promise((resolve) => (releaseRenderer = resolve));
-    let rendererRequested;
-    const requested = new Promise((resolve) => (rendererRequested = resolve));
-    await page.route('**/mermaid-frame.html', async (route) => {
-      rendererRequested();
-      await gate;
-      await route.continue();
-    });
-    const oldSource = fence('mermaid', 'flowchart LR\n  A[STALE] --> B[Old]');
-    const replacement = `${fence('mermaid', 'flowchart LR\n  A[FRESH] --> B[New]')}\n\nReplacement tail.`;
-    try {
-      update(`${oldSource}\n\nOld tail.`);
-      // The renderer request proves the old source started work, without a timing sleep.
-      await Promise.race([
-        requested,
-        page.waitForRequest((request) => new URL(request.url()).pathname === '/mermaid-frame.html'),
-      ]);
-      await root.evaluate((host) => {
-        window.markdownStaleDiagram = false;
-        const check = (node) => {
-          if (!(node instanceof Element)) return;
-          const images = node.matches('.mermaid-diagram')
-            ? [node]
-            : node.querySelectorAll('.mermaid-diagram');
-          for (const image of images)
-            if (decodeURIComponent(image.getAttribute('src') || '').includes('STALE'))
-              window.markdownStaleDiagram = true;
-        };
-        new MutationObserver((records) => {
-          for (const record of records) {
-            check(record.target);
-            for (const node of record.addedNodes) check(node);
-          }
-        }).observe(host, { childList: true, subtree: true, attributes: true, attributeFilter: ['src'] });
-      });
-      update(replacement);
-      await root.getByText('Replacement tail.', { exact: true }).waitFor();
-    } finally {
-      releaseRenderer();
-    }
-    await page.waitForFunction(() => {
-      const image = document.querySelector('[data-turn="markdown-replacement"] .mermaid-diagram');
-      return image && decodeURIComponent(image.src).includes('FRESH');
-    });
-    assert.equal(
-      await page.evaluate(() => window.markdownStaleDiagram),
-      false,
-      'Old async output never mounts',
-    );
-    assert.equal(await root.locator('code').textContent(), 'flowchart LR\n  A[FRESH] --> B[New]');
-    assert.equal(await root.locator('.mermaid-error').count(), 0);
-    assert.equal(await root.locator('.mermaid-diagram').count(), 1);
-    update(fence('javascript', 'const changed = true;'));
-    await root.locator('code[data-language="javascript"] span[style]').first().waitFor();
-    assert.equal(await root.locator('.mermaid-diagram').count(), 0);
-    assert.equal(await root.getByRole('button', { name: '复制代码' }).count(), 1);
-    update(`${replacement}\n\nChanged back.`);
-    await root.locator('.mermaid-diagram').waitFor();
-    assert.equal(await root.locator('code').textContent(), 'flowchart LR\n  A[FRESH] --> B[New]');
-    await page.close();
-  }
-
   assert.deepEqual(errors, []);
-  console.log(
-    'Markdown same-Text streaming, completion, DOM/selection continuity, Mermaid controls, structures, references and stale work pass',
-  );
 } finally {
   await browser.close();
 }

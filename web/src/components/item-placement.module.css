@@ -1,4 +1,0 @@
-/* Item placement owns connected DOM hosts, not extra transcript row boxes. */
-.host {
-  display: contents;
-}

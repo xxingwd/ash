@@ -1,6 +1,6 @@
 # Ash 扁平会话设计 · 完整评审稿
 
-> 提案，未实施。替代此前的 Turn 会话提案。首版移除底层 Turn，历史与实时一起切换到扁平 Item；聚合归前端。**每个会话只展示并操作当前分支，暂不提供分支选择或分叉入口。** 沿用 WebSocket JSON-RPC，不改现有界面样式。协议可破坏性切换，旧数据不能丢。
+> 目标设计；隔离候选实现不等于正式入口已切换。首版移除底层 Turn，历史与实时一起切换到扁平 Item；聚合归前端。**每个会话只展示并操作当前分支，暂不提供分支选择或分叉入口。** 沿用 WebSocket JSON-RPC，不改现有界面样式。协议可破坏性切换，范围内的旧数据必须保留。
 
 | 事实 | 谁提供 |
 | --- | --- |
@@ -15,7 +15,10 @@
 
 **不引入**公开 `Run`、服务端过程目录、事件账本或任务日志订阅。除明确延后的能力外，保留[现有 Web 交互](../web/README.md)。模块切分、关联调用方和切换门槛见[架构评审与切换清单](flat-session-architecture-review.md)。
 
-## 0. 首版分支范围
+## 0. 首版范围
+
+- **保留：** 普通会话、同根子 Agent、本地后台任务、Bot 管理及 Bot 定时任务都在首版范围内。Bot 保留自己的 Web 主会话、工作区授权和启停控制；定时任务只投递该主会话，不依赖外部渠道。候选版中，注册的 Web Bot 可创建直属子会话；父子共享启停屏障，恢复时只调度仍有工作区权限的成员。停用且收尾后可整树删除；有外部数据库引用时整笔回滚，不删除工作区文件。
+- **暂缓：** 首版不注册 Goal API／工具与续跑，也不接外部渠道账号、监听、会话路由或投递。不新增兼容入口；这两项未迁的业务数据随完整源库保留，后续重做见 [Roadmap](../ROADMAP.md)。
 
 - **前端：** 聊天页没有分支列表、选择器或热切换。暂不提供从历史分叉、编辑旧消息、重新生成；不以覆盖历史或隐式新建分支代替。普通发送、取消、文字复制，以及切换到另一个会话或子 Agent 都照常。
 - **协议：** 不发布 `session/branches`、`session/fork`、`session/edit`、`session/regenerate`、`branch/select`。保留 `branch_id` 作为历史位置所属范围和读写目标校验，不用请求里的值改变当前分支。不设 `branch.changed` 事件，不把已开的订阅改绑到别处。
@@ -47,12 +50,15 @@ type ExecutionResultPreview =
   | { kind: 'failed'; text: string; truncated: boolean };
 type MessageSource =
   | { kind: 'assistant' | 'user' }
-  | { kind: 'channel'; channel_id: Id; sender: string }
   | { kind: 'scheduled_task'; schedule_id: Id; scheduled_at: string }
-  | { kind: 'goal'; revision: string }
   | { kind: 'agent'; source: Reference }
-  | { kind: 'agent_finished'; session_id: Id; execution_id: Id; result: ExecutionResultPreview }
+  | { kind: 'agent_finished'; session_id: Id; execution_id: Id; result: AgentFinishResult }
   | { kind: 'request_cancelled'; request: Reference };
+// 子执行回报只投影已确认的终态，不转发 Provider 错误。
+type AgentFinishResult =
+  | { kind: 'stopped'; reason: 'end_turn' | 'max_tokens' }
+  | { kind: 'cancelled' | 'interrupted' }
+  | { kind: 'failed'; text: string; truncated: false };
 type ErrorInfo = { code: string; message: string }; // 稳定代码 + 有界、已脱敏的文案
 type MessageFields = {
   source: MessageSource; content: MessageContentView[];
@@ -76,7 +82,7 @@ type LiveItem = ItemKey & ((Omit<Message, 'incomplete'> & { open_text: number[] 
   | (Tool & { phase: ActiveToolPhase }) | (Summary & { phase: 'running' }));
 type ItemDetail = { item_id: Id } & (
   | { kind: 'tool'; input?: Json; result?: Json }
-  | { kind: 'reasoning'; text: string }
+  | { kind: 'reasoning'; text: string; elapsed_seconds: number }
   | { kind: 'summary'; result: { text: string; covered: HistoryRef } | { error: string } | null }
   | { kind: 'message'; texts: { index: number; text: string }[] }
 );
@@ -142,7 +148,7 @@ type RetryState = {
   error: ErrorInfo;     // 上一次失败的原因，不是最终结果
 } | null;
 type SessionState = {
-  session: SessionSummary; revision: string; execution_id: Id | null;
+  session: SessionSummary; revision: string; execution_id: Id | null; held_input_ids: Id[];
   queue: Queue; members: SessionSummary[]; tasks: TaskSummary[];
   history_head: Position | null; tail_closed: boolean; retry: RetryState;
 };
@@ -156,10 +162,11 @@ type SessionSummary = Pick<Session, 'id' | 'project_id' | 'parent_id' | 'root_id
 
 - `watch/open` 返回 JSON-RPC `result`；同一连接上用 `watch.events` 接收后续批次，用 `watch/close({watch_id})` 退订，不停止执行。以 `seq: "0"` 返回快照，随后从 `"1"` 连续编号；快照和第一批从同一观察切点交付，服务端先发该 watch 的快照响应、再发第一批；客户端在处理响应时安装路由和快照，不能在两者之间漏变更。`seq` 只在一个 watch 内比较；配置写入的 `revision` 与它无关，不随 token 增长。
 - **`branch_id` 是精确目标。** 首版公开正文订阅、历史、队列、详情与发送只接受目标会话的当前分支；按 Item 定位的正文操作也校验当前分支可见性。先做权限和归属检查；若目标是同会话但非当前分支，返回 `Conflict`，不回空列表、不换成当前分支执行。前端可刷新会话元数据，但不把旧读的游标、旧提交或草稿自动改投到另一分支。重放已完成的幂等提交只返回原回执，不再触发认领。
-- **全局摘要看 `catalog`。** 首次给可见会话列表与有序项目列表；后续目录独立接收 [`projects.updated` 和 `sessions.updated`](#31-事件合同)。`current_step` 是有界简介，合并高频更新，不发正文、队列成员、工具结果或 token。目录移出不等于会话删除，不清草稿。项目配置、Bot 配置、频道线程和资源读取仍用各自入口。
+- **全局摘要看 `catalog`。** 首次给可见会话列表与有序项目列表；后续目录独立接收 [`projects.updated` 和 `sessions.updated`](#31-事件合同)。`current_step` 是有界简介，合并高频更新，不发正文、队列成员、工具结果或 token。目录移出不等于会话删除，不清草稿。项目配置、Bot 管理、Bot 定时任务及资源读取仍用各自入口。
 - **当前详情只看它的 `session`。** `state.session` 是自身摘要，`state.members` 是同根其余可见成员（含需要展示的根、祖先和后代）。右侧把自身与成员按 `parent_id` 建树，用 `created_at + id` 稳定排序。比如打开 `R → A → B` 的 `B`，快照就能显示从 `R` 开始的树，但 `live_items` 只有目标分支尚未确认的 Item。点 `A` 只换 `session`，全局 `catalog` 不动，同根树保留界面节点与折叠状态。
 - **同一份摘要结构，两种使用范围。** 菜单／看板从 `catalog` 读，当前会话和右侧树从 `session` 读，不把两路结果混成相互覆盖的缓存。快照一次给齐当前状态，不等各类事件凑首屏；自身摘要、成员、队列、任务、执行与尾部封口之后各有自己的更新报文。确认头只随快照交付，之后由已确认 Item 推进。执行中的 `execution_id` 只在详情中，空闲为 `null`。每个 watch 独立校验序号；快照或批次超限明确报错，不截断成假全量。
-- 队列条目是待执行输入，不是正文 Item：沿用原输入 ID，不带 `position`；认领才用同 ID 发 `message.added`。`queue.version` 在该队列快照变化时推进，不受正文流影响；`next` 为 `null` 才表示到队尾。`tasks` 仅列有权限查看的任务摘要，没有来源返回 `[]`。任务可以跨前台执行存活；终端活着不等于某命令在跑。明确投递通知且被认领时才入历史，不把任务状态或日志变成聊天 Item。
+- 队列条目是待执行输入，不是正文 Item：沿用原输入 ID，不带 `position`；认领才用同 ID 发 `message.added`。`queue.version` 在该队列快照变化时推进，不受正文流影响；`next` 为 `null` 才表示到队尾。`tasks` 只列当前会话的任务摘要，没有来源返回 `[]`。任务可以跨前台执行存活；终端活着不等于某命令在跑。明确投递通知且被认领时才入历史，不把任务状态或日志变成聊天 Item。
+- 扁平候选版由可信 Rust 宿主提交本地异步任务，也可给模型显式注册具名任务；模型只能选已注册的工作，不能提交命令或路径。Runtime 并发有上限，饱和时拒绝。Stop／Drain 等任务实际退出，运行中的任务阻止归档。详情只保留活动任务及最多 16 条已结束摘要；不持久化、不在重启后重放。
 
 ### 订阅示例
 
@@ -215,7 +222,7 @@ type SessionEvent = MessageEvent | ReasoningEvent | ToolEvent | SummaryEvent | C
   | { type: 'members.updated'; members: SessionSummary[] }
   | { type: 'queue.updated'; queue: Queue }
   | { type: 'tasks.updated'; tasks: TaskSummary[] }
-  | { type: 'execution.updated'; execution_id: Id | null; retry: RetryState }
+  | { type: 'execution.updated'; execution_id: Id | null; held_input_ids: Id[]; retry: RetryState }
   | { type: 'tail.updated'; closed: boolean };
 type CatalogEvent =
   | { type: 'projects.updated'; projects: Project[] }
@@ -238,7 +245,7 @@ type WatchClosed = { watch_id: Id; reason: 'Overloaded' | 'NotFound' | 'Forbidde
 | `session` | `members.updated` | `members`：完整的同根其余可见成员摘要，替换成员集合。 |
 | `session` | `queue.updated` | `queue`：完整的新首窗、总数、暂停状态和翻页版本；旧版本附加页失效。 |
 | `session` | `tasks.updated` | `tasks`：完整可见任务摘要，替换任务集合，不含日志。 |
-| `session` | `execution.updated` | `execution_id`、`retry`：一起替换当前执行身份与实时重试；没有活动执行时两者都是 `null`。自身的运行阶段仍由 `session.status` 提供。 |
+| `session` | `execution.updated` | `execution_id`、`held_input_ids`、`retry`：一起替换当前执行身份、已认领输入和实时重试；没有活动执行时身份与重试为 `null`，输入列表为 `[]`。认领初始或补充输入与队列／正文变化同批更新；预留不算认领。列表仅在会话详情发布，计入快照与批次预算，不发到目录。自身的运行阶段仍由 `session.status` 提供。 |
 | `session` | `tail.updated` | `closed`：替换快照里的 `tail_closed`；没有新 Item 也能改变封口。不带确认头、不触发回查。 |
 
 - 状态报文直接带值；**批次里没出现的事件不修改对应状态**。完整集合的 `[]` 表示清空，`retry: null` 表示清除提示。整块替换是数据语义，不要求重建列表节点。
@@ -251,7 +258,7 @@ type WatchClosed = { watch_id: Id; reason: 'Overloaded' | 'NotFound' | 'Forbidde
 
 | 内容 | 事件 | 载荷与时机 |
 | --- | --- | --- |
-| `message` | `message.started`、`message.updated` | `started` 首次发流式助手消息的临时基线；新增内容槽、图片、截断或其他结构变化时，`updated` 整条替换临时基线。只入队的用户、渠道或协作输入不发这两种事件。 |
+| `message` | `message.started`、`message.updated` | `started` 首次发流式助手消息的临时基线；新增内容槽、图片、截断或其他结构变化时，`updated` 整条替换临时基线。只入队的用户、协作或 Bot 定时输入不发这两种事件。 |
 | `message` | `message.delta` | 只作用于 `open_text` 声明的槽。`index` 是 `content` 下标；`from_bytes` 等于当前槽的 UTF-8 字节数。继续生成但槽结构变化（含提前关槽或因预算截断）用 `message.updated` 给完整新基线；顶层 `message.ended` 直接关全部槽。偏移错误、无基线或追加到已关闭槽时重开 watch。 |
 | `message` | `message.added`、`message.ended` | 认领输入与非流式正文直接用 `added`。流式正文用 `ended` 发已落库最终值，并关闭余下槽；保留的半截正文带 `incomplete: true`。 |
 | `reasoning`（Thinking） | `reasoning.started`、`reasoning.progress`、`reasoning.ended` | 开始发 `phase: 'running'`；进度只替换 `preview` 和耗时，不推思考 token。`ended` 携带已落库的 `finished` 或 `incomplete` Item。 |
@@ -311,7 +318,7 @@ type WatchClosed = { watch_id: Id; reason: 'Overloaded' | 'NotFound' | 'Forbidde
           "active_started_at": "2026-12-07T00:00:01Z"
         }
       },
-      {"type": "execution.updated", "execution_id": "E1", "retry": null},
+      {"type": "execution.updated", "execution_id": "E1", "held_input_ids": ["I1"], "retry": null},
       {"type": "tail.updated", "closed": false}
     ]
   }
@@ -451,11 +458,11 @@ type WatchClosed = { watch_id: Id; reason: 'Overloaded' | 'NotFound' | 'Forbidde
 {
   "retrying": [
     {
-      "type": "execution.updated", "execution_id": "E1",
+      "type": "execution.updated", "execution_id": "E1", "held_input_ids": ["I8"],
       "retry": {"attempt": 2, "max_attempts": 2, "error": {"code": "timeout", "message": "模型请求超时"}}
     }
   ],
-  "success": [{"type": "execution.updated", "execution_id": "E1", "retry": null}],
+  "success": [{"type": "execution.updated", "execution_id": "E1", "held_input_ids": ["I8"], "retry": null}],
   "failure": [
     {
       "type": "error.added",
@@ -464,7 +471,7 @@ type WatchClosed = { watch_id: Id; reason: 'Overloaded' | 'NotFound' | 'Forbidde
         "message": "模型服务暂不可用"
       }
     },
-    {"type": "execution.updated", "execution_id": null, "retry": null},
+    {"type": "execution.updated", "execution_id": null, "held_input_ids": [], "retry": null},
     {
       "type": "session.updated", "revision": "1",
       "session": {
@@ -530,19 +537,30 @@ type WatchClosed = { watch_id: Id; reason: 'Overloaded' | 'NotFound' | 'Forbidde
 
 | 普通 RPC | 参数 → 结果 / 规则 |
 | --- | --- |
+| `model/list` | `{}` → `{current, choices}`；`current` 是当前宿主的普通新会话默认模型，已有会话的实际模型以其订阅为准。 |
+| `session/setModel` | `{session_id, model, expected_revision}` → `null`；普通会话执行中、停止中或队列非空时拒绝。提交更新模型和续接边界，不改公开历史；前端等待会话更新再解除切换锁。 |
 | `session/start` | `{session_id, project_id, model, input_item_id, input}` → `{session_id, branch_id, input_item_id}`；原子创建会话、初始分支及首个 Followup |
 | `session/send` | `{branch_id, input_item_id, input, in_reply_to?, mode}` → `null`；只确认持久入队。`input` 沿用 `{content:[text 或 image]}`，`mode` 显式为 `followup / steer / inject`。 |
 | `session/promote` | `{branch_id, input_item_id, execution_id}` → `null`；只提升未消费的 Followup，原始提交模式不变 |
-| `session/withdraw`／`session/cancelInput` | `{session_id, input_item_id}` → `null`；前者仅撤回未领取且未预留项，后者取消当前持有该输入的执行 |
+| `session/withdraw` | `{session_id, input_item_id}` → `{input, mode}`；仅撤回当前选中分支未认领、未预留的公开输入。成功后返回原始内容槽（含图片字节）及原提交模式，已撤回的同范围请求可返回相同回执；不从已消费或不可见输入恢复。 |
+| `session/cancelInput` | `{session_id, execution_id, input_item_id}` → `null`；仅取消仍持有该输入的指定执行，目标不再持有时返回 `Conflict`。 |
 | `session/cancel` | `{session_id, execution_id}` → `null`；只取消精确匹配的当前执行 |
 | `session/stop`／`session/resume` | `{root_id}` → `null`；仍以根管理调度及收尾，不消费非当前分支队列，退订不影响执行 |
 | `session/compact` | `{session_id, expected_revision}` → `null`；保留压缩操作，进度和结果通过普通 `summary` Item 投影 |
-| `session/copy`（整会话复制） | `{source_session_id, session_id}` → `null`；保留独立复制能力，不提供源会话内分叉。复制源会话所属的分支与内容（含隐藏分支、游离内容和排队／撤回输入），不改变其可见性；重映射内部 ID、截点和选中分支，保留外部来源。清除 Provider 续接数据，不复制 Goal、子会话或运行授权，复制来的队列不自动启动。源会话运行时仍拒绝；复制范围与幂等性用旧行为夹具对照。 |
+| `session/archived` | `{after?}` → `{sessions: [{id, project_id, title, name, revision}], next}`；按需分页列出可恢复的普通归档会话，不开 watch。`revision` 是十进制字符串，`next` 原样用于下次 `after`，为 `null` 时到末页。 |
+| `session/read` | `{session_id}` → 会话摘要及十进制字符串 `revision`。用于读取目录行的当前版本，不新增 watch，也不读取正文。 |
+| `session/rename` | `{session_id, title, expected_revision}` → `null`；修改普通根会话标题，提交后由会话与目录订阅发布。 |
+| `session/archiveBatch` | `{project_id, sessions: [{session_id, expected_revision}]}` → `null`；只归档目标项目下指定的普通根会话；任一目标不可归档时整批回滚。 |
+| `session/delete` | `{session_id, expected_revision}` → `null`；永久删除普通根会话与其托管子树，无需先归档。目标树有执行、停止操作或活动任务时拒绝。提交后才关闭目标树的 watch。 |
+| `session/setArchived` | `{session_id, archived, expected_revision}` → `null`；按会话修订归档或恢复，不删除历史。恢复后由目录事件更新可见性，不自动打开会话或启动执行。 |
+| `session/copy`（整会话复制） | `{source_session_id, session_id}` → `null`；保留独立复制能力，不提供源会话内分叉。复制源会话所属的分支与内容（含隐藏分支、游离内容和排队／撤回输入），不改变其可见性；重映射内部 ID、截点和选中分支，保留外部来源。清除 Provider 续接数据；普通根会话即使有成员也只复制自身，不复制子会话或运行授权，复制来的队列不自动启动。源会话运行时仍拒绝；复制范围与幂等性用旧行为夹具对照。 |
 | `session/copyTarget`（文字复制） | `{session_id, branch_id, anchor_item_id}` → `{item_id, index}` 或 `null`；取当前分支已完成输出的最后助手 Text（不含 `incomplete`），之后即使还有工具或图片也不改目标，遇最后 Text 空白不往前回退。已在本地拿到完整槽就直接复制；截断才用 `session/itemDetail` 补对应槽。 |
 
-发送回执与推送不保证谁先到。前端只从 `session` 安装队列／正文，不凭回执插行。同一 `input_item_id` 及原分支、模式、来源和请求内容（含回复引用）完全相同才返回原结果；不同内容或目标是 `Conflict`；结果不明返回 `OutcomeUnknown`，保留原请求身份核对，不换 ID 重发。来源由可信入口赋予，客户端不能假冒协作、定时等宿主来源。
+撤回回执仅用于恢复同分支草稿，不修改本地队列／正文。已有草稿或未确认的发送时保留单独的恢复入口；原样重发保留内容槽顺序并分配新的 Item ID。
 
-**版本与旧接口。** JSON-RPC `initialize` 严格核对新版本；当前实现是 [RPC 22](../crates/ash-web/src/rpc.rs#L30)，提案不先占用版本号。替换旧 `subscription/subscribe`／`unsubscribe` 及会话失效事件（`items_changed`、`queue_changed`、`turn_changed`、`timeline_changed` 等），删除 `session/itemOverviews`、`session/timeline`、`session/groupItems`、`session/collaboration` 和旧 Turn Debug 三个 RPC（`session/debugTurns`、`session/debugItems`、`session/debugItemDetail`）。首版当前分支正文诊断复用普通读取；隐藏分支与游离内容由离线验证，不能用扁平 Item 反造 Turn 调试数据。`session/queue` 只留按需翻页，不是收队列变化的入口。项目导航的变更随 `catalog`；项目配置、资源和 Bot 普通 RPC 不改，不开第三种订阅。
+发送回执与推送不保证谁先到。前端只从 `session` 安装队列／正文，不凭回执插行。同一 `input_item_id` 及原分支、模式、来源和请求内容（含回复引用）完全相同才返回原结果；不同内容或目标是 `Conflict`；结果不明返回 `OutcomeUnknown`，保留原请求身份核对，不换 ID 重发。来源由可信入口赋予，客户端不能假冒协作、Bot 定时任务或其他宿主来源。
+
+**版本与旧接口。** JSON-RPC `initialize` 严格核对新版本；当前实现是 [RPC 22](../crates/ash-web/src/rpc.rs#L30)，提案不先占用版本号。替换旧 `subscription/subscribe`／`unsubscribe` 及会话失效事件（`items_changed`、`queue_changed`、`turn_changed`、`timeline_changed` 等），删除 `session/itemOverviews`、`session/timeline`、`session/groupItems`、`session/collaboration` 和旧 Turn Debug 三个 RPC（`session/debugTurns`、`session/debugItems`、`session/debugItemDetail`）。首版当前分支正文诊断复用普通读取；隐藏分支与游离内容由离线验证，不能用扁平 Item 反造 Turn 调试数据。`session/queue` 只留按需翻页，不是收队列变化的入口。项目导航的变更随 `catalog`。项目配置、资源读取和不含渠道的 [Bot 管理／定时任务接口](bots.md#bot-定时任务)各走自己的入口，不开第三种订阅。Goal 和外部渠道入口不注册到新版。
 
 标准参数错误仍用 JSON-RPC 错误，业务错误用 `error.data.kind`。读超限返回 `PayloadTooLarge`／`ItemTooLarge`，不得装成空结果；订阅出站背压溢出明确关闭该 watch。授权撤回与会话删除也关闭相应 watch；仅从目录移出不能当作删除。保留现有帧上限和有界队列，不增加重放日志、通用 ACK 或 JSON Patch。
 
@@ -550,23 +568,25 @@ type WatchClosed = { watch_id: Id; reason: 'Overloaded' | 'NotFound' | 'Forbidde
 
 ### 6.1 表、归属与索引
 
-下表列出新模型和旧表的改动，不是迁移脚本。**每条已入列的 Item 直接存所属分支和位置；分支只记固定的祖先截点。** 不另建 `timeline` 表，不给 Item 加 `parent_id`，不复制共享前缀的正文或引用行。
+下表是存储设计，不是迁移脚本。**Item 保留实际写入分支和位置；分支通过私有历史段的精确截点选择可见历史，不读写入分支的当前头。** 不另建 `timeline` 表，不恢复 Turn／Run 容器，不给 Item 加 `parent_id`，不复制正文或逐 Item 成员关系。历史段只属于 Store，不改变已定义的公开 RPC、Item 或游标。
 
 | 表 | 关键字段与约束 |
 | --- | --- |
 | `sessions`（保留） | 继续存身份、协作关系、选中分支、配置修订、调度资格及会话用量汇总。增加可空的活动执行字段 `execution_id, execution_branch_id, started_at, consumed_through` 和最近结果；活动分支必须属于该会话。无 `runs` 表，活动执行不是 Item 的外键。 |
-| `branches`（保留） | `id, session_id, parent_branch_id?, fork_position?`；子分支只继承父分支截至 `fork_position` 的固定前缀，含截点；无父分支时两字段都为空，有父分支时 `0` 表示空前缀。父分支必须属同一会话且无环。保留各分支的 `next_position, history_head, next_queue, queue_version, provider_floor?`。`history_head` 是可见历史中最后一个已确认的公开 Item 位置，可以来自祖先或为空；不是分叉点、最后预留位置或 provider 游标。 |
+| `branches`（保留） | `id, session_id, head_span_id?, head_position?`；头记录私有精确截点，两字段都为空表示空历史。保留 `next_position, history_head, next_queue, queue_version, provider_floor?`。`history_head` 仍是路径中最后一个已确认的**公开** Item 位置（可来自其他写入分支或为空），不是私有头、最后预留位置或 provider 游标。 |
+| `history_spans`（私有） | `id, session_id, owner_branch_id, first_position, last_position, parent_span_id?, parent_position?`。一行描述一个写入分支的位置范围和固定的包含端点的父段截点；无父时两字段都为空。切点和所属分支必须在同会话；每个切点指向该段中的真实 Item 或标记，段起点大于其父截点，因此父链无环、可见位置不重叠。相同写入分支的段范围不重叠，内部允许空洞。不存正文、执行身份或成员行；段不必与旧 Turn 一一对应。 |
 | `items` | `id` 主键，`session_id, branch_id, position?, kind, visibility, body, preview?, provider?, usage?`。`branch_id` 是实际写入该 Item 的分支，必须属于同一会话；`UNIQUE(branch_id,position)`。待认领或已撤回输入没有正文位置，认领才给原行赋位置。`body` 是权威内容；公开 Item 的 `preview` 是同事务生成的有界公开投影，历史、实时确认和队列都用它。私有 Item 可保存模型所需的上下文或预算事实，不出现在公开历史。确认内容和位置不可变；`error` 作为公开 Item 存在同表，不新增错误、重试或提示卡表；无 `turn_id` 或必填执行身份。保留 `UNIQUE(id,session_id)` 供同会话约束。 |
 | `branch_marks`（私有） | `(branch_id, position)` 主键，只存没有 Item 的精确截点或收尾事实，如空轮尾、消费截点和复制定位。与同分支的 Item 共用位置分配器，不重号；不是 Item 引用表，不拥有 Item，也不公开为 Item 类型。 |
 | `queue` | `(branch_id, queue_order)` 主键，含 `session_id, item_id, mode, promoted_for?`；同一输入只能有一条待执行记录。原分支、模式、序号及提交身份保留在输入记录，提升不改原始数据。撤回留下原身份及撤回事实，不把它放进历史。认领预留由 Runtime 持有；预留、撤回、认领在同会话写入顺序上互斥。 |
 | `item_images` 等附件 | 保留 `(item_id, content_index)` 或既有资源键；图片索引为原内容数组下标。一个新 Item 的附件和正文同事务提交；历史不读 BLOB。附件生命周期跟内容和仍有效的引用，不跟某一分支的目录行。 |
-| 提交及协作账本（保留） | `session_starts`、删除墓碑、`host_operations`、`agent_creations`、渠道和 Bot 投递账本继续各自负责幂等和可追溯性。引用改用 Item、精确切片或调用来源；不统一成新的通用事件表。输入消费的证据与发送回执分开。 |
+| 提交、协作及 Bot 调度账本（保留） | `session_starts`、删除墓碑、`host_operations`、`agent_creations` 各自负责幂等和可追溯性。保留 Bot 主会话配置、工作区授权、定时任务定义和逐次运行记录，以原触发身份去重；不导入 Goal 和外部渠道账本。引用改用 Item、精确切片或调用来源。任务执行、通知入队和模型实际消费是独立事实。 |
 
-- **分支历史 = 父分支的固定前缀 + 本分支追加的后缀。** A 直接存 `I1(1), I2(2)`；B 从 A 的 `1` 分叉，只存 `I3(2)`，读 B 得到 `I1, I3`。继承项保留原 ID 和位置，不必属于请求分支本身。父分支之后追加不进入 B。本分支写入的位置大于自己的分叉点；位置用正的 SQLite `INTEGER`，协议用十进制字符串。位置公开前先持久推进 `next_position`；崩溃留下的空洞不复用。
-- 保留 `sessions(project_id,id)`、`sessions(root_id,id)` 等索引。普通历史直接走 `items(branch_id,position)`，可加公开且 `position IS NOT NULL` 的部分索引。只有继承分支要解析祖先前缀；同一个 Store 解析结果也用于详情、历史引用与模型上下文的可见性。按 Item ID 读取详情时不能只校验所属分支等于请求分支。目录、队列和历史都不加载完整工具结果。
-- 私有标记沿相同的分支截点继承；`break_before` 从当前可见路径的分界投影，复制按可见的收尾标记定位。`tail_closed` 取实际尾部的分界和活动项，不由分页结束推断。对外协议不增加 Item 的内部归属字段，`branch_id` 仍是请求范围。
+- **分支历史 = 头截点所在段的可见范围 + 其固定父截点链**（读取按祖先到后缀排序）。多个分支可以截同一段的不同位置。A 写入的旧段即使已不在 A 的当前路径，B 的截点仍可显示它；A 为新根写入时旧段不会混入 A。没有分支能仅凭写入归属看见同一写入者的其他段。未被当前分支头引用的游离段仍保留，供精确引用、复制与离线核对；不是目录可见性。
+- 已确认的位置、段起点、父截点及已引用的前缀不可改写或补填。普通分支通常只有一个段；当前头在自己的可写物理末段上时可只追加、单调推进 `last_position` 和自己的头，不扩大任何既有截点。首次写入、新根或头不在该末段（例如指向他段或自己的旧段内部）时建新段，父截点为写入前的头；新根无父。位置用正的 SQLite `INTEGER`，协议用十进制字符串。分配需越过当前私有截点及本写入分支全部历史（包括游离段）已分配的高水位；位置公开前先持久推进 `next_position`，崩溃空洞不复用。不同写入分支可有相同数字位置，但同一可见路径按位置严格递增。
+- Store 在同一读事务内按已授权的请求分支头解析一组 `(owner_branch_id, first, through)` 范围，每个父范围的上界取该段记录的固定父截点，不读父段写入者的分支头。分页在**已解析的范围**内再按 `before`／`through`／`after` 裁剪，不凭跨分支的裸位置猜截点。此解析也供详情、附件授权、复制、引用和模型上下文使用：按 ID 找到权威 Item 后，校验会话、所请求范围、可见性及 `(写入分支, 位置)` 是否落在任何可见范围；活动项只查匹配的活动基线，待认领输入只按目标队列授权。首版公开请求仍拒绝非选中分支。
+- 标记按同样的范围读取；相同公开前缀后的两个空轮尾可以是不同精确截点，不造 Item。`break_before` 由可见分界投影，复制按可见收尾定位，`tail_closed` 取实际尾部的分界及活动项，不由分页结束推断。对外 `branch_id` 仍是请求范围。
 
-历史向前翻页时，在同一读事务内校验请求目标和游标。普通分支只有一个范围；继承分支沿父链拆成互不重叠的范围，每往父级把上界收紧到当前分叉点与已有上界的较小值。由近到远读取这些范围，达到整页预算即停，最后按位置升序回传。单个范围的查询形状如下，`lower` 是排他下界，`upper` 是处理 `before` 和 `through` 后的包含上界：
+保留 `sessions(project_id,id)`、`sessions(root_id,id)` 等索引。历史向前翻页由近到远扫描 `items(branch_id,position)` 范围，达到整页预算即停，再按位置升序回传。可加公开且 `position IS NOT NULL` 的部分索引。下例 `lower` 是排他下界（不低于 `first-1`），`upper` 是包含上界（不超过该范围的截点），联接或查询必须同时约束写入分支和位置：
 
 ```sql
 SELECT position, id, preview, usage
@@ -577,33 +597,50 @@ ORDER BY position DESC
 LIMIT :remaining_plus_one;
 ```
 
-向后补齐用同一组范围，以 `after` 收紧下界，从远到近按位置升序读。条数和字节预算对**整页**生效，不能跳过中间的 Item。分界可从同次读中的标记投影；`itemDetail` 才按目标读权威 `body` 或当前执行的活动值。二者都不是订阅租约。
+向后补齐用同一组范围，以 `after` 收紧下界，从远到近按位置升序读。条数和字节预算对**整页**生效，不能跳过中间的 Item。目录、队列和历史都不读完整工具结果；`itemDetail` 才按目标读权威 `body` 或当前执行的活动值。读取不是订阅租约。
 
 ### 6.2 写事务与发布次序
 
 | 操作 | 提交边界 |
 | --- | --- |
 | **入队** | 确认原请求身份及权限后，保存 Item、附件和提交身份，分配队列序号、插入队列、推进队列版本，在同一次事务落库。`session/start` 还原子保存会话、初始分支和首发回执。成功后才能回 ACK、发布新队列；不要求两者先后固定。 |
-| **认领** | 在执行允许的输入边界，重验当前分支、预留、执行身份及停止屏障；同一事务移除队列项、给**原 Item**赋正文位置并更新版本、历史头和适用的控制进度。准备失败不消费；已入列不等于模型已消费，消费进度单独按持久 `consumed_through` 更新。不要把内存通知当消费证明。 |
+| **认领** | 在执行允许的输入边界，重验当前分支、预留、执行身份及停止屏障；同一事务移除队列项、给**原 Item**赋正文位置并推进段、私有头、公开确认头、队列版本和适用的控制进度。准备失败不消费；已入列不等于模型已消费，消费进度单独按持久 `consumed_through` 更新。不要把内存通知当消费证明。 |
 | **活动输出** | 预留位置后只在 Runtime 维护临时 Item、文字槽和详情；token 合并后推送，不写 SQLite。已有更早的临时位置未结算时，先结算它们，再提交后项，保证历史固定前缀不会事后插入。 |
 | **自动重试** | 次数、退避进度和中间错误只留在 Runtime，并经当前 `session` 投影；不写入 `items`、`sessions` 或 `branch_marks`。已展示的半截输出能提交时以 `incomplete` 结算，结算与显示重试同批；不把临时错误一起保存。 |
-| **确认或收尾** | 校验 `execution_id` 后，同一事务写权威内容、有界投影、附件及 Item 的分支与位置，推进 `history_head`，同时更新本批对应的 provider／预算事实与控制进度。整次执行收尾时，同事务保存适用的 `error`、私有关闭标记与必须配套的业务回执，再清理活动身份。成功、主动停止都不写 `error`；停止无新公开 Item 时确认头不变。仅在提交成功后发结束事件、`error.added` 和适用的 `tail.updated`；同批清除实时重试状态。 |
+| **确认或收尾** | 校验 `execution_id` 后，同一事务写权威内容、有界投影、附件及 Item 的分支与位置，推进段和私有头，有新公开 Item 才推进 `history_head`，同时更新本批对应的 provider／预算事实与控制进度。整次执行收尾时，同事务保存适用的 `error`、私有关闭标记与必须配套的业务回执，再清理活动身份。成功、主动停止都不写 `error`；停止无新公开 Item 时确认头不变。仅在提交成功后发结束事件、`error.added` 和适用的 `tail.updated`；同批清除实时重试状态。 |
 
-`ash-app` 负责**同一个观察切点**：Store 提交结果和 Runtime 的临时变化按同一写入顺序进入发布路径；开 watch 时在这一顺序上注册并取状态（含活跃重试）、临时基线和已确认头。已经计入头部的 Item 不再列为临时，切点必须涵盖已提交但尚未发布的结果，以及渠道、定时任务等直接写入；不能在旧 Runtime 基线和新 SQLite 结果之间取快照。已提交的入列和收尾事件总带完整公开 Item，不依赖临时基线。网络编码和发送不持有数据库事务。提交结果不明不发假确认；无法维持切点就关闭该 watch，客户端重新读取持久事实。不加持久 outbox 或重放表。
+`ash-app` 负责**同一个观察切点**：Store 提交结果和 Runtime 的临时变化按同一写入顺序进入发布路径；开 watch 时在这一顺序上注册并取状态（含活跃重试）、临时基线和已确认头。已经计入头部的 Item 不再列为临时，切点必须涵盖已提交但尚未发布的结果，以及受信宿主、同根协作和 Bot 定时任务的直接写入；不能在旧 Runtime 基线和新 SQLite 结果之间取快照。已提交的入列和收尾事件总带完整公开 Item，不依赖临时基线。网络编码和发送不持有数据库事务。提交结果不明不发假确认；无法维持切点就关闭该 watch，客户端重新读取持久事实。不加持久 outbox 或重放表。
 
 **发布范围和批次。** 目录变化生成 `projects.updated` 或 `sessions.updated`；同根协作、队列、任务、执行状态、尾部封口分别生成各自的详情事件。它们共用发布路径，但不把这些事实再拼成一个通用补丁。认领、收尾等不可拆分的变化按同一次提交或状态转换形成一个详情批次；即使它们由不同模块产生，也不能各自提前通知。只改变目录投影时不推进详情的 `seq`。
 
 ### 6.3 续跑、预算与重启
 
+- 扁平候选版在领取合资格的下一条输入前估算请求；达到 16,384 tokens 且已确认前缀可压缩时，先生成独立 Summary。待处理输入留在队列，不进入摘要提示；摘要提交后再认领。失败保留旧前缀，同一截点不反复尝试。
+- 长执行达到引擎预算压力或遇到上下文超限时，可在最新完整工具批次的已确认边界压缩。候选版仅覆盖截至该边界的整个已确认前缀，不选更早的部分截点。摘要、覆盖截点和实际 Context 基线同事务提交，原执行保持活动，已确认工具不重跑；未消费的输入不进入摘要。失败或取消不替换基线。
+
 - `provider_floor`、内部 Summary／reset 和 Item 上的 provider 数据仍是私有事实，按分支、精确截点与 provider 路由验证可用性。请求结束的预算校准保留自己原有的请求身份和前缀指纹；不能用 `history_head` 或用量汇总代替。迁移不能证明原续接有效时，保留事实但不复用该续接；预算按现有完整估算路径处理，不重签指纹。
 - 启动校验 schema 后、允许调度前，清理崩溃遗留的活动身份并按实际中断结果收尾，保留最后已知的消费截点、已提交内容和未认领队列。进程内预留、未落库文本、自动重试、订阅和旧调度授权不恢复。不因中断自动重跑工具、任务、已认领输入，也不把不确定的外部副作用标为完成。关闭服务器后不保留 token 重放能力。
-- 任务摘要仍从已有任务所有者读取，进程句柄和日志不塞进 SQLite 会话表；需要持久化的渠道、调度及运行回执留在既有业务表。会话汇总用量保留；Item 用量不是完整计费账本。
+- 普通后台任务摘要从任务实际所有者读取，进程句柄和日志不塞进 SQLite 会话表。Bot 定时任务只对所属 Web 主会话投递，保持现有脚本确认、工作区权限、启停和取消边界；含通知的结果须保留原触发身份及输入回执，不重跑已认领的一期。不会发往外部渠道。会话汇总用量保留；Item 用量不是完整计费账本。
+
+**候选工作区 Context。** 宿主可显式为普通根会话启用其已登记工作区的 `AGENTS.md`（单个普通文件，正文上限 16 KiB，不读全局指令；不继承给 Bot 或子会话）。每次执行冻结一次观察，内容不变不写新 Item，修改或删除则提交替换或撤销。Writer 在初始输入接受前保存结构化快照；公开 Item 只给出固定简介，不提供文件路径或正文详情。回放只使用选中历史里与私有 `input_accepted` 匹配的快照，不重读文件，不抹掉现有 Summary 或 Context 基线。执行中不热更新；其他来源和尚未注册的正式入口不在本轮范围。
+
+- 候选版可保存与正文同批确认的 Provider 私有续接片段。只有选中写入分支、已消费截点及模型路由匹配时才重建，工具集指纹仍由引擎校验。公开快照、历史、详情和整会话副本都不携带该载荷。同一响应里的正文、思考和工具按原序确认，不按 Item 类型限制排列。确认事务同时保存内部响应边界及适用的私有续接；回放据此恢复原序，不从正文推断响应结束，也不重新执行工具。
 
 ## 7. 迁移与验收
 
-1. **离线转换。** 当前迁移基线是 [schema 47](../crates/ash-migrate/src/lib.rs#L62)。沿旧 Turn 父链逐边兑现包含端点的 `ThroughItem` 与 `EndOfTurn`，先恢复每个分支的精确路径，再确定父分支、固定截点及本分支后缀；不按 `turn.branch_id` 或时间展平。保留原 `selected_branch_id`，包含所有隐藏分支。空轮尾和私有截点转标记，不造消息。旧的游离历史保留内容与可重建的来源，在迁移和诊断中可核对，不混入当前分支。引用的旧切片用同一位置映射转成精确范围。**实施门槛：** 用旧库夹具验证每条旧路径都能无损表示成「固定前缀 + 本分支后缀」。若遇到合法旧路径不能表达，先停下评审存储设计，不猜截点、不替换源库，也不在运行时双读。
-2. **核对难迁的事实。** 比较旧版与新版逐分支的有序公开 Item、完整模型上下文、provider floor、预算校准与消费截点，不能把未知消费当成功。原始队列顺序、模式、撤回状态、幂等回执和墓碑保留；附件按原索引逐字节比对。Goal 的证据、清空后的 revision、来源与旧授权分开处理，不恢复续跑授权。调用来源可以指向从未落盘的工具 Item：保留其来源身份，不补造 Item、不加要求其存在的外键。入队回执不升级成已消费证据。无法等价转换的持久引用让迁移失败，不按邻项猜。
-3. **同批切换。** `ash-core` 定义类型，`ash-app` 的 Store 和 Runtime 管顺序、写入与恢复，同一投影供 `ash-web` 的历史与实时使用。Web/CLI 等现有调用方同时换协议；首版 Web Debug 不提供旧分支选择，迁移验证由离线夹具逐分支读取。删除 `turns` 和旧读取路径，不双读双写。按[离线规则](../AGENTS.md#数据库版本与离线迁移)递增并注册版本；停服、预检、保留源库备份、校验新库后才替换。拒绝旧客户端及不匹配的 schema，不在真实库试跑。
+**范围先于转换。** 保留完整源库备份。首版保留 Bot 管理、Web 主会话及所属的范围内会话、工作区授权、定时任务定义与历史运行记录。Goal 记录（含修订及证据）和外部渠道账号、凭证、专属会话树、入站回执与投递账本不导入，也不转成普通会话或执行授权。归属按旧记录确定，不按名字或文本猜测。不能因范围内会话曾使用暂缓能力，就跳过其原有历史、分支、附件或队列；历史来源不得冒充用户或授予运行资格。范围内内容或跨边界引用无法无损表达时，报告受影响对象并停止转换，不暗中丢弃或补造目标。切换前单列排除范围。
+
+1. **离线转换。** 基线是 [schema 47](../crates/ash-migrate/src/lib.rs)。沿旧 Turn 父链逐边解析包含端点的 `ThroughItem` 与 `EndOfTurn`，恢复所有分支的精确路径与切片；不能用 `turn.branch_id`、时间或请求指纹推断可见性。按父截点先于后缀的顺序分配范围，保留实际写入分支、Item ID、选中分支及隐藏分支；范围可在证明相邻且共享同一前置历史后合并。以同一映射转换精确切片、私有标记及没有公开 Item 的空轮尾。保留游离历史的内容与来源，但不因归属将它混入当前路径。**实施门槛：** 转换后核对每条旧路径的有序内容、写入归属与精确截点。无法证明任何合法路径或持久引用等价，就停，不替换源库、不猜截点、不在运行时双读。
+2. **核对难迁的事实。** 比较旧版与新版逐分支的有序公开 Item、完整模型上下文、provider floor、预算校准与消费截点，不能把未知消费当成功。原始队列顺序、模式、撤回状态、幂等回执和墓碑保留；附件按原索引逐字节比对。普通会话原有的已确认事实与旧资格分开处理，不恢复旧运行授权。调用来源可以指向从未落盘的工具 Item：保留其来源身份，不补造 Item、不加要求其存在的外键。入队回执不升级成已消费证据。无法等价转换的持久引用让迁移失败，不按邻项猜。
+3. **正式升级。** 按[离线规则](../AGENTS.md#数据库版本与离线迁移)递增并注册版本；停服、预检、保留源库备份、校验新库后才替换。拒绝旧客户端及不匹配的 schema，不在真实库试跑。
+
+**阶段一证据（不是正式迁移）。** [ash-migrate 夹具](../crates/ash-migrate/src/flat_session_feasibility.rs)中，既有 27→47 升级接受了「A 空头，选中的 B 显示 A 写入的 Item 及轮尾」。以 A 当前头为父前缀无法表达；私有段读回 B 的原路径，即使 A 另建新根也不变。另一份按冻结结构构造的 schema 47 夹具逐分支对照了嵌套截点、共享段上不同的包含 `ThroughItem`、相同公开前缀后的两个空 `EndOfTurn`、父段追加后原截点不变及选中／隐藏队列隔离。目标范围、分支头／分叉截点、选中分支及未入列输入由 [v47 规划器](../crates/ash-migrate/src/flat_session_plan.rs)从冻结库自动推导，再写入临时 SQLite 投影读回；已验证遍历顺序无关、游离写入的追加水位、撤回隔离，以及拒绝环、跨会话引用、不可兑现的轮尾与位置溢出。规划器仅随测试编译，投影不是生产 schema：未证明整库转换、生产约束和读写／授权、备份失败与重启、完整 provider／预算／消费、工作流、Goal、回执或附件对账。
+
+| 同批交付 | 替换／保留 |
+| --- | --- |
+| 新 schema、离线迁移、Store | 一起接通建库／校验、历史段和精确引用，再退役 `turns` 与旧运行时路径；保留源备份、队列、消费证据、附件和各自的回执账本，不双读双写。 |
+| App watch、传输、调用方 | `ash-core` 公开类型、App 有序提交／观察、Web RPC／生成类型与 Web、CLI、嵌入调用方同批接通；保留 Stop／Drain、鉴权、恢复和已提交才确认的屏障。 |
+| 删除旧链路 | 仅在对应快照／批次／历史与详情替代已验证后，同批退役失效回查、Turn／组目录和首版隐藏的分支改写入口；保留整会话复制、可见性校验及业务事实。细目见[清理清单](flat-session-cleanup.md)。 |
 
 | 验收场景 | 通过条件 |
 | --- | --- |
@@ -619,10 +656,14 @@ LIMIT :remaining_plus_one;
 | 重试期间主动停止／崩溃 | 停止不显示成最终失败；重启不恢复内存重试、不重放工具，不把临时错误误当作最终原因。 |
 | 隐藏分支有历史与待执行输入 | 当前分支仍是迁移前的选中分支；普通界面只显示该分支。指定旧分支的新读写明确失败，恢复调度也不消费其队列。 |
 | 子 Agent 树、看板与后台任务变化 | 单个 `session` 快照建立实时尾部和右侧树，另查历史首屏；`members.updated`、`tasks.updated` 直接更新各自集合；目录只按 `sessions.updated` 更新摘要，不回查、不接收他会话正文。同根切换不重订目录；这些更新不重建正文，不丢焦点、选区或草稿。 |
-| 协作、Goal、Bot 与 CLI | 已认领不能冒充已消费；保留原调用来源、精确跨度和回执。CLI 的 stdout 有序完整不重复，终态存在时命令退出行为正确。 |
+| 协作与 CLI | 已认领不能冒充已消费；保留原调用来源、精确跨度和回执。CLI 的 stdout 有序完整不重复，终态存在时命令退出行为正确。 |
+| Bot 管理与定时任务 | 不配置渠道也能创建、管理、启停 Bot 和定时任务；通知只进所属 Web 主会话，按触发身份防重。任务执行、入队、模型消费分别记录；停止或重启不重放旧任务。 |
+| 暂缓能力隔离 | 新版不暴露 Goal／外部渠道入口，不导入这两项业务账本，不恢复旧 Goal 续跑授权或重放外部投递。 |
 | 旧版夹具、迁移失败、重启 | 每个旧分支的可见序列与精确前缀逐项一致；源库仍可恢复；重启不重放副作用。 |
 
 ## 8. 后续如何开放分支
+
+首版不开放以下入口。以后仍以请求分支为授权与观察范围；私有历史段和截点不进入公开 DTO。读取或切换分支不改变已有截点，跨会话操作不能直接挂接源会话的段。
 
 | 顺序 | 新增能力 | 对现有流的影响 |
 | --- | --- | --- |

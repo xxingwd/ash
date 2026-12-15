@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test';
 import { RpcClient } from './rpc';
 import { bandwidth } from './bandwidth';
-import { Subscriptions } from './subscriptions';
+import { bindCatalog } from './session-catalog';
+import { bindSession } from './session-client';
 
 class Socket {
   static OPEN = 1;
@@ -62,55 +63,6 @@ describe('RPC connection boundaries', () => {
     }
   });
 
-  it('reads Debug pages directly without an observation and propagates RPC errors', async () => {
-    const client = new RpcClient();
-    const socket = await connect(client);
-    const owner = new Subscriptions(client);
-    const turns = owner.debugTurns('s', null, 'cursor');
-    expect(socket.sent.at(-1)).toMatchObject({
-      method: 'session/debugTurns',
-      params: { session_id: 's', branch_id: null, before: 'cursor' },
-    });
-    const page = { branch_id: null, turns: [], before: null };
-    expect(socket.sent.at(-1)?.params).toEqual({ session_id: 's', branch_id: null, before: 'cursor' });
-    socket.respond(page);
-    await expect(turns).resolves.toEqual(page);
-    const position = { kind: 'latest' } as const;
-    const items = owner.debugItems('s', 'b', 't', position);
-    expect(socket.sent.at(-1)).toMatchObject({
-      method: 'session/debugItems',
-      params: { session_id: 's', branch_id: 'b', turn_id: 't', position },
-    });
-    expect(socket.sent.at(-1)?.params).toEqual({ session_id: 's', branch_id: 'b', turn_id: 't', position });
-    const itemPage = { range: {}, items: [] };
-    socket.respond(itemPage);
-    await expect(items).resolves.toEqual(itemPage);
-    const detail = owner.debugItemDetail('s', 'b', 'i');
-    expect(socket.sent.at(-1)).toMatchObject({
-      method: 'session/debugItemDetail',
-      params: { session_id: 's', branch_id: 'b', item_id: 'i' },
-    });
-    expect(socket.sent.at(-1)?.params).toEqual({ session_id: 's', branch_id: 'b', item_id: 'i' });
-    socket.receive({
-      jsonrpc: '2.0',
-      id: socket.sent.at(-1)!.id,
-      error: { code: -32602, message: 'not visible' },
-    });
-    await expect(detail).rejects.toThrow('not visible');
-    client.disconnect();
-  });
-
-  it('subscribes to a session without requesting a history snapshot', async () => {
-    const client = new RpcClient();
-    const socket = await connect(client);
-    const pending = client.subscribe({ kind: 'session', session_id: 's' }, () => {});
-    expect(socket.sent.at(-1)?.params).toEqual({
-      scope: { kind: 'session', session_id: 's' },
-    });
-    socket.respond(null);
-    await pending;
-    client.disconnect();
-  });
   it('meters each raw frame once and ignores traffic from a replaced connection', async () => {
     const client = new RpcClient();
     const socket = await connect(client);
@@ -129,54 +81,6 @@ describe('RPC connection boundaries', () => {
     expect(bandwidth.sample().received).toBe(after.received);
   });
 
-  it('dispatches scope events even before subscribe resolves and unsubscribes by scope', async () => {
-    const client = new RpcClient();
-    const socket = await connect(client);
-    const scope = { kind: 'projects' } as const;
-    const seen: string[] = [];
-    const subscription = client.subscribe(scope, (event) => seen.push(event.kind));
-    socket.receive({
-      jsonrpc: '2.0',
-      method: 'event',
-      params: { scope, event: { kind: 'projects_changed' } },
-    });
-    expect(seen).toEqual(['projects_changed']);
-    socket.respond(null);
-    await subscription;
-    const release = client.unsubscribe(scope);
-    expect(socket.sent.at(-1)).toMatchObject({ method: 'subscription/unsubscribe', params: { scope } });
-    socket.respond(null);
-    await release;
-    client.disconnect();
-  });
-
-  it('orders release and re-subscribe of the same scope while ACK is delayed', async () => {
-    const client = new RpcClient();
-    const socket = await connect(client);
-    const scope = { kind: 'projects' } as const;
-    const first = client.subscribe(scope, () => {});
-    const release = client.unsubscribe(scope);
-    const seen: string[] = [];
-    const second = client.subscribe(scope, (event) => seen.push(event.kind));
-    expect(
-      socket.sent.filter((call) => call.method.startsWith('subscription/')).map((call) => call.method),
-    ).toEqual(['subscription/subscribe']);
-    socket.respond(null);
-    await first;
-    await vi.waitFor(() => expect(socket.sent.at(-1)?.method).toBe('subscription/unsubscribe'));
-    socket.respond(null);
-    await release;
-    await vi.waitFor(() => expect(socket.sent.at(-1)?.method).toBe('subscription/subscribe'));
-    socket.receive({
-      jsonrpc: '2.0',
-      method: 'event',
-      params: { scope, event: { kind: 'projects_changed' } },
-    });
-    expect(seen).toEqual(['projects_changed']);
-    socket.respond(null);
-    await second;
-    client.disconnect();
-  });
   it('preserves observation termination diagnostics when the socket closes', async () => {
     const client = new RpcClient();
     const socket = await connect(client);
@@ -202,6 +106,26 @@ describe('RPC connection boundaries', () => {
     client.disconnect();
   });
 
+  it('classifies a timed-out dispatched write as unknown, not rejected', async () => {
+    const client = new RpcClient();
+    const socket = await connect(client);
+    vi.useFakeTimers();
+    const pending = client.call('session/send', {
+      branch_id: 'branch',
+      input_item_id: 'fixed-input',
+      mode: 'followup',
+      input: { content: [{ kind: 'text', text: 'same request' }] },
+    });
+    expect(socket.sent.at(-1)).toMatchObject({
+      method: 'session/send',
+      params: { input_item_id: 'fixed-input' },
+    });
+    const rejected = expect(pending).rejects.toMatchObject({ kind: 'OutcomeUnknown' });
+    await vi.advanceTimersByTimeAsync(120000);
+    await rejected;
+    client.disconnect();
+  });
+
   it('reports an unknown outcome on disconnect and ignores the replaced socket without retrying work', async () => {
     const client = new RpcClient();
     const old = await connect(client);
@@ -224,4 +148,114 @@ describe('RPC connection boundaries', () => {
     expect(await next).toEqual({ current: 'model' });
     client.disconnect();
   });
+});
+
+it('switches away from a pending session detail watch without disturbing the catalog', async () => {
+  const client = new RpcClient();
+  const socket = await connect(client);
+  const catalog = bindCatalog(client);
+  const catalogOpen = catalog.open();
+  const snapshot = { watch_id: 'catalog', seq: '0', bots: [], projects: [], sessions: [] };
+  socket.receive([
+    { jsonrpc: '2.0', id: socket.sent.at(-1)!.id, result: snapshot },
+    { jsonrpc: '2.0', method: 'watch.events', params: { watch_id: 'catalog', seq: '1', events: [] } },
+  ]);
+  await catalogOpen;
+  expect(catalog.snapshot()?.seq).toBe('1');
+  const first = bindSession(client, { session_id: 'first', branch_id: 'a' });
+  const opening = first.open();
+  const request = socket.sent.at(-1)!;
+  first.dispose();
+  const next = bindSession(client, { session_id: 'second', branch_id: 'b' });
+  const nextOpening = next.open();
+  expect(socket.sent.at(-1)).toMatchObject({
+    method: 'watch/open',
+    params: { kind: 'session', session_id: 'second', branch_id: 'b' },
+  });
+  socket.respond({
+    watch_id: 'next',
+    seq: '0',
+    live_items: [],
+    state: { session: { id: 'second', selected_branch_id: 'b' }, history_head: null, tail_closed: true },
+  });
+  await nextOpening;
+  socket.receive({ jsonrpc: '2.0', id: request.id, result: { watch_id: 'late' } });
+  await opening;
+  expect(socket.sent.at(-1)).toMatchObject({ method: 'watch/close', params: { watch_id: 'late' } });
+  socket.respond(null);
+  expect(first.ready()).toBe(false);
+  expect(next.ready()).toBe(true);
+  expect(catalog.ready()).toBe(true);
+  expect(socket.sent.filter((call) => call.method === 'watch/close').map(({ params }) => params)).toEqual([
+    { watch_id: 'late' },
+  ]);
+  catalog.dispose();
+  client.disconnect();
+});
+
+async function openReply() {
+  const client = new RpcClient();
+  const socket = await connect(client);
+  const session = bindSession(client, { session_id: 's', branch_id: 'b' });
+  const opening = session.open();
+  socket.respond({
+    watch_id: 'w',
+    seq: '0',
+    live_items: [],
+    state: { session: { id: 's', selected_branch_id: 'b' }, history_head: null, tail_closed: true },
+  });
+  await opening;
+  const row = {
+    id: 'answer',
+    position: 1n,
+    kind: 'message' as const,
+    value: () =>
+      ({
+        kind: 'committed',
+        item: {
+          id: 'answer',
+          position: '1',
+          kind: 'message',
+          source: { kind: 'assistant' },
+          content: [{ kind: 'text', text: 'prefix', truncated: true }],
+          submission: null,
+          reply_to: null,
+        },
+      }) as const,
+  };
+  return { client, socket, session, row };
+}
+
+it('shares a pending reply read with copy and permits a fresh read after failure', async () => {
+  const { client, socket, session, row } = await openReply();
+  const read = () => session.message.read(row, session.message.epoch()!, true);
+  const display = read();
+  const copy = session.copyAssistant(row, true);
+  expect(socket.sent.filter((call) => call.method === 'session/itemDetail')).toHaveLength(1);
+  socket.receive({ jsonrpc: '2.0', id: socket.sent.at(-1)!.id, error: { code: -32603, message: 'failed' } });
+  await Promise.all([display, copy].map((promise) => expect(promise).rejects.toThrow('failed')));
+  const retry = read();
+  expect(socket.sent.filter((call) => call.method === 'session/itemDetail')).toHaveLength(2);
+  socket.respond({ kind: 'message', item_id: row.id, texts: [{ index: 0, text: 'prefix and more' }] });
+  await expect(retry).resolves.toBe('prefix and more');
+  session.dispose();
+  socket.respond(null);
+  client.disconnect();
+});
+
+it('discards a late item detail after the session watch is disposed', async () => {
+  const { client, socket, session, row } = await openReply();
+  const pending = session.message.read(row, session.message.epoch()!, true);
+  const request = socket.sent.at(-1)!;
+  expect(request.method).toBe('session/itemDetail');
+  session.dispose();
+  socket.receive({
+    jsonrpc: '2.0',
+    id: request.id,
+    result: { kind: 'message', item_id: row.id, texts: [{ index: 0, text: 'prefix and more' }] },
+  });
+  await expect(pending).resolves.toBeUndefined();
+  expect(socket.sent.filter((call) => call.method === 'session/itemDetail')).toHaveLength(1);
+  socket.respond(null);
+  client.disconnect();
 });

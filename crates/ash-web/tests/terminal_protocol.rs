@@ -457,7 +457,8 @@ async fn exercise_terminal_protocol(
 async fn serve(app: Arc<App>) -> (SocketAddr, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let router = ash_web::router(app);
+    let router =
+        ash_web::authenticated_embedded_model_router(app, Default::default(), |_| true).unwrap();
     let served = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     (address, served)
 }
@@ -469,6 +470,7 @@ async fn terminal_rpc_and_websocket_preserve_an_isolated_shell_until_exit_or_sto
     std::fs::create_dir(&empty_path).unwrap();
     // This integration binary owns a single test process. Neither the host nor
     // its shell can find a host multiplexer or load user startup files.
+    std::os::unix::fs::symlink("/bin/bash", empty_path.join("bash")).unwrap();
     std::env::set_var("PATH", &empty_path);
     std::env::set_var("HOME", directory.path());
     std::env::set_var("SHELL", directory.path().join("not-a-shell"));

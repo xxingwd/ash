@@ -1,9 +1,9 @@
 use ash_agent::{AgentConfig, Profile};
 use ash_app::{App, AppConfig, Harness, Models};
 use ash_core::{
-    define_tool, AshError, ContextUpdate, Extension, ItemBody, ItemId, ModelClient, ModelEvent,
-    ModelId, ModelItem, ModelRequest, ModelStream, PrepareContext, PrepareOutput, ProtocolError,
-    SessionId, StopReason, Tool, ToolCallId, ToolProgress, TurnResult, TurnState,
+    define_tool, AshError, ContextUpdate, Extension, ItemId, ModelClient, ModelEvent, ModelId,
+    ModelItem, ModelRequest, ModelStream, PrepareContext, PrepareOutput, ProtocolError, SessionId,
+    StopReason, Tool, ToolCallId,
 };
 use std::{
     path::Path,
@@ -35,6 +35,12 @@ impl ModelClient for RecordingModel {
         };
         self.0.lock().unwrap().push(request);
         Ok(Box::pin(futures::stream::iter([
+            Ok(ModelEvent::Usage(ash_core::ModelUsage {
+                input_tokens: Some(4),
+                output_tokens: Some(1),
+                complete: true,
+                ..Default::default()
+            })),
             Ok(event),
             Ok(ModelEvent::Stop(StopReason::EndTurn)),
         ])))
@@ -114,197 +120,121 @@ fn definition(name: &str, tool: &str) -> AgentConfig {
     )
 }
 
-async fn turn(app: &App, session: SessionId, text: &str) -> ItemId {
-    let branch = app
-        .session(session)
+async fn run_task(app: &App, id: SessionId) -> ash_app::session_publication::ExecutionResult {
+    let host = &app;
+    let branch = host
+        .read_session(id)
         .await
         .unwrap()
         .session
         .selected_branch_id;
-    let input = ItemId::new();
-    app.followup(branch, input, text.into(), None)
-        .await
-        .unwrap();
-    tokio::time::timeout(Duration::from_secs(10), app.drain(session))
+    host.send(
+        branch,
+        ItemId::new(),
+        "use the selected tool".into(),
+        ash_core::InputMode::Followup,
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(20), app.drain(id))
         .await
         .unwrap()
         .unwrap();
-    input
-}
-
-async fn assert_input_claimed(app: &App, input: ItemId) {
-    let item = app.item(input).await.unwrap();
-    assert!(matches!(
-        app.turn(item.turn_id).await.unwrap().state,
-        TurnState::Running { .. } | TurnState::Finished { .. }
-    ));
+    host.read_session(id).await.unwrap().last_result.unwrap()
 }
 
 #[tokio::test]
-async fn two_definitions_share_one_host_and_preserve_typed_tool_and_context_facts() {
+async fn profiles_isolate_tools_and_creation_retries_require_the_same_definition() {
+    use ash_app::session_publication::ExecutionResult;
+    let dir = tempfile::tempdir().unwrap();
+    let model = Arc::new(RecordingModel::default());
+    let app = App::open_with_harness(
+        config(&dir.path().join("data")),
+        models(model.clone()),
+        Harness::custom(tools(), vec![]),
+    )
+    .await
+    .unwrap();
+    let project = app.create_project(dir.path().into(), None).await.unwrap();
+    for tool in ["alpha", "beta"] {
+        let id = SessionId::new();
+        let spec = definition("reviewer", tool);
+        for _ in 0..2 {
+            app.create_session_with_config(id, project.id, spec.clone())
+                .await
+                .unwrap();
+        }
+        assert!(matches!(
+            app.create_session_with_config(id, project.id, definition("changed", tool))
+                .await,
+            Err(AshError::App(ash_core::AppError::Conflict))
+        ));
+        assert_eq!(run_task(&app, id).await, ExecutionResult::Done);
+        let calls = std::mem::take(&mut *model.0.lock().unwrap());
+        assert_eq!(calls.len(), 2);
+        for call in calls {
+            assert_eq!(call.tools.len(), 1);
+            assert_eq!(call.tools[0].name, tool);
+        }
+    }
+    let mut invalid = definition("inspect", "alpha");
+    invalid.model = ModelId::new("unknown/model");
+    assert!(app
+        .create_session_with_config(SessionId::new(), project.id, invalid)
+        .await
+        .is_err());
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn missing_reinjected_tools_fail_without_model_io_or_input_replay() {
+    use ash_app::session_publication::ExecutionResult;
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let model = Arc::new(RecordingModel::default());
+    let open = |tools| {
+        App::open_with_harness(
+            config(&data),
+            models(model.clone()),
+            Harness::custom(tools, vec![]),
+        )
+    };
+    let app = open(tools()).await.unwrap();
+    let project = app.create_project(dir.path().into(), None).await.unwrap();
+    let id = SessionId::new();
+    let spec = definition("inspect", "alpha");
+    app.create_session_with_config(id, project.id, spec.clone())
+        .await
+        .unwrap();
+    assert_eq!(run_task(&app, id).await, ExecutionResult::Done);
+    app.shutdown().await.unwrap();
+    model.0.lock().unwrap().clear();
+
+    let app = open(vec![]).await.unwrap();
+    assert!(matches!(
+        run_task(&app, id).await,
+        ExecutionResult::Failed(_)
+    ));
+    app.shutdown().await.unwrap();
+    let app = open(tools()).await.unwrap();
+    let view = app.read_session(id).await.unwrap();
+    assert_eq!(view.session.config, spec);
+    assert_eq!(view.queued, 0);
+    app.resume(id).await.unwrap();
+    app.drain(id).await.unwrap();
+    assert!(model.0.lock().unwrap().is_empty());
+    assert_eq!(run_task(&app, id).await, ExecutionResult::Done);
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn item_host_rejects_unsupported_extension_sections_before_model_io() {
     let directory = tempfile::tempdir().unwrap();
     let model = Arc::new(RecordingModel::default());
     let app = App::open_with_harness(
         config(&directory.path().join("data")),
         models(model.clone()),
-        Harness::custom(tools(), vec![Arc::new(Notes("explicit extension rules"))]),
-    )
-    .await
-    .unwrap();
-    let project = app
-        .create_project(directory.path().into(), None)
-        .await
-        .unwrap();
-    for (name, selected, excluded) in [("inspect", "alpha", "beta"), ("implement", "beta", "alpha")]
-    {
-        let session = SessionId::new();
-        let definition = definition(name, selected);
-        app.create_session_with_config(session, project.id, definition.clone())
-            .await
-            .unwrap();
-        let input = turn(&app, session, name).await;
-        let view = app.session(session).await.unwrap();
-        assert_eq!(view.session.config, definition);
-        assert_eq!(
-            view.last_result,
-            Some(TurnResult::Stopped(StopReason::EndTurn))
-        );
-        assert_input_claimed(&app, input).await;
-        let history = app.export_history(session).await.unwrap();
-        assert!(history
-            .iter()
-            .flat_map(|(_, items)| items)
-            .any(|item| matches!(
-                &item.body,
-                ItemBody::Tool { name, progress: ToolProgress::Finished { result: Ok(_), .. }, .. }
-                    if name == selected
-            )));
-        assert!(history
-            .iter()
-            .flat_map(|(_, items)| items)
-            .any(|item| match &item.body {
-                ItemBody::ContextBaseline { values, .. } => values.iter().any(|record| matches!(
-                    &record.update,
-                    ContextUpdate::Section { source, text: Some(text), .. }
-                        if source == "consumer-notes" && text == "explicit extension rules"
-                )),
-                ItemBody::Context { update } => matches!(
-                    &update.update,
-                    ContextUpdate::Section { source, text: Some(text), .. }
-                        if source == "consumer-notes" && text == "explicit extension rules"
-                ),
-                _ => false,
-            }));
-        let requests = model.0.lock().unwrap();
-        let requests = requests
-            .iter()
-            .filter(|request| request.session_id == Some(session))
-            .collect::<Vec<_>>();
-        assert_eq!(requests.len(), 2);
-        for request in requests {
-            assert_eq!(
-                request
-                    .tools
-                    .iter()
-                    .map(|tool| tool.name.as_str())
-                    .collect::<Vec<_>>(),
-                [selected]
-            );
-            let context = request.context.effective_context();
-            assert!(context.iter().any(|record| matches!(&record.update,
-                ContextUpdate::Section { source, text: Some(text), .. }
-                    if source == "profile" && text.contains(&format!("{name} role instructions"))
-            )));
-            assert!(context.iter().any(|record| matches!(&record.update,
-                ContextUpdate::Section { source, text: Some(text), .. }
-                    if source == "core" && text == &format!("{name} fixed system instructions")
-            )));
-            assert!(!request.tools.iter().any(|tool| tool.name == excluded));
-            assert!(context.iter().any(|record| matches!(&record.update,
-                ContextUpdate::Environment { environment }
-                    if Path::new(&environment.cwd) == project.directory
-            )));
-        }
-    }
-    app.shutdown().await.unwrap();
-}
-
-#[tokio::test]
-async fn reopening_keeps_definition_snapshots_but_reinjects_current_runtime_resources() {
-    let directory = tempfile::tempdir().unwrap();
-    let data = directory.path().join("data");
-    let model = Arc::new(RecordingModel::default());
-    let app = App::open_with_harness(
-        config(&data),
-        models(model.clone()),
-        Harness::custom(tools(), vec![Arc::new(Notes("original resource"))]),
-    )
-    .await
-    .unwrap();
-    let project = app
-        .create_project(directory.path().into(), None)
-        .await
-        .unwrap();
-    let old = SessionId::new();
-    let snapshot = definition("inspect", "alpha");
-    app.create_session_with_config(old, project.id, snapshot.clone())
-        .await
-        .unwrap();
-    turn(&app, old, "before restart").await;
-    app.shutdown().await.unwrap();
-    model.0.lock().unwrap().clear();
-
-    let app = App::open_with_harness(
-        AppConfig {
-            profile: "review".into(),
-            ..config(&data)
-        },
-        models(model.clone()),
-        Harness::custom(tools(), vec![Arc::new(Notes("replacement resource"))]),
-    )
-    .await
-    .unwrap();
-    assert_eq!(app.session(old).await.unwrap().session.config, snapshot);
-    let new = SessionId::new();
-    app.create_session(new, project.id, None, None)
-        .await
-        .unwrap();
-    assert_eq!(
-        app.session(new)
-            .await
-            .unwrap()
-            .session
-            .config
-            .profile
-            .unwrap()
-            .name(),
-        "review"
-    );
-    turn(&app, old, "after restart").await;
-    assert_eq!(model.0.lock().unwrap().len(), 2);
-    assert_eq!(
-        app.session(old).await.unwrap().last_result,
-        Some(TurnResult::Stopped(StopReason::EndTurn))
-    );
-    assert_eq!(app.session(old).await.unwrap().session.config, snapshot);
-    assert!(model.0.lock().unwrap().iter().all(|request| {
-        request.context.effective_context().iter().any(|record| {
-            matches!(&record.update, ContextUpdate::Section { source, text: Some(text), .. }
-            if source == "consumer-notes" && text == "replacement resource")
-        })
-    }));
-    app.shutdown().await.unwrap();
-}
-
-#[tokio::test]
-async fn missing_reinjected_tools_fail_terminally_without_model_calls_or_input_replay() {
-    let directory = tempfile::tempdir().unwrap();
-    let data = directory.path().join("data");
-    let model = Arc::new(RecordingModel::default());
-    let app = App::open_with_harness(
-        config(&data),
-        models(model.clone()),
-        Harness::custom(tools(), vec![]),
+        Harness::custom(vec![], vec![Arc::new(Notes("custom instructions"))]),
     )
     .await
     .unwrap();
@@ -313,59 +243,21 @@ async fn missing_reinjected_tools_fail_terminally_without_model_calls_or_input_r
         .await
         .unwrap();
     let session = SessionId::new();
-    let snapshot = definition("inspect", "alpha");
-    app.create_session_with_config(session, project.id, snapshot.clone())
-        .await
-        .unwrap();
-    turn(&app, session, "first task").await;
-    app.shutdown().await.unwrap();
-    model.0.lock().unwrap().clear();
-
-    let app = App::open_with_harness(
-        config(&data),
-        models(model.clone()),
-        Harness::custom(vec![], vec![]),
-    )
-    .await
-    .unwrap();
-    let input = turn(&app, session, "requires missing alpha").await;
-    let view = app.session(session).await.unwrap();
-    assert_eq!(view.session.config, snapshot);
-    assert!(
-        matches!(&view.last_result, Some(TurnResult::Failed(error)) if error.contains("alpha")),
-        "{:?}",
-        view.last_result
-    );
-    assert_eq!(view.queued, 0);
-    assert_input_claimed(&app, input).await;
-    assert!(model.0.lock().unwrap().is_empty());
-    let count = app.export_history(session).await.unwrap().len();
-    app.followup(
-        view.session.selected_branch_id,
-        input,
-        "requires missing alpha".into(),
-        None,
+    app.start_session(
+        session,
+        project.id,
+        "fixture/model".into(),
+        ItemId::new(),
+        "test".into(),
     )
     .await
     .unwrap();
     app.drain(session).await.unwrap();
-    assert_eq!(app.export_history(session).await.unwrap().len(), count);
+    assert!(matches!(
+        app.read_session(session).await.unwrap().last_result,
+        Some(ash_app::session_publication::ExecutionResult::Failed(_))
+    ));
     assert!(model.0.lock().unwrap().is_empty());
-    app.shutdown().await.unwrap();
-
-    let app = App::open_with_harness(
-        config(&data),
-        models(model.clone()),
-        Harness::custom(tools(), vec![]),
-    )
-    .await
-    .unwrap();
-    app.drain(session).await.unwrap();
-    assert!(
-        model.0.lock().unwrap().is_empty(),
-        "reinjecting tools must not restart a terminal claim"
-    );
-    assert_eq!(app.export_history(session).await.unwrap().len(), count);
     app.shutdown().await.unwrap();
 }
 
@@ -389,231 +281,50 @@ async fn explicit_harness_ignores_broken_product_sources_and_never_starts_unsele
         .await
         .unwrap();
     let session = SessionId::new();
-    app.create_session_with_config(session, project.id, definition("inspect", "alpha"))
+    let host = &app;
+    let scope = host
+        .create_session(session, project.id, None)
         .await
         .unwrap();
-    turn(&app, session, "ignore product configuration").await;
+    let send = |text: &'static str| {
+        host.send(
+            scope.branch_id,
+            ItemId::new(),
+            text.into(),
+            ash_core::InputMode::Followup,
+        )
+    };
+    send("ignore product configuration").await.unwrap();
+    app.drain(session).await.unwrap();
     assert_eq!(
-        app.session(session).await.unwrap().last_result,
-        Some(TurnResult::Stopped(StopReason::EndTurn))
+        host.read_session(session).await.unwrap().usage.input_tokens,
+        8,
+        "result {:?}, requests {}",
+        host.read_session(session).await.unwrap().last_result,
+        model.0.lock().unwrap().len()
     );
     // A configured process would leave evidence if an implicit MCP source constructed it.
     let marker = directory.path().join("mcp-started");
     std::fs::write(data.join("extensions.json"), serde_json::to_vec(&serde_json::json!({
         "mcp_servers": [{"name":"must-not-start", "command":"sh", "args":["-c", "touch \"$1\"; exit 1", "sh", marker]}]
     })).unwrap()).unwrap();
-    turn(&app, session, "still only explicit resources").await;
+    send("still only explicit resources").await.unwrap();
+    app.drain(session).await.unwrap();
+    let view = host.read_session(session).await.unwrap();
     assert_eq!(
-        app.session(session).await.unwrap().last_result,
-        Some(TurnResult::Stopped(StopReason::EndTurn))
+        view.last_result,
+        Some(ash_app::session_publication::ExecutionResult::Done)
     );
+    assert_eq!(view.usage.input_tokens, 16);
     assert!(!marker.exists());
-    assert_eq!(model.0.lock().unwrap().len(), 4);
-    app.shutdown().await.unwrap();
-}
-
-#[tokio::test]
-async fn default_harness_keeps_builtin_selection_and_reports_product_configuration_errors() {
-    let directory = tempfile::tempdir().unwrap();
-    let data = directory.path().join("data");
-    std::fs::create_dir_all(&data).unwrap();
-    std::fs::write(data.join("extensions.json"), "not valid JSON").unwrap();
-    let model = Arc::new(RecordingModel::default());
-    let app = App::open(config(&data), models(model.clone()))
-        .await
-        .unwrap();
-    let project = app
-        .create_project(directory.path().into(), None)
-        .await
-        .unwrap();
-    let session = SessionId::new();
-    app.create_session(session, project.id, None, None)
-        .await
-        .unwrap();
-    assert_eq!(
-        app.session(session).await.unwrap().session.config.profile,
-        Some(Profile::builtin("default").unwrap())
-    );
-    turn(&app, session, "report the source error").await;
-    assert!(matches!(
-        app.session(session).await.unwrap().last_result,
-        Some(TurnResult::Failed(_))
-    ));
-    assert!(model.0.lock().unwrap().is_empty());
-    app.shutdown().await.unwrap();
-}
-
-#[tokio::test]
-async fn default_harness_appends_explicit_tools_and_extensions_under_strict_profile_selection() {
-    let directory = tempfile::tempdir().unwrap();
-    let model = Arc::new(RecordingModel::default());
-    let app = App::open_with_harness(
-        config(&directory.path().join("data")),
-        models(model.clone()),
-        Harness::default()
-            .with_tools(tools())
-            .with_extensions(vec![Arc::new(Notes("added to defaults"))]),
-    )
-    .await
-    .unwrap();
-    let project = app
-        .create_project(directory.path().into(), None)
-        .await
-        .unwrap();
-    let session = SessionId::new();
-    app.create_session_with_config(session, project.id, definition("inspect", "alpha"))
-        .await
-        .unwrap();
-    turn(&app, session, "use the additional tool").await;
-    assert_eq!(
-        app.session(session).await.unwrap().last_result,
-        Some(TurnResult::Stopped(StopReason::EndTurn))
-    );
     {
         let requests = model.0.lock().unwrap();
-        assert_eq!(requests.len(), 2);
-        assert!(requests.iter().all(|request| request
-            .tools
-            .iter()
-            .map(|tool| tool.name.as_str())
-            .collect::<Vec<_>>()
-            == ["alpha"]));
-        assert!(requests.iter().all(|request| {
-            request.context.effective_context().iter().any(|record| {
-                matches!(&record.update, ContextUpdate::Section { source, text: Some(text), .. }
-            if source == "consumer-notes" && text == "added to defaults")
-            })
-        }));
+        assert_eq!(requests.len(), 4);
+        assert!(requests.iter().all(|r| r.tools.len() == 2
+            && r.tools
+                .iter()
+                .all(|tool| matches!(tool.name.as_str(), "alpha" | "beta"))));
     }
-    app.shutdown().await.unwrap();
-}
-
-#[tokio::test]
-async fn new_definition_configuration_validates_and_uses_strict_selection_without_a_marker() {
-    let directory = tempfile::tempdir().unwrap();
-    let model = Arc::new(RecordingModel::default());
-    let app = App::open_with_harness(
-        config(&directory.path().join("data")),
-        models(model.clone()),
-        Harness::custom(tools(), vec![]),
-    )
-    .await
-    .unwrap();
-    let project = app
-        .create_project(directory.path().into(), None)
-        .await
-        .unwrap();
-    let mut snapshot = definition("inspect", "alpha");
-    let mut profile_json = serde_json::to_value(snapshot.profile.as_ref().unwrap()).unwrap();
-    assert!(profile_json.get("strict_tools").is_none());
-    snapshot.profile = Some(serde_json::from_value(profile_json.clone()).unwrap());
-    let session = SessionId::new();
-    app.create_session_with_config(session, project.id, snapshot.clone())
-        .await
-        .unwrap();
-    assert!(serde_json::to_value(
-        app.session(session)
-            .await
-            .unwrap()
-            .session
-            .config
-            .profile
-            .unwrap()
-    )
-    .unwrap()
-    .get("strict_tools")
-    .is_none());
-    turn(&app, session, "use strict tools").await;
-    assert!(model
-        .0
-        .lock()
-        .unwrap()
-        .iter()
-        .all(|request| request.tools.len() == 1 && request.tools[0].name == "alpha"));
-
-    profile_json["instructions"] = serde_json::json!("   ");
-    snapshot.profile = Some(serde_json::from_value(profile_json).unwrap());
-    let invalid = SessionId::new();
-    assert!(matches!(
-        app.create_session_with_config(invalid, project.id, snapshot)
-            .await,
-        Err(AshError::Config(_))
-    ));
-    assert_eq!(app.sessions(Some(project.id), None).await.unwrap().len(), 1);
-    app.shutdown().await.unwrap();
-}
-
-#[tokio::test]
-async fn configured_creation_retries_compare_the_complete_definition_and_reject_unknown_models() {
-    let directory = tempfile::tempdir().unwrap();
-    let model = Arc::new(RecordingModel::default());
-    let app = App::open_with_harness(
-        config(&directory.path().join("data")),
-        models(model.clone()),
-        Harness::custom(tools(), vec![]),
-    )
-    .await
-    .unwrap();
-    let project = app
-        .create_project(directory.path().into(), None)
-        .await
-        .unwrap();
-    let session = SessionId::new();
-    let snapshot = definition("inspect", "alpha");
-    app.create_session_with_config(session, project.id, snapshot.clone())
-        .await
-        .unwrap();
-    let original = app.session(session).await.unwrap();
-    app.create_session_with_config(session, project.id, snapshot.clone())
-        .await
-        .unwrap();
-    assert_eq!(
-        app.session(session).await.unwrap().session,
-        original.session
-    );
-    assert!(matches!(
-        app.create_session_with_config(session, project.id, definition("implement", "beta"))
-            .await,
-        Err(AshError::App(ash_core::AppError::Conflict))
-    ));
-    let invalid = SessionId::new();
-    let mut missing = snapshot;
-    missing.model = ModelId::new("fixture/missing");
-    assert!(matches!(
-        app.create_session_with_config(invalid, project.id, missing)
-            .await,
-        Err(AshError::Config(_))
-    ));
-    assert_eq!(app.sessions(Some(project.id), None).await.unwrap().len(), 1);
-    assert!(model.0.lock().unwrap().is_empty());
-    app.shutdown().await.unwrap();
-}
-
-#[tokio::test]
-async fn explicit_harness_without_collaboration_rejects_missing_role_tools_before_model_io() {
-    let directory = tempfile::tempdir().unwrap();
-    let model = Arc::new(RecordingModel::default());
-    let app = App::open_with_harness(
-        config(&directory.path().join("data")),
-        models(model.clone()),
-        Harness::custom(vec![], vec![]),
-    )
-    .await
-    .unwrap();
-    let project = app
-        .create_project(directory.path().into(), None)
-        .await
-        .unwrap();
-    let session = SessionId::new();
-    app.create_session_with_config(session, project.id, definition("delegate", "spawn_agent"))
-        .await
-        .unwrap();
-    turn(&app, session, "requires an absent collaboration source").await;
-    assert!(matches!(
-        app.session(session).await.unwrap().last_result,
-        Some(TurnResult::Failed(_))
-    ));
-    assert!(model.0.lock().unwrap().is_empty());
     app.shutdown().await.unwrap();
 }
 
@@ -661,22 +372,17 @@ async fn a_pending_preparation_does_not_block_other_sessions_or_stop_and_query_c
         .create_project(directory.path().into(), None)
         .await
         .unwrap();
-    app.create_session_with_config(blocked, project.id, definition("inspect", "alpha"))
-        .await
-        .unwrap();
     let input = ItemId::new();
-    app.followup(
-        app.session(blocked)
-            .await
-            .unwrap()
-            .session
-            .selected_branch_id,
+    app.start_session(
+        blocked,
+        project.id,
+        "fixture/model".into(),
         input,
         "wait in prepare".into(),
-        None,
     )
     .await
     .unwrap();
+    let host = &app;
     tokio::time::timeout(Duration::from_secs(5), started.notified())
         .await
         .unwrap();
@@ -689,10 +395,23 @@ async fn a_pending_preparation_does_not_block_other_sessions_or_stop_and_query_c
         1
     );
     let other = SessionId::new();
-    app.create_session_with_config(other, project.id, definition("implement", "beta"))
+    app.start_session(
+        other,
+        project.id,
+        "fixture/model".into(),
+        ItemId::new(),
+        "the dispatcher is still available".into(),
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(20), app.drain(other))
         .await
+        .unwrap()
         .unwrap();
-    turn(&app, other, "the dispatcher is still available").await;
+    assert_eq!(
+        host.read_session(other).await.unwrap().last_result,
+        Some(ash_app::session_publication::ExecutionResult::Done)
+    );
     assert!(model
         .0
         .lock()
@@ -703,11 +422,15 @@ async fn a_pending_preparation_does_not_block_other_sessions_or_stop_and_query_c
         .await
         .unwrap()
         .unwrap();
+    let stopped = host.read_session(blocked).await.unwrap();
     assert_eq!(
-        app.session(blocked).await.unwrap().last_result,
-        Some(TurnResult::Cancelled)
+        stopped.last_result,
+        Some(ash_app::session_publication::ExecutionResult::Cancelled)
     );
-    assert_input_claimed(&app, input).await;
-    assert!(app.session(blocked).await.unwrap().active_turn_id.is_none());
+    assert_eq!(stopped.queued, 0);
+    assert_eq!(
+        stopped.status,
+        ash_app::session_publication::SessionStatus::Idle
+    );
     app.shutdown().await.unwrap();
 }

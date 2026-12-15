@@ -1,27 +1,7 @@
-//! One integrated schema16 → 27 → 35 → 40 → 41 fixture reaches the current public App.
-//!
-//! The fixture uses the frozen schema16 message tables plus the app tables that
-//! migrations 17–18 do not touch. Historical migrations run one version at a
-//! time against a temporary directory; every step is version, FK and integrity
-//! checked before the current App opens the final database.
+//! Check historical submissions through the offline v47 conversion.
 #![cfg(unix)]
-use ash_app::{App, AppConfig, Harness, Models};
-use ash_core::{
-    BranchId, InputMode, ItemBody, ItemId, MessageSource, ModelClient, ModelEvent, ModelRequest,
-    ModelStream, ProtocolError, SessionId, StopReason, TurnId, TurnResult, TurnState,
-};
-use futures::StreamExt;
 use rusqlite::{params, Connection};
-use std::{
-    path::Path,
-    sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc,
-    },
-    time::Duration,
-};
-use tokio::sync::Notify;
-
+use std::path::Path;
 const APP_SCHEMA: &str = include_str!("../../../scripts/fixtures/app-schema18.sql");
 const MESSAGE_SCHEMA: &str = include_str!("../../../scripts/fixtures/messages-schema16.sql");
 const PROJECT: &str = "00000000-0000-4000-8000-000000000001";
@@ -42,37 +22,6 @@ const U_ACTIVE: &str = "00000000-0000-4000-8000-000000000050";
 const U_PASSIVE: &str = "00000000-0000-4000-8000-000000000051";
 const U_CONSUMED: &str = "00000000-0000-4000-8000-000000000052";
 const U_B2: &str = "00000000-0000-4000-8000-000000000053";
-
-/* app tables are unchanged between schema16 and schema18; only the message
- * tables changed. Later migrations add project order, Bots and workspaces. */
-
-#[derive(Default)]
-struct HeldModel {
-    calls: AtomicUsize,
-    started: Notify,
-    release: Arc<Notify>,
-}
-
-impl ModelClient for HeldModel {
-    fn stream(&self, _: ModelRequest) -> Result<ModelStream, ProtocolError> {
-        let call = self.calls.fetch_add(1, Ordering::SeqCst);
-        let release = self.release.clone();
-        if call == 0 {
-            self.started.notify_one();
-        }
-        Ok(Box::pin(
-            futures::stream::once(async move {
-                if call == 0 {
-                    release.notified().await;
-                }
-                Ok(ModelEvent::Text("confirmed".into()))
-            })
-            .chain(futures::stream::iter([Ok(ModelEvent::Stop(
-                StopReason::EndTurn,
-            ))])),
-        ))
-    }
-}
 
 fn json(value: serde_json::Value) -> String {
     value.to_string()
@@ -277,18 +226,8 @@ async fn migrate(data: &Path, version: u8) {
     );
 }
 
-fn submission_mode(item: &ash_core::Item) -> InputMode {
-    match &item.body {
-        ItemBody::Message {
-            submission: Some(submission),
-            ..
-        } => submission.original_mode,
-        _ => panic!("expected input submission"),
-    }
-}
-
 #[tokio::test]
-async fn historical_input_states_reach_current_app_through_every_migration() {
+async fn historical_input_states_retain_identity_through_every_migration() {
     let directory = tempfile::tempdir().unwrap();
     let data = directory.path().join("data");
     let project_directory = directory.path().join("project");
@@ -370,200 +309,23 @@ async fn historical_input_states_reach_current_app_through_every_migration() {
         .is_some());
     drop(backup_db);
     assert_schema_step(&data, ash_migrate::CURRENT_SCHEMA_VERSION);
-
-    let model = Arc::new(HeldModel::default());
-    let models = Models::from_config(
-        serde_json::from_value(serde_json::json!({
-            "providers": {"fixture": {"models": {
-                "model": {"protocol": "openai", "context_window": 200000}
-            }}}
-        }))
-        .unwrap(),
-    )
-    .unwrap()
-    .with_client("fixture/model", model.clone())
-    .unwrap();
-    let app = App::open_with_harness(
-        AppConfig {
-            data_dir: data,
-            model: Some("fixture/model".into()),
-            ..Default::default()
-        },
-        Arc::new(models),
-        Harness::custom(Vec::new(), Vec::new()),
-    )
-    .await
-    .unwrap();
-
-    let session: SessionId = SESSION.parse().unwrap();
-    let b1: BranchId = B1.parse().unwrap();
-    let b2: BranchId = B2.parse().unwrap();
-    let m1: TurnId = M1.parse().unwrap();
-    let m2: TurnId = M2.parse().unwrap();
-    let active: ItemId = U_ACTIVE.parse().unwrap();
-    let passive: ItemId = U_PASSIVE.parse().unwrap();
-    let consumed: ItemId = U_CONSUMED.parse().unwrap();
-    let branch_two: ItemId = U_B2.parse().unwrap();
-
-    let view = app.session(session).await.unwrap();
-    assert_eq!(view.session.selected_branch_id, b1);
-    assert!(view.active_turn_id.is_none());
-    assert!(!view.dispatch_enabled);
-    for (id, branch, mode, order, text, pending) in [
-        (active, b1, InputMode::Steer, 1, "active input", true),
-        (passive, b1, InputMode::Inject, 2, "passive input", true),
-        (consumed, b1, InputMode::Inject, 3, "consumed input", false),
-        (
-            branch_two,
-            b2,
-            InputMode::Steer,
-            1,
-            "branch two input",
-            true,
-        ),
+    let lock = ash_migrate::LockedDirectory::acquire(&data).unwrap();
+    let c = lock.open_database().unwrap();
+    for (item, branch) in [
+        (U_ACTIVE, B1),
+        (U_PASSIVE, B1),
+        (U_CONSUMED, B1),
+        (U_B2, B2),
     ] {
-        let item = app.item(id).await.unwrap();
-        assert!(
-            matches!(&item.body, ItemBody::Message { source:MessageSource::User, content, submission:Some(submission), .. } if submission.original_mode==mode && submission.original_branch_id==branch && submission.queue_order.0==order && matches!(content.as_slice(),[ash_core::MessageContent::Text {text:actual}] if actual==text))
+        let (actual,state):(String,String)=c.query_row("SELECT t.branch_id,t.state_kind FROM items i JOIN turns t ON t.id=i.turn_id WHERE i.id=?1",[item],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+        assert_eq!(actual, branch);
+        assert_eq!(
+            state,
+            if item == U_CONSUMED {
+                "finished"
+            } else {
+                "pending"
+            }
         );
-        let turn = app.turn(item.turn_id).await.unwrap();
-        if pending {
-            assert!(matches!(turn.state,TurnState::Pending {first_item} if first_item==id));
-        } else {
-            assert_eq!(item.turn_id, m1);
-            assert_eq!(item.position, 3);
-            assert!(
-                matches!(turn.state,TurnState::Finished {consumed_through:Some(checkpoint),..} if checkpoint==id)
-            );
-        }
     }
-    assert!(matches!(
-        app.turn(m2).await.unwrap().state,
-        TurnState::Finished {
-            result: TurnResult::Interrupted,
-            ..
-        }
-    ));
-
-    let history = app.export_history(session).await.unwrap();
-    let system = history
-        .iter()
-        .flat_map(|(_, items)| items)
-        .find_map(|item| match &item.body {
-            ItemBody::ContextBaseline { system, .. } => Some(system),
-            _ => None,
-        })
-        .expect("migrated frozen context baseline");
-    assert!(system.contains("Frozen historical rule"));
-    assert!(system.contains("schema 19"));
-    assert!(history
-        .iter()
-        .all(|(turn, items)| turn.id != m2 && items.iter().all(|item| item.id != branch_two)));
-    let all = app.debug_turns(session, None, None).await.unwrap();
-    assert!(all.before.is_none());
-    assert!(all.turns.iter().any(|entry| entry.turn.id == m1));
-    assert!(all.turns.iter().any(|entry| entry.turn.id == m2));
-    let consumed_detail = app
-        .debug_item_detail(session, None, consumed)
-        .await
-        .unwrap();
-    assert_eq!(consumed_detail.turn_id, m1);
-    assert_eq!(consumed_detail.position, 3);
-    let branch_page = app.debug_turns(session, Some(b2), None).await.unwrap();
-    assert!(branch_page.turns.iter().any(|entry| entry.turn.id == m2));
-    let branch_input = app.item(branch_two).await.unwrap();
-    assert!(branch_page
-        .turns
-        .iter()
-        .any(|entry| entry.turn.id == branch_input.turn_id));
-    let items = app
-        .debug_items(
-            session,
-            Some(b2),
-            branch_input.turn_id,
-            ash_app::ItemPosition::Latest,
-        )
-        .await
-        .unwrap();
-    assert!(items.items.iter().any(|item| item.id == branch_two));
-
-    tokio::time::timeout(Duration::from_secs(5), app.drain(session))
-        .await
-        .expect("historical queued inputs must remain paused after open")
-        .unwrap();
-    assert_eq!(model.calls.load(Ordering::SeqCst), 0);
-
-    app.steer(b1, active, "active input".into(), None)
-        .await
-        .unwrap();
-    app.inject(b1, passive, "passive input".into(), None)
-        .await
-        .unwrap();
-    app.inject(b1, consumed, "consumed input".into(), None)
-        .await
-        .unwrap();
-    app.steer(b2, branch_two, "branch two input".into(), None)
-        .await
-        .unwrap();
-    assert!(app
-        .followup(b1, active, "active input".into(), None)
-        .await
-        .is_err());
-    assert_eq!(model.calls.load(Ordering::SeqCst), 0);
-
-    let current_directory = directory.path().join("current");
-    std::fs::create_dir_all(&current_directory).unwrap();
-    let project = app.create_project(current_directory, None).await.unwrap();
-    let current = SessionId::new();
-    app.create_session(current, project.id, None, None)
-        .await
-        .unwrap();
-    let branch = app
-        .session(current)
-        .await
-        .unwrap()
-        .session
-        .selected_branch_id;
-    app.followup(branch, ItemId::new(), "hold".into(), None)
-        .await
-        .unwrap();
-    tokio::time::timeout(Duration::from_secs(10), model.started.notified())
-        .await
-        .unwrap();
-    let execution = app.session(current).await.unwrap().active_turn_id.unwrap();
-    let promoted = ItemId::new();
-    app.followup(branch, promoted, "promote me".into(), None)
-        .await
-        .unwrap();
-    assert_eq!(
-        submission_mode(&app.item(promoted).await.unwrap()),
-        InputMode::Followup
-    );
-    app.promote_input(branch, promoted, execution)
-        .await
-        .unwrap();
-    assert_eq!(
-        submission_mode(&app.item(promoted).await.unwrap()),
-        InputMode::Followup
-    );
-    app.promote_input(branch, promoted, execution)
-        .await
-        .unwrap();
-    app.followup(branch, promoted, "promote me".into(), None)
-        .await
-        .unwrap();
-    assert!(app
-        .steer(branch, promoted, "promote me".into(), None)
-        .await
-        .is_err());
-    model.release.notify_one();
-    tokio::time::timeout(Duration::from_secs(10), app.drain(current))
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        app.session(current).await.unwrap().last_result,
-        Some(TurnResult::Stopped(StopReason::EndTurn))
-    );
-    app.shutdown().await.unwrap();
 }

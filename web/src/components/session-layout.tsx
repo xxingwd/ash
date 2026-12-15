@@ -1,43 +1,44 @@
-import { createMemo, Show } from 'solid-js';
-import { header, openedProject, ui } from '../store';
-import { terminalTabs } from '../terminal-state';
-import { WorkspaceContext } from '../workspace-context';
+import { Show, type JSX } from 'solid-js';
 import { SessionPane } from './session-pane';
-import { TerminalDock } from './terminal-dock';
+import type { SessionWorkspace } from '../session-workspace';
+import { sessionPath } from '../navigation';
 import { WorkspacePanel } from './workspace-panel';
+import { WorkspaceContext } from '../workspace-context';
+import { TerminalDock } from './terminal-dock';
+import { terminalTabs } from '../terminal-state';
 
-export function SessionLayout() {
-  const workspace = createMemo(() => {
-    header.version();
-    return ui.opened?.workspace;
-  });
-  const directory = createMemo(() => {
-    header.version();
-    return openedProject()?.directory;
-  });
+export function SessionLayout(props: {
+  workspace: SessionWorkspace;
+  bots?: boolean;
+  botInfo?: (id: string) => JSX.Element;
+}) {
+  const workspace = props.workspace;
   return (
-    <WorkspaceContext.Provider value={workspace}>
+    <WorkspaceContext.Provider value={workspace.panel}>
       <main id="main-content" class="center-workspace" tabIndex="-1">
-        <SessionPane
-          paneId="primary"
-          route={(header.version(), ui.surface.kind === 'session' ? ui.surface.route : undefined)}
-          target={() => {
-            header.version();
-            return ui.opened;
-          }}
-        />
-        <Show when={directory()} keyed>
-          <Show when={terminalTabs().length > 0}>
-            <TerminalDock />
-          </Show>
+        <SessionPane paneId="primary" workspace={workspace} bots={props.bots} />
+        <Show when={terminalTabs().length > 0}>
+          <TerminalDock />
         </Show>
       </main>
-      <Show
-        when={workspace()}
-        keyed
-        fallback={<aside class="right-rail workspace-rail" aria-label="工作区侧栏" />}
-      >
-        {(value) => <WorkspacePanel workspace={value} />}
+      <Show when={workspace.sidePanel() && workspace.panel()} keyed>
+        {(panel) => (
+          <WorkspacePanel
+            workspace={panel}
+            source={workspace}
+            info={{
+              session: workspace.session,
+              sessionId: workspace.sessionId,
+              tree: workspace.tree,
+              tasks: workspace.tasks,
+              refresh: workspace.connect,
+              refreshing: workspace.connecting,
+              resume: () => (props.bots ? undefined : workspace.resumeQueue()),
+              select: (id) => workspace.open(sessionPath(id)),
+              extra: (session) => props.botInfo?.(session.root_id),
+            }}
+          />
+        )}
       </Show>
     </WorkspaceContext.Provider>
   );

@@ -1,0 +1,25 @@
+.viewport {
+  display: block;
+  flex: none;
+  max-height: 54dvh;
+  min-height: var(--transcript-row-height);
+  overflow-anchor: none;
+}
+.list {
+  position: relative;
+  width: 100%;
+  min-width: 0;
+  overflow-anchor: none;
+}
+.item {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  position: absolute;
+  inset-block-start: 0;
+  inset-inline: 0;
+  width: 100%;
+  min-width: 0;
+}
+.item:not([data-index='0']) {
+  padding-block-start: var(--step-gap);
+}

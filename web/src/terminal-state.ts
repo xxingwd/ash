@@ -1,7 +1,7 @@
 import { batch, createSignal } from 'solid-js';
 import { v4 as newId } from 'uuid';
 import { focusPrimaryInput, setNotice } from './overlays';
-import { rpc } from './rpc';
+import type { RpcClient } from './rpc-client';
 import { readPreference, writePreference } from './preferences';
 
 import type { Terminal } from './protocol';
@@ -12,6 +12,7 @@ export const [terminalOpen, setTerminalOpen] = createSignal(false);
 export const [terminalFocus, setTerminalFocus] = createSignal(0);
 export const [terminalProject, setTerminalProject] = createSignal<string | undefined>();
 const pendingCreation = new Map<string, string>();
+let client: RpcClient | undefined;
 let generation = 0;
 let request = 0;
 export const [terminalCreating, setTerminalCreating] = createSignal(false);
@@ -41,8 +42,9 @@ function saveSelection() {
     writePreference(`ash:terminal:${project}:open`, String(terminalOpen()));
   }
 }
-export function bindTerminalProject(project: string | undefined) {
-  if (project === terminalProject()) return;
+export function bindTerminalProject(project: string | undefined, rpc?: RpcClient) {
+  if (project === terminalProject() && client === rpc) return;
+  client = rpc;
   generation++;
   request++;
   const selected = project ? readPreference(`ash:terminal:${project}:selected`) : null;
@@ -54,11 +56,12 @@ export function bindTerminalProject(project: string | undefined) {
     setTerminalOpen(open);
     setTerminalFocus(0);
   });
-  if (project && open && rpc.connected) void refreshTerminals().catch(report);
+  if (project && open && rpc?.connected) void refreshTerminals().catch(report);
 }
 export async function refreshTerminals() {
   const project = terminalProject();
-  if (!project) return;
+  const rpc = client;
+  if (!project || !rpc) return;
   const owner = generation;
   const version = ++request;
   const terminals = await rpc.call<TerminalTab[]>('terminal/list', { project_id: project });
@@ -79,7 +82,8 @@ export async function refreshTerminals() {
 }
 export async function newTerminal() {
   const project = terminalProject();
-  if (!project || terminalCreating()) return;
+  const rpc = client;
+  if (!project || !rpc || terminalCreating()) return;
   setTerminalCreating(true);
   const owner = generation;
   const id = pendingCreation.get(project) ?? newId();
@@ -133,7 +137,8 @@ export async function toggleTerminal() {
 }
 export async function closeTerminal(id: string) {
   const project = terminalProject();
-  if (!project) return;
+  const rpc = client;
+  if (!project || !rpc) return;
   const owner = generation;
   const restoreFocus = !!document.activeElement?.closest('.terminal-dock');
   try {

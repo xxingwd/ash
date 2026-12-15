@@ -64,6 +64,7 @@ fn test_channel(capacity: usize) -> (Sender, TestReceiver) {
 impl TestReceiver {
     fn handle(&mut self, event: EngineEvent) -> Option<TestEvent> {
         match event {
+            EngineEvent::Retry { .. } => panic!("standalone runner does not report retries"),
             EngineEvent::AcceptInput { reply, .. } => {
                 let _ = reply.send(Ok(()));
                 None
@@ -593,6 +594,7 @@ fn confirmation_runner(
     let (sender, receiver) = test_channel(8);
     let id = TurnId::new();
     let state = State {
+        context_byte_limit: MAX_OUTPUT_BYTES,
         capabilities: Capabilities::new(&agent),
         context,
         compaction: None,
@@ -914,6 +916,7 @@ fn catalog_budget_validates_effective_values_instead_of_accumulating_history() {
         ))
     });
     let state = State {
+        context_byte_limit: MAX_OUTPUT_BYTES,
         capabilities: Capabilities::new(&agent),
         context: ModelContext::default().with_current(Input::user("input"), catalogs.to_vec()),
         compaction: None,
@@ -2275,6 +2278,7 @@ fn batch_runner(
     let id = TurnId::new();
     let agent = Agent::new(ash_core::ModelId::new("test"), vec![tool]);
     let state = State {
+        context_byte_limit: MAX_OUTPUT_BYTES,
         capabilities: Capabilities::new(&agent),
         context: ModelContext::default(),
         compaction: None,

@@ -1,0 +1,34 @@
+.archived-sessions {
+  padding: 0;
+  margin: 0;
+  list-style: none;
+}
+.archived-session {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: var(--control-height-touch);
+  padding-block: var(--space-2);
+  border-bottom: 1px solid var(--line);
+}
+.archived-session-info {
+  display: grid;
+  gap: 0;
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.archived-session-info strong {
+  font-size: var(--font-size-label);
+  font-weight: 500;
+}
+.archived-session-info span {
+  color: var(--quiet);
+  font-size: var(--font-size-caption);
+  line-height: var(--line-height-description);
+}
+.archived-session-actions {
+  display: flex;
+  flex-shrink: 0;
+  gap: 8px;
+}

@@ -222,7 +222,7 @@ try {
   await checkTabShortcut('文件', '显示文件树');
   await page.getByRole('treeitem', { name: 'panel-fixture', exact: true }).waitFor();
   await checkToggle('文件树');
-  const separator = page.getByRole('separator', { name: '调整文件树与预览比例' });
+  const separator = page.getByRole('separator', { name: '调整文件树宽度' });
   await separator.focus();
   await page.keyboard.press('Control+b');
   assert.ok(

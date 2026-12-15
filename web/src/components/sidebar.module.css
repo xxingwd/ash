@@ -1,7 +1,7 @@
 .root {
   display: flex;
   flex-direction: column;
-  padding: 0 10px 12px;
+  padding: 0 0.625rem var(--space-3);
   background: var(--surface);
 }
 .root :global(.session-group) {
@@ -9,10 +9,10 @@
   margin-bottom: 0;
 }
 .root :global(.session-group + .session-group) {
-  margin-top: 8px;
+  margin-top: var(--space-2);
 }
 .root :global(.session-group-heading) {
-  padding-right: 38px;
+  padding-right: 2.375rem;
 }
 .root
   :global(
@@ -28,19 +28,19 @@
   position: relative;
   display: flex;
   align-items: center;
-  min-height: 30px;
-  border-radius: 6px;
+  min-height: var(--control-height);
+  border-radius: var(--control-radius);
 }
 :where(.root) :global(.project-label) {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: var(--space-2);
   width: 100%;
   min-width: 0;
-  min-height: 30px;
-  padding: 4px 38px 4px 10px;
+  min-height: var(--control-height);
+  padding: var(--space-1) 2.375rem var(--space-1) 0.625rem;
   border: 0;
-  border-radius: 6px;
+  border-radius: var(--control-radius);
   background: transparent;
   color: var(--text);
   text-align: left;
@@ -50,8 +50,8 @@
   -webkit-touch-callout: none;
 }
 :where(.root) :global(.project-label > svg) {
-  width: 15px;
-  height: 15px;
+  width: 0.9375rem;
+  height: 0.9375rem;
   color: var(--quiet);
 }
 :where(.root) :global(.project-name) {
@@ -63,17 +63,50 @@
 :where(.root) :global(.session-list) {
   display: flex;
   flex-direction: column;
-  gap: 2px;
-  padding-left: 6px;
+  gap: 0.125rem;
+  padding-left: var(--control-radius);
 }
 :where(.root) :global(.recent-sessions) {
   padding-left: 0;
 }
+.memberList {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  padding-inline-start: var(--control-radius);
+}
+.memberToggle {
+  display: grid;
+  place-items: center;
+  align-self: stretch;
+  min-width: var(--control-height);
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--quiet);
+}
+.memberToggle:hover,
+.memberToggle:focus-visible {
+  color: var(--text);
+}
+.memberToggle > svg {
+  width: var(--space-4);
+  height: var(--space-4);
+}
+.memberToggle[aria-expanded='true'] > svg {
+  transform: rotate(90deg);
+}
+@media (pointer: coarse) {
+  .memberToggle {
+    min-width: var(--control-height-touch);
+    min-height: var(--control-height-touch);
+  }
+}
 :where(.root) :global(.session-heading) {
   display: flex;
   align-items: center;
-  padding-right: 4px;
-  border-radius: 6px;
+  padding-right: var(--space-1);
+  border-radius: var(--control-radius);
 }
 :where(.root) :global(.session-heading:hover),
 :where(.root) :global([data-menu-open] .session-heading) {
@@ -85,13 +118,13 @@
 :where(.root) :global(.session-row) {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: var(--space-2);
   flex: 1;
   min-width: 0;
-  min-height: 30px;
-  padding: 4px 9px;
+  min-height: var(--control-height);
+  padding: var(--space-1) 0.5625rem;
   border: 0;
-  border-radius: 6px;
+  border-radius: var(--control-radius);
   background: transparent;
   color: var(--muted);
   text-align: left;
@@ -115,15 +148,15 @@
 }
 :where(.root) :global(.new-session) {
   position: absolute;
-  right: 4px;
+  right: var(--space-1);
   top: 50%;
   transform: translateY(-50%);
 }
 :where(.root) :global(.sidebar-add) {
-  width: 28px;
-  height: 28px;
-  min-height: 28px;
-  padding: 6px;
+  width: 1.75rem;
+  height: 1.75rem;
+  min-height: 1.75rem;
+  padding: var(--control-radius);
   color: var(--quiet);
 }
 :where(.root) :global(.sidebar-add) {
@@ -137,16 +170,16 @@
   pointer-events: auto;
 }
 :where(.root) :global(.sidebar-add svg) {
-  width: 15px;
-  height: 15px;
+  width: 0.9375rem;
+  height: 0.9375rem;
 }
 :where(.root) :global(.session-state) {
   display: flex;
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
-  width: 14px;
-  height: 14px;
+  width: 0.875rem;
+  height: 0.875rem;
   color: var(--muted);
 }
 :where(.root) :global(.unread-dot) {
@@ -157,8 +190,8 @@
 }
 :where(.root) :global(.more-sessions) {
   width: 100%;
-  min-height: 30px;
-  padding: 5px 9px;
+  min-height: var(--control-height);
+  padding: 0.3125rem 0.5625rem;
   border: 0;
   border-radius: 5px;
   background: transparent;
@@ -170,7 +203,7 @@
   background: var(--surface-2);
 }
 :where(.root) :global(.empty-copy) {
-  padding: 6px 10px;
+  padding: var(--control-radius) 0.625rem;
 }
 .dragging {
   opacity: 0.45;
@@ -221,20 +254,20 @@
   :where(.root) :global(.project-label),
   :where(.root) :global(.session-row),
   :where(.root) :global(.more-sessions) {
-    min-height: 44px;
+    min-height: var(--control-height-touch);
   }
   :where(.root) :global(.project-label),
   .root :global(.session-group-heading) {
-    padding-right: 52px;
+    padding-right: calc(var(--control-height-touch) + var(--space-2));
   }
   .root :global(.session-group > .sidebar-add) {
     top: 0;
   }
   :where(.root) :global(.sidebar-add) {
-    width: 44px;
-    height: 44px;
-    min-width: 44px;
-    min-height: 44px;
+    width: var(--control-height-touch);
+    height: var(--control-height-touch);
+    min-width: var(--control-height-touch);
+    min-height: var(--control-height-touch);
   }
 }
 @media (max-width: 1050px), (pointer: coarse), (hover: none) {
@@ -242,22 +275,4 @@
     opacity: 1;
     pointer-events: auto;
   }
-}
-
-.botHeading {
-  display: flex;
-  align-items: center;
-  gap: var(--space-1);
-}
-.botHeading h2 {
-  flex: 1;
-  margin: 0;
-  padding-inline-start: var(--space-2);
-  color: var(--muted);
-  font-size: var(--font-size-caption);
-  font-weight: 600;
-}
-
-.botSessions {
-  margin-inline-start: var(--space-2);
 }

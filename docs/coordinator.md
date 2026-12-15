@@ -1,12 +1,9 @@
 # 进程内协调者示例
 
+> 历史设计记录。旧协调器已退役。当前程序协作示例见 [collaboration.rs](../crates/ash-app/examples/collaboration.rs)。
+
 `examples/coordinator.rs` 展示受信宿主如何使用现有 `App::collaboration` 公开操作完成一次动态协调：
 拆解任务、并行创建直属子、读取已确认的机器可读结果、复用子上下文执行 Followup，并汇总下一步。
-
-```sh
-cargo run -p ash-app --example coordinator
-cargo test -p ash-app --test coordinator
-```
 
 示例只使用临时 SQLite 与临时目录，模型和工具均为确定性 fixture，不访问网络。
 

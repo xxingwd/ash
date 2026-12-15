@@ -29,6 +29,7 @@ function stableBoundary(source: string, tokens: TokensList): number {
  */
 export function createMarkdownStream() {
   let previous = '';
+  let streamed = false;
   let offset = 0;
   let frozen: MarkdownBlock[] = [];
   let referenceDocument = false;
@@ -61,8 +62,12 @@ export function createMarkdownStream() {
         frozen = [];
         referenceDocument = false;
         lists.clear();
-        return render(markdownTokens(source), false);
+        const tokens = markdownTokens(source);
+        // One sanitized document for cold reads. A live stream keeps its block
+        // slots on completion so existing controls, focus and selections survive.
+        return streamed ? render(tokens, false) : [{ html: markdownHtml(tokens), streaming: false }];
       }
+      streamed = true;
       const displaySource = repairMarkdown(text).replace(/\r\n?/g, '\n');
       // Repair can change an earlier unmatched bracket across blank lines.
       // Retain its whole-document semantics rather than repairing slices independently.

@@ -28,6 +28,16 @@ pub enum ToolResource {
         session_id: crate::SessionId,
     },
 }
+impl ToolResource {
+    pub fn target_bytes(&self) -> usize {
+        match self {
+            Self::File { path, .. } | Self::Edit { path } => path.len(),
+            Self::Url { url } => url.len(),
+            Self::Session { .. } => 0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LineChanges {
     pub additions: u64,

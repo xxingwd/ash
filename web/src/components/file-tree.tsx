@@ -1,12 +1,15 @@
 import { ScrollArea } from './scroll-area';
 import { Button } from '@kobalte/core/button';
 import { createVirtualizer, defaultRangeExtractor, observeElementRect } from '@tanstack/solid-virtual';
-import { For, Show, createMemo, createSignal, onMount, onCleanup } from 'solid-js';
+import { For, Show, createMemo, createSignal } from 'solid-js';
 import { FileDownload, FileDownloadMenu } from './file-download';
 import styles from './file-tree.module.css';
 import { ArrowUpRight } from 'lucide-solid';
 import type { TreeRow } from '../file-tree';
 import { FileIcon } from './file-icon';
+import { textScalePercent } from '../fonts';
+import { createMediaQuery } from '../media';
+import { resizeVirtualRows } from '../virtual-rows';
 
 export function FileTree(props: {
   rows: readonly TreeRow[];
@@ -23,13 +26,15 @@ export function FileTree(props: {
   const tabStop = createMemo(
     () => [focused(), props.active].find((path) => path && rowByPath().has(path)) ?? props.rows[0]?.path,
   );
-  const touch = matchMedia('(pointer: coarse), (max-width: 1050px)');
+  const touch = createMediaQuery('(pointer: coarse), (max-width: 1050px)');
+  const rowHeight = () =>
+    Math.max(touch() ? 44 : 0, (touch() ? 32 : props.directory ? 30 : 26) * (textScalePercent() / 100));
   const virtual = createVirtualizer<HTMLDivElement, HTMLButtonElement>({
     get count() {
       return props.rows.length;
     },
     getScrollElement: () => scroll,
-    estimateSize: () => (touch.matches ? 44 : props.directory ? 30 : 26),
+    estimateSize: rowHeight,
     observeElementRect: (instance, update) =>
       observeElementRect(instance, (rect) => {
         // Retained workspace tabs briefly have zero dimensions while hidden.
@@ -43,11 +48,7 @@ export function FileTree(props: {
       return index < 0 || indexes.includes(index) ? indexes : [...indexes, index].sort((a, b) => a - b);
     },
   });
-  onMount(() => {
-    const measure = () => virtual.measure();
-    touch.addEventListener('change', measure);
-    onCleanup(() => touch.removeEventListener('change', measure));
-  });
+  resizeVirtualRows(rowHeight, () => scroll, virtual);
   const itemByPath = createMemo(
     () => new Map(virtual.getVirtualItems().map((item) => [String(item.key), item])),
   );
@@ -119,14 +120,19 @@ export function FileTree(props: {
                     data-selected={props.active === path ? '' : undefined}
                     title={`${path}${props.status?.(path) ? ` · ${props.status(path)!.label}` : ''}`}
                     style={{
-                      'padding-inline-start': `${6 + row().depth * 12}px`,
+                      'padding-inline-start': `calc(0.375rem + ${row().depth} * var(--space-3))`,
                     }}
                     onFocus={() => setFocused(path)}
                     onKeyDown={(event) => navigate(event, row())}
                     onClick={() => (row().directory ? props.onToggle(row()) : props.onOpen(row()))}
                   >
                     <For each={Array.from({ length: row().depth })}>
-                      {(_, index) => <span class="tree-guide" style={{ left: `${14 + index() * 12}px` }} />}
+                      {(_, index) => (
+                        <span
+                          class="tree-guide"
+                          style={{ left: `calc(0.875rem + ${index()} * var(--space-3))` }}
+                        />
+                      )}
                     </For>
                     <FileIcon path={row().path} directory={row().directory} expanded={row().expanded} />
                     <span class="tree-label">{row().name}</span>
@@ -147,8 +153,7 @@ export function FileTree(props: {
             return (
               <div
                 class={styles.entry}
-                data-download={props.directory ? '' : undefined}
-                style={{ top: `${itemByPath().get(path)?.start ?? 0}px` }}
+                style={{ top: `${itemByPath().get(path)?.start ?? 0}px`, height: `${rowHeight()}px` }}
               >
                 <Show when={downloadable()} fallback={rowButton}>
                   <FileDownloadMenu class={styles.menuTrigger} download={() => download?.click()}>

@@ -103,6 +103,9 @@ pub struct ToolOutput {
     pub changes: Option<crate::LineChanges>,
     pub text: String,
     pub attachments: Vec<Content>,
+    /// Resource actually used by a successful trusted tool; never populated from model data.
+    #[serde(skip)]
+    pub receipt: Option<Box<crate::ToolResource>>,
     #[serde(skip)]
     pub effects: Vec<ToolEffect>,
     #[serde(skip)]
@@ -115,6 +118,12 @@ impl ToolOutput {
             .iter()
             .map(Content::byte_len)
             .chain(self.effects.iter().map(ToolEffect::byte_len))
+            .chain(
+                self.receipt
+                    .as_deref()
+                    .into_iter()
+                    .map(crate::ToolResource::target_bytes),
+            )
             .fold(
                 std::mem::size_of::<Self>().saturating_add(self.text.len()),
                 usize::saturating_add,

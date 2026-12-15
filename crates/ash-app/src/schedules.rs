@@ -1,14 +1,16 @@
 //! Bot-owned automation. Store admits occurrences; Runtime owns live scripts.
 use crate::{runtime::Runtime, storage::Result, App};
-use ash_core::{
-    AppError, AshError, BranchId, CancellationToken, InputMode, Item, ItemId, SessionId,
-};
+use ash_core::{AppError, AshError, BranchId, CancellationToken, InputMode, ItemId, SessionId};
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, path::PathBuf, sync::Arc};
+use std::{collections::HashMap, path::PathBuf};
 use tokio::task::{Id, JoinError, JoinSet};
 use uuid::Uuid;
 
 mod script;
+
+#[cfg(test)]
+#[path = "schedule_runtime_tests.rs"]
+mod runtime_tests;
 
 const MAX_TASK_TEXT: usize = 32 * 1024;
 const MAX_RUNNING_SCRIPTS: usize = 4;
@@ -308,6 +310,7 @@ impl ScheduleRuns {
         schedule: BotSchedule,
         scheduled_at: i64,
         directory: PathBuf,
+        bash: PathBuf,
         cancel: CancellationToken,
     ) {
         let ScheduleAction::Script {
@@ -318,10 +321,6 @@ impl ScheduleRuns {
         else {
             return;
         };
-        let bash = self
-            .bash
-            .clone()
-            .unwrap_or_else(|| PathBuf::from("/bin/bash"));
         let job = self.jobs.spawn(script::run(
             scheduled_at,
             script.clone(),
@@ -338,6 +337,10 @@ impl ScheduleRuns {
                 cancel,
             },
         );
+    }
+
+    pub(crate) fn has_running_for(&self, bot: SessionId) -> bool {
+        self.running.values().any(|job| job.schedule.bot_id == bot)
     }
 
     pub(crate) fn cancel_bot(&self, bot_id: SessionId) {
@@ -377,9 +380,12 @@ impl Runtime {
             .as_ref()
             .map_or(now, |scan| scan.through.min(now));
         let after = self.bot_schedules.scan.as_ref().map(|scan| scan.after);
+        let include_scripts =
+            self.bot_schedules.bash.is_some() && self.bot_schedules.has_capacity();
+        let route = &self.model.route;
         let schedules = self
             .store
-            .due_bot_schedules(through, after, self.bot_schedules.has_capacity())
+            .due_bot_schedules(through, after, include_scripts)
             .await?;
         self.bot_schedules.scan =
             schedules
@@ -391,21 +397,21 @@ impl Runtime {
         for schedule in schedules {
             match &schedule.config.action {
                 ScheduleAction::Prompt { .. } => {
-                    self.store.queue_scheduled_prompt(schedule, now).await?;
+                    self.store
+                        .queue_scheduled_prompt(schedule, now, route.clone())
+                        .await?;
                 }
                 ScheduleAction::Script { .. } if self.bot_schedules.has_capacity() => {
-                    let directory = match self.store.workspace(schedule.bot_id).await {
-                        Ok(workspace) => workspace.directory,
-                        Err(AshError::App(AppError::NotFound)) => continue,
-                        Err(error) => return Err(error),
+                    let Some(bash) = self.bot_schedules.bash.clone() else {
+                        continue;
                     };
-                    if let Some((scheduled_at, cancel)) = self
+                    let claim = self
                         .store
-                        .claim_scheduled_script(schedule.clone(), now)
-                        .await?
-                    {
+                        .claim_scheduled_script(schedule.clone(), now, route.clone())
+                        .await?;
+                    if let Some((scheduled_at, directory, cancel)) = claim {
                         self.bot_schedules
-                            .start(schedule, scheduled_at, directory, cancel);
+                            .start(schedule, scheduled_at, directory, bash, cancel);
                     }
                 }
                 ScheduleAction::Script { .. } => {}
@@ -430,11 +436,14 @@ impl Runtime {
             Ok((_, run)) => run,
             Err(_) => ScheduleRun::new(job.scheduled_at, ScheduleRunStatus::Interrupted),
         };
+        let allow_notification = !job.cancel.is_cancelled();
         self.store
-            .finish_scheduled_script(job.schedule, run, !job.cancel.is_cancelled())
-            .await?;
-        Ok(())
+            .finish_scheduled_script(
+                job.schedule,
+                run,
+                allow_notification,
+                self.model.route.clone(),
+            )
+            .await
     }
 }
-
-pub(crate) type ScheduledItem = Option<Arc<Item>>;

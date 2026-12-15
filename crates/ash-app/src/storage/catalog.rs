@@ -1,0 +1,1333 @@
+//! Transactional mutations and projections for the catalog owner.
+//!
+//! The caller owns the writer transaction and must publish the resulting cut
+//! only after a confirmed commit.
+
+use super::{
+    bot_management, bots, db, get_project, get_session, id, project, query, session_access,
+    session_controls, session_retirement, set_session_archived_in, startup::commit_staged,
+    LiveControl, Result,
+};
+use crate::{
+    session::SessionOwner, session_publication::SessionSummary, Project, Session,
+    SessionArchiveTarget,
+};
+use ash_core::{AppError, AshError, ModelId, ProjectId, SessionId};
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+    sync::Arc,
+};
+
+const ARCHIVE_SCAN_LIMIT: usize = 64;
+
+pub struct ArchivedSession {
+    pub id: SessionId,
+    pub project_id: ProjectId,
+    pub title: Option<String>,
+    pub name: String,
+    pub revision: u64,
+}
+
+pub struct ArchivePage {
+    pub sessions: Vec<ArchivedSession>,
+    pub next: Option<i64>,
+}
+
+fn archive_eligible(c: &Connection, mut session: crate::Session) -> Result<bool> {
+    // Use the same admissions as ordinary detail, except for the archived bit.
+    session.archived = false;
+    session_access::allowed(c, &session)
+}
+
+fn has_project_archives(c: &Connection, project: ProjectId) -> Result<bool> {
+    let ids = query(
+        c,
+        "SELECT id FROM sessions WHERE project_id=?1 AND archived AND parent_id IS NULL",
+        [project.to_string()],
+        |row| id(row, "id"),
+    )?;
+    for id in ids {
+        if archive_eligible(c, get_session(c, id)?)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn archived_page(c: &Connection, after: i64) -> Result<ArchivePage> {
+    // Bound actual index traversal even
+    // when the archive is sparse, and never disclose hidden session IDs as cursors.
+    let window = query(
+        c,
+        "SELECT rowid, id, archived FROM sessions WHERE rowid > ?1 ORDER BY rowid LIMIT ?2",
+        params![after, ARCHIVE_SCAN_LIMIT as i64 + 1],
+        |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                id::<SessionId>(row, "id")?,
+                row.get::<_, bool>(2)?,
+            ))
+        },
+    )?;
+    let next = window
+        .get(ARCHIVE_SCAN_LIMIT)
+        .map(|_| window[ARCHIVE_SCAN_LIMIT - 1].0);
+    let mut sessions = Vec::new();
+    for (_, id, archived) in window.into_iter().take(ARCHIVE_SCAN_LIMIT) {
+        if !archived {
+            continue;
+        }
+        let session = get_session(c, id)?;
+        if archive_eligible(c, session.clone())? {
+            sessions.push(ArchivedSession {
+                id,
+                project_id: session.project_id,
+                title: session.title.map(|title| title.chars().take(256).collect()),
+                name: session.name.chars().take(256).collect(),
+                revision: session.revision,
+            });
+        }
+    }
+    Ok(ArchivePage { sessions, next })
+}
+
+pub(crate) struct CatalogCut {
+    pub projects: Vec<Project>,
+    pub rows: BTreeMap<SessionId, Arc<SessionSummary>>,
+    pub bots: BTreeMap<SessionId, Arc<SessionSummary>>,
+    /// Known but currently invisible sessions must not be resurrected by a
+    /// later ordinary session publication.
+    pub hidden: BTreeSet<SessionId>,
+    pub archives_invalidated: bool,
+}
+
+pub(super) fn cut(
+    c: &Connection,
+    prior: &BTreeMap<SessionId, Arc<SessionSummary>>,
+) -> Result<CatalogCut> {
+    let projects = query(
+        c,
+        "SELECT * FROM projects WHERE NOT EXISTS(SELECT 1 FROM bot_workspaces WHERE project_id=projects.id) ORDER BY sort_order, id",
+        [],
+        project,
+    )?;
+    let ids: Vec<SessionId> = query(
+        c,
+        "SELECT id FROM sessions ORDER BY parent_id IS NOT NULL, id",
+        [],
+        |r| id(r, "id"),
+    )?;
+    let mut rows = BTreeMap::<_, Arc<SessionSummary>>::new();
+    let mut hidden = BTreeSet::new();
+    let mut bot_rows = BTreeMap::new();
+    for id in ids {
+        let session = get_session(c, id)?;
+        if bot_management::catalog_member(c, &session)? {
+            bot_rows.insert(
+                id,
+                match prior.get(&id) {
+                    Some(row) => row.clone(),
+                    None => SessionOwner::catalog_summary(c, session.clone())?,
+                },
+            );
+        }
+        let visible = if let Some(parent) = session.parent_id {
+            rows.get(&parent).is_some_and(|row| {
+                row.session.parent_id.is_none() && row.session.project_id == session.project_id
+            }) && super::collaboration::attached_member(c, &session)?
+        } else {
+            session_access::allowed(c, &session)?
+        };
+        if visible {
+            rows.insert(
+                id,
+                match prior.get(&id) {
+                    Some(row) => row.clone(),
+                    None => SessionOwner::catalog_summary(c, session)?,
+                },
+            );
+        } else {
+            hidden.insert(id);
+        }
+    }
+    Ok(CatalogCut {
+        projects,
+        rows,
+        bots: bot_rows,
+        hidden,
+        archives_invalidated: false,
+    })
+}
+
+pub(super) fn register(
+    tx: &Transaction<'_>,
+    directory: &Path,
+    name: Option<String>,
+) -> Result<Project> {
+    let owned: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM projects p JOIN bot_workspaces w ON w.project_id=p.id WHERE p.directory=?1)", [directory.to_string_lossy()], |r| r.get(0)).map_err(db)?;
+    if owned {
+        return Err(AppError::Forbidden.into());
+    }
+    tx.execute("INSERT INTO projects(id,directory,name,sort_order) VALUES(?1,?2,?3,(SELECT coalesce(max(sort_order),-1)+1 FROM projects)) ON CONFLICT(directory) DO UPDATE SET archived=0,name=coalesce(excluded.name,projects.name)", params![ProjectId::new().to_string(), directory.to_string_lossy(), name]).map_err(db)?;
+    tx.query_row(
+        "SELECT * FROM projects WHERE directory=?1",
+        [directory.to_string_lossy()],
+        project,
+    )
+    .map_err(db)
+}
+
+pub(super) fn update(
+    tx: &Transaction<'_>,
+    id: ProjectId,
+    name: Option<String>,
+    archived: bool,
+) -> Result<Project> {
+    if bot_management::owns_project(tx, id)? {
+        return Err(AppError::Forbidden.into());
+    }
+    if archived {
+        let active: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sessions WHERE project_id=?1 AND execution_id IS NOT NULL)",
+            [id.to_string()],
+            |row| row.get(0),
+        ).map_err(db)?;
+        if active {
+            return Err(AppError::Busy.into());
+        }
+    }
+    let changed = tx
+        .execute(
+            "UPDATE projects SET name=?2,archived=?3 WHERE id=?1",
+            params![id.to_string(), name, archived],
+        )
+        .map_err(db)?;
+    if changed == 0 {
+        return Err(AppError::NotFound.into());
+    }
+    if archived {
+        tx.execute("UPDATE sessions SET dispatch_state='idle' WHERE project_id=?1 AND dispatch_state IN ('queued','resume')", [id.to_string()]).map_err(db)?;
+    }
+    get_project(tx, id)
+}
+
+pub(super) fn reorder(
+    tx: &Transaction<'_>,
+    source: ProjectId,
+    before: Option<ProjectId>,
+) -> Result<()> {
+    if bot_management::owns_project(tx, source)?
+        || before
+            .map(|id| bot_management::owns_project(tx, id))
+            .transpose()?
+            .unwrap_or(false)
+    {
+        return Err(AppError::Forbidden.into());
+    }
+    if get_project(tx, source)?.archived {
+        return Err(AppError::Conflict.into());
+    }
+    if let Some(anchor) = before {
+        if get_project(tx, anchor)?.archived {
+            return Err(AppError::Conflict.into());
+        }
+        if source == anchor {
+            return Ok(());
+        }
+    }
+    let mut projects: Vec<ProjectId> = query(
+        tx,
+        "SELECT id FROM projects WHERE id!=?1 AND NOT EXISTS(SELECT 1 FROM bot_workspaces WHERE project_id=projects.id) ORDER BY sort_order, id",
+        [source.to_string()],
+        |r| id(r, "id"),
+    )?;
+    let position = match before {
+        Some(anchor) => projects
+            .iter()
+            .position(|id| *id == anchor)
+            .ok_or(AppError::NotFound)?,
+        None => projects.len(),
+    };
+    projects.insert(position, source);
+    for (position, id) in projects.iter().enumerate() {
+        tx.execute(
+            "UPDATE projects SET sort_order=?2 WHERE id=?1",
+            params![id.to_string(), position as i64],
+        )
+        .map_err(db)?;
+    }
+    Ok(())
+}
+
+fn stage_archive(
+    tx: &Transaction<'_>,
+    flags: &LiveControl,
+    has_running_tasks: &dyn Fn(SessionId) -> bool,
+    session: Session,
+    archived: bool,
+    expected: u64,
+) -> Result<Option<(SessionId, bool)>> {
+    if flags.is_stopping(&session) {
+        return Err(AppError::Busy.into());
+    }
+    if session.revision != expected {
+        return Err(AppError::Conflict.into());
+    }
+    let id = session.id;
+    if !archive_eligible(tx, session.clone())? {
+        return Err(AppError::Forbidden.into());
+    }
+    if session.archived == archived {
+        return Ok(None);
+    }
+    if archived
+        && session_controls::members(tx, &[id])?
+            .into_iter()
+            .any(|(member, active)| {
+                active || flags.is_stopping_scope(member, id) || has_running_tasks(member)
+            })
+    {
+        return Err(AppError::Busy.into());
+    }
+    let queued: bool = tx
+        .query_row(
+            "SELECT dispatch_state IN ('queued','resume') FROM sessions WHERE id=?1",
+            [id.to_string()],
+            |row| row.get(0),
+        )
+        .map_err(db)?;
+    set_session_archived_in(tx, id, archived, expected)?;
+    Ok(Some((id, archived && queued)))
+}
+
+/// Differences are computed from one committed cut; map iteration gives both
+/// changed rows and removed IDs a stable order independent of transaction order.
+pub(crate) struct CatalogDelta {
+    pub projects_changed: bool,
+    pub sessions: Vec<Arc<SessionSummary>>,
+    pub removed: Vec<SessionId>,
+}
+
+impl CatalogCut {
+    pub fn delta(
+        &self,
+        projects: &[Project],
+        rows: &BTreeMap<SessionId, Arc<SessionSummary>>,
+    ) -> CatalogDelta {
+        CatalogDelta {
+            projects_changed: self.projects != projects,
+            sessions: self
+                .rows
+                .iter()
+                .filter(|(id, row)| rows.get(id) != Some(*row))
+                .map(|(_, row)| row.clone())
+                .collect(),
+            removed: rows
+                .keys()
+                .filter(|id| !self.rows.contains_key(id))
+                .copied()
+                .collect(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct Changes {
+    metadata: Vec<(SessionId, bool)>,
+    archives_invalidated: bool,
+}
+
+impl Changes {
+    fn archive(metadata: Vec<(SessionId, bool)>) -> Self {
+        Self {
+            archives_invalidated: !metadata.is_empty(),
+            metadata,
+        }
+    }
+}
+
+impl super::Store {
+    async fn mutate_catalog<T: Send + 'static>(
+        &self,
+        permit: Option<tokio::sync::OwnedSemaphorePermit>,
+        work: impl FnOnce(
+                &Transaction<'_>,
+                &super::LiveControl,
+                &dyn Fn(SessionId) -> bool,
+            ) -> Result<(T, Changes)>
+            + Send
+            + 'static,
+    ) -> Result<T> {
+        let control = self.control.clone();
+        self.writer_call(move |c, owners| {
+            let _permit = permit;
+            let flags = control.read();
+            if flags.shutdown {
+                return Err(AppError::StorageUnavailable.into());
+            }
+            let catalog = owners.catalog()?;
+            let prior = {
+                let guard = catalog.lock();
+                guard.check_valid()?;
+                guard.prior_rows()
+            };
+            let owners = owners.sessions()?;
+            let tx = c.transaction().map_err(db)?;
+            let staged = (|| {
+                let has_running_tasks = |id| {
+                    owners
+                        .get(&id)
+                        .is_some_and(|owner| owner.publication.has_running_tasks())
+                };
+                let (value, changed) = work(&tx, &flags, &has_running_tasks)?;
+                let mut cut = cut(&tx, &prior)?;
+                cut.archives_invalidated = changed.archives_invalidated;
+                let mut plans = Vec::new();
+                for (id, queue_changed) in changed.metadata {
+                    let owner = owners.get(&id).ok_or(AppError::StorageUnavailable)?;
+                    plans.push((id, owner.stage_catalog_metadata(&tx, queue_changed)?));
+                }
+                Ok((value, cut, plans))
+            })();
+            match super::startup::commit_staged(tx, staged) {
+                Ok((value, cut, plans)) => {
+                    catalog.lock().reconcile(cut);
+                    for (id, plan) in plans {
+                        owners
+                            .get_mut(&id)
+                            .ok_or(AppError::StorageUnavailable)?
+                            .publication
+                            .publish(plan);
+                    }
+                    Ok(value)
+                }
+                Err(error) => {
+                    if matches!(error, ash_core::AshError::App(AppError::OutcomeUnknown)) {
+                        catalog.lock().invalidate();
+                        for owner in owners.values_mut() {
+                            owner.publication.invalidate();
+                        }
+                    }
+                    Err(error)
+                }
+            }
+        })
+        .await
+    }
+
+    pub(crate) async fn register_project(
+        &self,
+        directory: std::path::PathBuf,
+        name: Option<String>,
+        permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    ) -> Result<Project> {
+        self.mutate_catalog(permit, move |tx, _, _| {
+            let was_removed = tx
+                .query_row(
+                    "SELECT archived FROM projects WHERE directory=?1",
+                    [directory.to_string_lossy()],
+                    |row| row.get::<_, bool>(0),
+                )
+                .optional()
+                .map_err(db)?
+                == Some(true);
+            let project = register(tx, &directory, name)?;
+            let archives_invalidated = was_removed && has_project_archives(tx, project.id)?;
+            Ok((
+                project,
+                Changes {
+                    archives_invalidated,
+                    ..Changes::default()
+                },
+            ))
+        })
+        .await
+    }
+
+    pub(crate) async fn update_project(
+        &self,
+        id: ProjectId,
+        name: Option<Option<String>>,
+        archived: bool,
+        permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    ) -> Result<Project> {
+        self.mutate_catalog(permit, move |tx, flags, has_running_tasks| {
+            let previous = get_project(tx, id)?;
+            let mut changed = Changes::default();
+            if archived && !previous.archived {
+                changed.archives_invalidated = has_project_archives(tx, id)?;
+            }
+            if archived {
+                let sessions: Vec<(SessionId, bool)> = query(tx, "SELECT id, dispatch_state IN ('queued','resume') AS queued FROM sessions WHERE project_id=?1 ORDER BY id", [id.to_string()], |r| Ok((super::id(r, "id")?, r.get("queued")?)))?;
+                for (session, queued) in sessions {
+                    let value = get_session(tx, session)?;
+                    if flags.is_stopping(&value) || has_running_tasks(session) { return Err(AppError::Busy.into()); }
+                    if queued { changed.metadata.push((session, true)); }
+                }
+            }
+            let project = update(tx, id, name.unwrap_or(previous.name), archived)?;
+            if previous.archived && !archived {
+                changed.archives_invalidated = has_project_archives(tx, id)?;
+            }
+            Ok((project, changed))
+        }).await
+    }
+
+    pub(crate) async fn reorder_project(
+        &self,
+        id: ProjectId,
+        before: Option<ProjectId>,
+    ) -> Result<()> {
+        self.mutate_catalog(None, move |tx, _, _| {
+            reorder(tx, id, before)?;
+            Ok(((), Changes::default()))
+        })
+        .await
+    }
+
+    pub(crate) async fn set_session_model(
+        &self,
+        id: SessionId,
+        model: ModelId,
+        expected: u64,
+        permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    ) -> Result<()> {
+        self.mutate_catalog(permit, move |tx, flags, _| {
+            let mut session = get_session(tx, id)?;
+            let allowed = if let Some(parent) = session.parent_id {
+                let parent = get_session(tx, parent)?;
+                session_access::allowed(tx, &parent)?
+                    && super::collaboration::live_child(tx, &parent, &session)?
+            } else {
+                session_access::allowed(tx, &session)?
+            };
+            if !allowed {
+                return Err(AppError::Forbidden.into());
+            }
+            if session.revision != expected {
+                return Err(AppError::Conflict.into());
+            }
+            let busy: bool = tx.query_row(
+                "SELECT execution_id IS NOT NULL OR EXISTS(SELECT 1 FROM queue WHERE session_id=?1)
+                 FROM sessions WHERE id=?1",
+                [id.to_string()], |row| row.get(0),
+            ).map_err(db)?;
+            if busy || flags.is_stopping(&session) {
+                return Err(AppError::Busy.into());
+            }
+            if session.config.model == model {
+                return Ok(((), Changes::default()));
+            }
+            session.config.model = model;
+            tx.execute(
+                "UPDATE sessions SET config=?2, revision=revision+1 WHERE id=?1",
+                params![id.to_string(), super::encode(&session.config)?],
+            )
+            .map_err(db)?;
+            // Keep public history but stop replaying the old route's provider atoms.
+            tx.execute(
+                "UPDATE branches SET provider_floor=head_position WHERE session_id=?1",
+                [id.to_string()],
+            )
+            .map_err(db)?;
+            Ok((
+                (),
+                Changes {
+                    metadata: vec![(id, false)],
+                    ..Changes::default()
+                },
+            ))
+        })
+        .await
+    }
+
+    pub(crate) async fn archived_sessions(&self, after: i64) -> Result<ArchivePage> {
+        let control = self.control.clone();
+        self.writer_call(move |c, owners| {
+            let flags = control.read();
+            owners.sessions()?;
+            if flags.shutdown {
+                return Err(AppError::StorageUnavailable.into());
+            }
+            archived_page(c, after)
+        })
+        .await
+    }
+
+    pub(crate) async fn delete_session(&self, id: SessionId, expected: u64) -> Result<()> {
+        let control = self.control.clone();
+        self.writer_call(move |c, owners| {
+            let flags = control.read();
+            if flags.shutdown {
+                return Err(AppError::StorageUnavailable.into());
+            }
+            let catalog = owners.catalog()?;
+            let prior = {
+                let publication = catalog.lock();
+                publication.check_valid()?;
+                publication.prior_rows()
+            };
+            let owners = owners.sessions()?;
+            let tx = c.transaction().map_err(db)?;
+            let mut affected = vec![id];
+            let staged = (|| {
+                let root = get_session(&tx, id)?;
+                if !archive_eligible(&tx, root.clone())? {
+                    return Err(AppError::Forbidden.into());
+                }
+                if root.revision != expected {
+                    return Err(AppError::Conflict.into());
+                }
+                let members = session_controls::members(&tx, &[id])?;
+                affected.extend(members.keys().copied().filter(|member| *member != id));
+                for (&member, &active) in &members {
+                    let session = if member == id {
+                        root.clone()
+                    } else {
+                        get_session(&tx, member)?
+                    };
+                    if member != id && bots::bot_enabled(&tx, member)?.is_some() {
+                        return Err(AppError::Forbidden.into());
+                    }
+                    let owner = owners.get(&member).ok_or(AppError::StorageUnavailable)?;
+                    owner.check_scope(session_access::scope(&session))?;
+                    owner.publication.check_valid()?;
+                    if active
+                        || flags.is_stopping(&session)
+                        || owner.publication.has_running_tasks()
+                    {
+                        return Err(AppError::Busy.into());
+                    }
+                }
+                let archives_invalidated = root.archived;
+                session_retirement::retire_history_tree(&tx, id, &affected)?;
+                let mut cut = cut(&tx, &prior)?;
+                cut.archives_invalidated = archives_invalidated;
+                Ok(cut)
+            })();
+            match commit_staged(tx, staged) {
+                Ok(cut) => {
+                    for id in affected {
+                        if let Some(mut owner) = owners.remove(&id) {
+                            owner.publication.deleted();
+                        }
+                    }
+                    catalog.lock().reconcile(cut);
+                    Ok(())
+                }
+                Err(error) => {
+                    if matches!(error, AshError::App(AppError::OutcomeUnknown)) {
+                        for id in affected {
+                            if let Some(owner) = owners.get_mut(&id) {
+                                owner.publication.invalidate();
+                            }
+                        }
+                        catalog.lock().invalidate();
+                    }
+                    Err(error)
+                }
+            }
+        })
+        .await
+    }
+
+    pub(crate) async fn rename_session(
+        &self,
+        id: SessionId,
+        title: String,
+        expected: u64,
+        permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    ) -> Result<()> {
+        self.mutate_catalog(permit, move |tx, flags, _| {
+            let session = get_session(tx, id)?;
+            if !session_access::allowed(tx, &session)? {
+                return Err(AppError::Forbidden.into());
+            }
+            if flags.is_stopping(&session) {
+                return Err(AppError::Busy.into());
+            }
+            if session.revision != expected {
+                return Err(AppError::Conflict.into());
+            }
+            if session.title.as_deref() == Some(title.as_str()) {
+                return Ok(((), Changes::default()));
+            }
+            tx.execute(
+                "UPDATE sessions SET title=?2,revision=revision+1 WHERE id=?1",
+                params![id.to_string(), title],
+            )
+            .map_err(db)?;
+            Ok((
+                (),
+                Changes {
+                    metadata: vec![(id, false)],
+                    ..Changes::default()
+                },
+            ))
+        })
+        .await
+    }
+
+    pub(crate) async fn archive_session(
+        &self,
+        id: SessionId,
+        archived: bool,
+        expected: u64,
+    ) -> Result<()> {
+        self.mutate_catalog(None, move |tx, flags, has_running_tasks| {
+            let session = get_session(tx, id)?;
+            let changed = stage_archive(tx, flags, has_running_tasks, session, archived, expected)?;
+            Ok(((), Changes::archive(changed.into_iter().collect())))
+        })
+        .await
+    }
+
+    pub(crate) async fn archive_sessions(
+        &self,
+        project: ProjectId,
+        targets: Vec<SessionArchiveTarget>,
+        permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    ) -> Result<()> {
+        self.mutate_catalog(permit, move |tx, flags, has_running_tasks| {
+            let mut changed = Vec::with_capacity(targets.len());
+            for target in targets {
+                let session = get_session(tx, target.session_id)?;
+                if session.project_id != project {
+                    return Err(AppError::Forbidden.into());
+                }
+                if session.archived {
+                    return Err(AppError::Conflict.into());
+                }
+                let plan = stage_archive(
+                    tx,
+                    flags,
+                    has_running_tasks,
+                    session,
+                    true,
+                    target.expected_revision,
+                )?;
+                changed.extend(plan);
+            }
+            Ok(((), Changes::archive(changed)))
+        })
+        .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session_publication::{CatalogEvent, Delivery, Event};
+    use ash_core::{ModelClient, ModelRequest, ModelStream, ProtocolError};
+    use std::time::Duration;
+
+    struct Never;
+    impl ModelClient for Never {
+        fn stream(&self, _: ModelRequest) -> std::result::Result<ModelStream, ProtocolError> {
+            panic!("the catalog test never starts a model")
+        }
+    }
+
+    #[tokio::test]
+    async fn rename_publishes_title_and_revision_to_both_existing_watches() {
+        let (app, project) = crate::App::session_fixture(Arc::new(Never)).await.unwrap();
+        let text = &app;
+        let scope = text
+            .create_session(SessionId::new(), project, None)
+            .await
+            .unwrap();
+        let mut detail = text
+            .watch_session(scope)
+            .await
+            .unwrap()
+            .start_after_snapshot();
+        let mut catalog = text.open_catalog().await.unwrap().start_after_snapshot();
+        text.rename_session(scope.session_id, "  新标题  ".into(), 0)
+            .await
+            .unwrap();
+        assert!(matches!(
+            text.rename_session(scope.session_id, "过期".into(), 0)
+                .await,
+            Err(AshError::App(AppError::Conflict))
+        ));
+        let matches = |row: &SessionSummary| {
+            row.session.id == scope.session_id
+                && row.session.revision == 1
+                && row.session.title.as_deref() == Some("新标题")
+        };
+        let Some(Delivery::Batch(batch)) =
+            tokio::time::timeout(Duration::from_secs(3), detail.recv())
+                .await
+                .unwrap()
+        else {
+            panic!("missing detail publication")
+        };
+        assert!(batch
+            .events
+            .iter()
+            .any(|e| matches!(e, Event::SessionUpdated(row) if matches(row))));
+        let Some(Delivery::Batch(batch)) =
+            tokio::time::timeout(Duration::from_secs(3), catalog.recv())
+                .await
+                .unwrap()
+        else {
+            panic!("missing catalog publication")
+        };
+        assert!(batch.events.iter().any(
+            |e| matches!(e, CatalogEvent::SessionsUpdated { sessions, .. }
+            if sessions.iter().any(|row| matches(row)))
+        ));
+        app.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn archive_batch_rejects_all_if_any_revision_has_changed() {
+        let (app, project) = crate::App::session_fixture(Arc::new(Never)).await.unwrap();
+        let text = &app;
+        let first = text
+            .create_session(SessionId::new(), project, None)
+            .await
+            .unwrap()
+            .session_id;
+        let second = text
+            .create_session(SessionId::new(), project, None)
+            .await
+            .unwrap()
+            .session_id;
+        let untouched = text
+            .create_session(SessionId::new(), project, None)
+            .await
+            .unwrap()
+            .session_id;
+        let batch = |revision| {
+            vec![
+                SessionArchiveTarget {
+                    session_id: first,
+                    expected_revision: 0,
+                },
+                SessionArchiveTarget {
+                    session_id: second,
+                    expected_revision: revision,
+                },
+            ]
+        };
+        text.rename_session(second, "changed".into(), 0)
+            .await
+            .unwrap();
+        assert!(matches!(
+            text.archive_sessions(project, batch(0)).await,
+            Err(AshError::App(AppError::Conflict))
+        ));
+        assert!(text.archived(0).await.unwrap().sessions.is_empty());
+        assert_eq!(text.read_session(first).await.unwrap().session.revision, 0);
+        text.archive_sessions(project, batch(1)).await.unwrap();
+        let archived = text.archived(0).await.unwrap().sessions;
+        assert_eq!(
+            archived
+                .iter()
+                .map(|row| (row.id, row.revision))
+                .collect::<BTreeMap<_, _>>(),
+            BTreeMap::from([(first, 1), (second, 2)])
+        );
+        assert!(text.read_session(untouched).await.is_ok());
+        app.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn delete_idle_root_without_archiving_closes_only_its_watch() {
+        use crate::session_publication::CloseReason;
+        let (app, project) = crate::App::session_fixture(Arc::new(Never)).await.unwrap();
+        let text = &app;
+        let root = text
+            .create_session(SessionId::new(), project, None)
+            .await
+            .unwrap();
+        let other = text
+            .create_session(SessionId::new(), project, None)
+            .await
+            .unwrap();
+        let mut root_watch = text
+            .watch_session(root)
+            .await
+            .unwrap()
+            .start_after_snapshot();
+        let mut other_watch = text
+            .watch_session(other)
+            .await
+            .unwrap()
+            .start_after_snapshot();
+        assert!(matches!(
+            text.delete_session(root.session_id, 9).await,
+            Err(AshError::App(AppError::Conflict))
+        ));
+        text.delete_session(root.session_id, 0).await.unwrap();
+        assert!(matches!(
+            root_watch.recv().await,
+            Some(Delivery::Closed {
+                reason: CloseReason::NotFound,
+                ..
+            })
+        ));
+        assert!(text.archived(0).await.unwrap().sessions.is_empty());
+        text.rename_session(other.session_id, "仍然打开".into(), 0)
+            .await
+            .unwrap();
+        assert!(matches!(other_watch.recv().await, Some(Delivery::Batch(_))));
+        assert!(text
+            .create_session(root.session_id, project, None)
+            .await
+            .is_err());
+        assert!(app
+            .start_session(
+                root.session_id,
+                project,
+                "fixture/text".into(),
+                ash_core::ItemId::new(),
+                "again".into()
+            )
+            .await
+            .is_err());
+        app.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn delete_archived_retires_managed_history_and_closes_watches_after_commit() {
+        use crate::session_publication::CloseReason;
+        use crate::storage::collaboration::{ChildRequest, ChildSource};
+        use ash_core::{Input, InputMode, ItemId};
+        use tokio::sync::Semaphore;
+
+        struct Held(Semaphore);
+        impl ModelClient for Held {
+            fn stream(&self, _: ModelRequest) -> std::result::Result<ModelStream, ProtocolError> {
+                self.0.add_permits(1);
+                Ok(Box::pin(futures::stream::pending()))
+            }
+        }
+        let model = Arc::new(Held(Semaphore::new(0)));
+        let (app, project) = crate::App::session_fixture(model.clone()).await.unwrap();
+        let text = &app;
+        let root = text
+            .create_session(SessionId::new(), project, None)
+            .await
+            .unwrap();
+        let other = text
+            .create_session(SessionId::new(), project, None)
+            .await
+            .unwrap();
+        let source = ItemId::new();
+        text.send(
+            root.branch_id,
+            source,
+            Input::user("parent"),
+            InputMode::Followup,
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), model.0.acquire())
+            .await
+            .unwrap()
+            .unwrap()
+            .forget();
+        let current = text
+            .read_session(root.session_id)
+            .await
+            .unwrap()
+            .session
+            .revision;
+        assert!(matches!(
+            text.delete_session(root.session_id, current).await,
+            Err(AshError::App(AppError::Busy))
+        ));
+        let child = text
+            .create_child(ChildRequest {
+                source: ChildSource {
+                    scope: root,
+                    item: source,
+                },
+                child: SessionId::new(),
+                input_item: ItemId::new(),
+                name: "child".into(),
+                input: Input::user("child"),
+                workspace: None,
+            })
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), app.stop(root.session_id))
+            .await
+            .unwrap()
+            .unwrap();
+        let mut root_watch = text
+            .watch_session(root)
+            .await
+            .unwrap()
+            .start_after_snapshot();
+        let mut child_watch = text
+            .watch_session(child.scope)
+            .await
+            .unwrap()
+            .start_after_snapshot();
+        let mut catalog = text.open_catalog().await.unwrap().start_after_snapshot();
+        let current = text
+            .read_session(root.session_id)
+            .await
+            .unwrap()
+            .session
+            .revision;
+        text.set_archived(root.session_id, true, current)
+            .await
+            .unwrap();
+        assert!(matches!(root_watch.recv().await, Some(Delivery::Batch(_))));
+        let Some(Delivery::Batch(batch)) = catalog.recv().await else {
+            panic!("catalog closed")
+        };
+        assert!(
+            matches!(&batch.events[..], [CatalogEvent::SessionsUpdated { sessions, removed }, CatalogEvent::ArchivesInvalidated]
+            if sessions.is_empty() && removed.iter().copied().collect::<BTreeSet<_>>() == BTreeSet::from([root.session_id, child.scope.session_id]))
+        );
+        let page = text.archived(0).await.unwrap();
+        let revision = page
+            .sessions
+            .iter()
+            .find(|row| row.id == root.session_id)
+            .unwrap()
+            .revision;
+        app.store.call(move |c| {
+            c.execute_batch("CREATE TABLE retained_delete_test(item TEXT NOT NULL REFERENCES items(id)) STRICT").map_err(db)?;
+            c.execute("INSERT INTO retained_delete_test VALUES(?1)", [source.to_string()]).map_err(db)?;
+            Ok(())
+        }).await.unwrap();
+        assert!(text
+            .delete_session(root.session_id, revision)
+            .await
+            .is_err());
+        assert_eq!(
+            text.archived(0).await.unwrap().sessions[0].id,
+            root.session_id
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), root_watch.recv())
+                .await
+                .is_err()
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), catalog.recv())
+                .await
+                .is_err()
+        );
+        app.store
+            .call(move |c| {
+                c.execute_batch("DELETE FROM retained_delete_test")
+                    .map_err(db)?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        text.delete_session(root.session_id, revision)
+            .await
+            .unwrap();
+        let Some(Delivery::Batch(batch)) = catalog.recv().await else {
+            panic!("catalog closed")
+        };
+        assert_eq!(&*batch.events, &[CatalogEvent::ArchivesInvalidated]);
+        for watch in [&mut root_watch, &mut child_watch] {
+            // A child may have an earlier archive-related metadata batch pending.
+            let closed = tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    match watch.recv().await {
+                        Some(Delivery::Batch(_)) => {}
+                        closed => break closed,
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            assert!(matches!(
+                closed,
+                Some(Delivery::Closed {
+                    reason: CloseReason::NotFound,
+                    ..
+                })
+            ));
+        }
+        assert!(text.archived(0).await.unwrap().sessions.is_empty());
+        assert!(text.read_session(other.session_id).await.is_ok());
+        for scope in [root, child.scope] {
+            assert!(matches!(
+                text.read_session(scope.session_id).await,
+                Err(AshError::App(AppError::NotFound))
+            ));
+            assert!(text
+                .create_session(scope.session_id, project, None)
+                .await
+                .is_err());
+        }
+        app.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn archive_pages_recover_closed_detail_with_current_revision() {
+        let (app, project) = crate::App::session_fixture(Arc::new(Never)).await.unwrap();
+        let text = &app;
+        let first = text
+            .create_session(SessionId::new(), project, None)
+            .await
+            .unwrap();
+        text.set_archived(first.session_id, true, 0).await.unwrap();
+        // Fill one bounded scan window with a sparse archive.
+        for _ in 1..ARCHIVE_SCAN_LIMIT {
+            text.create_session(SessionId::new(), project, None)
+                .await
+                .unwrap();
+        }
+        let last = text
+            .create_session(SessionId::new(), project, None)
+            .await
+            .unwrap();
+        let detail = text
+            .watch_session(last)
+            .await
+            .unwrap()
+            .start_after_snapshot();
+        text.set_archived(last.session_id, true, 0).await.unwrap();
+        drop(detail);
+        assert!(text.read_session(last.session_id).await.is_err());
+        assert!(text.watch_session(last).await.is_err());
+        let page = text.archived(0).await.unwrap();
+        assert_eq!(page.sessions.len(), 1);
+        assert_eq!(page.sessions[0].id, first.session_id);
+        let second = text.archived(page.next.unwrap()).await.unwrap();
+        assert!(second.next.is_none());
+        assert_eq!(second.sessions.len(), 1);
+        let row = &second.sessions[0];
+        assert_eq!(row.id, last.session_id);
+        assert_eq!(row.revision, 1);
+        assert!(matches!(
+            text.set_archived(row.id, false, 0).await,
+            Err(ash_core::AshError::App(AppError::Conflict))
+        ));
+        text.set_archived(row.id, false, row.revision)
+            .await
+            .unwrap();
+        let reopened = text.watch_session(last).await.unwrap();
+        assert!(reopened.snapshot().baseline.execution_id.is_none());
+        assert!(text
+            .archived(page.next.unwrap())
+            .await
+            .unwrap()
+            .sessions
+            .is_empty());
+        app.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn archive_removes_and_restores_without_deleting_or_advancing_queue() {
+        let (app, project) = crate::App::session_fixture(Arc::new(Never)).await.unwrap();
+        let text = &app;
+        let scope = text
+            .create_session(SessionId::new(), project, None)
+            .await
+            .unwrap();
+        let mut catalog = text.open_catalog().await.unwrap().start_after_snapshot();
+        let opening = text.watch_session(scope).await.unwrap();
+        let version = opening.snapshot().baseline.queue.version;
+        let mut session = opening.start_after_snapshot();
+        text.set_archived(scope.session_id, true, 0).await.unwrap();
+        let Some(Delivery::Batch(batch)) = catalog.recv().await else {
+            panic!("catalog closed")
+        };
+        assert!(
+            matches!(&batch.events[..], [CatalogEvent::SessionsUpdated { sessions, removed }, CatalogEvent::ArchivesInvalidated] if sessions.is_empty() && removed.as_slice() == [scope.session_id])
+        );
+        let Some(Delivery::Batch(batch)) = session.recv().await else {
+            panic!("session closed")
+        };
+        assert!(
+            matches!(&batch.events[..], [Event::SessionUpdated(summary)] if summary.session.archived && summary.session.revision == 1)
+        );
+        assert!(text
+            .open_catalog()
+            .await
+            .unwrap()
+            .snapshot()
+            .sessions
+            .is_empty());
+        text.set_archived(scope.session_id, false, 1).await.unwrap();
+        let Some(Delivery::Batch(batch)) = catalog.recv().await else {
+            panic!("catalog closed")
+        };
+        assert!(
+            matches!(&batch.events[..], [CatalogEvent::SessionsUpdated { sessions, removed }, CatalogEvent::ArchivesInvalidated] if sessions.len() == 1 && sessions[0].session.id == scope.session_id && removed.is_empty())
+        );
+        assert_eq!(
+            text.watch_session(scope)
+                .await
+                .unwrap()
+                .snapshot()
+                .baseline
+                .queue
+                .version,
+            version
+        );
+        text.set_archived(scope.session_id, false, 2).await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), catalog.recv())
+                .await
+                .is_err()
+        );
+        assert!(matches!(
+            text.set_archived(scope.session_id, true, 1).await,
+            Err(ash_core::AshError::App(AppError::Conflict))
+        ));
+        app.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn project_changes_publish_ordered_full_lists_without_session_updates() {
+        let (app, first) = crate::App::session_fixture(Arc::new(Never)).await.unwrap();
+        let text = &app;
+        let scope = text
+            .create_session(SessionId::new(), first, None)
+            .await
+            .unwrap();
+        let mut catalog = text.open_catalog().await.unwrap().start_after_snapshot();
+        let directory = tempfile::tempdir().unwrap();
+        let second = text
+            .create_project(directory.path().to_path_buf(), Some("second".into()))
+            .await
+            .unwrap();
+        let Some(Delivery::Batch(batch)) = catalog.recv().await else {
+            panic!("catalog closed")
+        };
+        assert!(
+            matches!(&batch.events[..], [CatalogEvent::ProjectsUpdated(projects)] if projects.iter().map(|p| p.id).collect::<Vec<_>>() == [first, second.id])
+        );
+        text.reorder_project(second.id, Some(first)).await.unwrap();
+        let Some(Delivery::Batch(batch)) = catalog.recv().await else {
+            panic!("catalog closed")
+        };
+        assert!(
+            matches!(&batch.events[..], [CatalogEvent::ProjectsUpdated(projects)] if projects.iter().map(|p| p.id).collect::<Vec<_>>() == [second.id, first])
+        );
+        text.reorder_project(second.id, Some(first)).await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), catalog.recv())
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            text.open_catalog().await.unwrap().snapshot().sessions[0]
+                .session
+                .id,
+            scope.session_id
+        );
+        app.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn removing_and_reregistering_project_only_changes_visibility() {
+        let (app, _) = crate::App::session_fixture(Arc::new(Never)).await.unwrap();
+        let text = &app;
+        let directory = tempfile::tempdir().unwrap();
+        let project = text
+            .create_project(directory.path().to_path_buf(), None)
+            .await
+            .unwrap();
+        let scope = text
+            .create_session(SessionId::new(), project.id, None)
+            .await
+            .unwrap();
+        let mut catalog = text.open_catalog().await.unwrap().start_after_snapshot();
+        text.remove_project(project.id).await.unwrap();
+        let Some(Delivery::Batch(batch)) = catalog.recv().await else {
+            panic!("catalog closed")
+        };
+        assert!(
+            matches!(&batch.events[..], [CatalogEvent::ProjectsUpdated(_), CatalogEvent::SessionsUpdated { sessions, removed }] if sessions.is_empty() && removed.as_slice() == [scope.session_id])
+        );
+        assert!(text
+            .open_catalog()
+            .await
+            .unwrap()
+            .snapshot()
+            .sessions
+            .is_empty());
+        let reopened = text
+            .create_project(directory.path().to_path_buf(), None)
+            .await
+            .unwrap();
+        assert_eq!(reopened.id, project.id);
+        let Some(Delivery::Batch(batch)) = catalog.recv().await else {
+            panic!("catalog closed")
+        };
+        assert!(
+            matches!(&batch.events[..], [CatalogEvent::ProjectsUpdated(_), CatalogEvent::SessionsUpdated { sessions, removed }] if sessions.len() == 1 && sessions[0].session.id == scope.session_id && removed.is_empty())
+        );
+        assert_eq!(
+            text.watch_session(scope)
+                .await
+                .unwrap()
+                .snapshot()
+                .summary
+                .as_ref()
+                .unwrap()
+                .session
+                .revision,
+            0
+        );
+        app.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn uncertain_commit_invalidates_catalog_and_session_watches() {
+        use crate::session_publication::CloseReason;
+        let (app, project) = crate::App::session_fixture(Arc::new(Never)).await.unwrap();
+        let text = &app;
+        let scope = text
+            .create_session(SessionId::new(), project, None)
+            .await
+            .unwrap();
+        let mut catalog = text.open_catalog().await.unwrap().start_after_snapshot();
+        let mut session = text
+            .watch_session(scope)
+            .await
+            .unwrap()
+            .start_after_snapshot();
+        app.store
+            .call(|c| {
+                c.commit_hook(Some(|| true)).map_err(super::super::db)?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            text.rename_project(project, Some("rejected".into())).await,
+            Err(ash_core::AshError::App(AppError::OutcomeUnknown))
+        ));
+        assert!(matches!(
+            catalog.recv().await,
+            Some(Delivery::Closed {
+                reason: CloseReason::StorageUnavailable,
+                ..
+            })
+        ));
+        assert!(matches!(
+            session.recv().await,
+            Some(Delivery::Closed {
+                reason: CloseReason::StorageUnavailable,
+                ..
+            })
+        ));
+        app.store
+            .call(|c| {
+                c.commit_hook(None::<fn() -> bool>)
+                    .map_err(super::super::db)?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        app.shutdown().await.unwrap();
+    }
+}

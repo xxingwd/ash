@@ -19,4 +19,4 @@ pub use instructions::Instructions;
 pub use mcp::{McpManager, McpServerConfig};
 pub use profile::Profile;
 pub use prompt::{PromptContext, BASE_INSTRUCTIONS};
-pub use skill::Skill;
+pub use skill::{Skill, SKILL_TOOL_NAME};

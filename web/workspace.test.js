@@ -6,13 +6,9 @@ import {
   waitForApp,
   setTheme,
   mockTextConversation,
-  mockTurnConversation,
-  conversationTurn,
-  messageItem,
   rpcCall,
   trackTerminalOutput,
   expandProcesses,
-  toolItem,
 } from './test-helpers.js';
 
 const directory = process.env.ASH_WEB_TEST_PROJECT;
@@ -428,12 +424,12 @@ try {
     initialWorkspaceTabs,
     'Resources never add top-level tabs',
   );
-  const filesSplit = page.getByRole('separator', { name: '调整文件树与预览比例', exact: true });
+  const filesSplit = page.getByRole('separator', { name: '调整文件树宽度', exact: true });
   const splitBox = await filesSplit.boundingBox();
   const splitBefore = Number(await filesSplit.getAttribute('aria-valuenow'));
   await page.mouse.move(splitBox.x + 2, splitBox.y + 80);
   await page.mouse.down();
-  await page.mouse.move(splitBox.x + 42, splitBox.y + 80, { steps: 8 });
+  await page.mouse.move(splitBox.x - 38, splitBox.y + 80, { steps: 8 });
   await page.mouse.up();
   assert.ok(
     Number(await filesSplit.getAttribute('aria-valuenow')) > splitBefore,
@@ -441,14 +437,14 @@ try {
   );
   await filesSplit.focus();
   await page.keyboard.press('Home');
-  await page.keyboard.press('ArrowRight');
-  assert.equal(await filesSplit.getAttribute('aria-valuenow'), '36');
+  await page.keyboard.press('ArrowLeft');
+  assert.equal(await filesSplit.getAttribute('aria-valuenow'), '166');
   await tab('Git').click();
   await tab('文件').click();
   assert.equal(
     await filesSplit.getAttribute('aria-valuenow'),
-    '36',
-    'The file split ratio survives workspace tab switches',
+    '166',
+    'The file tree width survives workspace tab switches',
   );
   await writeFile(
     `${sample}/page.html`,
@@ -480,16 +476,16 @@ try {
     true,
     'Git state controls belong to the navigation pane',
   );
-  const gitSplit = page.getByRole('separator', { name: '调整 Git 树与差异比例', exact: true });
+  const gitSplit = page.getByRole('separator', { name: '调整 Git 树宽度', exact: true });
   await gitSplit.focus();
   await page.keyboard.press('ArrowLeft');
-  assert.equal(await gitSplit.getAttribute('aria-valuenow'), '32');
+  assert.equal(await gitSplit.getAttribute('aria-valuenow'), '166');
   await tab('文件').click();
   await tab('Git').click();
   assert.equal(
     await gitSplit.getAttribute('aria-valuenow'),
-    '32',
-    'The Git split ratio survives workspace tab switches',
+    '166',
+    'The Git tree width survives workspace tab switches',
   );
   await page
     .getByRole('tree', { name: 'Git 更改' })
@@ -1002,29 +998,24 @@ try {
   await messagePage.route(url, (route) =>
     route.fulfill({ contentType: 'text/html', body: '<h1>Local web preview fixture</h1>' }),
   );
-  const previewTurn = conversationTurn('preview-turn');
-  const edit = toolItem(previewTurn.id, 'edit-preview', 0, {
-    name: 'edit',
-    description: 'preview-fixture/note.txt',
-    resource: { kind: 'edit', path: 'preview-fixture/note.txt' },
-    input: {
-      path: 'preview-fixture/note.txt',
-      edits: [{ oldText: 'old fragment\n', newText: 'new fragment\n' }],
-    },
-    result: { Ok: { text: 'Edited preview-fixture/note.txt', attachments: [] } },
-  });
-  const previewAnswer = messageItem(
-    previewTurn.id,
-    'preview-answer',
-    1,
+  await mockTextConversation(
+    messagePage,
     `File: \`preview-fixture/note.txt:1\`\n\n正文：preview-fixture/note.txt:1，绝对路径 ${sample}/note.txt。\n\n定位：preview-fixture/lines.txt:42。 [\`查看源码\`](preview-fixture/lines.txt:42)\n\n网址：${url}，继续查看文件。 [Website](${url}) \`${url}\``,
+    {
+      directory,
+      tool: {
+        id: 'edit-preview',
+        name: 'edit',
+        preview: 'preview-fixture/note.txt',
+        resource: { kind: 'edit', path: 'preview-fixture/note.txt' },
+        input: {
+          path: 'preview-fixture/note.txt',
+          edits: [{ oldText: 'old fragment\n', newText: 'new fragment\n' }],
+        },
+        output: 'Edited preview-fixture/note.txt',
+      },
+    },
   );
-  await mockTurnConversation(messagePage, {
-    directory,
-    turns: [previewTurn],
-    items: [edit.item, previewAnswer],
-    details: [edit.detail],
-  });
   await messagePage.goto(new URL('/', page.url()).href);
   await waitForApp(messagePage);
   await expandProcesses(messagePage);

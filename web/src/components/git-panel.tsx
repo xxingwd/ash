@@ -13,10 +13,8 @@ export function GitPanel(props: { directory: string; path?: string; active: bool
       browser={props.state}
       active={props.active}
       empty={history() ? '选择提交查看差异' : '选择更改查看差异'}
-      defaultRatio={history() ? 48 : undefined}
-      wideNavigation={history()}
       navigationLabel={history() ? '提交列表' : undefined}
-      separatorLabel={history() ? '调整提交列表与差异比例' : undefined}
+      separatorLabel={history() ? '调整提交列表宽度' : undefined}
       title={
         <span class="resource-path" title={props.path ?? props.directory}>
           {history() ? 'Git 历史' : 'Git 更改'}

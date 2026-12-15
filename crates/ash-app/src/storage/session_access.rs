@@ -1,0 +1,488 @@
+//! Durable ingress and admission policy for ordinary, tool-free text exchanges.
+
+use super::{
+    bot_management, bots, collaboration, configured_root, db, encode, get_project, get_session, id,
+    query,
+    session::{enqueue_user, first_start_input, replay_user, session_copy},
+    startup::commit_staged,
+    workspaces, Result, Store,
+};
+use crate::{
+    session::SessionOwner,
+    session_publication::{BranchScope, ExecutionId},
+    Session,
+};
+use ash_core::{
+    AppError, AshError, BranchId, Input, InputMode, ItemId, ProjectId, SessionId, Usage,
+};
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use std::sync::Arc;
+
+pub(crate) struct RootRequest {
+    pub id: SessionId,
+    pub project: ProjectId,
+    pub config: ash_agent::AgentConfig,
+    pub first: Option<(ItemId, Input)>,
+}
+
+fn start_receipt(
+    tx: &Transaction<'_>,
+    session: SessionId,
+    project: ProjectId,
+    model: &str,
+    item: ItemId,
+    input: &Input,
+) -> Result<BranchScope> {
+    let branch = tx.query_row("SELECT branch_id FROM session_starts WHERE session_id=?1 AND project_id=?2 AND model=?3 AND input_item_id=?4",
+        params![session.to_string(), project.to_string(), model, item.to_string()], |r| id(r, "branch_id")).optional().map_err(db)?.ok_or(AppError::Conflict)?;
+    let scope = BranchScope {
+        session_id: session,
+        branch_id: branch,
+    };
+    // The receipt's FK points to the original immutable submission, even if
+    // claimed or withdrawn. Reuse the exact send replay comparison (including BLOBs).
+    if !replay_user(tx, scope, item, input, InputMode::Followup)? {
+        return Err(AppError::Conflict.into());
+    }
+    Ok(scope)
+}
+
+fn session_for_branch(c: &Connection, branch: BranchId) -> Result<Session> {
+    let session = c
+        .query_row(
+            "SELECT session_id FROM branches WHERE id=?1",
+            [branch.to_string()],
+            |row| id(row, "session_id"),
+        )
+        .optional()
+        .map_err(db)?
+        .ok_or(AppError::NotFound)?;
+    get_session(c, session)
+}
+
+pub(super) fn scope(s: &Session) -> BranchScope {
+    BranchScope {
+        session_id: s.id,
+        branch_id: s.selected_branch_id,
+    }
+}
+
+fn root_setup(c: &Connection, session: &Session) -> Result<bool> {
+    Ok(!session.archived
+        && session.parent_id.is_none()
+        && session.root_id == session.id
+        && !get_project(c, session.project_id)?.archived
+        && workspaces::project_in(c, session.id)? == session.project_id
+        && collaboration::managed_root(c, session.id)?)
+}
+
+pub(super) fn allowed(c: &Connection, session: &Session) -> Result<bool> {
+    Ok(root_setup(c, session)? && ordinary(c, session)?)
+}
+
+fn ordinary(c: &Connection, session: &Session) -> Result<bool> {
+    Ok(bots::bot_enabled(c, session.id)?.is_none()
+        && !bot_management::owns_project(c, session.project_id)?)
+}
+
+pub(super) fn allows_web_bot(
+    c: &Connection,
+    session: &Session,
+    route: &str,
+    dispatch: bool,
+) -> Result<bool> {
+    Ok(root_setup(c, session)? && bot_management::admits(c, session, route, dispatch)?)
+}
+
+pub(super) fn allows_input(
+    c: &Connection,
+    session: &Session,
+    route: &str,
+    dispatch: bool,
+) -> Result<bool> {
+    Ok(root_setup(c, session)?
+        && (ordinary(c, session)? || bot_management::admits(c, session, route, dispatch)?))
+}
+
+pub(super) fn eligible(c: &Connection, session: &Session, route: &str) -> Result<bool> {
+    if session.parent_id.is_some() {
+        return collaboration::eligible_member(c, session, route);
+    }
+    allows_input(c, session, route, true)
+}
+
+pub(crate) fn revalidate(c: &Connection, expected: &Session, route: &str) -> Result<()> {
+    let current = get_session(c, expected.id)?;
+    if *expected != current {
+        return Err(AppError::Conflict.into());
+    }
+    if !eligible(c, &current, route)? {
+        return Err(AppError::Forbidden.into());
+    }
+    Ok(())
+}
+
+pub(super) fn insert_root(tx: &Transaction<'_>, session: &Session) -> Result<()> {
+    tx.execute("INSERT INTO sessions(id, project_id, root_id, selected_branch_id, name, title, config, created_at, updated_at, usage)
+        VALUES (?1,?2,?1,?3,?4,?5,?6,?7,?7,?8)", params![session.id.to_string(), session.project_id.to_string(),
+        session.selected_branch_id.to_string(), session.name, session.title, encode(&session.config)?, session.created_at, encode(&Usage::default())?]).map_err(db)?;
+    tx.execute(
+        "INSERT INTO branches(id, session_id) VALUES (?1,?2)",
+        params![
+            session.selected_branch_id.to_string(),
+            session.id.to_string()
+        ],
+    )
+    .map_err(db)?;
+    workspaces::bind_in(tx, session.id, session.project_id)
+}
+
+impl Store {
+    pub(crate) async fn open_catalog(&self) -> Result<crate::session_publication::OpeningCatalog> {
+        let control = self.control.clone();
+        self.writer_call(move |_, owners| {
+            let flags = control.read();
+            if flags.shutdown {
+                return Err(AppError::StorageUnavailable.into());
+            }
+            Ok(owners.catalog()?.lock().open()?)
+        })
+        .await
+    }
+
+    pub(crate) async fn create_root(
+        &self,
+        request: RootRequest,
+        permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    ) -> Result<BranchScope> {
+        let RootRequest {
+            id,
+            project,
+            config,
+            first,
+        } = request;
+        let control = self.control.clone();
+        let wake = self.input_changes.clone();
+        self.writer_call(move |c, owners| {
+            let _permit = permit;
+            let flags = control.read();
+            if flags.shutdown {
+                return Err(AppError::StorageUnavailable.into());
+            }
+            if flags.is_stopping_scope(id, id) {
+                return Err(AppError::Busy.into());
+            }
+            let catalog = owners.catalog()?;
+            let owners = owners.sessions()?;
+            let tx = c.transaction().map_err(db)?;
+            let staged = (|| {
+                let proposed = configured_root(id, project, config);
+                let requested_model = proposed.config.model.as_str();
+                match get_session(&tx, id) {
+                    Ok(existing) => {
+                        let owner = owners.get(&id).ok_or(AppError::StorageUnavailable)?;
+                        owner.publication.check_valid()?;
+                        if let Some((item, input)) = &first {
+                            return Ok((start_receipt(&tx, id, project, requested_model, *item, input)?, None));
+                        }
+                        if get_project(&tx, project)?.archived || bot_management::owns_project(&tx, project)? {
+                            return Err(AppError::Forbidden.into());
+                        }
+                        if !workspaces::same_creation(&tx, &existing, &proposed, project)? {
+                            return Err(AppError::Conflict.into());
+                        }
+                        let existing = scope(&existing);
+                        // A durable row without its owner (e.g. an uncertain
+                        // close of creation) is not an acknowledged retry.
+                        owner.check_scope(existing)?;
+                        Ok((existing, None))
+                    }
+                    Err(AshError::App(AppError::NotFound)) => {
+                        if get_project(&tx, project)?.archived || bot_management::owns_project(&tx, project)? {
+                            return Err(AppError::Forbidden.into());
+                        }
+                        if owners.contains_key(&id) {
+                            return Err(AppError::StorageUnavailable.into());
+                        }
+                        insert_root(&tx, &proposed)?;
+                        let target = scope(&proposed);
+                        if let Some((item, input)) = &first {
+                            if enqueue_user(&tx, target, *item, input, InputMode::Followup, &proposed.created_at, true)?.is_none() {
+                                return Err(AppError::Conflict.into());
+                            }
+                            tx.execute("INSERT INTO session_starts (session_id,project_id,model,branch_id,input_item_id) VALUES (?1,?2,?3,?4,?5)",
+                                params![id.to_string(), project.to_string(), requested_model, target.branch_id.to_string(), item.to_string()]).map_err(db)?;
+                        }
+                        let owner = SessionOwner::boot_in(&tx, target, true)?;
+                        let row = SessionOwner::catalog_summary(&tx, proposed)?;
+                        Ok((target, Some((owner, row))))
+                    }
+                    Err(error) => Err(error),
+                }
+            })();
+            if let Ok((target, None)) = staged {
+                tx.rollback().map_err(|_| AppError::OutcomeUnknown)?;
+                return Ok(target);
+            }
+            let (target, owner) = commit_staged(tx, staged).inspect_err(|error| {
+                if matches!(error, AshError::App(AppError::OutcomeUnknown)) {
+                    catalog.lock().invalidate();
+                }
+            })?;
+            if let Some((mut owner, row)) = owner {
+                owner.publication.bind_catalog(catalog.clone());
+                owners.insert(id, owner);
+                catalog.lock().upsert(row);
+                if first.is_some() { wake.ready.notify_one(); }
+            }
+            Ok(target)
+        })
+        .await
+    }
+
+    pub(crate) async fn copy_session(
+        &self,
+        source: SessionId,
+        destination: SessionId,
+        permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    ) -> Result<()> {
+        let control = self.control.clone();
+        self.writer_call(move |c, owners| {
+            let _permit = permit;
+            let flags = control.read();
+            if flags.shutdown {
+                return Err(AppError::StorageUnavailable.into());
+            }
+            let catalog = owners.catalog()?;
+            let owners = owners.sessions()?;
+            let tx = c.transaction().map_err(db)?;
+            let staged = (|| {
+                let source = get_session(&tx, source)?;
+                if !allowed(&tx, &source)? {
+                    return Err(AppError::Forbidden.into());
+                }
+                let current = owners.get(&source.id).ok_or(AppError::StorageUnavailable)?;
+                current.check_scope(scope(&source))?;
+                current.publication.check_valid()?;
+                let Some(target) = session_copy::copy_in(&tx, &source, destination, || {
+                    if flags.is_stopping(&source)
+                        || flags.is_stopping_scope(destination, destination)
+                    {
+                        return Err(AppError::Busy.into());
+                    }
+                    if owners.contains_key(&destination) {
+                        return Err(AppError::StorageUnavailable.into());
+                    }
+                    Ok(())
+                })?
+                else {
+                    let existing = get_session(&tx, destination)?;
+                    let owner = owners
+                        .get(&destination)
+                        .ok_or(AppError::StorageUnavailable)?;
+                    owner.check_scope(scope(&existing))?;
+                    owner.publication.check_valid()?;
+                    return Ok(None);
+                };
+                let copied = get_session(&tx, destination)?;
+                let owner = SessionOwner::boot_in(&tx, target, true)?;
+                Ok(Some((owner, SessionOwner::catalog_summary(&tx, copied)?)))
+            })();
+            if matches!(staged, Ok(None)) {
+                return tx.rollback().map_err(|_| AppError::OutcomeUnknown.into());
+            }
+            let committed = commit_staged(tx, staged).inspect_err(|error| {
+                if matches!(error, AshError::App(AppError::OutcomeUnknown)) {
+                    catalog.lock().invalidate();
+                }
+            })?;
+            if let Some((mut owner, row)) = committed {
+                owner.publication.bind_catalog(catalog.clone());
+                owners.insert(destination, owner);
+                catalog.lock().upsert(row);
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    pub(crate) async fn read_session<T: Send + 'static>(
+        &self,
+        session: SessionId,
+        expected_branch: Option<BranchId>,
+        route: Arc<str>,
+        read: impl FnOnce(&mut Connection, &mut SessionOwner, Session, bool) -> Result<T>
+            + Send
+            + 'static,
+    ) -> Result<T> {
+        self.access_session(session, expected_branch, route, true, read)
+            .await
+    }
+
+    pub(crate) async fn edit_root<T: Send + 'static>(
+        &self,
+        session: SessionId,
+        expected_branch: Option<BranchId>,
+        route: Arc<str>,
+        read: impl FnOnce(&mut Connection, &mut SessionOwner, Session, bool) -> Result<T>
+            + Send
+            + 'static,
+    ) -> Result<T> {
+        self.access_session(session, expected_branch, route, false, read)
+            .await
+    }
+
+    async fn access_session<T: Send + 'static>(
+        &self,
+        session: SessionId,
+        expected_branch: Option<BranchId>,
+        route: Arc<str>,
+        allow_member: bool,
+        read: impl FnOnce(&mut Connection, &mut SessionOwner, Session, bool) -> Result<T>
+            + Send
+            + 'static,
+    ) -> Result<T> {
+        let control = self.control.clone();
+        self.writer_call(move |c, owners| {
+            let flags = control.read();
+            if flags.shutdown {
+                return Err(AppError::StorageUnavailable.into());
+            }
+            let owner = owners
+                .sessions()?
+                .get_mut(&session)
+                .ok_or(AppError::NotFound)?;
+            let session = get_session(c, session)?;
+            let selected = scope(&session);
+            // Implicit resource scope comes from the current selection, never
+            // from the Item's writing branch or an earlier database read.
+            let requested = BranchScope {
+                branch_id: expected_branch.unwrap_or(selected.branch_id),
+                ..selected
+            };
+            owner.check_scope(requested)?;
+            let allowed = if allow_member && session.parent_id.is_some() {
+                collaboration::visible_member(c, &session, &route)?
+            } else {
+                allows_input(c, &session, &route, false)?
+            };
+            if requested != selected || !allowed {
+                return Err(AppError::Forbidden.into());
+            }
+            let stopping = flags.is_stopping(&session);
+            read(c, owner, session, stopping)
+        })
+        .await
+    }
+
+    pub(crate) async fn dispatch_candidates(
+        &self,
+        route: Arc<str>,
+    ) -> Result<Vec<(Session, ItemId)>> {
+        self.writer_call(move |c, owners| {
+            owners.sessions()?;
+            let ids = query(
+                c,
+                "SELECT s.id FROM sessions s
+                WHERE s.dispatch_state IN ('queued','resume') AND s.execution_id IS NULL
+                ORDER BY s.updated_at, s.id",
+                [],
+                |row| id::<SessionId>(row, "id"),
+            )?;
+            let mut candidates = Vec::new();
+            for id in ids {
+                let session = get_session(c, id)?;
+                if eligible(c, &session, &route)? {
+                    if let Some(entry) = first_start_input(c, scope(&session))? {
+                        candidates.push((session, entry.id));
+                    }
+                }
+            }
+            Ok(candidates)
+        })
+        .await
+    }
+
+    pub(crate) async fn read_attachment(
+        &self,
+        session: SessionId,
+        expected_branch: Option<BranchId>,
+        item: ItemId,
+        index: u64,
+        route: Arc<str>,
+    ) -> Result<crate::Attachment> {
+        self.read_session(session, expected_branch, route, move |c, _, session, _| {
+            let tx = c.transaction().map_err(db)?;
+            super::session::attachment(&tx, scope(&session), item, index)
+        })
+        .await
+    }
+
+    pub(crate) async fn promote_input(
+        &self,
+        branch: BranchId,
+        item: ItemId,
+        execution: ExecutionId,
+        route: Arc<str>,
+    ) -> Result<()> {
+        let control = self.control.clone();
+        self.writer_call(move |c, owners| {
+            let flags = control.read();
+            if flags.shutdown {
+                return Err(AppError::StorageUnavailable.into());
+            }
+            let session = session_for_branch(c, branch)?;
+            if !allows_input(c, &session, &route, true)? {
+                return Err(AppError::Forbidden.into());
+            }
+            if scope(&session).branch_id != branch {
+                return Err(AppError::Conflict.into());
+            }
+            if flags.is_stopping(&session) {
+                return Err(AppError::Busy.into());
+            }
+            let owner = owners
+                .sessions()?
+                .get_mut(&session.id)
+                .ok_or(AppError::StorageUnavailable)?;
+            owner.promote(c, execution, item)
+        })
+        .await
+    }
+
+    pub(crate) async fn submit_input(
+        &self,
+        branch: BranchId,
+        item: ItemId,
+        input: Input,
+        mode: InputMode,
+        permit: Option<tokio::sync::OwnedSemaphorePermit>,
+        route: Arc<str>,
+    ) -> Result<()> {
+        let control = self.control.clone();
+        let wake = self.input_changes.clone();
+        self.writer_call(move |c, owners| {
+            let _permit = permit;
+            let owners = owners.sessions()?;
+            let flags = control.read();
+            let current = session_for_branch(c, branch)?;
+            let session = current.id;
+            if flags.is_stopping(&current) {
+                return Err(AppError::Busy.into());
+            }
+            if !allows_input(c, &current, &route, false)? {
+                return Err(AppError::Forbidden.into());
+            }
+            let target = scope(&current);
+            if branch != target.branch_id {
+                return Err(AppError::Conflict.into());
+            }
+            let owner = owners.get_mut(&session).ok_or(AppError::NotFound)?;
+            if owner.send(c, target, item, &input, mode)? {
+                wake.ready.notify_one();
+            }
+            Ok(())
+        })
+        .await
+    }
+}

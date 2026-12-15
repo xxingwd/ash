@@ -1,39 +1,33 @@
 import { For, Show, type JSX } from 'solid-js';
 import { useNavigate } from '@solidjs/router';
 import { Collapsible } from '@kobalte/core/collapsible';
-import { usePane } from '../session-context';
-import { facts, agents } from '../store';
 import { sessionPath } from '../navigation';
+import type { SessionMessage } from '../session-wire';
+import type { InputMode, MessageContentView } from '../protocol';
 import { prepareDisclosure, revealProcessExpansion } from '../reading';
 import { ScrollArea } from './scroll-area';
-import type {
-  InputMode,
-  MessageContentView,
-  MessageSource,
-  MessageSourcePreview,
-  Reference,
-  ReferencePreview,
-} from '../protocol';
 import { createImagePreview } from './image-preview';
 import { DetailContent } from './detail-content';
 import { Icon } from './icon';
 import styles from './input-detail.module.css';
 
-function sourceSession(reference: Reference | ReferencePreview): string {
-  switch (reference.kind) {
-    case 'item':
-    case 'turn':
-    case 'invocation':
-      return reference.target.session_id;
-    case 'slice':
-    case 'selection':
-      return reference.session_id;
-  }
+type LeadSource = SessionMessage['source'] | null;
+export function agentSourceSessionId(source: LeadSource): string | null {
+  if (source?.kind === 'agent') return source.source.target.session_id;
+  return source?.kind === 'agent_finished' ? source.session_id : null;
 }
-export function agentSourceSessionId(source: MessageSource | MessageSourcePreview | null): string | null {
-  if (source?.kind === 'agent') return sourceSession(source.source);
-  if (source?.kind === 'agent_finished') return source.execution.session_id;
-  return null;
+function completionLabel(source: LeadSource): string | undefined {
+  if (source?.kind !== 'agent_finished') return;
+  switch (source.result.kind) {
+    case 'stopped':
+      return source.result.reason === 'max_tokens' ? '达到输出上限' : '已完成';
+    case 'cancelled':
+      return '已取消';
+    case 'interrupted':
+      return '已中断';
+    case 'failed':
+      return '失败';
+  }
 }
 function imageUrl(sessionId: string, itemId: string, index: number) {
   const query = new URLSearchParams({ session_id: sessionId, item_id: itemId, content_index: String(index) });
@@ -41,55 +35,27 @@ function imageUrl(sessionId: string, itemId: string, index: number) {
 }
 
 export function InputLead(props: {
-  source: MessageSource | MessageSourcePreview | null;
+  source: LeadSource;
+  agentName?: (id: string) => string | undefined;
   mode: InputMode | null;
   inline?: boolean;
   transcript?: boolean;
 }) {
-  const sessionId = () => {
-    const source = props.source;
-    // The queue can link to the cancelled request, but this reference is not an author.
-    if (!props.transcript && source?.kind === 'request_cancelled') return sourceSession(source.request);
-    return agentSourceSessionId(source);
-  };
-  const channel = () => (props.source?.kind === 'channel' ? props.source : null);
-  const label = () => {
-    switch (props.source?.kind) {
-      case 'user':
-        return props.mode === 'steer' ? '补充' : null;
-      case 'goal':
-        return props.transcript ? '目标续跑' : null;
-      case 'scheduled_task':
-        return '定时任务';
-      case 'request_cancelled':
-        return props.transcript ? '系统' : null;
-      default:
-        return null;
-    }
-  };
+  const sessionId = () => agentSourceSessionId(props.source);
+  const label = () =>
+    props.source?.kind === 'scheduled_task'
+      ? '定时任务'
+      : props.source?.kind === 'user' && props.mode === 'steer'
+        ? '补充'
+        : null;
   return (
     <Show
       when={sessionId()}
       fallback={
-        <Show
-          when={channel()}
-          fallback={
-            <Show when={label()}>
-              {(text) => (
-                <span class={`input-tag ${styles.tag}`} classList={{ [styles.inline]: props.inline }}>
-                  {text()}{' '}
-                </span>
-              )}
-            </Show>
-          }
-        >
-          {(origin) => (
-            <span
-              class={`input-tag input-channel ${styles.tag}`}
-              classList={{ [styles.inline]: props.inline, [styles.highlight]: !props.transcript }}
-              title={`频道 ${origin().channel_id}`}
-            >
-              外部 · {origin().sender}{' '}
+        <Show when={label()}>
+          {(text) => (
+            <span class={`input-tag ${styles.tag}`} classList={{ [styles.inline]: props.inline }}>
+              {text()}{' '}
             </span>
           )}
         </Show>
@@ -97,7 +63,20 @@ export function InputLead(props: {
     >
       {(id) => (
         <>
-          <SourceLink sessionId={id()} fallback="Agent" inline={props.inline} quiet={props.transcript} />{' '}
+          <SourceLink
+            sessionId={id()}
+            fallback="Agent"
+            inline={props.inline}
+            quiet={props.transcript}
+            name={props.agentName ? () => props.agentName?.(id()) : undefined}
+          />{' '}
+          <Show when={completionLabel(props.source)}>
+            {(text) => (
+              <span class={`input-tag ${styles.tag}`} classList={{ [styles.inline]: props.inline }}>
+                {text()}{' '}
+              </span>
+            )}
+          </Show>
         </>
       )}
     </Show>
@@ -109,12 +88,10 @@ export function SourceLink(props: {
   inline?: boolean;
   quiet?: boolean;
   compact?: boolean;
+  name?: () => string | undefined;
 }) {
   const navigate = useNavigate();
-  const name = () => {
-    agents.version();
-    return facts.sessions.get(props.sessionId)?.name || props.fallback;
-  };
+  const name = () => props.name?.() || props.fallback;
   const href = () => sessionPath(props.sessionId);
   return (
     <a
@@ -157,6 +134,7 @@ function collaborationExcerpt(content: readonly MessageContentView[]) {
 
 export function CollaborationMessage(props: {
   sender: string;
+  senderName?: () => string | undefined;
   preview: readonly MessageContentView[];
   hasDetail: boolean;
   open: boolean;
@@ -176,7 +154,7 @@ export function CollaborationMessage(props: {
       }}
     >
       <div class={styles.collaboration}>
-        <SourceLink sessionId={props.sender} fallback="Agent" quiet compact />
+        <SourceLink sessionId={props.sender} fallback="Agent" quiet compact name={props.senderName} />
         <span class={styles.separator} aria-hidden="true">
           ·
         </span>
@@ -195,7 +173,8 @@ export function CollaborationMessage(props: {
 type InputBodyProps = {
   sessionId: string;
   itemId: string;
-  source?: MessageSource | MessageSourcePreview | null;
+  source?: LeadSource;
+  agentName?: (id: string) => string | undefined;
   mode?: InputMode | null;
   content: readonly MessageContentView[];
 };
@@ -204,6 +183,7 @@ export function UserMessageBubble(
   props: InputBodyProps & {
     scroll: 'self' | 'parent';
     feedback?: JSX.Element;
+    reading: Map<string, { top: number }>;
   },
 ) {
   return (
@@ -214,8 +194,14 @@ export function UserMessageBubble(
   );
 }
 
-export function InputBody(props: InputBodyProps & { scroll?: 'self' | 'parent'; class?: string }) {
-  const positions = usePane().reading().inputs;
+export function InputBody(
+  props: InputBodyProps & {
+    scroll?: 'self' | 'parent';
+    class?: string;
+    reading: Map<string, { top: number }>;
+  },
+) {
+  const positions = props.reading;
   const position = positions.get(props.itemId) ?? { top: 0 };
   positions.set(props.itemId, position);
   const bodyClass = () => `input-body ${styles.inputBody}${props.class ? ` ${props.class}` : ''}`;
@@ -228,7 +214,12 @@ export function InputBody(props: InputBodyProps & { scroll?: 'self' | 'parent'; 
           content={props.content[index]}
           lead={
             index === 0 && props.source ? (
-              <InputLead source={props.source} mode={props.mode ?? null} transcript />
+              <InputLead
+                source={props.source}
+                mode={props.mode ?? null}
+                agentName={props.agentName}
+                transcript
+              />
             ) : undefined
           }
         />

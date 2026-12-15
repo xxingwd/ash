@@ -1,17 +1,7 @@
 import { chromium } from 'playwright';
 import assert from 'node:assert/strict';
 import { mkdir } from 'node:fs/promises';
-import {
-  conversationItem,
-  conversationTurn,
-  messageItem,
-  mockTurnConversation,
-  waitForApp,
-  openSettings,
-  setTheme,
-  expandProcesses,
-  toolItem,
-} from './test-helpers.js';
+import { mockTextConversation, waitForApp, openSettings, setTheme, expandProcesses } from './test-helpers.js';
 
 const browser = await chromium.launch({
   executablePath: process.env.ASH_WEB_BROWSER_PATH,
@@ -32,29 +22,15 @@ const tokens = (page) =>
     ),
   );
 async function fixture(page) {
-  const turn = conversationTurn('theme-turn');
-  const thought = conversationItem(turn.id, 'theme-thought', 0, {
-    kind: 'reasoning',
-    text: '## 检查主题\n\n**思考文字**比正文稍淡，仍然可以清晰阅读。',
-    elapsed_seconds: 1,
-    finished: true,
-  });
-  const tool = toolItem(turn.id, 'theme-tool', 1, {
-    name: 'bash',
-    description: 'pwd',
-    input: { command: 'pwd', timeout: 30 },
-    result: { Ok: { text: 'src/main.rs\n执行完成', attachments: [] } },
-  });
-  const answer = messageItem(
-    turn.id,
-    'theme-answer',
-    2,
-    '主题验证\n\n```rust\nfn main() { println!("Ash"); }\n```',
-  );
-  await mockTurnConversation(page, {
-    turns: [turn],
-    items: [thought, tool.item, answer],
-    details: [tool.detail],
+  await mockTextConversation(page, '主题验证\n\n```rust\nfn main() { println!("Ash"); }\n```', {
+    thought: { id: 'theme-thought', text: '## 检查主题\n\n**思考文字**比正文稍淡，仍然可以清晰阅读。' },
+    tool: {
+      id: 'theme-tool',
+      name: 'bash',
+      preview: 'pwd',
+      input: { command: 'pwd', timeout: 30 },
+      output: 'src/main.rs\n执行完成',
+    },
   });
 }
 try {

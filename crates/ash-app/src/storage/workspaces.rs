@@ -1,7 +1,7 @@
 //! Durable resource references, separate from product ownership and control topology.
 use super::{db, get_project, id, project, Result, Store};
 use crate::{Project, Session};
-use ash_core::{AppError, AshError, ProjectId, SessionId};
+use ash_core::{AppError, ProjectId, SessionId};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use std::path::PathBuf;
 
@@ -20,18 +20,6 @@ pub(super) fn project_in(c: &Connection, session: SessionId) -> Result<ProjectId
         |row| id(row, "project_id"),
     )
     .map_err(db)
-}
-
-pub(super) fn selected_in(
-    c: &Connection,
-    session: &Session,
-    explicit: Option<ProjectId>,
-) -> Result<ProjectId> {
-    match (explicit, session.parent_id) {
-        (Some(project), _) => Ok(project),
-        (None, Some(parent)) => project_in(c, parent),
-        (None, None) => Ok(session.project_id),
-    }
 }
 
 pub(super) fn bind_in(tx: &Transaction<'_>, session: SessionId, project: ProjectId) -> Result<()> {
@@ -59,38 +47,6 @@ pub(super) fn same_creation(
 }
 
 impl Store {
-    pub async fn internal_workspace(&self, project: ProjectId) -> Result<bool> {
-        self.call(move |c| {
-            c.query_row(
-                "SELECT EXISTS(SELECT 1 FROM bot_workspaces WHERE project_id=?1)",
-                [project.to_string()],
-                |row| row.get(0),
-            )
-            .map_err(db)
-        })
-        .await
-    }
-
-    pub async fn prepare_creation_workspace(
-        &self,
-        value: Session,
-        workspace: ProjectId,
-    ) -> Result<Option<Project>> {
-        self.read(move |c| match super::get_session(c, value.id) {
-            Ok(existing) if same_creation(c, &existing, &value, workspace)? => Ok(None),
-            Ok(_) => Err(AppError::Conflict.into()),
-            Err(AshError::App(AppError::NotFound)) => get_project(c, workspace).map(Some),
-            Err(error) => Err(error),
-        })
-        .await
-    }
-
-    /// Internal metadata read for an already loaded Session.
-    #[cfg(test)]
-    pub async fn workspace_id(&self, session: SessionId) -> Result<ProjectId> {
-        self.call(move |c| project_in(c, session)).await
-    }
-
     pub async fn workspace(&self, session: SessionId) -> Result<Project> {
         self.call(move |c| workspace_in(c, session)).await
     }
@@ -105,42 +61,4 @@ pub(super) fn workspace_in(c: &rusqlite::Connection, session: SessionId) -> Resu
         "SELECT p.* FROM session_workspaces w JOIN projects p ON p.id=w.project_id WHERE w.session_id=?1",
         [session.to_string()], project,
     ).optional().map_err(db)?.ok_or(AppError::NotFound.into())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn explicit_creation_inserts_the_selected_workspace_without_rebinding() {
-        let directory = tempfile::tempdir().unwrap();
-        let store = Store::open(directory.path()).await.unwrap();
-        let root = crate::tests::store_root(&store, directory.path()).await;
-        let mut proposed = store.session(root).await.unwrap();
-        proposed.id = SessionId::new();
-        proposed.root_id = proposed.id;
-        proposed.selected_branch_id = ash_core::BranchId::new();
-        let workspace = store
-            .register_project(directory.path().join("resource"), None, None)
-            .await
-            .unwrap();
-        store
-            .call(|c| {
-                c.execute_batch(
-                    "CREATE TEMP TRIGGER reject_rebinding BEFORE UPDATE ON session_workspaces
-                     BEGIN SELECT RAISE(ABORT, 'workspace binding must be fixed at creation'); END;",
-                )
-                .map_err(db)
-            })
-            .await
-            .unwrap();
-
-        let id = proposed.id;
-        store
-            .create_session_with_workspace(proposed, Some(workspace.id))
-            .await
-            .unwrap();
-        assert_eq!(store.workspace_id(id).await.unwrap(), workspace.id);
-        store.close().await.unwrap();
-    }
 }

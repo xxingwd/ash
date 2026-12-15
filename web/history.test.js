@@ -1,166 +1,187 @@
-import { notifyChange, fixtureMetadata, setFixtureBranch } from './test-fixtures/rpc.js';
 import assert from 'node:assert/strict';
-import { chromium } from 'playwright';
-import {
-  conversationTurn,
-  makeTurnSession,
-  messageItem,
-  mockTurnRpc,
-  turnFixture,
-  waitForApp,
-} from './test-helpers.js';
+import { test } from 'node:test';
+import { launchBrowser } from './test-fixtures/browser.js';
 
-const browser = await chromium.launch({
-  executablePath: process.env.ASH_WEB_BROWSER_PATH,
-  args: ['--no-sandbox'],
-});
-const page = await browser.newPage({ viewport: { width: 1440, height: 960 } });
-const project = { id: 'history-project', name: '历史检查', directory: '/fixture/history', archived: false };
-const session = makeTurnSession('history-session', project.id);
-const cursor = (turn_id) => ({ kind: 'end_of_turn', turn_id });
-const turns = Array.from({ length: 30 }, (_, i) =>
-  conversationTurn(`turn-${i}`, {
-    sessionId: session.id,
-    parent: i ? cursor(`turn-${i - 1}`) : null,
-  }),
-);
-const items = turns.map((turn, i) =>
-  messageItem(
-    turn.id,
-    `item-${i}`,
-    0,
-    Array.from({ length: 8 }, () => `历史 ${i} ${'阅读位置。'.repeat(30)}`).join('\n\n'),
-  ),
-);
-let detailId;
-const calls = [],
-  errors = [];
-page.on('pageerror', (error) => errors.push(error.message));
-function historyPage(values) {
-  const start = turns.indexOf(values[0]);
-  return {
-    range: {
-      branch_id: session.selected_branch_id,
-      visible_cursor: cursor(turns.at(-1).id),
-      visible_ends: values.map((turn) => cursor(turn.id)),
-      messages_complete: true,
-      turn_ids: values.map((turn) => turn.id),
-      before: start ? values[0].id : null,
-      after: null,
-    },
-    turns: values,
-    items: items.slice(start, start + values.length),
-  };
-}
-await page.addInitScript(
-  ({ session }) => localStorage.setItem('ash.last-session', JSON.stringify({ id: session.id })),
-  { session },
-);
-const sockets = await mockTurnRpc(
-  page,
-  (call, _socket, rpcState) => {
-    calls.push(call);
-    switch (call.method) {
-      case 'model/list':
-        return { current: '', choices: [] };
-      case 'subscription/unsubscribe':
-        return null;
-      case 'subscription/subscribe': {
-        const scope = call.params.scope;
-        const snapshot = turnFixture(scope, [project], [session]);
-        if (scope.kind === 'session') {
-          const page = historyPage(turns.slice(-5));
-          snapshot.branches[0].head = { kind: 'fixed', cursor: cursor(turns.at(-1).id) };
-          snapshot.history = page;
-        }
-        const scopeKey = JSON.stringify(scope);
-        if (scope.kind === 'session') detailId = scopeKey;
-        rpcState.seed(snapshot);
-        return null;
-      }
-      case 'session/history': {
-        const end =
-          call.params.position.kind === 'latest'
-            ? turns.length
-            : turns.findIndex((turn) => turn.id === call.params.position.turn_id);
-        return historyPage(turns.slice(Math.max(0, end - (call.params.limit ?? 5)), end));
-      }
-      default:
-        throw new Error(`Unexpected ${call.method}`);
-    }
-  },
-  { history: true },
-);
-const frames = () =>
-  page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-try {
-  await page.goto(process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:8092');
-  await waitForApp(page);
-  await page.locator('[data-turn="turn-29"] .markdown p').first().waitFor();
-  await frames();
-  const host = page.locator('#conversation');
-  await host.evaluate((node) => {
-    node.scrollTop -= 10;
-  });
-  await frames();
-  const thumb = host.locator(':scope > .scroll-overlay > .scroll-track .scroll-thumb');
-  const box = await thumb.boundingBox();
-  const viewport = await host.boundingBox();
-  assert.ok(box && viewport);
-  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
-  await page.mouse.down();
-  const beforeAppend = await host.evaluate((node) => node.scrollTop);
-  const live = conversationTurn('turn-live', {
-    sessionId: session.id,
-    parent: cursor('turn-29'),
-    running: true,
-  });
-  const liveItem = messageItem(live.id, 'item-live', 0, '新回复 '.repeat(200));
-  turns.push({ ...live, stats: { tool_calls: 0, edited_files: 0, coverage: 'complete' } });
-  items.push(liveItem);
-  for (const socket of sockets) {
-    const branch = {
-      id: session.selected_branch_id,
-      session_id: session.id,
-      fork: null,
-      head: { kind: 'running', turn_id: live.id },
+await test('older history uses a fixed Item cut and preserves the visible anchor while new replies arrive', async () => {
+  const { browser, page, serve } = await launchBrowser('src/main.tsx');
+  try {
+    const date = '2026-12-08T00:00:00Z';
+    const project = { id: 'project', directory: '/fixture', name: 'History fixture', archived: false };
+    const scope = { session_id: 'session', branch_id: 'branch' };
+    const session = {
+      id: scope.session_id,
+      root_id: scope.session_id,
+      parent_id: null,
+      project_id: project.id,
+      selected_branch_id: scope.branch_id,
+      name: 'History fixture',
+      title: null,
+      model: 'fixture/model',
+      archived: false,
+      created_at: date,
+      updated_at: date,
+      usage: { input_tokens: 0, output_tokens: 0, generation_ms: 0 },
+      queued: 0,
+      child_count: 0,
+      current_step: null,
+      status: 'idle',
+      active_started_at: null,
+      last_result: null,
     };
-    setFixtureBranch(fixtureMetadata(socket), branch);
-    for (const event of [
-      { kind: 'branches_changed', session_id: session.id },
-      { kind: 'history_changed', session_id: session.id },
-    ])
-      notifyChange(socket, detailId, event);
+    const message = (position, text, user = false) => ({
+      id: `item-${position}`,
+      position: String(position),
+      kind: 'message',
+      reply_to: null,
+      source: { kind: user ? 'user' : 'assistant' },
+      submission: user
+        ? {
+            original_branch_id: scope.branch_id,
+            original_mode: 'followup',
+            queue_order: String(position),
+            created_at: date,
+          }
+        : null,
+      content: [{ kind: 'text', text, truncated: false }],
+      ...(user ? { break_before: true } : {}),
+    });
+    const items = Array.from({ length: 40 }, (_, i) =>
+      message(
+        i + 1,
+        i % 2 === 0 ? `Question ${i + 1}` : `Answer ${i + 1}\n\n${'Reading history. '.repeat(90)}`,
+        i % 2 === 0,
+      ),
+    );
+    const requests = [];
+    const older = Promise.withResolvers();
+    const errors = [];
+    page.on('pageerror', (error) => errors.push(error.message));
+    let notify;
+    await serve();
+    await page.routeWebSocket('**/rpc', (socket) => {
+      notify = (...events) =>
+        socket.send(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            method: 'watch.events',
+            params: { watch_id: 'session', seq: '1', events },
+          }),
+        );
+      socket.onMessage((raw) => {
+        const call = JSON.parse(raw);
+        requests.push(call);
+        const reply = (result) => socket.send(JSON.stringify({ jsonrpc: '2.0', id: call.id, result }));
+        switch (call.method) {
+          case 'initialize':
+            return reply({ protocol_version: 22, instance_id: 'fixture' });
+          case 'model/list':
+            return reply({ current: session.model, choices: [] });
+          case 'session/read':
+            return reply(session);
+          case 'watch/open':
+            if (call.params.kind === 'catalog')
+              return reply({
+                watch_id: 'catalog',
+                seq: '0',
+                bots: [],
+                projects: [project],
+                sessions: [session],
+              });
+            assert.deepEqual(call.params, { kind: 'session', ...scope });
+            return reply({
+              watch_id: 'session',
+              seq: '0',
+              live_items: [],
+              state: {
+                session,
+                revision: '1',
+                members: [],
+                tasks: [],
+                history_head: '40',
+                tail_closed: true,
+                execution_id: null,
+                held_input_ids: [],
+                retry: null,
+                queue: { paused: false, total: 0, version: '0', next: null, entries: [] },
+              },
+            });
+          case 'session/history':
+            if (!call.params.before) {
+              assert.deepEqual(call.params, { ...scope, through: '40' });
+              return reply({ items: items.slice(20), through: '40', more: true });
+            }
+            assert.deepEqual(call.params, { ...scope, through: '40', before: '21' });
+            return older.resolve(() => reply({ items: items.slice(0, 20), through: '40', more: false }));
+          case 'watch/close':
+            return reply(null);
+          default:
+            assert.fail(`Unexpected RPC ${call.method}`);
+        }
+      });
+    });
+    await page.setViewportSize({ width: 1440, height: 960 });
+    await page.goto('https://flat.test/sessions/session');
+    const port = page.locator('#conversation');
+    await page.locator('[data-item="item-40"]').waitFor();
+    await page.waitForFunction(() => {
+      const node = document.querySelector('#conversation');
+      return node.scrollTop > 0 && node.scrollHeight - node.clientHeight - node.scrollTop < 2;
+    });
+    // Select a reading position near the older boundary, but leave an assistant paragraph visible.
+    await port.evaluate((node) => {
+      node.scrollTop = 160;
+    });
+    const finish = await older.promise;
+    const anchor = await port.evaluate((node) => {
+      const top = node.getBoundingClientRect().top;
+      for (const row of node.querySelectorAll(':scope > [data-item]')) {
+        const box = [...row.querySelectorAll('*')].find(
+          (element) => element.getBoundingClientRect().height > 0,
+        );
+        if (box && box.getBoundingClientRect().bottom > top) {
+          window.historyAnchor = box;
+          window.historyRow = row;
+          return { offset: box.getBoundingClientRect().top - top, id: row.dataset.item };
+        }
+      }
+      throw new Error('no visible reading anchor');
+    });
+    notify(
+      { type: 'message.added', item: message(41, 'New question', true) },
+      { type: 'tail.updated', closed: false },
+      { type: 'execution.updated', execution_id: 'active', held_input_ids: [], retry: null },
+      {
+        type: 'session.updated',
+        session: { ...session, status: 'running', active_started_at: date },
+        revision: '2',
+      },
+      { type: 'message.started', item: { ...message(42, 'New reply'), open_text: [0] } },
+    );
+    await page.locator('[data-item="item-42"]').waitFor({ state: 'attached' });
+    const before = await port.evaluate(
+      (node) => window.historyAnchor.getBoundingClientRect().top - node.getBoundingClientRect().top,
+    );
+    assert.ok(
+      Math.abs(before - anchor.offset) < 2,
+      'new replies do not pull an older reading position to the tail',
+    );
+    finish();
+    await page.locator('[data-item="item-1"]').waitFor({ state: 'attached' });
+    await page.waitForFunction(() => document.querySelectorAll('#conversation > [data-item]').length === 42);
+    const after = await port.evaluate((node) => ({
+      offset: window.historyAnchor.getBoundingClientRect().top - node.getBoundingClientRect().top,
+      same:
+        window.historyAnchor.isConnected &&
+        window.historyRow === node.querySelector(`[data-item="${window.historyRow.dataset.item}"]`),
+    }));
+    assert.ok(after.same);
+    assert.ok(
+      Math.abs(after.offset - anchor.offset) < 2,
+      'prepending leaves the same reading anchor at the same screen offset',
+    );
+    assert.equal(requests.filter(({ method }) => method === 'session/history').length, 2);
+    assert.deepEqual(errors, []);
+  } finally {
+    await browser.close();
   }
-  await page.waitForFunction(
-    () => Number(document.querySelector('.conversation-list')?.dataset.messageCount) === 6,
-  );
-  await frames();
-  assert.equal(
-    await host.evaluate((node) => node.scrollTop),
-    beforeAppend,
-    'Holding the thumb immediately pauses following when a new reply arrives',
-  );
-  await page.mouse.move(box.x + box.width / 2, viewport.y + box.height / 2);
-  await frames();
-  assert.equal(
-    calls.filter((call) => call.method === 'session/history' && call.params.position.kind === 'before')
-      .length,
-    0,
-    'Dragging at the older boundary defers fetching until release',
-  );
-  await page.mouse.up();
-  await page.waitForFunction(
-    () => Number(document.querySelector('.conversation-list')?.dataset.messageCount) > 6,
-  );
-  assert.equal(
-    calls.filter((call) => call.method === 'session/history' && call.params.position.kind === 'before')
-      .length,
-    1,
-    'Releasing the thumb starts one older page',
-  );
-  assert.deepEqual(errors, []);
-  console.log('PASS history: thumb dragging defers older-page fetch until release');
-} finally {
-  await browser.close();
-}
+});

@@ -1,88 +1,11 @@
-//! Exercise current Goal operations after a historical database conversion.
 use ash_agent::AgentConfig;
-use ash_app::{App, AppConfig, GoalAction, GoalRecord, Models};
-use ash_core::{
-    BranchId, ItemBody, ItemId, ModelClient, ModelEvent, ModelId, ModelRequest, ModelStream,
-    ProtocolError, SessionId, StopReason,
-};
-use futures::StreamExt;
+use ash_core::{BranchId, ItemId, ModelId, SessionId};
 use serde_json::json;
-use std::{
-    collections::{HashMap, VecDeque},
-    path::Path,
-    sync::{Arc, Mutex},
-    time::Duration,
-};
-use tokio::sync::Notify;
-
-#[derive(Default)]
-struct Model {
-    requests: Mutex<Vec<ModelRequest>>,
-    steps: Mutex<HashMap<SessionId, VecDeque<Vec<ModelEvent>>>>,
-    holds: Mutex<HashMap<SessionId, Arc<Notify>>>,
-    started: Notify,
-}
-impl ModelClient for Model {
-    fn stream(&self, request: ModelRequest) -> Result<ModelStream, ProtocolError> {
-        let session = request.session_id.unwrap();
-        let events = self
-            .steps
-            .lock()
-            .unwrap()
-            .get_mut(&session)
-            .and_then(VecDeque::pop_front)
-            .unwrap_or_else(|| vec![ModelEvent::Text("confirmed fact".into())]);
-        let hold = self.holds.lock().unwrap().remove(&session);
-        self.requests.lock().unwrap().push(request);
-        self.started.notify_one();
-        Ok(Box::pin(
-            futures::stream::once(async move {
-                if let Some(hold) = hold {
-                    hold.notified().await;
-                }
-                futures::stream::iter(
-                    events
-                        .into_iter()
-                        .chain([ModelEvent::Stop(StopReason::EndTurn)])
-                        .map(Ok),
-                )
-            })
-            .flatten(),
-        ))
-    }
-}
-impl Model {
-    fn calls(&self) -> usize {
-        self.requests.lock().unwrap().len()
-    }
-}
-async fn open(data: &Path, model: Arc<Model>) -> App {
-    let models = Models::from_config(serde_json::from_value(json!({
-        "providers":{"fixture":{"models":{"model":{"protocol":"openai","context_window":200000}}}}
-    })).unwrap()).unwrap().with_client("fixture/model", model).unwrap();
-    App::open(
-        AppConfig {
-            data_dir: data.into(),
-            ..Default::default()
-        },
-        Arc::new(models),
-    )
-    .await
-    .unwrap()
-}
-async fn set(app: &App, session: SessionId, revision: u64, action: GoalAction) -> GoalRecord {
-    app.update_goal(session, revision, action).await.unwrap()
-}
-fn create(content: &str) -> GoalAction {
-    GoalAction::Create {
-        content: content.into(),
-    }
-}
+use std::{path::Path, time::Duration};
 #[tokio::test]
-async fn migrated_schema_twenty_five_preserves_real_history_and_supports_goal_transactions() {
+async fn migrated_schema_twenty_five_preserves_real_history_and_goal_schema() {
     let directory = tempfile::tempdir().unwrap();
     let data = directory.path().join("data");
-    let model = Arc::new(Model::default());
     std::fs::create_dir_all(&data).unwrap();
     std::fs::write(data.join("ash.lock"), "").unwrap();
     let session = SessionId::new();
@@ -92,21 +15,6 @@ async fn migrated_schema_twenty_five_preserves_real_history_and_supports_goal_tr
     let execution = ash_core::TurnId::new();
     let part = ItemId::new();
     let agent_config = AgentConfig::new(ModelId::new("fixture/model"), None, None);
-    let expected_session = ash_app::Session {
-        id: session,
-        project_id: project,
-        parent_id: None,
-        root_id: session,
-        selected_branch_id: branch,
-        name: "fixture".into(),
-        title: None,
-        config: agent_config.clone(),
-        archived: false,
-        revision: 0,
-        origin: None,
-        created_at: "t".into(),
-        updated_at: "t".into(),
-    };
     {
         let c = rusqlite::Connection::open(data.join("ash.sqlite3")).unwrap();
         c.execute_batch(&[include_str!("../src/v27/storage/schema27/base.sql"),include_str!("../src/v27/storage/schema27/messages.sql"),include_str!("../src/v27/storage/schema27/bots.sql"),include_str!("../src/v27/storage/schema27/operations.sql"),include_str!("../src/v27/storage/schema27/workspaces.sql"),"PRAGMA user_version=25; COMMIT; PRAGMA foreign_keys=ON; BEGIN; PRAGMA defer_foreign_keys=ON;"].concat()).unwrap();
@@ -150,16 +58,9 @@ async fn migrated_schema_twenty_five_preserves_real_history_and_supports_goal_tr
         .unwrap();
         c.execute_batch("COMMIT;").unwrap();
     }
-    let config = AppConfig {
-        data_dir: data.clone(),
-        ..Default::default()
-    };
-    let error = match App::open(config, Arc::new(Models::from_config(serde_json::from_value(json!({
-        "providers":{"fixture":{"models":{"model":{"protocol":"openai","context_window":200000}}}}
-    })).unwrap()).unwrap())).await {
-        Ok(_) => panic!("schema 25 was accepted without migration"),
-        Err(error) => error.to_string(),
-    };
+    let lock = ash_migrate::LockedDirectory::acquire(&data).unwrap();
+    let error = lock.open_database().unwrap_err().to_string();
+    drop(lock);
     assert!(error.contains("unsupported database schema 25"), "{error}");
     for version in [26, 27] {
         let result = tokio::time::timeout(
@@ -219,36 +120,19 @@ async fn migrated_schema_twenty_five_preserves_real_history_and_supports_goal_tr
         .next()
         .unwrap()
         .is_some());
-    drop(db);
-    let app = open(&data, model.clone()).await;
+    let stored: String = db
+        .query_row(
+            "SELECT config FROM sessions WHERE id=?1",
+            [session.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
     assert_eq!(
-        app.session(session).await.unwrap().session,
-        expected_session
+        serde_json::from_str::<AgentConfig>(&stored).unwrap(),
+        agent_config
     );
-    let history = app.export_history(session).await.unwrap();
-    assert_eq!(history.len(), 1);
-    assert_eq!(history[0].0.id, execution);
-    assert_eq!(history[0].1.len(), 2);
-    assert_eq!(history[0].1[0].id, input);
-    assert!(
-        matches!(&history[0].1[0].body,ItemBody::Message {source:ash_core::MessageSource::User,content,..} if matches!(content.as_slice(),[ash_core::MessageContent::Text {text}] if text=="historical request"))
-    );
-    assert_eq!(history[0].1[1].id, part);
-    assert!(
-        matches!(&history[0].1[1].body,ItemBody::Message {source:ash_core::MessageSource::Assistant,content,..} if matches!(content.as_slice(),[ash_core::MessageContent::Text {text}] if text=="confirmed fact"))
-    );
-
-    assert_eq!(app.goal(session).await.unwrap().revision, 0);
-    let created = set(&app, session, 0, create("post-migration task")).await;
-    assert_eq!(app.goal(session).await.unwrap(), created);
-    let cleared = set(&app, session, 1, GoalAction::Clear {}).await;
-    assert_eq!(cleared.revision, 2);
-    assert!(cleared.goal.is_none());
-    assert_eq!(app.export_history(session).await.unwrap(), history);
-    assert_eq!(
-        model.calls(),
-        0,
-        "migration and Goal transactions never authorize work"
-    );
-    app.shutdown().await.unwrap();
+    for (item, needle) in [(input, "historical request"), (part, "confirmed fact")] {
+        let body:String=db.query_row("SELECT json_extract(body,'$.content[0].text') FROM items WHERE id=?1 AND turn_id=?2",rusqlite::params![item.to_string(),execution.to_string()],|r|r.get(0)).unwrap();
+        assert_eq!(body, needle);
+    }
 }

@@ -1,6 +1,6 @@
 import { createEffect, createMemo, onCleanup, Show } from 'solid-js';
 import { Portal } from 'solid-js/web';
-import { actions } from '../actions';
+import { copyText } from '../clipboard';
 import type { CodeHighlighter } from '../highlight';
 import { Icon } from './icon';
 import { IconButton } from './icon-button';
@@ -61,7 +61,7 @@ export function MarkdownCode(props: { code: HTMLElement; revision: number; strea
           data-copy-code
           aria-label="复制代码"
           tooltip="复制代码"
-          onClick={() => actions.copyText(source().text)}
+          onClick={() => copyText(source().text)}
         >
           <Icon name="copy" />
         </IconButton>

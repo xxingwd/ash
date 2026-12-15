@@ -1,9 +1,7 @@
-/* FileTree owns virtual row geometry and the external position of the shared icon link.
-   Explorer rows reserve a full compact/touch action; Git-only rows retain their 26px geometry. */
+/* Each virtual row gets its height from FileTree; reserve room for the separate download action. */
 .entry {
   position: absolute;
   inset-inline: 0;
-  height: 26px;
 }
 .menuTrigger {
   display: block;
@@ -11,11 +9,8 @@
 }
 .row {
   top: 0;
-}
-.entry[data-download],
-.downloadable {
-  height: var(--control-height-compact);
-  min-height: var(--control-height-compact);
+  padding-block: 0;
+  padding-inline-end: var(--control-radius);
 }
 .downloadable {
   padding-inline-end: calc(var(--control-height-compact) + var(--space-1));
@@ -26,12 +21,6 @@
   inset-inline-end: 0;
 }
 @media (pointer: coarse), (max-width: 1050px) {
-  .entry,
-  .entry[data-download],
-  .downloadable {
-    height: var(--control-height-touch);
-    min-height: var(--control-height-touch);
-  }
   .downloadable {
     padding-inline-end: calc(var(--control-height-touch) + var(--space-1));
   }

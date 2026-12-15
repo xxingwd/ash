@@ -1,37 +1,57 @@
 //! Run with `cargo run -p ash-app --example collaboration` (isolated temp SQLite, no network).
 //! The program is a trusted host acting on behalf of its root Session, not a model tool.
-use ash_app::{
-    AgentProfile, AgentTask, App, AppConfig, CreateAgent, Models, OperationId, WaitAgents,
-};
+use ash_app::{AgentMessage, App, AppConfig, ChildRequest, ChildSource, Models};
 use ash_core::{
-    CancellationToken, ItemId, ModelClient, ModelEvent, ModelRequest, ModelStream, ProtocolError,
-    SessionId, StopReason,
+    ItemId, ModelClient, ModelEvent, ModelRequest, ModelStream, ProtocolError, SessionId,
+    StopReason,
 };
 use std::sync::Arc;
 
-struct DemoModel;
+struct DemoModel {
+    started: tokio::sync::Notify,
+    release: Arc<tokio::sync::Notify>,
+}
 impl ModelClient for DemoModel {
     fn stream(&self, request: ModelRequest) -> Result<ModelStream, ProtocolError> {
-        if request
+        use futures::StreamExt;
+        let owner = request
             .context
             .current()
-            .is_some_and(|(input, _)| input.text() == "hold")
-        {
-            return Ok(Box::pin(futures::stream::pending()));
+            .is_some_and(|(input, _)| input.text() == "Compare two approaches");
+        let release = self.release.clone();
+        if owner {
+            self.started.notify_one();
         }
-        Ok(Box::pin(futures::stream::iter([
-            Ok(ModelEvent::Text("checked the supplied task".into())),
-            Ok(ModelEvent::Stop(StopReason::EndTurn)),
-        ])))
+        Ok(Box::pin(
+            futures::stream::once(async move {
+                if owner {
+                    release.notified().await;
+                }
+                Ok(ModelEvent::Usage(ash_core::ModelUsage {
+                    input_tokens: Some(4),
+                    output_tokens: Some(1),
+                    complete: true,
+                    ..Default::default()
+                }))
+            })
+            .chain(futures::stream::iter([
+                Ok(ModelEvent::Text("checked the supplied task".into())),
+                Ok(ModelEvent::Stop(StopReason::EndTurn)),
+            ])),
+        ))
     }
 }
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let directory = tempfile::tempdir()?;
+    let model = Arc::new(DemoModel {
+        started: Default::default(),
+        release: Default::default(),
+    });
     let models = Models::from_config(serde_json::from_value(serde_json::json!({
         "providers": {"demo": {"models": {"model": {"protocol": "openai", "context_window": 200000}}}}
-    }))?)?.with_client("demo/model", Arc::new(DemoModel))?;
+    }))?)?.with_client("demo/model", model.clone())?;
     let app = App::open(
         AppConfig {
             data_dir: directory.path().join("data"),
@@ -44,61 +64,54 @@ async fn main() -> anyhow::Result<()> {
         .create_project(directory.path().into(), Some("isolated demo".into()))
         .await?;
     let owner = SessionId::new();
-    app.create_session(owner, project.id, None, None).await?;
-    let source = ItemId::new();
-    let branch = app.session(owner).await?.session.selected_branch_id;
-    // A real persisted user input supplies provenance without starting a coordinator execution.
-    app.inject(branch, source, "Compare two approaches".into(), None)
-        .await?;
-    let host = app.collaboration(owner, source).await?;
-    let request = |name: &str, input: &str| CreateAgent {
-        name: name.into(),
-        input: input.into(),
-        profile: Some(AgentProfile::Explore),
-        request_id: None,
-    };
-    let operation = OperationId::new();
-    let (left, right) = tokio::try_join!(
-        host.create(operation, request("left", "Inspect approach A")),
-        host.create(OperationId::new(), request("right", "Inspect approach B")),
-    )?;
-    assert_eq!(
-        host.create(operation, request("left", "Inspect approach A"))
-            .await?,
-        left
-    );
-    let ready = host
-        .wait(
-            WaitAgents {
-                agent_ids: Some(vec![left.agent_id, right.agent_id]),
-                timeout: Some(30),
-            },
-            CancellationToken::new(),
+    let item = ItemId::new();
+    let branch_id = app
+        .start_session(
+            owner,
+            project.id,
+            "demo/model".into(),
+            item,
+            "Compare two approaches".into(),
         )
         .await?;
-    println!("first readiness: {:?}", ready.reason);
-    app.drain(owner).await?;
-    host.followup(
-        OperationId::new(),
-        left.agent_id,
-        AgentTask {
-            input: "Summarize the comparison".into(),
-            request_id: None,
+    tokio::time::timeout(std::time::Duration::from_secs(5), model.started.notified()).await?;
+    let source = ChildSource {
+        scope: ash_app::session_publication::BranchScope {
+            session_id: owner,
+            branch_id,
         },
-    )
+        item,
+    };
+    let request = |name: &str, input: &str| ChildRequest {
+        source,
+        name: name.into(),
+        input: input.into(),
+        child: SessionId::new(),
+        input_item: ItemId::new(),
+        workspace: None,
+    };
+    let first = request("left", "Inspect approach A");
+    let (left, right) = tokio::try_join!(
+        app.create_child(first.clone()),
+        app.create_child(request("right", "Inspect approach B")),
+    )?;
+    assert_eq!(app.create_child(first).await?, left);
+    app.send_agent_message(AgentMessage {
+        source,
+        target: left.scope,
+        input_item: ItemId::new(),
+        input: "Summarize the comparison".into(),
+    })
     .await?;
+    model.release.notify_one();
     app.drain(owner).await?;
-    for view in host.list().await? {
+    for child in [left, right] {
+        let view = app.read_session(child.scope.session_id).await?;
         println!(
             "{} {} {:?}",
             view.session.id, view.session.name, view.last_result
         );
     }
-    let held = host
-        .create(OperationId::new(), request("held", "hold"))
-        .await?;
-    host.interrupt(OperationId::new(), held.agent_id).await?;
-    assert!(app.session(held.agent_id).await?.active_turn_id.is_none());
     app.shutdown().await?;
     Ok(())
 }

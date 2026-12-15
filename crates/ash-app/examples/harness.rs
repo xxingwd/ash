@@ -3,9 +3,8 @@
 use ash_agent::{AgentConfig, Profile};
 use ash_app::{App, AppConfig, Harness, Models};
 use ash_core::{
-    define_tool, AshError, ContextUpdate, Extension, ItemBody, ItemId, ModelClient, ModelEvent,
-    ModelId, ModelItem, ModelRequest, ModelStream, PrepareContext, PrepareOutput, ProtocolError,
-    SessionId, StopReason, ToolCallId, ToolProgress, TurnResult,
+    define_tool, ItemId, ModelClient, ModelEvent, ModelId, ModelItem, ModelRequest, ModelStream,
+    ProtocolError, SessionId, StopReason, ToolCallId,
 };
 use std::sync::Arc;
 
@@ -13,6 +12,20 @@ struct OfflineModel;
 
 impl ModelClient for OfflineModel {
     fn stream(&self, request: ModelRequest) -> Result<ModelStream, ProtocolError> {
+        assert_eq!(request.tools.len(), 1);
+        let expected = if request
+            .context
+            .current()
+            .unwrap()
+            .0
+            .text()
+            .starts_with("Inspect")
+        {
+            "inspect"
+        } else {
+            "summarize"
+        };
+        assert_eq!(request.tools[0].name, expected);
         let has_evidence = request.context.current().is_some_and(|(_, items)| {
             items.iter().any(
                 |item| matches!(item.as_ref(), ModelItem::ToolCall(call) if call.result.is_ok()),
@@ -30,26 +43,6 @@ impl ModelClient for OfflineModel {
             Ok(event),
             Ok(ModelEvent::Stop(StopReason::EndTurn)),
         ])))
-    }
-}
-
-struct TaskBrief;
-
-#[async_trait::async_trait]
-impl Extension for TaskBrief {
-    fn id(&self) -> &str {
-        "demo-brief"
-    }
-
-    async fn prepare(&self, _: &PrepareContext<'_>) -> Result<PrepareOutput, AshError> {
-        Ok(PrepareOutput {
-            sections: vec![ContextUpdate::Section {
-                source: self.id().into(),
-                key: "guidance".into(),
-                text: Some("Use only the tools selected by this consumer's definition.".into()),
-            }],
-            tools: None,
-        })
     }
 }
 
@@ -98,7 +91,7 @@ async fn main() -> anyhow::Result<()> {
             ..Default::default()
         },
         Arc::new(models),
-        Harness::custom(vec![inspect, summarize], vec![Arc::new(TaskBrief)]),
+        Harness::custom(vec![inspect, summarize], vec![]),
     )
     .await?;
     let project = app
@@ -123,27 +116,21 @@ async fn main() -> anyhow::Result<()> {
     for (session, definition, task) in consumers {
         app.create_session_with_config(session, project.id, definition)
             .await?;
-        let branch = app.session(session).await?.session.selected_branch_id;
-        app.followup(branch, ItemId::new(), task.into(), None)
-            .await?;
+        let branch = app.read_session(session).await?.session.selected_branch_id;
+        app.send(
+            branch,
+            ItemId::new(),
+            task.into(),
+            ash_core::InputMode::Followup,
+        )
+        .await?;
         app.drain(session).await?;
-        let view = app.session(session).await?;
+        let result = app.read_session(session).await?.last_result;
         anyhow::ensure!(
-            view.last_result == Some(TurnResult::Stopped(StopReason::EndTurn)),
-            "consumer failed: {:?}",
-            view.last_result
+            result == Some(ash_app::session_publication::ExecutionResult::Done),
+            "consumer failed {result:?}"
         );
-        let history = app.export_history(session).await?;
-        for item in history.iter().flat_map(|(_, items)| items) {
-            if let ItemBody::Tool {
-                name,
-                progress: ToolProgress::Finished { result: Ok(_), .. },
-                ..
-            } = &item.body
-            {
-                println!("{session}: confirmed {name} tool evidence");
-            }
-        }
+        println!("{session} completed {task}");
     }
     app.shutdown().await?;
     Ok(())

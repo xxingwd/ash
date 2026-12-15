@@ -663,6 +663,7 @@ async fn inspect_rejection_retains_host_error_and_usage_without_confirming_respo
                     }
                     EngineEvent::Inspect { .. }
                     | EngineEvent::Inbox { .. }
+                    | EngineEvent::Retry { .. }
                     | EngineEvent::CloseInbox { .. }
                     | EngineEvent::Stage { .. }
                     | EngineEvent::Commit(_)

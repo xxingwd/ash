@@ -1,5 +1,5 @@
 import { createMemo, For, onCleanup, Show } from 'solid-js';
-import type { ComposerAttachment } from '../session-view';
+import type { ComposerAttachment } from '../composer-input';
 import { createListMotion } from '../list-motion';
 import { FileIcon } from './file-icon';
 import { Icon } from './icon';

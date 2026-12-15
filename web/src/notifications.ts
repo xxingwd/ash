@@ -1,12 +1,18 @@
 import { createSignal } from 'solid-js';
-import { openedSessionId } from './store';
+import type { Accessor } from 'solid-js';
 import { setNotice } from './overlays';
 import { sessionPath } from './navigation';
 import { createNotificationClient } from './notification-client';
-export { completionText } from './session-completion';
 
+let viewing: Accessor<string | undefined> | undefined;
+export function bindNotificationSession(sessionId: Accessor<string | undefined>) {
+  viewing = sessionId;
+  return () => {
+    if (viewing === sessionId) viewing = undefined;
+  };
+}
 const client = createNotificationClient({
-  isViewing: (id) => openedSessionId() === id,
+  isViewing: (id) => viewing?.() === id,
   sessionUrl: sessionPath,
   onError: setNotice,
 });
@@ -18,4 +24,4 @@ export const notificationsEnabled = () => state().choice === true;
 export const enableNotifications = client.enable;
 export const refreshNotificationPermission = client.refresh;
 export const requestNotificationsOnFirstOpen = client.install;
-export const notifyCompletion = client.notifyCompletion;
+export const showCompletion = client.showCompletion;

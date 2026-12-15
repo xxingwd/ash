@@ -22,7 +22,7 @@ const png = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aN1cAAAAASUVORK5CYII=',
   'base64',
 );
-const output = page.locator('[data-turn="render-session-turn"] .assistant-message');
+const output = page.locator('[data-item="render-session-output"]');
 const tasks = output.locator('.markdown .task-check');
 const attachments = page.locator('#composer .composer-attachments');
 const hideTerminal = page.getByRole('button', { name: '隐藏终端面板', exact: true });
@@ -91,7 +91,7 @@ async function checkIcons() {
 }
 
 try {
-  const { sockets } = await mockTextConversation(page, markdown);
+  const calls = await mockTextConversation(page, markdown);
   await page.routeWebSocket('**/api/workspace/terminal?*', (socket) => {
     terminalConnections++;
     socket.onClose(() => terminalClosures++);
@@ -187,8 +187,8 @@ try {
   await page.keyboard.press('Control+Backquote');
   await page.locator('.terminal-pane[data-status="connected"]').waitFor();
   assert.equal(terminalConnections, 2, 'Restoring the dock reattaches to its terminal');
-  assert.equal(sockets.calls.filter(({ method }) => method === 'terminal/create').length, 1);
-  assert.equal(sockets.calls.filter(({ method }) => method === 'terminal/stop').length, 0);
+  assert.equal(calls.filter(({ method }) => method === 'terminal/create').length, 1);
+  assert.equal(calls.filter(({ method }) => method === 'terminal/stop').length, 0);
   await hideTerminal.click();
   for (const [name] of files) {
     await attachments.getByRole('button', { name: `移除 ${name}`, exact: true }).click();

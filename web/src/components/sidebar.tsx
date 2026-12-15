@@ -2,18 +2,23 @@ import { preserveListMoves } from '../list-moves';
 import { ScrollArea } from './scroll-area';
 import { Collapsible } from '@kobalte/core/collapsible';
 import { Drawer } from './drawer';
-import { RowMenu, closeContextMenu } from './context-menu';
-import {
-  closeDrawer,
-  openProjectDialog,
-  openSettings,
-  openCommandPalette,
-  setArchiveBatchTarget,
-} from '../overlays';
+import { closeContextMenu, RowMenu, type RowMenuAction } from './context-menu';
+import { closeDrawer, openProjectDialog, openSettings, openCommandPalette } from '../overlays';
 import { Button } from '@kobalte/core/button';
 import { Link } from '@kobalte/core/link';
-import { actions } from '../actions';
-import { createEffect, createMemo, createSignal, For, on, onCleanup, onMount, Show } from 'solid-js';
+import {
+  createEffect,
+  createUniqueId,
+  createMemo,
+  createSignal,
+  For,
+  on,
+  onCleanup,
+  onMount,
+  Show,
+  type Accessor,
+  type JSX,
+} from 'solid-js';
 import {
   DragDropProvider,
   DragOverlay,
@@ -21,29 +26,15 @@ import {
   createDroppable,
   useDragDropContext,
 } from '@thisbeyond/solid-dnd';
-import {
-  facts,
-  header,
-  isRunning,
-  openedSession,
-  openedSessionId,
-  phaseLabel,
-  projectName,
-  projectRegistry,
-  projectOrderBusy,
-  projects,
-  sessionsByProject,
-  ui,
-  unread,
-  recentSessions,
-  visibleSessionIds,
-  previewSessionId,
-} from '../store';
-import { subscriptions } from '../subscriptions';
+import { projectName, visibleSessionIds } from '../store';
+import { boardPath, botsPath } from '../navigation';
+import { catalogSessionOrder } from '../board';
+import { catalogChildren } from '../session-catalog';
 import { createDelayedLoading } from '../delayed-loading';
 import type { Project } from '../protocol';
-import { SessionGroup } from './session-group';
-import { Icon, Spinner } from './icon';
+import { SessionCounts, SessionGroup } from './session-group';
+import { Icon } from './icon';
+import { SessionStatus } from './session-status';
 import { IconButton } from './icon-button';
 import { FileIcon } from './file-icon';
 import { Brand } from './brand';
@@ -52,44 +43,148 @@ import { toggleSide } from '../layout';
 import { projectCollapsed, createSessionLimit, setProjectCollapsed } from '../sidebar-state';
 import { shortcutLabel } from '../shortcuts';
 import { PanelLeftClose } from 'lucide-solid';
-import { botEnabled, botName } from '../bots-api';
-import { useBots } from './bots';
 
-function SessionStatus(props: { view: Parameters<typeof phaseLabel>[0]; unread: boolean }) {
-  const busy = () => isRunning(props.view ?? undefined);
+type SidebarSession = {
+  id: string;
+  project_id: string;
+  parent_id: string | null;
+  title: string | null;
+  name: string;
+  archived: boolean;
+  updated_at: string;
+  status: 'idle' | 'running' | 'stopping';
+};
+
+export type SidebarDirectory = {
+  projects: Accessor<readonly Project[]>;
+  sessions: Accessor<readonly SidebarSession[]>;
+  ready: Accessor<boolean>;
+  selected: Accessor<{ id?: string; rootId?: string } | undefined>;
+  openProject: (project: Project) => void;
+  openSession: (id: string) => void;
+  sessionMenu: (
+    id: string,
+    batch?: { projectId: string; ids: readonly string[]; projectFocus?: HTMLElement },
+  ) => readonly RowMenuAction[];
+  projectMenu: (project: Project) => readonly RowMenuAction[];
+  unread: (id: string) => boolean;
+  reorderProject?: (id: string, before: string | null) => void;
+  orderBusy?: Accessor<boolean>;
+};
+
+export function Sidebar(props: {
+  directory: SidebarDirectory;
+  mode: 'session' | 'board' | 'bots';
+  openMode: (mode: 'session' | 'board' | 'bots') => void;
+  botMenu?: JSX.Element;
+  directoryActions?: JSX.Element;
+}) {
+  const directory = props.directory;
+  const children = createMemo(() => catalogChildren(directory.sessions()));
+  const modes = [
+    { id: 'session', path: '/', label: '项目' },
+    { id: 'board', path: boardPath(), label: '看板' },
+    { id: 'bots', path: botsPath(), label: 'Bot' },
+  ] as const;
+  const [rangeVersion, setRangeVersion] = createSignal(0);
+  let viewport!: HTMLDivElement;
   return (
-    <>
-      <Show when={props.unread}>
-        <span
-          class="session-state unread"
-          role="img"
-          aria-label="执行结束，有未读消息"
-          title="执行结束，有未读消息"
+    <SidebarFrame
+      footer={
+        <Button
+          onClick={() => openSettings()}
+          id="show-settings"
+          class="rail-link"
+          type="button"
+          title="打开全局设置"
         >
-          <span class="unread-dot" />
-        </span>
+          <Icon name="settings" />
+          设置
+        </Button>
+      }
+    >
+      <nav class="mode-switch" aria-label="导航模式">
+        <For each={modes}>
+          {(mode) => (
+            <Link
+              href={mode.path}
+              class="mode-tab"
+              aria-current={props.mode === mode.id ? 'page' : undefined}
+              onClick={(event) => {
+                if (event.button || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+                event.preventDefault();
+                if (props.mode !== mode.id) props.openMode(mode.id);
+                else closeDrawer();
+              }}
+            >
+              {mode.label}
+            </Link>
+          )}
+        </For>
+      </nav>
+      <Button
+        onClick={() => openCommandPalette()}
+        id="show-commands"
+        class="sidebar-search"
+        type="button"
+        title="搜索会话与命令"
+      >
+        <Icon name="search" />
+        <span>搜索</span>
+        <span class="shortcut-hint">{shortcutLabel('commandPalette')}</span>
+      </Button>
+      <Show
+        when={props.mode === 'bots'}
+        fallback={
+          <ScrollArea
+            role="navigation"
+            onScroll={() => closeContextMenu(false)}
+            ref={(element) => {
+              viewport = element;
+              preserveListMoves(element);
+            }}
+            id="project-list"
+            aria-label="项目列表"
+          >
+            <RecentSessions directory={directory} childrenByParent={children} />
+            <SessionGroup
+              preference="ash.sidebar.projects.collapsed"
+              title="项目"
+              onCollapse={() => setRangeVersion((version) => version + 1)}
+              action={
+                <IconButton
+                  onClick={openProjectDialog}
+                  id="add-project"
+                  class="icon-button sidebar-add new-session"
+                  type="button"
+                  aria-label="添加项目"
+                  tooltip="添加项目"
+                >
+                  <Icon name="plus" />
+                </IconButton>
+              }
+            >
+              <DragDropProvider>
+                <ProjectList
+                  viewport={() => viewport}
+                  rangeVersion={rangeVersion()}
+                  directory={directory}
+                  childrenByParent={children}
+                />
+              </DragDropProvider>
+            </SessionGroup>
+            {props.directoryActions}
+          </ScrollArea>
+        }
+      >
+        {props.botMenu}
       </Show>
-      <Show when={busy()}>
-        <span
-          class="session-state loading"
-          role="img"
-          aria-label={phaseLabel(props.view)}
-          title={phaseLabel(props.view)}
-        >
-          <Spinner />
-        </span>
-      </Show>
-    </>
+    </SidebarFrame>
   );
 }
 
-export function Sidebar() {
-  const botMode = createMemo(() => {
-    header.version();
-    return ui.surface.kind === 'bots';
-  });
-  const [rangeVersion, setRangeVersion] = createSignal(0);
-  let viewport!: HTMLDivElement;
+/** Shared project rail and modal drawer; directory and actions come from the caller. */
+export function SidebarFrame(props: { children: JSX.Element; footer: JSX.Element }) {
   return (
     <Drawer name="projects" class={`left-rail ${styles.root}`} label="项目与会话导航">
       <header class="sidebar-header">
@@ -113,301 +208,44 @@ export function Sidebar() {
           </IconButton>
         </div>
       </header>
-      <nav class="mode-switch" aria-label="导航模式">
-        <Link
-          href="/"
-          class="mode-tab"
-          aria-current={(() => {
-            header.version();
-            return ui.surface.kind === 'session' ? 'page' : undefined;
-          })()}
-          onClick={(event) => {
-            if (event.button || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
-            event.preventDefault();
-            actions.showSessions();
-          }}
-        >
-          项目
-        </Link>
-        <Link
-          href="/board"
-          class="mode-tab"
-          aria-current={(() => {
-            header.version();
-            return ui.surface.kind === 'board' ? 'page' : undefined;
-          })()}
-          onClick={(event) => {
-            if (event.button || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
-            event.preventDefault();
-            actions.showBoard();
-          }}
-        >
-          看板
-        </Link>
-        <Link
-          href="/bots"
-          class="mode-tab"
-          aria-current={botMode() ? 'page' : undefined}
-          onClick={(event) => {
-            if (event.button || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
-            event.preventDefault();
-            actions.showBots();
-          }}
-        >
-          Bot
-        </Link>
-      </nav>
-      <Button
-        onClick={() => openCommandPalette()}
-        id="show-commands"
-        class="sidebar-search"
-        type="button"
-        title="搜索会话与命令"
-      >
-        <Icon name="search" />
-        <span>搜索</span>
-        <span class="shortcut-hint">{shortcutLabel('commandPalette')}</span>
-      </Button>
-      <Show
-        when={botMode()}
-        fallback={
-          <ScrollArea
-            role="navigation"
-            onScroll={() => closeContextMenu(false)}
-            ref={(element) => {
-              viewport = element;
-              preserveListMoves(element);
-            }}
-            id="project-list"
-            aria-label="项目列表"
-          >
-            <RecentSessions />
-            <SessionGroup
-              preference="ash.sidebar.projects.collapsed"
-              title="项目"
-              onCollapse={() => setRangeVersion((version) => version + 1)}
-              action={
-                <IconButton
-                  onClick={openProjectDialog}
-                  id="add-project"
-                  class="icon-button sidebar-add new-session"
-                  type="button"
-                  aria-label="添加项目"
-                  tooltip="添加项目"
-                >
-                  <Icon name="plus" />
-                </IconButton>
-              }
-            >
-              <DragDropProvider>
-                <ProjectList viewport={() => viewport} rangeVersion={rangeVersion()} />
-              </DragDropProvider>
-            </SessionGroup>
-          </ScrollArea>
-        }
-      >
-        <BotMenu />
-      </Show>
-      <div class="left-rail-footer">
-        <Button
-          onClick={() => openSettings()}
-          id="show-settings"
-          class="rail-link"
-          type="button"
-          title="打开全局设置"
-        >
-          <Icon name="settings" />
-          设置
-        </Button>
-      </div>
+      {props.children}
+      <div class="left-rail-footer">{props.footer}</div>
     </Drawer>
   );
 }
-function BotMenu() {
-  const manager = useBots();
-  const loading = createDelayedLoading(() => manager.listLoading() && !manager.loaded());
-  const selectedId = createMemo(() => {
-    header.version();
-    return ui.surface.kind === 'bots' ? ui.surface.rootId : undefined;
-  });
-  const selectedSessionRoot = createMemo(() => {
-    header.version();
-    return openedSession()?.root_id ?? openedSessionId();
-  });
-  return (
-    <ScrollArea role="navigation" id="bot-list" aria-label="Bot 列表">
-      <div class={styles.botHeading}>
-        <h2>Bot 列表</h2>
-        <IconButton
-          class="icon-button"
-          aria-label="刷新 Bot 与频道"
-          tooltip="刷新 Bot 与频道"
-          disabled={manager.listLoading() || manager.busy() || manager.channelsLoading()}
-          onClick={() => {
-            void manager.load();
-            void manager.refreshChannels();
-          }}
-        >
-          <Icon name="refresh" />
-        </IconButton>
-        <IconButton
-          class="icon-button"
-          aria-label="新建 Bot"
-          tooltip="新建 Bot"
-          disabled={!manager.loaded()}
-          onClick={(event) => manager.setDialog({ kind: 'create', opener: event.currentTarget })}
-        >
-          <Icon name="plus" />
-        </IconButton>
-      </div>
-      <Show when={manager.listError()}>
-        <p class="form-error" role="alert">
-          {manager.listError()}
-        </p>
-      </Show>
-      <Show
-        when={manager.loaded()}
-        fallback={
-          <Show when={loading()}>
-            <p class="empty-copy" role="status">
-              正在加载 Bot…
-            </p>
-          </Show>
-        }
-      >
-        <div class="session-list recent-sessions" ref={preserveListMoves}>
-          <For each={manager.ids()} fallback={<p class="empty-copy">还没有 Bot。点击 + 新建 Bot。</p>}>
-            {(id) => {
-              const bot = () => manager.find(id)!;
-              const selected = () => selectedId() === id;
-              const hasUnread = () => {
-                projects.version();
-                return unread.has(id);
-              };
-              return (
-                <div>
-                  <div class="session-heading" classList={{ selected: selected() }}>
-                    <Button
-                      class="session-row"
-                      classList={{ selected: selected() }}
-                      type="button"
-                      data-bot={id}
-                      aria-current={
-                        selected() && selectedSessionRoot() === id && !bot().threads.length
-                          ? 'true'
-                          : undefined
-                      }
-                      title={botName(bot())}
-                      onClick={() => actions.openBot(bot().workspace, id)}
-                    >
-                      <span class="session-title" data-bot-name>
-                        {botName(bot())}
-                      </span>
-                      <Show when={!botEnabled(bot())}>
-                        <span class="session-state" role="img" aria-label="已停用" title="已停用">
-                          <Icon name="stop" />
-                        </span>
-                      </Show>
-                      <SessionStatus view={bot().session} unread={hasUnread()} />
-                    </Button>
-                  </div>
-                  <div
-                    class={`${styles.botSessions} session-list`}
-                    role="group"
-                    aria-label={`${botName(bot())} 的会话`}
-                    ref={preserveListMoves}
-                  >
-                    <BotSessionRow
-                      id={id}
-                      label="网页"
-                      selected={selected() && selectedSessionRoot() === id}
-                      current={bot().threads.length > 0}
-                      open={() => actions.openBot(bot().workspace, id)}
-                    />
-                    <For each={bot().threads.map((thread) => thread.session_id)}>
-                      {(sessionId) => (
-                        <BotSessionRow
-                          id={sessionId}
-                          label={bot().threads.find((thread) => thread.session_id === sessionId)!.name}
-                          selected={selected() && selectedSessionRoot() === sessionId}
-                          current
-                          open={() => actions.openBot(bot().workspace, sessionId, id)}
-                        />
-                      )}
-                    </For>
-                  </div>
-                </div>
-              );
-            }}
-          </For>
-        </div>
-      </Show>
-    </ScrollArea>
-  );
-}
+type SidebarChildren = Accessor<ReadonlyMap<string, readonly string[]>>;
 
-function BotSessionRow(props: {
-  id: string;
-  label: string;
-  selected: boolean;
-  current: boolean;
-  open: () => void;
-}) {
-  const status = () => {
-    projects.version();
-    return facts.sessions.get(props.id);
-  };
-  const hasUnread = () => {
-    projects.version();
-    return unread.has(props.id);
-  };
-  return (
-    <div class="session-heading" classList={{ selected: props.selected }}>
-      <Button
-        class="session-row"
-        classList={{ selected: props.selected }}
-        type="button"
-        data-bot-session={props.id}
-        aria-current={props.selected && props.current ? 'true' : undefined}
-        title={props.label}
-        onClick={props.open}
-      >
-        <span class="session-title">{props.label}</span>
-        <SessionStatus view={status()} unread={hasUnread()} />
-      </Button>
-    </div>
-  );
-}
-
-function RecentSessions() {
+function RecentSessions(props: { directory: SidebarDirectory; childrenByParent: SidebarChildren }) {
   const range = createSessionLimit();
   let list: HTMLDivElement | undefined;
-  const sessions = createMemo(() => {
-    projects.version();
-    return recentSessions();
-  });
-  const project = (id: string) => {
-    projects.version();
-    return projectRegistry.get(facts.sessions.get(id)!.project_id)!;
-  };
-  const visible = createMemo<string[]>((previous) => {
-    const all = sessions();
-    const ids = all.slice(0, range.limit()).map(({ id }) => id);
-    const active = document.activeElement;
-    const id = list?.contains(active)
-      ? active?.closest<HTMLElement>('.session-row')?.dataset.session
-      : undefined;
-    // Retain the focused row's slot through activity updates. Focus alone does
-    // not change list geometry while the user is clicking another row.
-    if (id && !ids.includes(id) && all.some((session) => session.id === id)) {
-      const index = previous.indexOf(id);
-      if (index >= 0) ids.splice(index, 0, id);
-    }
-    return ids;
-  }, []);
+  const projects = createMemo(
+    () =>
+      new Map(
+        props.directory
+          .projects()
+          .filter((project) => !project.archived)
+          .map((project) => [project.id, project]),
+      ),
+  );
+  const sessionIds = createMemo(() =>
+    props.directory
+      .sessions()
+      .filter((row) => !row.archived && !row.parent_id && projects().has(row.project_id))
+      .toSorted(catalogSessionOrder)
+      .map(({ id }) => id),
+  );
+  const sessions = createMemo(() => new Map(props.directory.sessions().map((row) => [row.id, row])));
+  const visible = createMemo(() =>
+    visibleSessionIds(sessionIds(), range.limit(), props.directory.selected()?.rootId ?? null, list),
+  );
   return (
-    <Show when={sessions().length}>
-      <SessionGroup preference="ash.sidebar.recent.collapsed" title="最近" onCollapse={range.reset}>
+    <Show when={sessionIds().length}>
+      <SessionGroup
+        preference="ash.sidebar.recent.collapsed"
+        title="最近"
+        onCollapse={range.reset}
+        unread={sessionIds().filter(props.directory.unread).length}
+      >
         <div
           ref={(element) => {
             list = element;
@@ -415,9 +253,20 @@ function RecentSessions() {
           }}
           class="session-list recent-sessions"
         >
-          <For each={visible()}>{(id) => <SessionRow id={id} project={project(id)} />}</For>
+          <For each={visible()}>
+            {(id) => (
+              <DirectorySessionRow
+                id={id}
+                row={() => sessions().get(id)!}
+                project={projects().get(sessions().get(id)!.project_id)!}
+                source={props.directory}
+                childrenIds={props.childrenByParent().get(id)}
+                bySession={sessions}
+              />
+            )}
+          </For>
         </div>
-        <Show when={visible().length < sessions().length}>
+        <Show when={visible().length < sessionIds().length}>
           <Button class="more-sessions" onClick={range.more}>
             更多会话
           </Button>
@@ -432,7 +281,7 @@ function focusBeforeCollapse(content: HTMLElement | undefined, trigger: HTMLElem
 }
 
 // Keep pointer cancellation cleanup explicit; moving the title starts dragging without a hold delay.
-function createProjectDragSensor(onCancel: () => void) {
+function createProjectDragSensor(onCancel: () => void, orderBusy: Accessor<boolean>) {
   const [, dnd] = useDragDropContext()!;
   const sensor = 'project-pointer';
   let pending: { id: string | number; pointer: number; x: number; y: number; started: boolean } | undefined;
@@ -455,7 +304,7 @@ function createProjectDragSensor(onCancel: () => void) {
     if (!pending || event.pointerId !== pending.pointer) return;
     if (!pending.started) {
       if (Math.hypot(event.clientX - pending.x, event.clientY - pending.y) < 10) return;
-      if (projectOrderBusy()) {
+      if (orderBusy()) {
         finish(false);
         return;
       }
@@ -481,7 +330,7 @@ function createProjectDragSensor(onCancel: () => void) {
       id: sensor,
       activators: {
         pointerdown: (event, id) => {
-          if (event.button !== 0 || pending || projectOrderBusy()) return;
+          if (event.button !== 0 || pending || orderBusy()) return;
           pending = { id, pointer: event.pointerId, x: event.clientX, y: event.clientY, started: false };
           document.addEventListener('pointermove', move, { passive: false });
           document.addEventListener('pointerup', up);
@@ -498,24 +347,38 @@ function createProjectDragSensor(onCancel: () => void) {
   });
 }
 
-function ProjectList(props: { viewport: () => HTMLDivElement; rangeVersion: number }) {
+function ProjectList(props: {
+  viewport: () => HTMLDivElement;
+  rangeVersion: number;
+  directory: SidebarDirectory;
+  childrenByParent: SidebarChildren;
+}) {
   const [state, dnd] = useDragDropContext()!;
   const [before, setBefore] = createSignal<string | null | undefined>();
-  const loading = createDelayedLoading(
-    () => !subscriptions.isReady({ kind: 'projects' }) && !subscriptions.isFailed({ kind: 'projects' }),
-  );
+  const directory = props.directory;
+  const ready = directory.ready;
+  const loading = createDelayedLoading(() => !ready());
+  const rows = createMemo(() => directory.projects().filter((project) => !project.archived));
   const groupedSessions = createMemo(() => {
-    projects.version();
-    return sessionsByProject();
+    const grouped = new Map<string, SidebarSession[]>();
+    for (const session of directory.sessions()) {
+      if (session.archived || session.parent_id) continue;
+      const group = grouped.get(session.project_id);
+      if (group) group.push(session);
+      else grouped.set(session.project_id, [session]);
+    }
+    for (const group of grouped.values()) group.sort(catalogSessionOrder);
+    return grouped;
   });
-  const directories = createMemo(() => {
-    projects.version();
-    return ui.projects.map((project) => project.directory);
-  });
+  const byDirectory = createMemo(() => new Map(rows().map((row) => [row.directory, row])));
+  const bySession = createMemo(() => new Map(directory.sessions().map((row) => [row.id, row])));
+  const reorder = directory.reorderProject;
+  const orderBusy = () => !ready() || !!directory.orderBusy?.();
   let cancelled = false;
-  createProjectDragSensor(() => {
-    cancelled = true;
-  });
+  if (reorder)
+    createProjectDragSensor(() => {
+      cancelled = true;
+    }, orderBusy);
   const insertion = () => {
     const point = state.active.sensor?.coordinates.current;
     const viewport = props.viewport();
@@ -530,7 +393,7 @@ function ProjectList(props: { viewport: () => HTMLDivElement; rangeVersion: numb
       setBefore(undefined);
       return;
     }
-    const candidates = ui.projects.filter((project) => project.id !== state.active.draggableId);
+    const candidates = rows().filter((project) => project.id !== state.active.draggableId);
     const target = candidates.find((project) => {
       const node = state.droppables[project.id]?.node;
       if (!node) return false;
@@ -540,16 +403,16 @@ function ProjectList(props: { viewport: () => HTMLDivElement; rangeVersion: numb
     setBefore(target?.id ?? null);
   };
   dnd.onDragStart(() => {
-    cancelled = projectOrderBusy();
+    cancelled = orderBusy();
     closeContextMenu(false);
   });
   dnd.onDragMove(insertion);
   dnd.onDragEnd(({ draggable }) => {
     const target = before();
-    const index = ui.projects.findIndex((project) => project.id === draggable.id);
-    const next = ui.projects[index + 1]?.id ?? null;
-    if (!cancelled && !projectOrderBusy() && target !== undefined && target !== next)
-      void actions.reorderProject(String(draggable.id), target);
+    const index = rows().findIndex((project) => project.id === draggable.id);
+    const next = rows()[index + 1]?.id ?? null;
+    if (!cancelled && !orderBusy() && index >= 0 && target !== undefined && target !== next)
+      reorder?.(String(draggable.id), target);
     setBefore(undefined);
   });
   createEffect(() => {
@@ -591,10 +454,10 @@ function ProjectList(props: { viewport: () => HTMLDivElement; rangeVersion: numb
     <>
       <div data-sidebar-projects ref={preserveListMoves} classList={{ [styles.dropEnd]: before() === null }}>
         <For
-          each={directories()}
+          each={[...byDirectory().keys()]}
           fallback={
             <Show
-              when={subscriptions.isReady({ kind: 'projects' })}
+              when={ready()}
               fallback={
                 <Show when={loading()}>
                   <p class="empty-copy" role="status">
@@ -614,6 +477,12 @@ function ProjectList(props: { viewport: () => HTMLDivElement; rangeVersion: numb
           {(directory) => (
             <ProjectGroup
               directory={directory}
+              project={() => byDirectory().get(directory)!}
+              source={props.directory}
+              bySession={bySession}
+              childrenByParent={props.childrenByParent}
+              reorder={!!reorder}
+              orderBusy={orderBusy}
               rangeVersion={props.rangeVersion}
               before={before()}
               groupedSessions={groupedSessions}
@@ -626,7 +495,7 @@ function ProjectList(props: { viewport: () => HTMLDivElement; rangeVersion: numb
         style={{ transform: `translateY(${state.active.sensor?.coordinates.delta.y ?? 0}px)` }}
       >
         {(draggable) => (
-          <span>{draggable ? projectName(projectRegistry.get(String(draggable.id))!) : ''}</span>
+          <span>{draggable ? projectName(rows().find((project) => project.id === draggable.id)!) : ''}</span>
         )}
       </DragOverlay>
     </>
@@ -635,20 +504,25 @@ function ProjectList(props: { viewport: () => HTMLDivElement; rangeVersion: numb
 
 function ProjectGroup(props: {
   directory: string;
+  project: Accessor<Project>;
+  source: SidebarDirectory;
+  bySession: Accessor<ReadonlyMap<string, SidebarSession>>;
+  childrenByParent: SidebarChildren;
+  reorder: boolean;
+  orderBusy: Accessor<boolean>;
   rangeVersion: number;
   before?: string | null;
-  groupedSessions: () => ReturnType<typeof sessionsByProject>;
+  groupedSessions: Accessor<ReadonlyMap<string, readonly { id: string; title: string | null }[]>>;
 }) {
-  const project = createMemo(() => {
-    projects.version();
-    return [...projectRegistry.values()].find((project) => project.directory === props.directory)!;
-  });
-  const draggable = createDraggable(project().id);
-  const droppable = createDroppable(project().id);
+  const project = props.project;
+  const source = props.source;
+  const draggable = props.reorder ? createDraggable(project().id) : undefined;
+  const droppable = props.reorder ? createDroppable(project().id) : undefined;
+  const openProject = () => source.openProject(project());
   const name = () => projectName(project());
   let suppressClick = false;
   createEffect(() => {
-    if (draggable.isActiveDraggable) suppressClick = true;
+    if (draggable?.isActiveDraggable) suppressClick = true;
   });
   let projectTrigger: HTMLButtonElement | undefined;
   let projectContent: HTMLDivElement | undefined;
@@ -665,104 +539,88 @@ function ProjectGroup(props: {
   };
   const sessions = () => props.groupedSessions().get(project().id) ?? [];
 
-  const visible = createMemo(() => {
-    projects.version();
-    header.version();
-    const selected =
-      ui.surface.kind === 'board' ? facts.sessions.get(previewSessionId() ?? '') : openedSession();
-    return visibleSessionIds(
-      sessions().map((s) => s.id),
+  const visible = createMemo(() =>
+    visibleSessionIds(
+      sessions().map((session) => session.id),
       range.limit(),
-      selected?.root_id ?? null,
+      source.selected()?.rootId ?? null,
       projectContent,
-    );
-  });
-  const archiveBelow = (id: string, returnFocus: HTMLElement | null) => {
-    const ordered = sessions();
-    const index = ordered.findIndex((session) => session.id === id);
-    if (index < 0) return;
-    const target = {
-      batch: {
-        project_id: project().id,
-        sessions: ordered.slice(index).map(({ id }) => ({
-          session_id: id,
-          expected_revision: facts.sessions.get(id)!.revision,
-        })),
-      },
-      title: ordered[index].title,
-      returnFocus,
-      projectFocus: projectTrigger,
-    };
-    // Let the context menu close before moving focus into the confirmation.
-    setTimeout(() => setArchiveBatchTarget(target), 0);
-  };
+    ),
+  );
   const listId = () => `project-sessions-${encodeURIComponent(props.directory)}`;
+  const heading = () => (
+    <div class="project-heading" data-project-menu={props.directory} ref={draggable?.ref}>
+      <Collapsible.Trigger
+        ref={projectTrigger}
+        data-project-drag={props.reorder ? project().id : undefined}
+        data-project-order-busy={props.reorder ? props.orderBusy() : undefined}
+        onPointerDown={(event: PointerEvent) => {
+          if (event.button !== 0) return;
+          // Let Kobalte's parent trigger handle long-press and cancel it on movement.
+          suppressClick = false;
+          if (!props.orderBusy()) draggable?.dragActivators.onpointerdown?.(event);
+        }}
+        oncapture:click={(event: MouseEvent) => {
+          if (suppressClick && event.detail !== 0) {
+            event.preventDefault();
+            event.stopPropagation();
+          }
+          suppressClick = false;
+        }}
+        onContextMenu={(event: MouseEvent) => {
+          if (draggable?.isActiveDraggable) {
+            event.preventDefault();
+            event.stopPropagation();
+          }
+        }}
+        onKeyDown={(event: KeyboardEvent) => {
+          if (['ArrowLeft', 'ArrowRight'].includes(event.key)) {
+            event.preventDefault();
+            changeExpanded(event.key === 'ArrowRight');
+          }
+        }}
+        class="project-label"
+        type="button"
+        data-project-label={props.directory}
+        aria-label={`${expanded() ? '折叠' : '展开'} ${name()}`}
+        aria-description={props.reorder ? '拖动项目排序' : undefined}
+        title={props.directory}
+      >
+        <FileIcon directory expanded={expanded()} />
+        <span class="project-name">{name()}</span>
+        <SessionCounts
+          unread={sessions().filter(({ id }) => source.unread(id)).length}
+          running={sessions().filter(({ id }) => props.bySession().get(id)?.status !== 'idle').length}
+        />
+      </Collapsible.Trigger>
+      <IconButton
+        class="icon-button sidebar-add new-session"
+        type="button"
+        data-new={props.directory}
+        onClick={openProject}
+        aria-label={`在 ${name()} 中新建会话`}
+        tooltip="新建会话"
+      >
+        <Icon name="plus" />
+      </IconButton>
+    </div>
+  );
   return (
     <Collapsible
       as="section"
       class="project-group"
       classList={{
-        [styles.dragging]: draggable.isActiveDraggable,
+        [styles.dragging]: draggable?.isActiveDraggable,
         [styles.dropBefore]: props.before === project().id,
       }}
-      ref={droppable.ref}
+      ref={droppable?.ref}
       data-project-directory={props.directory}
       open={expanded()}
       onOpenChange={changeExpanded}
       forceMount
     >
-      <RowMenu project={project()}>
-        <div class="project-heading" data-project-menu={props.directory} ref={draggable.ref}>
-          <Collapsible.Trigger
-            ref={projectTrigger}
-            data-project-drag={project().id}
-            data-project-order-busy={projectOrderBusy()}
-            onPointerDown={(event: PointerEvent) => {
-              if (event.button !== 0) return;
-              // Let Kobalte's parent trigger handle long-press and cancel it on movement.
-              suppressClick = false;
-              if (!projectOrderBusy()) draggable.dragActivators.onpointerdown?.(event);
-            }}
-            oncapture:click={(event: MouseEvent) => {
-              if (suppressClick && event.detail !== 0) {
-                event.preventDefault();
-                event.stopPropagation();
-              }
-              suppressClick = false;
-            }}
-            onContextMenu={(event: MouseEvent) => {
-              if (draggable.isActiveDraggable) {
-                event.preventDefault();
-                event.stopPropagation();
-              }
-            }}
-            onKeyDown={(event: KeyboardEvent) => {
-              if (['ArrowLeft', 'ArrowRight'].includes(event.key)) {
-                event.preventDefault();
-                changeExpanded(event.key === 'ArrowRight');
-              }
-            }}
-            class="project-label"
-            type="button"
-            data-project-label={props.directory}
-            aria-label={`${expanded() ? '折叠' : '展开'} ${name()}`}
-            aria-description="拖动项目排序，或按 Shift+F10 打开菜单上移／下移"
-            title={props.directory}
-          >
-            <FileIcon directory expanded={expanded()} />
-            <span class="project-name">{name()}</span>
-          </Collapsible.Trigger>
-          <IconButton
-            class="icon-button sidebar-add new-session"
-            type="button"
-            data-new={props.directory}
-            onClick={() => actions.openProject(project())}
-            aria-label={`在 ${name()} 中新建会话`}
-            tooltip="新建会话"
-          >
-            <Icon name="plus" />
-          </IconButton>
-        </div>
+      <RowMenu label="项目操作" actions={source.projectMenu(project())}>
+        {heading()}
       </RowMenu>
       <Collapsible.Content
         ref={(element) => {
@@ -775,14 +633,20 @@ function ProjectGroup(props: {
       >
         <For each={visible()}>
           {(id) => (
-            <SessionRow
-              project={project()}
+            <DirectorySessionRow
               id={id}
-              onArchiveBelow={
-                subscriptions.isReady({ kind: 'project', project_id: project().id })
-                  ? archiveBelow
-                  : undefined
-              }
+              row={() => props.bySession().get(id)!}
+              project={project()}
+              source={source}
+              childrenIds={props.childrenByParent().get(id)}
+              bySession={props.bySession}
+              batch={{
+                projectId: project().id,
+                ids: sessions()
+                  .slice(sessions().findIndex((session) => session.id === id))
+                  .map((session) => session.id),
+                projectFocus: projectTrigger,
+              }}
             />
           )}
         </For>
@@ -796,50 +660,122 @@ function ProjectGroup(props: {
   );
 }
 
-function SessionRow(props: {
-  project: Project;
+function DirectorySessionRow(props: {
   id: string;
-  onArchiveBelow?: (id: string, returnFocus: HTMLElement | null) => void;
+  project: Project;
+  source: SidebarDirectory;
+  row: Accessor<SidebarSession>;
+  childrenIds?: readonly string[];
+  bySession: Accessor<ReadonlyMap<string, SidebarSession>>;
+  batch?: { projectId: string; ids: readonly string[]; projectFocus?: HTMLElement };
 }) {
-  const view = createMemo(() => {
-    projects.version();
-    return facts.sessions.get(props.id);
+  const label = () => sessionLabel(props.row());
+  const [expanded, setExpanded] = createSignal(false);
+  const childListId = createUniqueId();
+  const selectedChild = createMemo(() => {
+    const id = props.source.selected()?.id;
+    return id && props.childrenIds?.includes(id) ? id : undefined;
   });
-  const currentSession = () => {
-    projects.version();
-    header.version();
-    return ui.surface.kind === 'board' ? facts.sessions.get(previewSessionId() ?? '') : openedSession();
-  };
-  const selected = () => currentSession()?.root_id === props.id;
-  const hasUnread = () => {
-    projects.version();
-    return unread.has(props.id);
-  };
-  const label = () => view()?.title || '新会话';
-  const rowTitle = () => {
-    const session = view();
-    if (!session?.workspace_id || session.workspace_id === props.project.id) return label();
-    const workspace = projectRegistry.get(session.workspace_id);
-    return `${label()} · 工作区 ${workspace ? projectName(workspace) : session.workspace_id}`;
-  };
+  createEffect(
+    on(selectedChild, (id) => {
+      if (id) setExpanded(true);
+    }),
+  );
   return (
-    <RowMenu project={props.project} session={props.id} onArchiveBelow={props.onArchiveBelow}>
-      <div class="session-heading" classList={{ selected: selected() }}>
-        <Button
-          onClick={() => actions.navigate(props.project, props.id)}
-          class="session-row"
-          classList={{ selected: selected() }}
-          type="button"
-          data-session={props.id}
-          data-project={props.project.directory}
-          aria-haspopup="menu"
-          aria-current={selected() ? (currentSession()?.id === props.id ? 'true' : 'location') : undefined}
-          title={rowTitle()}
+    <>
+      <RowMenu label="会话操作" actions={props.source.sessionMenu(props.id, props.batch)}>
+        <SessionRowButton
+          id={props.id}
+          directory={props.project.directory}
+          current={props.source.selected()?.id}
+          selected={props.source.selected()?.rootId === props.id}
+          label={label()}
+          busy={sessionBusy(props.row())}
+          unread={props.source.unread(props.id)}
+          open={() => props.source.openSession(props.id)}
+          menu
         >
-          <span class="session-title">{label()}</span>
-          <SessionStatus view={view()} unread={hasUnread()} />
-        </Button>
-      </div>
-    </RowMenu>
+          <Show when={props.childrenIds?.length}>
+            <Button
+              class={styles.memberToggle}
+              type="button"
+              aria-label={`${expanded() ? '折叠' : '展开'} ${label()} 的子 Agent`}
+              aria-expanded={expanded()}
+              aria-controls={expanded() ? childListId : undefined}
+              onClick={() => setExpanded(!expanded())}
+            >
+              <Icon name="chevron" />
+            </Button>
+          </Show>
+        </SessionRowButton>
+      </RowMenu>
+      <Show when={expanded() && props.childrenIds?.length}>
+        <div id={childListId} class={styles.memberList} ref={preserveListMoves}>
+          <For each={props.childrenIds}>
+            {(id) => {
+              const row = () => props.bySession().get(id)!;
+              return (
+                <SessionRowButton
+                  id={id}
+                  directory={props.project.directory}
+                  current={props.source.selected()?.id}
+                  selected={props.source.selected()?.id === id}
+                  label={sessionLabel(row())}
+                  busy={sessionBusy(row())}
+                  unread={props.source.unread(id)}
+                  open={() => props.source.openSession(id)}
+                />
+              );
+            }}
+          </For>
+        </div>
+      </Show>
+    </>
+  );
+}
+
+function sessionLabel(row: SidebarSession) {
+  return row.title || row.name || '新会话';
+}
+
+function sessionBusy(row: SidebarSession) {
+  switch (row.status) {
+    case 'running':
+      return '运行中';
+    case 'stopping':
+      return '正在停止';
+  }
+}
+
+function SessionRowButton(props: {
+  id: string;
+  directory: string;
+  current?: string;
+  selected: boolean;
+  label: string;
+  busy?: string;
+  unread: boolean;
+  open: () => void;
+  menu?: boolean;
+  children?: JSX.Element;
+}) {
+  return (
+    <div class="session-heading" classList={{ selected: props.selected }}>
+      <Button
+        onClick={props.open}
+        class="session-row"
+        classList={{ selected: props.selected }}
+        type="button"
+        data-session={props.id}
+        data-project={props.directory}
+        aria-haspopup={props.menu ? 'menu' : undefined}
+        aria-current={props.selected ? (props.current === props.id ? 'true' : 'location') : undefined}
+        title={props.label}
+      >
+        <span class="session-title">{props.label}</span>
+        <SessionStatus busy={props.busy} unread={props.unread} />
+      </Button>
+      {props.children}
+    </div>
   );
 }

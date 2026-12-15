@@ -52,6 +52,7 @@ pub fn tool(working_dir: Arc<Workspace>) -> Result<Arc<dyn Tool>, ToolError> {
                 );
                 let mut output = ToolOutput::from(text);
                 output.changes = result.1;
+                output.receipt = result.2.and_then(|path| path.to_str().map(|path| ash_core::ToolResource::Edit { path: path.into() })).map(Box::new);
                 Ok(output)
             }
         },
@@ -64,7 +65,7 @@ async fn edit_file(
     edits: Vec<Replacement>,
     cancellation: CancellationToken,
     deadline: Instant,
-) -> Result<(PathBuf, Option<ash_core::LineChanges>), ToolError> {
+) -> Result<(PathBuf, Option<ash_core::LineChanges>, Option<PathBuf>), ToolError> {
     let requested = requested.to_string();
     let path = workspace.path(&requested);
     crate::path::run_file_mutation(cancellation, deadline, move |cancellation, deadline| {
@@ -107,13 +108,13 @@ async fn edit_file(
         // A deadline may make the diff conservative. Omit such counts instead of presenting
         // estimates, and keep presentation work from delaying other file mutations.
         let changes = (Instant::now() < stats_deadline).then_some(changes);
-        path.atomic_write(
+        let destination = path.atomic_write(
             content.as_bytes(),
             Some(permissions),
             &cancellation,
             deadline,
         )?;
-        Ok((reported_path, changes))
+        Ok((reported_path, changes, destination))
     })
     .await
 }

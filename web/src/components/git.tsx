@@ -1,13 +1,14 @@
 import { createDelayedLoading } from '../delayed-loading';
+import { errorDetails } from '../api';
 import { ResourceHeader } from './resource-header';
 import { IconButton } from './icon-button';
 import { Tooltip, TooltipTrigger } from './tooltip';
 import { Tabs } from '@kobalte/core/tabs';
 import { ToggleButton } from '@kobalte/core/toggle-button';
-import { createMemo, createSignal, Show } from 'solid-js';
+import { createEffect, createMemo, createSignal, on, onCleanup, Show } from 'solid-js';
 import { List, FolderTree, GitBranch } from 'lucide-solid';
 import { createAbortableResource } from '../resource';
-import { readGit, readGitLog } from '../workspace-api';
+import { readGit, readGitLog, type GitLog } from '../workspace-api';
 import { changedTree, flattenTree } from '../file-tree';
 import type { PreviewTarget } from '../inspector';
 import { FileTree } from './file-tree';
@@ -15,9 +16,6 @@ import { GitHistory } from './git-history';
 import type { BrowserState, GitArea } from '../panel-state';
 import { Icon } from './icon';
 
-const PAGE = 50;
-// The API caps a single history response; stop asking once it is reached.
-const MAX_LOG = 1000;
 const labels: Record<string, string> = {
   M: '修改',
   A: '新增',
@@ -41,16 +39,48 @@ export function Git(props: {
   onOpen: (target: Extract<PreviewTarget, { kind: 'git' | 'commit' }>) => void;
 }) {
   const [area, setArea] = props.state.area;
-  const [limit, setLimit] = createSignal(PAGE);
   const history = () => area() === 'history';
   // Counts stay accurate while browsing history, so status keeps loading independently.
   const [git, { refetch, lastValue: status }] = createAbortableResource(
     () => ({ directory: props.directory, path: props.root || '' }),
     (source, signal) => readGit(source.directory, signal, source.path),
   );
-  const [log, { refetch: refetchLog, lastValue: historyLog }] = createAbortableResource(
-    () => (history() ? { directory: props.directory, limit: limit() } : undefined),
-    (source, signal) => readGitLog(source.directory, source.limit, signal),
+  const [historyLog, setHistoryLog] = createSignal<GitLog>();
+  const [loadingLog, setLoadingLog] = createSignal(false);
+  const [logFailure, setLogFailure] = createSignal<{ error: Error; append: boolean }>();
+  let logRequest: AbortController | undefined;
+  const requestLog = async (previous?: GitLog) => {
+    if (logRequest) return;
+    const request = (logRequest = new AbortController());
+    setLoadingLog(true);
+    setLogFailure(undefined);
+    try {
+      const page = await readGitLog(props.directory, previous?.next_cursor ?? null, request.signal);
+      if (!request.signal.aborted)
+        setHistoryLog(previous ? { ...page, commits: [...previous.commits, ...page.commits] } : page);
+    } catch (cause) {
+      if (!request.signal.aborted) setLogFailure({ error: errorDetails(cause), append: !!previous });
+    } finally {
+      if (logRequest === request) {
+        logRequest = undefined;
+        setLoadingLog(false);
+      }
+    }
+  };
+  const loadOlder = () => {
+    const previous = historyLog();
+    if (previous?.next_cursor) void requestLog(previous);
+  };
+  createEffect(
+    on(history, (enabled) => {
+      if (!enabled) return;
+      if (!historyLog()) void requestLog();
+      onCleanup(() => {
+        logRequest?.abort();
+        logRequest = undefined;
+        setLoadingLog(false);
+      });
+    }),
   );
   const initialLoading = createDelayedLoading(() => git.loading && !status());
   const selectArea = (value: string) => {
@@ -115,9 +145,9 @@ export function Git(props: {
               class="icon-button"
               aria-label={history() ? '刷新提交历史' : '刷新 Git 状态'}
               tooltip={history() ? '刷新提交历史' : '刷新 Git 状态'}
-              disabled={history() ? log.loading : git.loading}
-              aria-busy={history() ? log.loading : git.loading}
-              onClick={() => (history() ? refetchLog() : refetch())}
+              disabled={history() ? loadingLog() : git.loading}
+              aria-busy={history() ? loadingLog() : git.loading}
+              onClick={() => (history() ? void requestLog() : refetch())}
             >
               <Icon name="refresh" />
             </IconButton>
@@ -209,11 +239,11 @@ export function Git(props: {
         >
           <GitHistory
             commits={historyLog()?.commits ?? []}
-            loading={log.loading}
+            loading={loadingLog()}
             loaded={historyLog() !== undefined}
-            error={log.error}
-            hasMore={(historyLog()?.has_more ?? false) && limit() < MAX_LOG}
-            truncated={(historyLog()?.has_more ?? false) && limit() >= MAX_LOG}
+            error={logFailure()?.error}
+            hasNext={!!historyLog()?.next_cursor}
+            onRetry={() => (logFailure()?.append ? loadOlder() : void requestLog())}
             active={props.activeHash}
             onOpen={(commit) =>
               props.onOpen({
@@ -223,7 +253,7 @@ export function Git(props: {
                 subject: commit.subject,
               })
             }
-            onLoadMore={() => setLimit((value) => Math.min(value + PAGE, MAX_LOG))}
+            onEndReached={loadOlder}
           />
         </Show>
       </div>

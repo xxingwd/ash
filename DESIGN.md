@@ -1,9 +1,12 @@
 # Ash architecture
 
-The default App uses schema 47 and RPC 21: Session and Branch own Turn history, and each Turn
-contains ordered canonical Items. [PROTOCOL.md](PROTOCOL.md) is the wire contract and
-[MIGRATING.md](MIGRATING.md) describes the offline data boundary. This is a breaking cutover;
-remaining integration and acceptance work is tracked separately, not implied complete by this design.
+The default App uses schema 48 and RPC 22. The [Item session design](docs/flat-session-design.md) describes the current storage and execution model. See [PROTOCOL.md](PROTOCOL.md) for the wire contract, [MIGRATING.md](MIGRATING.md) for offline upgrades and [the cleanup record](docs/flat-session-cleanup.md) for removed APIs.
+
+App owns one Runtime. The SQLite writer serializes Item admission, completion and publication. Each active execution has a cancellation token and a task. The host waits for committed settlement before acknowledging a stop. Profile selection uses the durable AgentConfig and process-local capabilities supplied by the host.
+
+## Historical design for schema 47
+
+The following notes describe the retired Turn implementation and its original constraints.
 
 One host owns a data directory. The Store serializes commits; Runtime claims, runs and retires
 execution tasks. SQLite is the sole authority for queue and admission; wake hints carry only target identities. There is no
@@ -61,7 +64,7 @@ Profile selection is always strict. Schema 42 snapshots no longer store the `str
 older snapshots are normalized before Store startup.
 The original builtin-profile create_session API and Bot/child defaults remain unchanged.
 
-`App::open_with_harness` accepts App-scoped Tool/Extension capabilities separately from Models and
+The v47 `App::open_with_harness` entry point accepts App-scoped Tool/Extension capabilities separately from Models and
 Session definitions. Harness::default preserves the built-in tools, Instructions, Skills, MCP and
 Collaboration sources. Harness::custom installs only explicit resources, retaining the project's
 working-directory Environment without constructing optional product sources or reading their files.
@@ -128,7 +131,9 @@ not Git resource leasing or recursive artifact disposal. See [cleanup](docs/bot-
 ## Progression and admission
 
 SQLite stores admission separately from queue entries as `idle`, `paused`, `queued`, or `resume`.
-Fresh user Followup/Steer and Agent Followup submit and grant admission in the same transaction.
+Submission and admission share one transaction. Child tasks start with Followup. Explicit Agent
+messages and reports of failure or output exhaustion use Steer. Normal completion, cancellation
+and recovery interruption use Inject, as do all reports to a paused or stopping parent.
 Automatic traffic can wake eligible enabled Bots but cannot lift a pause. Replays never grant
 admission. Claim revalidates the selected branch, pending input and grant; consuming Resume
 changes it to Queued in the claim transaction. A wakeup requests a check, never grants work;

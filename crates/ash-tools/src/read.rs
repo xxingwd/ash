@@ -165,16 +165,28 @@ async fn read_file(
     let path = workspace.path(&requested);
     crate::path::run_tool_blocking(cancellation, deadline, move |cancellation, deadline| {
         let mut file = path.open_regular("read", &cancellation, deadline)?;
-        if let Some(media_type) = image_media_type(path.full_path()) {
+        let mut output = if let Some(media_type) = image_media_type(path.full_path()) {
             let bytes = crate::path::read_limited(
                 &mut file,
                 crate::image::MAX_IMAGE_INGEST_BYTES,
                 &cancellation,
                 deadline,
             )?;
-            return crate::image::tool_output(media_type, bytes);
-        }
-        render_reader(file, offset, limit, &cancellation, deadline).map(Into::into)
+            crate::image::tool_output(media_type, bytes)?
+        } else {
+            render_reader(file, offset, limit, &cancellation, deadline)?.into()
+        };
+        output.receipt = path
+            .full_path()
+            .to_str()
+            .map(|path| ash_core::ToolResource::File {
+                path: path.into(),
+                line: offset.map(|n| n as u64),
+                limit: limit.map(|n| n as u64),
+                read: true,
+            })
+            .map(Box::new);
+        Ok(output)
     })
     .await
 }

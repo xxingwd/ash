@@ -8,7 +8,7 @@ export type GitArea = 'worktree' | 'index' | 'history';
 export function createBrowserState() {
   return {
     details: createDetails(),
-    ratio: createSignal<number | undefined>(undefined),
+    sidebarWidth: createSignal<number>(),
     treeVisible: createSignal<boolean | undefined>(undefined),
     trees: createSignal(new Map<string, DirectoryTree>()),
     expanded: createSignal(new Set<string>()),

@@ -35,7 +35,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [layout, toolchain, motion]
+        suite: [layout, toolchain, motion, flat]
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7

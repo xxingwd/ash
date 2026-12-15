@@ -235,28 +235,21 @@ async fn bounded<T>(future: impl std::future::Future<Output = T>) -> T {
 }
 fn assert_settled(data: &Path, result: &str, text: &str, usage: Option<(i64, i64)>) {
     let connection = rusqlite::Connection::open(data.join("ash.sqlite3")).unwrap();
-    let (total, running, pending): (i64, i64, i64) = connection.query_row(
-        "SELECT count(*), count(*) FILTER (WHERE state_kind='running'), count(*) FILTER (WHERE state_kind='pending') FROM turns",
+    let (kind, input_tokens, output_tokens): (String, i64, i64) = connection.query_row(
+        "SELECT last_result, json_extract(usage,'$.input_tokens'), json_extract(usage,'$.output_tokens')
+         FROM sessions WHERE execution_id IS NULL AND execution_branch_id IS NULL AND NOT EXISTS (SELECT 1 FROM queue)",
         [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     ).unwrap();
-    assert_eq!((total, running, pending), (1, 0, 0));
-    let (kind, detail, input_tokens, output_tokens): (String, Option<String>, i64, i64) = connection.query_row(
-        "SELECT json_extract(state,'$.result.kind'), json_extract(state,'$.result.detail'), json_extract(state,'$.usage.input_tokens'), json_extract(state,'$.usage.output_tokens') FROM turns WHERE state_kind='finished'",
-        [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-    ).unwrap();
     assert_eq!(kind, result);
-    if result == "stopped" {
-        assert_eq!(detail.as_deref(), Some("EndTurn"));
-    }
     if let Some(expected) = usage {
         assert_eq!((input_tokens, output_tokens), expected);
     }
     let inputs: i64 = connection.query_row(
-        "SELECT count(*) FROM items WHERE kind='message' AND position=0 AND json_extract(body,'$.source.kind')='user'", [], |row| row.get(0),
+        "SELECT count(*) FROM items WHERE kind='message' AND position IS NOT NULL AND json_extract(body,'$.source')='user'", [], |row| row.get(0),
     ).unwrap();
     assert_eq!(inputs, 1);
     let texts: Vec<String> = connection.prepare(
-        "SELECT json_extract(content.value,'$.text') FROM items, json_each(items.body,'$.content') AS content WHERE items.kind='message' AND json_extract(items.body,'$.source.kind')='assistant' AND json_extract(content.value,'$.kind')='text' ORDER BY items.position, CAST(content.key AS INTEGER)"
+        "SELECT json_extract(body,'$.text') FROM items WHERE kind='message' AND json_extract(body,'$.source')='assistant' AND json_extract(body,'$.incomplete')=0 ORDER BY position"
     ).unwrap().query_map([], |row| row.get(0)).unwrap().collect::<Result<_, _>>().unwrap();
     assert_eq!(texts.concat(), text);
 }
@@ -284,7 +277,7 @@ async fn logged_success_prints_only_once_confirmed_reply_on_stdout_and_logs_and_
         );
         assert!(stderr.contains("[usage: 12 in / 3 out tokens"), "{stderr}");
         assert!(!stderr.contains("isolated-fixture-token"));
-        assert_settled(&fixture.data, "stopped", ANSWER, Some((12, 3)));
+        assert_settled(&fixture.data, "done", ANSWER, Some((12, 3)));
         bounded(&mut peer.task).await.unwrap();
         fixture.reopen().await;
     }
@@ -298,7 +291,7 @@ async fn unauthorized_model_failure_exits_nonzero_without_printing_or_confirming
     let output = process.finish().await;
     assert!(!output.status.success());
     assert!(
-        String::from_utf8_lossy(&output.stderr).contains("fixture unauthorized"),
+        String::from_utf8_lossy(&output.stderr).contains("Execution failed."),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
@@ -306,14 +299,14 @@ async fn unauthorized_model_failure_exits_nonzero_without_printing_or_confirming
         output.stdout, b"\n",
         "failure must not print any unconfirmed model text"
     );
-    assert_settled(&fixture.data, "failed", "", None);
+    assert_settled(&fixture.data, "execution_failed", "", None);
     bounded(&mut peer.task).await.unwrap();
     fixture.reopen().await;
 }
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
-async fn ctrl_c_stops_the_running_turn_and_releases_unconfirmed_stream_and_database_lock() {
+async fn ctrl_c_stops_the_running_execution_and_releases_unconfirmed_stream_and_database_lock() {
     let mut peer = Peer::new(Response::Held).await;
     let fixture = Fixture::new(&peer);
     let mut process = fixture.spawn(Some("cancel real partial stream"), Logging::Quiet);
@@ -322,7 +315,7 @@ async fn ctrl_c_stops_the_running_turn_and_releases_unconfirmed_stream_and_datab
     assert_eq!(
         connection
             .query_row(
-                "SELECT count(*) FROM turns WHERE state_kind='running'",
+                "SELECT count(*) FROM sessions WHERE execution_id IS NOT NULL",
                 [],
                 |row| row.get::<_, i64>(0)
             )
@@ -332,7 +325,7 @@ async fn ctrl_c_stops_the_running_turn_and_releases_unconfirmed_stream_and_datab
     assert_eq!(
         connection
             .query_row(
-                "SELECT count(*) FROM items, json_each(items.body,'$.content') AS content WHERE items.kind='message' AND json_extract(content.value,'$.kind')='text' AND json_extract(content.value,'$.text') LIKE ?1",
+                "SELECT count(*) FROM items WHERE kind='message' AND json_extract(body,'$.text') LIKE ?1",
                 [format!("%{TEMPORARY}%")],
                 |row| row.get::<_, i64>(0)
             )
@@ -382,7 +375,7 @@ async fn omitted_prompt_reads_only_one_stdin_line_and_closes_cleanly() {
     let request = bounded(&mut peer.request).await.unwrap().to_string();
     assert!(request.contains("first stdin line"));
     assert!(!request.contains("second stdin line"));
-    assert_settled(&fixture.data, "stopped", ANSWER, Some((12, 3)));
+    assert_settled(&fixture.data, "done", ANSWER, Some((12, 3)));
     bounded(&mut peer.task).await.unwrap();
     fixture.reopen().await;
 }

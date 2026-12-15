@@ -1,15 +1,6 @@
 import { chromium } from 'playwright';
 import assert from 'node:assert/strict';
-import {
-  waitForApp,
-  mockTextConversation,
-  openSettings,
-  expandProcesses,
-  conversationTurn,
-  messageItem,
-  mockTurnConversation,
-  toolItem,
-} from './test-helpers.js';
+import { waitForApp, mockTextConversation, openSettings, expandProcesses } from './test-helpers.js';
 const browser = await chromium.launch({
   executablePath: process.env.ASH_WEB_BROWSER_PATH,
   args: ['--no-sandbox'],
@@ -53,20 +44,11 @@ async function assertTypography() {
   assert.notEqual(prose[0], code[0]);
 }
 try {
-  const turn = conversationTurn('font-turn');
-  const tool = toolItem(turn.id, 'font-tool', 0, {
-    name: 'bash',
-    description: 'pwd',
-    input: { command: 'pwd' },
-    result: { Ok: { text: 'done', attachments: [] } },
-  });
-  const answer = messageItem(
-    turn.id,
-    'font-answer',
-    1,
+  await mockTextConversation(
+    page,
     '# 标题\n\nAsh 中文与 English `inline`。\n\n- 列表\n\n| Table |\n| --- |\n| Value |\n\n```rust\nfn main() {}\n```',
+    { tool: { id: 'font-tool', name: 'bash', preview: 'pwd', input: { command: 'pwd' }, output: 'done' } },
   );
-  await mockTurnConversation(page, { turns: [turn], items: [tool.item, answer], details: [tool.detail] });
   const origin = process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:5178';
   await page.goto(origin);
   await waitForApp(page);

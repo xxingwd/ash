@@ -19,7 +19,7 @@ function shortcutScope(target: EventTarget | null): ShortcutScope {
   return scope === 'workspace' || scope === 'conversation' || scope === 'terminal' ? scope : 'global';
 }
 
-export function installWorkspaceShortcuts(hasProject: () => boolean) {
+export function installWorkspaceShortcuts(hasProject: () => boolean, hasWorkspace = () => true) {
   const terminalEnabled = () => hasProject() && !drawer();
   const dispose = [
     registerShortcut({
@@ -32,7 +32,12 @@ export function installWorkspaceShortcuts(hasProject: () => boolean) {
     }),
     registerShortcut({ command: 'settings', scope: 'global', run: () => openSettings() }),
     registerShortcut({ command: 'toggleNavigation', scope: 'global', run: () => toggleSide('left') }),
-    registerShortcut({ command: 'toggleWorkspace', scope: 'global', run: () => toggleSide('right') }),
+    registerShortcut({
+      command: 'toggleWorkspace',
+      scope: 'global',
+      enabled: hasWorkspace,
+      run: () => toggleSide('right'),
+    }),
     registerShortcut({
       command: 'toggleTerminal',
       scope: 'global',

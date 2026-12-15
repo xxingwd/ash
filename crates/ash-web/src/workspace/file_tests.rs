@@ -108,9 +108,11 @@ async fn file_returns_original_text_binary_and_empty_bytes_with_exact_headers() 
     assert!(fixture
         .state
         .app
-        .sessions(None, None)
+        .open_catalog()
         .await
         .unwrap()
+        .snapshot()
+        .sessions
         .is_empty());
     fixture.close().await;
 }

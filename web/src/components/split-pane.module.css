@@ -1,0 +1,55 @@
+.layout {
+  --separator-width: 4px;
+  display: grid;
+  flex: 1;
+  height: 100%;
+  min-height: 0;
+  grid-template-columns: minmax(0, 1fr) var(--separator-width) var(--navigation-size);
+  grid-template-areas: 'detail separator navigation';
+  reading-flow: grid-rows;
+}
+.stacked {
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: minmax(0, 34%) minmax(0, 1fr);
+  grid-template-areas: 'navigation' 'detail';
+}
+.stacked > :global(.tree-resize) {
+  display: none;
+}
+.layout.collapsed {
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+  grid-template-areas: 'detail';
+}
+.collapsed > :is(:global(.resource-navigation), :global(.tree-resize)) {
+  display: none;
+}
+.layout > :global(.tree-resize) {
+  position: relative;
+  grid-area: separator;
+  border: 0;
+  background: linear-gradient(var(--line), var(--line)) center / 1px 100% no-repeat;
+  cursor: col-resize;
+  touch-action: none;
+}
+.layout > :global(.tree-resize)::before {
+  content: '';
+  position: absolute;
+  inset: 0 -3px;
+}
+.layout > :global(.tree-resize):is(:hover, :focus-visible) {
+  background-color: var(--surface-2);
+}
+.layout > :is(:global(.resource-navigation), :global(.resource-preview)) {
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  container-type: inline-size;
+}
+.layout > :global(.resource-navigation) {
+  grid-area: navigation;
+}
+.layout > :global(.resource-preview) {
+  grid-area: detail;
+}

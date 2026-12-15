@@ -54,7 +54,7 @@ function Fixture() {
           <WorkspaceTabs workspace={current} />
         </Tabs.List>
       </div>
-      <WorkspaceContents workspace={current} />
+      <WorkspaceContents workspace={current} renderInfo={() => <div>Workspace info</div>} />
     </Tabs>
   }</Show>;
 }

@@ -1,15 +1,12 @@
 use crate::{dto, WebState};
-use ash_app::{App, Observed};
-use ash_core::{
-    AppError, AshError, BranchId, ByteCount as Count, ItemId, ProjectId, SessionId, TerminalId,
-    TurnId,
-};
+use ash_app::App;
+use ash_core::{AppError, AshError, ByteCount as Count, ProjectId, SessionId, TerminalId};
+#[cfg(test)]
+use ash_core::{BranchId, ItemId};
 use axum::{
-    extract::{
-        ws::{Message, WebSocket, WebSocketUpgrade},
-        State,
-    },
-    response::Response,
+    extract::State,
+    http::StatusCode,
+    response::{IntoResponse, Response},
 };
 use futures::{SinkExt, StreamExt};
 use jsonrpc_core::{
@@ -26,46 +23,63 @@ use std::{
 };
 use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
-use ts_rs::TS;
+use yawc::{Frame, HttpWebSocket, IncomingUpgrade, OpCode, Options};
+
 const PROTOCOL_VERSION: u64 = 22;
 const MAX_BATCH_CALLS: usize = 32;
 const MAX_IN_FLIGHT_REQUESTS: usize = 16;
+const MAX_OUTBOUND_FRAME: usize = 32 * 1024 * 1024;
+// A submitted byte may become six ASCII bytes (`\u0000`) in transit.
+const MAX_FLAT_INPUT_FRAME: usize = 6 * ash_core::MAX_INPUT_BYTES + 16 * 1024;
 type RpcResult = Result<Value, Error>;
 #[cfg(test)]
-#[path = "rpc_lifecycle_tests.rs"]
-mod lifecycle_tests;
-#[cfg(test)]
-#[path = "rpc_read_params_tests.rs"]
-mod read_params_tests;
+#[path = "rpc_session_tests.rs"]
+mod session_tests;
 struct Outbound {
     text: String,
     _budget: OwnedSemaphorePermit,
 }
-struct Connection {
-    app: Arc<App>,
-    observer: u64,
-    initialized: AtomicBool,
+#[derive(Clone)]
+pub struct RpcSender {
     out: mpsc::Sender<Outbound>,
     bytes: Arc<Semaphore>,
+}
+
+impl RpcSender {
+    fn try_emit(&self, value: &impl Serialize) -> Result<(), AppError> {
+        self.emit_bounded(value, MAX_OUTBOUND_FRAME)
+    }
+
+    fn emit_bounded(&self, value: &impl Serialize, limit: usize) -> Result<(), AppError> {
+        let (text, budget) = encode(value, &self.bytes, limit)?;
+        self.out
+            .try_send(Outbound {
+                text,
+                _budget: budget,
+            })
+            .map_err(|_| AppError::Overloaded)
+    }
+}
+
+#[path = "session_transport.rs"]
+pub mod session_transport;
+#[path = "rpc_watch_registry.rs"]
+mod watch_registry;
+use watch_registry::WatchRegistry;
+
+struct Connection {
+    app: Arc<App>,
+    trusted_host: bool,
+    initialized: AtomicBool,
+    watches: WatchRegistry,
+    sender: RpcSender,
     closed: CancellationToken,
     terminal: mpsc::Sender<AppError>,
 }
 impl Connection {
     fn emit(&self, value: &impl Serialize) {
-        match encode(value, &self.bytes) {
-            Ok((text, budget)) => {
-                if self
-                    .out
-                    .try_send(Outbound {
-                        text,
-                        _budget: budget,
-                    })
-                    .is_err()
-                {
-                    self.stop(AppError::Overloaded);
-                }
-            }
-            Err(reason) => self.stop(reason),
+        if let Err(reason) = self.sender.try_emit(value) {
+            self.stop(reason);
         }
     }
     fn stop(&self, reason: AppError) {
@@ -76,10 +90,11 @@ impl Connection {
 fn encode(
     value: &impl Serialize,
     bytes: &Arc<Semaphore>,
+    limit: usize,
 ) -> Result<(String, OwnedSemaphorePermit), AppError> {
     let mut size = Count(0);
     serde_json::to_writer(&mut size, value).map_err(|_| AppError::StorageUnavailable)?;
-    if size.0 > 32 * 1024 * 1024 {
+    if size.0 > limit {
         return Err(AppError::PayloadTooLarge);
     }
     let permit = bytes
@@ -89,26 +104,54 @@ fn encode(
     let text = serde_json::to_string(value).map_err(|_| AppError::StorageUnavailable)?;
     Ok((text, permit))
 }
-pub(super) async fn upgrade(State(state): State<WebState>, ws: WebSocketUpgrade) -> Response {
-    ws.max_message_size(16 * 1024 * 1024)
-        .max_frame_size(16 * 1024 * 1024)
-        .on_upgrade(move |socket| serve(socket, state))
+pub(super) async fn upgrade(State(state): State<WebState>, ws: IncomingUpgrade) -> Response {
+    upgrade_for(ws, state, false)
 }
-async fn serve(socket: WebSocket, state: WebState) {
-    let Ok(mut observer) = state.app.observer().await else {
-        return;
+
+pub(super) async fn upgrade_with_trusted_settings(
+    State(state): State<WebState>,
+    ws: IncomingUpgrade,
+) -> Response {
+    upgrade_for(ws, state, true)
+}
+
+fn upgrade_for(ws: IncomingUpgrade, state: WebState, trusted_host: bool) -> Response {
+    // yawc uses exclusive limits for both frame and reassembled, inflated payloads.
+    let limit = MAX_FLAT_INPUT_FRAME + 1;
+    let options = Options::default()
+        .with_limits(limit, limit)
+        .with_utf8()
+        .with_low_latency_compression()
+        .with_compression_threshold(1024)
+        .server_no_context_takeover()
+        .client_no_context_takeover();
+    let (response, upgrade) = match ws.upgrade(options) {
+        Ok(pair) => pair,
+        Err(error) => {
+            tracing::warn!(%error, "RPC WebSocket negotiation failed");
+            return StatusCode::BAD_REQUEST.into_response();
+        }
     };
-    let observer_id = observer.id();
+    tokio::spawn(async move {
+        match upgrade.await {
+            Ok(socket) => serve(socket, state, trusted_host).await,
+            Err(error) => tracing::debug!(%error, "RPC WebSocket upgrade failed"),
+        }
+    });
+    response.into_response()
+}
+
+async fn serve(socket: HttpWebSocket, state: WebState, trusted_host: bool) {
     let (out, mut outgoing) = mpsc::channel(128);
     let bytes = Arc::new(Semaphore::new(64 * 1024 * 1024));
     let (terminal, mut terminal_receiver) = mpsc::channel(1);
     let closed = state.shutdown.child_token();
     let connection = Arc::new(Connection {
-        app: state.app.clone(),
-        observer: observer_id,
+        app: state.app,
+        trusted_host,
         initialized: AtomicBool::new(false),
-        out,
-        bytes,
+        watches: WatchRegistry::default(),
+        sender: RpcSender { out, bytes },
         closed: closed.clone(),
         terminal,
     });
@@ -130,7 +173,7 @@ async fn serve(socket: WebSocket, state: WebState) {
                 _ = writer_closed.cancelled() => break None,
                 result = tokio::time::timeout(
                     Duration::from_secs(10),
-                    writer.send(Message::Text(text.into())),
+                    writer.send(Frame::text(text)),
                 ) => result,
             };
             if !matches!(result, Ok(Ok(()))) {
@@ -144,47 +187,14 @@ async fn serve(socket: WebSocket, state: WebState) {
             }
             let text =
                 json!({"jsonrpc":"2.0","method":"observation/closed","params":params}).to_string();
-            let _ = tokio::time::timeout(
-                Duration::from_secs(10),
-                writer.send(Message::Text(text.into())),
-            )
-            .await;
+            let _ =
+                tokio::time::timeout(Duration::from_secs(10), writer.send(Frame::text(text))).await;
         }
         let _ = tokio::time::timeout(Duration::from_secs(10), writer.close()).await;
         writer_closed.cancel();
     });
-    let pump = connection.clone();
-    let observe_task = tokio::spawn(async move {
-        loop {
-            let item = tokio::select! {
-                _ = pump.closed.cancelled() => break,
-                item = observer.recv() => match item {
-                    Some(item) => item,
-                    None => {
-                        pump.closed.cancel();
-                        break;
-                    },
-                },
-            };
-            match item {
-                Observed::Change {
-                    scopes,
-                    change,
-                    budget: _budget,
-                } => {
-                    let event = dto::Change::from(change.as_ref());
-                    for scope in scopes {
-                        pump.emit(&json!({ "jsonrpc":"2.0", "method":"event", "params":{ "scope":dto::Scope::from(&scope), "event":event } }));
-                    }
-                }
-                Observed::Closed { reason } => {
-                    pump.stop(reason);
-                    break;
-                }
-            }
-        }
-    });
     let mut requests = tokio::task::JoinSet::new();
+    let inbound = Arc::new(Semaphore::new(64 * 1024 * 1024));
     loop {
         let message = tokio::select! {
             _=closed.cancelled()=>break,
@@ -192,11 +202,15 @@ async fn serve(socket: WebSocket, state: WebState) {
             message=reader.next()=>message,
         };
         let text = match message {
-            Some(Ok(Message::Text(text))) => text,
-            Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
+            Some(frame) if frame.opcode() == OpCode::Text => frame.into_payload(),
+            Some(frame) if matches!(frame.opcode(), OpCode::Ping | OpCode::Pong) => continue,
             _ => break,
         };
-        let parsed = match serde_json::from_str::<Value>(&text) {
+        let Ok(budget) = inbound.clone().try_acquire_many_owned(text.len() as u32) else {
+            connection.stop(AppError::Overloaded);
+            break;
+        };
+        let parsed = match serde_json::from_slice::<Value>(&text) {
             Ok(value) => value,
             Err(_) => {
                 connection.emit(&Output::from(
@@ -223,26 +237,14 @@ async fn serve(socket: WebSocket, state: WebState) {
         };
         let c = connection.clone();
         requests.spawn(async move {
-            let outputs =
-                futures::future::join_all(calls.into_iter().map(|call| handle_call(&c, call)))
-                    .await;
-            let mut outputs = outputs.into_iter().flatten();
-            if batch {
-                let outputs: Vec<_> = outputs.collect();
-                if !outputs.is_empty() {
-                    c.emit(&outputs);
-                }
-            } else if let Some(output) = outputs.next() {
-                c.emit(&output);
-            }
+            let _budget = budget;
+            respond(&c, calls, batch).await;
         });
     }
     closed.cancel();
     requests.abort_all();
     while requests.join_next().await.is_some() {}
-    let _ = observe_task.await;
     let _ = writer_task.await;
-    let _ = state.app.release_observer(observer_id).await;
 }
 
 fn admit_request(
@@ -280,9 +282,31 @@ mod admission_tests {
 
     fn mixed_calls() -> Vec<Call> {
         serde_json::from_value(json!([
-            {"jsonrpc":"2.0","id":"sub","method":"subscription/subscribe","params":{"scope":{"kind":"projects"}}},
-            {"jsonrpc":"2.0","id":2,"method":"project/list","params":{}}
-        ])).unwrap()
+            {"jsonrpc":"2.0","id":"sub","method":"watch/open","params":{"kind":"catalog"}},
+            {"jsonrpc":"2.0","id":2,"method":"model/list","params":{}}
+        ]))
+        .unwrap()
+    }
+
+    #[test]
+    fn full_size_input_reply_fits_worst_case_json_escapes() {
+        let input = "\u{0001}".repeat(ash_core::MAX_INPUT_BYTES);
+        let envelope = json!({"jsonrpc":"2.0","id":1,"result":{"input":{"content":[{"kind":"text","text":input}]},"mode":"followup"}});
+        let budget = Arc::new(Semaphore::new(64 * 1024 * 1024));
+        assert!(matches!(
+            encode(&envelope, &budget, MAX_OUTBOUND_FRAME),
+            Err(AppError::PayloadTooLarge)
+        ));
+        let (frame, _permit) = encode(&envelope, &budget, MAX_FLAT_INPUT_FRAME).unwrap();
+        assert!(frame.len() > 48 * 1024 * 1024);
+        let value: Value = serde_json::from_str(&frame).unwrap();
+        assert_eq!(
+            value["result"]["input"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .len(),
+            ash_core::MAX_INPUT_BYTES
+        );
     }
 
     #[test]
@@ -310,15 +334,149 @@ mod admission_tests {
     }
 }
 
-async fn handle_call(c: &Connection, call: Call) -> Option<Output> {
+async fn respond(c: &Arc<Connection>, calls: Vec<Call>, batch: bool) {
+    let large_reply = |call: &Call| matches!(call, Call::MethodCall(method) if matches!(method.method.as_str(), "session/withdraw" | "session/itemDetail"));
+    let large_detail = !batch && calls.iter().any(large_reply);
+    let results = futures::future::join_all(calls.into_iter().map(|call| async move {
+        // Do not materialize an unbounded collection of complete message bodies in one response.
+        if batch && large_reply(&call) {
+            if let Call::MethodCall(call) = call {
+                return Some((
+                    Output::from(
+                        Err(Error::invalid_params(
+                            "use a single request for full message payloads",
+                        )),
+                        call.id,
+                        Some(Version::V2),
+                    ),
+                    None,
+                ));
+            }
+        }
+        handle_call(c, call).await
+    }))
+    .await;
+    let (outputs, watches): (Vec<_>, Vec<_>) = results.into_iter().flatten().unzip();
+    if outputs.is_empty() {
+        return;
+    }
+    let watches: Vec<_> = watches
+        .into_iter()
+        .flatten()
+        .map(|(opening, permit)| {
+            let lease = c
+                .watches
+                .register(opening.id().0.to_string(), permit, &c.closed);
+            (opening, lease)
+        })
+        .collect();
+    let result = if batch {
+        c.sender.try_emit(&outputs)
+    } else {
+        c.sender.emit_bounded(
+            &outputs[0],
+            if large_detail {
+                MAX_FLAT_INPUT_FRAME
+            } else {
+                MAX_OUTBOUND_FRAME
+            },
+        )
+    };
+    if let Err(error) = result {
+        c.stop(error);
+        return;
+    }
+    for (opening, lease) in watches {
+        let pump = session_transport::Pump::after_response(c.sender.clone(), opening);
+        let c = c.clone();
+        tokio::spawn(async move {
+            let result = pump.run(lease.stop_token()).await;
+            drop(lease);
+            if let Err(error) = result {
+                c.stop(error);
+            }
+        });
+    }
+}
+
+type RpcWatch = (session_transport::Opening, OwnedSemaphorePermit);
+
+async fn terminal_call(app: &App, method: &str, params: Params) -> Result<Value, Error> {
+    match method {
+        "terminal/list" => {
+            let p: ProjectParam = parse(params)?;
+            value(
+                app.terminals(p.project_id)
+                    .await
+                    .map_err(business)?
+                    .into_iter()
+                    .map(dto::Terminal::from)
+                    .collect::<Vec<_>>(),
+            )
+        }
+        "terminal/create" => {
+            let p: TerminalParam = parse(params)?;
+            value(dto::Terminal::from(
+                app.create_terminal(p.project_id, p.terminal_id)
+                    .await
+                    .map_err(business)?,
+            ))
+        }
+        "terminal/stop" => {
+            let p: TerminalParam = parse(params)?;
+            app.stop_terminal(p.project_id, p.terminal_id)
+                .await
+                .map_err(business)?;
+            Ok(Value::Null)
+        }
+        _ => Err(Error::method_not_found()),
+    }
+}
+
+async fn session_call(
+    c: &Connection,
+    method: &str,
+    params: Params,
+    trusted_host: bool,
+) -> Result<(Value, Option<RpcWatch>), Error> {
+    if method == "watch/close" {
+        let p: WatchClose = parse(params)?;
+        c.watches.close(&p.watch_id).await;
+        return Ok((Value::Null, None));
+    }
+    if trusted_host
+        && matches!(
+            method,
+            "terminal/list" | "terminal/create" | "terminal/stop"
+        )
+    {
+        return Ok((terminal_call(&c.app, method, params).await?, None));
+    }
+    let permit = (method == "watch/open")
+        .then(|| c.watches.reserve())
+        .transpose()
+        .map_err(|error| business(error.into()))?;
+    let (result, opening) = session_transport::handle(&c.app, method, params, trusted_host).await?;
+    Ok((result, opening.zip(permit)))
+}
+
+async fn handle_call(c: &Connection, call: Call) -> Option<(Output, Option<RpcWatch>)> {
     match call {
-        Call::MethodCall(call) if call.jsonrpc == Some(Version::V2) => Some(Output::from(
-            dispatch(c, &call.method, call.params).await,
-            call.id,
-            Some(Version::V2),
-        )),
-        Call::MethodCall(call) => Some(Output::invalid_request(call.id, Some(Version::V2))),
-        Call::Invalid { id } => Some(Output::invalid_request(id, Some(Version::V2))),
+        Call::MethodCall(call) if call.jsonrpc == Some(Version::V2) => {
+            let (result, watch) = if call.method == "initialize" {
+                (initialize_connection(c, call.params), None)
+            } else if !c.initialized.load(Ordering::Acquire) {
+                (Err(Error::invalid_request()), None)
+            } else {
+                match session_call(c, &call.method, call.params, c.trusted_host).await {
+                    Ok((value, watch)) => (Ok(value), watch),
+                    Err(error) => (Err(error), None),
+                }
+            };
+            Some((Output::from(result, call.id, Some(Version::V2)), watch))
+        }
+        Call::MethodCall(call) => Some((Output::invalid_request(call.id, Some(Version::V2)), None)),
+        Call::Invalid { id } => Some((Output::invalid_request(id, Some(Version::V2)), None)),
         Call::Notification(_) => None,
     }
 }
@@ -394,633 +552,33 @@ macro_rules! parameters {
 parameters! {
     Empty {}
     Initialize {protocol_version:u64}
+    WatchClose {watch_id:String}
     TerminalParam {project_id:ProjectId,terminal_id:TerminalId}
     ProjectParam {project_id:ProjectId}
     ProjectCreate {directory:std::path::PathBuf,name:Option<String>}
     ProjectRename {project_id:ProjectId,name:Option<String>}
     ProjectReorder {project_id:ProjectId,before_project_id:Option<ProjectId>}
-    Create {session_id:SessionId,project_id:ProjectId,profile:Option<String>,model:Option<String>}
-    Start {session_id:SessionId,project_id:ProjectId,model:String,input_item_id:ItemId,input:dto::Input}
     SessionParam {session_id:SessionId}
-    GoalUpdate {session_id:SessionId,expected_revision:String,action:ash_app::GoalAction}
-    GoalArm {session_id:SessionId,expected_revision:String,policy:ash_app::GoalPolicy}
-    PromoteInput {branch_id:BranchId,input_item_id:ItemId,turn_id:TurnId}
-    Send {branch_id:BranchId,input_item_id:ItemId,input:dto::Input,in_reply_to:Option<ItemId>,mode:ash_core::InputMode}
-    InputTarget {session_id:SessionId,input_item_id:ItemId}
-    TurnTarget {session_id:SessionId,turn_id:TurnId}
+    ExecutionTarget {session_id:SessionId,execution_id:ash_app::session_publication::ExecutionId}
 
     Root {root_id:SessionId}
     Revision {session_id:SessionId,expected_revision:String}
     DefaultModel {model:String}
     SessionModel {session_id:SessionId,model:String,expected_revision:String}
-    ModelList {current:Option<String>}
     RenameSession {session_id:SessionId,title:String,expected_revision:String}
     Archive {session_id:SessionId,archived:bool,expected_revision:String}
     ArchiveBatch {project_id:ProjectId,sessions:Vec<Revision>}
-    Subscribe {scope:dto::Scope}
-    Unsubscribe {scope:dto::Scope}
-    CopySession {source_session_id:SessionId,session_id:SessionId}
-    Fork {session_id:SessionId,branch_id:BranchId,after_cursor:Option<ash_core::TurnCursor>,expected_revision:String}
-    Regenerate {session_id:SessionId,turn_id:TurnId,branch_id:BranchId,input_item_id:ItemId,expected_revision:String}
-    Edit {session_id:SessionId,item_id:ItemId,branch_id:BranchId,expected_revision:String}
-    SelectBranch {session_id:SessionId,branch_id:BranchId,expected_revision:String}
 }
-#[derive(Deserialize, TS)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct DebugTurnsParams {
-    #[ts(type = "string")]
-    session_id: SessionId,
-    #[ts(as = "Option<String>", optional = nullable)]
-    branch_id: Option<BranchId>,
-    #[ts(as = "Option<String>", optional = nullable)]
-    before: Option<TurnId>,
-}
-
-#[derive(Deserialize, TS)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct DebugItemsParams {
-    #[ts(type = "string")]
-    session_id: SessionId,
-    #[ts(as = "Option<String>", optional = nullable)]
-    branch_id: Option<BranchId>,
-    #[ts(type = "string")]
-    turn_id: TurnId,
-    position: ash_app::ItemPosition,
-}
-
-#[derive(Deserialize, TS)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct DebugItemDetailParams {
-    #[ts(type = "string")]
-    session_id: SessionId,
-    #[ts(as = "Option<String>", optional = nullable)]
-    branch_id: Option<BranchId>,
-    #[ts(type = "string")]
-    item_id: ItemId,
-}
-
-#[derive(Deserialize, TS)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct HistoryParams {
-    #[ts(type = "string")]
-    session_id: SessionId,
-    #[ts(type = "string")]
-    branch_id: BranchId,
-    position: ash_app::HistoryPosition,
-    #[ts(as = "Option<u8>", optional = nullable)]
-    limit: Option<ash_app::HistoryLimit>,
-}
-
-#[derive(Deserialize, TS)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct QueueParams {
-    #[ts(type = "string")]
-    session_id: SessionId,
-    #[ts(type = "string")]
-    branch_id: BranchId,
-    #[ts(optional = nullable)]
-    after: Option<String>,
-}
-
-#[derive(Deserialize, TS)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct ItemOverviewsParams {
-    #[ts(type = "string")]
-    observed_session_id: SessionId,
-    #[ts(type = "string")]
-    session_id: SessionId,
-    #[ts(type = "string")]
-    branch_id: BranchId,
-    #[ts(type = "string")]
-    turn_id: TurnId,
-    #[ts(type = "string[]")]
-    item_ids: Vec<ItemId>,
-}
-
-#[derive(Deserialize, TS)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct ItemDetailParams {
-    #[ts(type = "string")]
-    observed_session_id: SessionId,
-    #[ts(type = "string")]
-    branch_id: BranchId,
-    #[ts(type = "string")]
-    session_id: SessionId,
-    #[ts(type = "string")]
-    item_id: ItemId,
-}
-
-#[derive(Deserialize, TS)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct GroupItemsParams {
-    #[ts(type = "string")]
-    observed_session_id: SessionId,
-    #[ts(type = "string")]
-    branch_id: BranchId,
-    #[ts(type = "string")]
-    session_id: SessionId,
-    #[ts(type = "string")]
-    turn_id: TurnId,
-    group: ash_app::ItemGroup,
-    position: ash_app::ItemPosition,
-}
-
-#[derive(Deserialize, TS)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct TimelineParams {
-    #[ts(type = "string")]
-    observed_session_id: SessionId,
-    #[ts(type = "string")]
-    branch_id: BranchId,
-    #[ts(type = "string")]
-    session_id: SessionId,
-    #[ts(type = "string")]
-    turn_id: TurnId,
-    position: ash_app::ItemPosition,
-}
-
-async fn dispatch(c: &Connection, method: &str, params: Params) -> RpcResult {
-    if method == "initialize" {
-        let p: Initialize = parse(params)?;
-        if p.protocol_version != PROTOCOL_VERSION {
-            return Err(Error::invalid_params("unsupported protocol version"));
-        }
-        c.initialized.store(true, Ordering::Release);
-        return Ok(
-            json!({"protocol_version":PROTOCOL_VERSION,"instance_id":c.app.instance_id().to_string()}),
-        );
+fn initialize_connection(c: &Connection, params: Params) -> RpcResult {
+    let p: Initialize = parse(params)?;
+    if p.protocol_version != PROTOCOL_VERSION {
+        return Err(Error::invalid_params("unsupported protocol version"));
     }
-    if !c.initialized.load(Ordering::Acquire) {
-        return Err(Error::invalid_request());
+    c.initialized.store(true, Ordering::Release);
+    let mut result =
+        json!({"protocol_version":PROTOCOL_VERSION,"instance_id":c.app.instance_id().to_string()});
+    if c.trusted_host {
+        result["host_resources"] = json!(true);
     }
-    let app = &c.app;
-    match method {
-        "session/timeline" => {
-            let p: TimelineParams = parse(params)?;
-            let page = app
-                .timeline_page(
-                    p.observed_session_id,
-                    p.session_id,
-                    p.branch_id,
-                    p.turn_id,
-                    p.position,
-                )
-                .await
-                .map_err(business)?;
-            value(dto::TimelinePage::from(&page))
-        }
-        "session/groupItems" => {
-            let p: GroupItemsParams = parse(params)?;
-            let page = app
-                .group_items_page(
-                    p.observed_session_id,
-                    p.session_id,
-                    p.branch_id,
-                    p.turn_id,
-                    p.group,
-                    p.position,
-                )
-                .await
-                .map_err(business)?;
-            value(dto::ItemPage::from(&page))
-        }
-        "session/itemOverviews" => {
-            let p: ItemOverviewsParams = parse(params)?;
-            let items = app
-                .item_overviews(
-                    p.observed_session_id,
-                    p.session_id,
-                    p.branch_id,
-                    p.turn_id,
-                    p.item_ids,
-                )
-                .await
-                .map_err(business)?;
-            value(
-                items
-                    .iter()
-                    .map(dto::ItemOverview::from)
-                    .collect::<Vec<_>>(),
-            )
-        }
-        "session/itemDetail" => {
-            let p: ItemDetailParams = parse(params)?;
-            let detail = app
-                .item_detail(p.observed_session_id, p.session_id, p.branch_id, p.item_id)
-                .await
-                .map_err(business)?;
-            value(dto::ItemDetail::from(&detail))
-        }
-        "session/history" => {
-            let p: HistoryParams = parse(params)?;
-            let page = app
-                .history_page(
-                    p.session_id,
-                    p.branch_id,
-                    p.position,
-                    p.limit.unwrap_or_default(),
-                )
-                .await
-                .map_err(business)?;
-            value(dto::HistoryPage::from(&page))
-        }
-        "session/queue" => {
-            let p: QueueParams = parse(params)?;
-            let after = p
-                .after
-                .as_deref()
-                .map(revision)
-                .transpose()?
-                .map(ash_core::QueueOrder);
-            let page = app
-                .queue_page(p.session_id, p.branch_id, after)
-                .await
-                .map_err(business)?;
-            value(dto::QueuePage::from(&page))
-        }
-        "session/debugTurns" => {
-            let p: DebugTurnsParams = parse(params)?;
-            let page = app
-                .debug_turns(p.session_id, p.branch_id, p.before)
-                .await
-                .map_err(business)?;
-            value(dto::DebugTurnPage::from(&page))
-        }
-        "session/debugItems" => {
-            let p: DebugItemsParams = parse(params)?;
-            let page = app
-                .debug_items(p.session_id, p.branch_id, p.turn_id, p.position)
-                .await
-                .map_err(business)?;
-            value(dto::ItemPage::from(&page))
-        }
-        "session/debugItemDetail" => {
-            let p: DebugItemDetailParams = parse(params)?;
-            let detail = app
-                .debug_item_detail(p.session_id, p.branch_id, p.item_id)
-                .await
-                .map_err(business)?;
-            value(dto::ItemDetail::from(&detail))
-        }
-        "terminal/list" => {
-            let p: ProjectParam = parse(params)?;
-            value(
-                app.terminals(p.project_id)
-                    .await
-                    .map_err(business)?
-                    .into_iter()
-                    .map(dto::Terminal::from)
-                    .collect::<Vec<_>>(),
-            )
-        }
-        "terminal/create" => {
-            let p: TerminalParam = parse(params)?;
-            value(dto::Terminal::from(
-                app.create_terminal(p.project_id, p.terminal_id)
-                    .await
-                    .map_err(business)?,
-            ))
-        }
-        "terminal/stop" => {
-            let p: TerminalParam = parse(params)?;
-            app.stop_terminal(p.project_id, p.terminal_id)
-                .await
-                .map_err(business)?;
-            Ok(Value::Null)
-        }
-        "project/list" => {
-            let _: Empty = parse(params)?;
-            value(
-                app.projects()
-                    .await
-                    .map_err(business)?
-                    .iter()
-                    .map(dto::Project::from)
-                    .collect::<Vec<_>>(),
-            )
-        }
-        "project/read" => {
-            let p: ProjectParam = parse(params)?;
-            let project = app.listed_project(p.project_id).await.map_err(business)?;
-            value(dto::Project::from(&project))
-        }
-        "project/create" => {
-            let p: ProjectCreate = parse(params)?;
-            value(dto::Project::from(
-                &app.create_project(p.directory, p.name)
-                    .await
-                    .map_err(business)?,
-            ))
-        }
-        "project/rename" => {
-            let p: ProjectRename = parse(params)?;
-            value(dto::Project::from(
-                &app.update_project(p.project_id, p.name, false)
-                    .await
-                    .map_err(business)?,
-            ))
-        }
-        "project/reorder" => {
-            let p: ProjectReorder = parse(params)?;
-            app.reorder_project(p.project_id, p.before_project_id)
-                .await
-                .map_err(business)?;
-            Ok(Value::Null)
-        }
-        "project/remove" => {
-            let p: ProjectParam = parse(params)?;
-            let project = app.listed_project(p.project_id).await.map_err(business)?;
-            app.update_project(p.project_id, project.name, true)
-                .await
-                .map_err(business)?;
-            Ok(Value::Null)
-        }
-        "model/list" => {
-            let p: ModelList = parse(params)?;
-            value(app.models(p.current).await.map_err(business)?)
-        }
-        "model/defaults" => {
-            let _: Empty = parse(params)?;
-            value(app.model_defaults().await.map_err(business)?)
-        }
-        "model/setChildDefault" => {
-            let p: ChildDefaultModel = parse(params)?;
-            app.set_child_default_model(p.model)
-                .await
-                .map_err(business)?;
-            Ok(Value::Null)
-        }
-        "model/setDefault" => {
-            let p: DefaultModel = parse(params)?;
-            app.set_default_model(p.model).await.map_err(business)?;
-            Ok(Value::Null)
-        }
-        "session/start" => {
-            let p: Start = parse(params)?;
-            let input = p.input.try_into().map_err(business)?;
-            let branch = app
-                .start_session(p.session_id, p.project_id, p.model, p.input_item_id, input)
-                .await
-                .map_err(submission_error)?;
-            Ok(
-                json!({"session_id":p.session_id,"branch_id":branch,"input_item_id":p.input_item_id}),
-            )
-        }
-        "session/create" => {
-            let p: Create = parse(params)?;
-            app.create_session(p.session_id, p.project_id, p.profile, p.model)
-                .await
-                .map_err(business)?;
-            Ok(Value::Null)
-        }
-        "goal/read" => {
-            let p: SessionParam = parse(params)?;
-            value(dto::GoalRecord::from(
-                &app.goal(p.session_id).await.map_err(business)?,
-            ))
-        }
-        "goal/update" => {
-            let p: GoalUpdate = parse(params)?;
-            value(dto::GoalRecord::from(
-                &app.update_goal(p.session_id, revision(&p.expected_revision)?, p.action)
-                    .await
-                    .map_err(business)?,
-            ))
-        }
-        "goal/arm" => {
-            let p: GoalArm = parse(params)?;
-            value(dto::GoalContinuation::from(
-                &app.arm_goal(p.session_id, revision(&p.expected_revision)?, p.policy)
-                    .await
-                    .map_err(business)?,
-            ))
-        }
-        "goal/disarm" => {
-            let p: SessionParam = parse(params)?;
-            value(
-                app.disarm_goal(p.session_id)
-                    .await
-                    .map_err(business)?
-                    .as_ref()
-                    .map(dto::GoalContinuation::from),
-            )
-        }
-        "goal/continuation" => {
-            let p: SessionParam = parse(params)?;
-            value(
-                app.goal_continuation(p.session_id)
-                    .await
-                    .map_err(business)?
-                    .as_ref()
-                    .map(dto::GoalContinuation::from),
-            )
-        }
-        "session/read" => {
-            let p: SessionParam = parse(params)?;
-            value(dto::Session::from(
-                &app.session(p.session_id).await.map_err(business)?,
-            ))
-        }
-        "session/branches" => {
-            let p: SessionParam = parse(params)?;
-            let branches = app.session_branches(p.session_id).await.map_err(business)?;
-            value(branches.iter().map(dto::Branch::from).collect::<Vec<_>>())
-        }
-        "session/collaboration" => {
-            let p: SessionParam = parse(params)?;
-            let sessions = app
-                .session_collaboration(p.session_id)
-                .await
-                .map_err(business)?;
-            value(sessions.iter().map(dto::Session::from).collect::<Vec<_>>())
-        }
-        "project/sessions" => {
-            let p: ProjectParam = parse(params)?;
-            let sessions = app.project_sessions(p.project_id).await.map_err(business)?;
-            value(sessions.iter().map(dto::Session::from).collect::<Vec<_>>())
-        }
-        "session/archived" => {
-            let _: Empty = parse(params)?;
-            let sessions = app.archived_sessions().await.map_err(business)?;
-            value(sessions.iter().map(dto::Session::from).collect::<Vec<_>>())
-        }
-        "session/send" => {
-            let p: Send = parse(params)?;
-            let input = p.input.try_into().map_err(business)?;
-            match p.mode {
-                ash_core::InputMode::Followup => {
-                    app.followup(p.branch_id, p.input_item_id, input, p.in_reply_to)
-                        .await
-                }
-                ash_core::InputMode::Steer => {
-                    app.steer(p.branch_id, p.input_item_id, input, p.in_reply_to)
-                        .await
-                }
-                ash_core::InputMode::Inject => {
-                    app.inject(p.branch_id, p.input_item_id, input, p.in_reply_to)
-                        .await
-                }
-            }
-            .map_err(submission_error)?;
-            Ok(Value::Null)
-        }
-        "session/promote" => {
-            let p: PromoteInput = parse(params)?;
-            app.promote_input(p.branch_id, p.input_item_id, p.turn_id)
-                .await
-                .map_err(business)?;
-            Ok(Value::Null)
-        }
-        "session/withdraw" => {
-            let p: InputTarget = parse(params)?;
-            app.withdraw(p.session_id, p.input_item_id)
-                .await
-                .map_err(business)?;
-            Ok(Value::Null)
-        }
-        "session/copy" => {
-            let p: CopySession = parse(params)?;
-            app.copy_session(p.source_session_id, p.session_id)
-                .await
-                .map_err(business)?;
-            Ok(Value::Null)
-        }
-        "session/fork" => {
-            let p: Fork = parse(params)?;
-            value(dto::BranchChange::from(
-                &app.fork(
-                    p.session_id,
-                    p.branch_id,
-                    p.after_cursor,
-                    revision(&p.expected_revision)?,
-                )
-                .await
-                .map_err(business)?,
-            ))
-        }
-        "session/regenerate" => {
-            let p: Regenerate = parse(params)?;
-            value(dto::BranchChange::from(
-                &app.regenerate(
-                    p.session_id,
-                    p.turn_id,
-                    p.branch_id,
-                    p.input_item_id,
-                    revision(&p.expected_revision)?,
-                )
-                .await
-                .map_err(business)?,
-            ))
-        }
-        "session/edit" => {
-            let p: Edit = parse(params)?;
-            value(dto::BranchChange::from(
-                &app.edit(
-                    p.session_id,
-                    p.item_id,
-                    p.branch_id,
-                    revision(&p.expected_revision)?,
-                )
-                .await
-                .map_err(business)?,
-            ))
-        }
-        "branch/select" => {
-            let p: SelectBranch = parse(params)?;
-            value(dto::BranchChange::from(
-                &app.select_branch(p.session_id, p.branch_id, revision(&p.expected_revision)?)
-                    .await
-                    .map_err(business)?,
-            ))
-        }
-        "session/cancel" => {
-            let p: TurnTarget = parse(params)?;
-            app.cancel(p.session_id, p.turn_id)
-                .await
-                .map_err(business)?;
-            Ok(Value::Null)
-        }
-        "session/cancelInput" => {
-            let p: InputTarget = parse(params)?;
-            app.cancel_input(p.session_id, p.input_item_id)
-                .await
-                .map_err(business)?;
-            Ok(Value::Null)
-        }
-        "session/stop" | "session/resume" => {
-            let p: Root = parse(params)?;
-            if method == "session/stop" {
-                app.stop(p.root_id).await
-            } else {
-                app.resume(p.root_id).await
-            }
-            .map_err(business)?;
-            Ok(Value::Null)
-        }
-        "session/compact" => {
-            let p: Revision = parse(params)?;
-            app.compact(p.session_id, revision(&p.expected_revision)?)
-                .await
-                .map_err(business)?;
-            Ok(Value::Null)
-        }
-        "session/setModel" => {
-            let p: SessionModel = parse(params)?;
-            app.set_model(p.session_id, p.model, revision(&p.expected_revision)?)
-                .await
-                .map_err(business)?;
-            Ok(Value::Null)
-        }
-        "session/delete" => {
-            let p: Revision = parse(params)?;
-            app.delete_session(p.session_id, revision(&p.expected_revision)?)
-                .await
-                .map_err(business)?;
-            Ok(Value::Null)
-        }
-        "session/rename" => {
-            let p: RenameSession = parse(params)?;
-            app.rename_session(p.session_id, p.title, revision(&p.expected_revision)?)
-                .await
-                .map_err(business)?;
-            Ok(Value::Null)
-        }
-        "session/setArchived" => {
-            let p: Archive = parse(params)?;
-            app.set_archived(p.session_id, p.archived, revision(&p.expected_revision)?)
-                .await
-                .map_err(business)?;
-            Ok(Value::Null)
-        }
-        "session/archiveBatch" => {
-            let p: ArchiveBatch = parse(params)?;
-            let targets = p
-                .sessions
-                .into_iter()
-                .map(|target| {
-                    Ok(ash_app::SessionArchiveTarget {
-                        session_id: target.session_id,
-                        expected_revision: revision(&target.expected_revision)?,
-                    })
-                })
-                .collect::<Result<Vec<_>, Error>>()?;
-            app.archive_sessions(p.project_id, targets)
-                .await
-                .map_err(business)?;
-            Ok(Value::Null)
-        }
-        "subscription/subscribe" => {
-            let p: Subscribe = parse(params)?;
-            let scope = p.scope.try_into().map_err(business)?;
-            app.subscribe(c.observer, scope).await.map_err(business)?;
-            Ok(Value::Null)
-        }
-        "subscription/unsubscribe" => {
-            let p: Unsubscribe = parse(params)?;
-            let scope = p.scope.try_into().map_err(business)?;
-            app.unsubscribe(c.observer, scope).await.map_err(business)?;
-            Ok(Value::Null)
-        }
-        _ => Err(Error::method_not_found()),
-    }
+    Ok(result)
 }

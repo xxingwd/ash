@@ -273,7 +273,7 @@ impl WorkspacePath {
         permissions: Option<std::fs::Permissions>,
         cancellation: &CancellationToken,
         deadline: Instant,
-    ) -> Result<(), ToolError> {
+    ) -> Result<Option<PathBuf>, ToolError> {
         ensure_running(cancellation, deadline)?;
         let parent = self.full_path.parent().unwrap_or_else(|| Path::new(""));
         if !parent.as_os_str().is_empty() {
@@ -281,6 +281,10 @@ impl WorkspacePath {
         }
         ensure_running(cancellation, deadline)?;
 
+        let destination = parent
+            .canonicalize()
+            .ok()
+            .and_then(|parent| self.full_path.file_name().map(|name| parent.join(name)));
         let permissions = self.prepare_permissions(permissions)?;
         let mut builder = tempfile::Builder::new();
         builder.prefix(".ash-write-");
@@ -304,7 +308,7 @@ impl WorkspacePath {
         temporary
             .persist(&self.full_path)
             .map_err(|error| write_error(error.error))?;
-        Ok(())
+        Ok(destination)
     }
 
     fn prepare_permissions(

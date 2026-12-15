@@ -1,8 +1,7 @@
-import type { Session } from './protocol';
-import { completionText } from './session-completion';
+import type { SessionSummary } from './session-wire';
 import { readPreference, writePreference } from './preferences';
 
-/** Browser notification IO shared by both UI entrypoints. Each owns its navigation and feedback. */
+/** Browser permission, preference and delivery for completion notifications. */
 export function createNotificationClient({
   isViewing,
   sessionUrl,
@@ -129,7 +128,7 @@ export function createNotificationClient({
     window.addEventListener('pointerdown', activate, { once: true, capture: true });
     window.addEventListener('keydown', activate, { once: true, capture: true });
   }
-  function shouldNotify(session: Session) {
+  function shouldNotify(session: { id: string }) {
     return (
       supported &&
       readChoice() === true &&
@@ -137,9 +136,8 @@ export function createNotificationClient({
       (document.hidden || !document.hasFocus() || !isViewing(session.id))
     );
   }
-  async function notifyCompletion(previous: Session | undefined, session: Session) {
-    const body = completionText(previous, session);
-    if (!body || !shouldNotify(session)) return;
+  async function showCompletion(session: Pick<SessionSummary, 'id' | 'title'>, body: string) {
+    if (!shouldNotify(session)) return;
     try {
       const registration = await worker();
       if (!shouldNotify(session)) return;
@@ -165,6 +163,6 @@ export function createNotificationClient({
     enable,
     refresh,
     install,
-    notifyCompletion,
+    showCompletion,
   };
 }

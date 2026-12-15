@@ -1,0 +1,281 @@
+-- Unregistered schema candidate for the isolated ordinary text host. This is
+-- not a migration or a startup fallback. Peripheral tables are not defined here.
+CREATE TABLE projects (
+    id TEXT PRIMARY KEY NOT NULL,
+    directory TEXT NOT NULL UNIQUE,
+    name TEXT,
+    sort_order INTEGER NOT NULL DEFAULT 0 CHECK (sort_order >= 0),
+    archived INTEGER NOT NULL DEFAULT 0 CHECK (archived IN (0,1))
+) STRICT;
+
+CREATE TABLE sessions (
+    id TEXT PRIMARY KEY NOT NULL,
+    project_id TEXT NOT NULL REFERENCES projects(id),
+    parent_id TEXT,
+    root_id TEXT NOT NULL,
+    selected_branch_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    title TEXT,
+    config TEXT NOT NULL CHECK (json_valid(config)),
+    origin TEXT CHECK (origin IS NULL OR json_valid(origin)),
+    archived INTEGER NOT NULL DEFAULT 0 CHECK (archived IN (0,1)),
+    revision INTEGER NOT NULL DEFAULT 0 CHECK (revision >= 0),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL CHECK (updated_at >= created_at),
+    usage TEXT NOT NULL CHECK (json_valid(usage)),
+    dispatch_state TEXT NOT NULL DEFAULT 'idle' CHECK (dispatch_state IN ('idle','queued','resume','paused')),
+    execution_id TEXT UNIQUE,
+    execution_branch_id TEXT,
+    started_at TEXT,
+    consumed_through INTEGER CHECK (consumed_through > 0),
+    last_result TEXT,
+    CHECK ((parent_id IS NULL AND root_id = id) OR (parent_id IS NOT NULL AND parent_id = root_id AND root_id <> id)),
+    CHECK ((execution_id IS NULL) = (execution_branch_id IS NULL)),
+    CHECK ((execution_id IS NULL) = (started_at IS NULL)),
+    CHECK (execution_branch_id IS NULL OR execution_branch_id = selected_branch_id),
+    UNIQUE (id, project_id),
+    UNIQUE (id, root_id, project_id),
+    FOREIGN KEY (root_id, project_id) REFERENCES sessions(id, project_id),
+    FOREIGN KEY (parent_id, root_id, project_id) REFERENCES sessions(id, root_id, project_id),
+    FOREIGN KEY (selected_branch_id, id) REFERENCES branches(id, session_id) DEFERRABLE INITIALLY DEFERRED,
+    FOREIGN KEY (execution_branch_id, id) REFERENCES branches(id, session_id)
+) STRICT;
+CREATE INDEX sessions_project ON sessions(project_id, id);
+CREATE INDEX sessions_root ON sessions(root_id, id);
+
+CREATE TABLE session_tombstones (session_id TEXT PRIMARY KEY NOT NULL) STRICT;
+CREATE TRIGGER sessions_tombstone AFTER DELETE ON sessions BEGIN
+    INSERT INTO session_tombstones(session_id) VALUES(OLD.id);
+END;
+CREATE TRIGGER sessions_no_reuse BEFORE INSERT ON sessions
+WHEN EXISTS (SELECT 1 FROM session_tombstones WHERE session_id=NEW.id) BEGIN
+    SELECT RAISE(ABORT,'session id has been deleted');
+END;
+CREATE TRIGGER sessions_id_immutable BEFORE UPDATE OF id ON sessions WHEN OLD.id<>NEW.id BEGIN
+    SELECT RAISE(ABORT,'session id is immutable');
+END;
+
+
+CREATE TABLE branches (
+    id TEXT PRIMARY KEY NOT NULL,
+    session_id TEXT NOT NULL REFERENCES sessions(id),
+    head_span_id TEXT,
+    head_position INTEGER CHECK (head_position > 0),
+    history_head INTEGER CHECK (history_head > 0),
+    next_position INTEGER NOT NULL DEFAULT 1 CHECK (next_position > 0),
+    next_queue INTEGER NOT NULL DEFAULT 1 CHECK (next_queue > 0),
+    resume_through INTEGER NOT NULL DEFAULT 0 CHECK (resume_through >= 0 AND resume_through < next_queue),
+    queue_version INTEGER NOT NULL DEFAULT 0 CHECK (queue_version >= 0),
+    provider_floor INTEGER CHECK (provider_floor > 0),
+    CHECK ((head_span_id IS NULL) = (head_position IS NULL)),
+    CHECK (history_head IS NULL OR (head_position IS NOT NULL AND history_head <= head_position)),
+    CHECK (head_position IS NULL OR head_position < next_position),
+    UNIQUE (id, session_id),
+    FOREIGN KEY (head_span_id, session_id) REFERENCES history_spans(id, session_id)
+) STRICT;
+
+CREATE TABLE history_spans (
+    id TEXT PRIMARY KEY NOT NULL,
+    session_id TEXT NOT NULL,
+    owner_branch_id TEXT NOT NULL,
+    first_position INTEGER NOT NULL CHECK (first_position > 0),
+    last_position INTEGER NOT NULL CHECK (last_position >= first_position),
+    parent_span_id TEXT,
+    parent_position INTEGER CHECK (parent_position > 0 AND parent_position < first_position),
+    CHECK ((parent_span_id IS NULL) = (parent_position IS NULL)),
+    UNIQUE (id, session_id),
+    UNIQUE (owner_branch_id, first_position),
+    FOREIGN KEY (owner_branch_id, session_id) REFERENCES branches(id, session_id),
+    FOREIGN KEY (parent_span_id, session_id) REFERENCES history_spans(id, session_id)
+) STRICT;
+
+CREATE TABLE items (
+    id TEXT PRIMARY KEY NOT NULL,
+    session_id TEXT NOT NULL,
+    branch_id TEXT NOT NULL,
+    position INTEGER CHECK (position > 0),
+    kind TEXT NOT NULL,
+    visibility TEXT NOT NULL CHECK (visibility IN ('public','private')),
+    body TEXT NOT NULL,
+    preview TEXT CHECK (visibility <> 'public' OR preview IS NOT NULL),
+    provider TEXT,
+    UNIQUE (id, branch_id, session_id),
+    UNIQUE (id, session_id),
+    UNIQUE (branch_id, position),
+    FOREIGN KEY (branch_id, session_id) REFERENCES branches(id, session_id)
+) STRICT;
+
+CREATE TABLE item_images (
+    item_id TEXT NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+    content_index INTEGER NOT NULL CHECK (content_index BETWEEN 0 AND 63),
+    data BLOB NOT NULL CHECK (length(data) BETWEEN 1 AND 131072),
+    PRIMARY KEY (item_id, content_index)
+) STRICT;
+CREATE TRIGGER item_image_slot BEFORE INSERT ON item_images
+WHEN NOT EXISTS (
+    SELECT 1 FROM items WHERE id=NEW.item_id AND kind='message' AND position IS NULL
+        AND json_extract(body,'$.source')='user'
+        AND json_extract(body,'$.content[' || NEW.content_index || '].kind')='image'
+) BEGIN SELECT RAISE(ABORT, 'attachment requires an original image slot'); END;
+CREATE TRIGGER item_image_update BEFORE UPDATE ON item_images
+BEGIN SELECT RAISE(ABORT, 'immutable attachment'); END;
+
+CREATE TABLE branch_marks (
+    branch_id TEXT NOT NULL REFERENCES branches(id),
+    position INTEGER NOT NULL CHECK (position > 0),
+    kind TEXT NOT NULL CHECK (kind IN ('input_accepted','inputs_received','closed')),
+    execution_id TEXT NOT NULL,
+    result TEXT,
+    CHECK ((kind = 'closed') = (result IS NOT NULL)),
+    PRIMARY KEY (branch_id, position)
+) STRICT;
+
+CREATE TABLE queue (
+    session_id TEXT NOT NULL,
+    branch_id TEXT NOT NULL,
+    queue_order INTEGER NOT NULL CHECK (queue_order > 0),
+    item_id TEXT NOT NULL UNIQUE,
+    mode TEXT NOT NULL CHECK (mode IN ('followup','steer','inject')),
+    promoted_for TEXT,
+    PRIMARY KEY (branch_id, queue_order),
+    FOREIGN KEY (item_id, branch_id, session_id) REFERENCES items(id, branch_id, session_id)
+) STRICT;
+
+CREATE TABLE session_starts (
+    session_id TEXT PRIMARY KEY NOT NULL,
+    project_id TEXT NOT NULL REFERENCES projects(id),
+    model TEXT NOT NULL,
+    branch_id TEXT NOT NULL,
+    input_item_id TEXT NOT NULL,
+    FOREIGN KEY (input_item_id,branch_id,session_id) REFERENCES items(id,branch_id,session_id)
+) STRICT;
+
+-- Durable receipt of a trusted host's same-root child creation.
+CREATE TABLE flat_agent_creations (
+    child_id TEXT PRIMARY KEY NOT NULL REFERENCES sessions(id),
+    parent_id TEXT NOT NULL REFERENCES sessions(id),
+    source_branch_id TEXT NOT NULL,
+    source_item_id TEXT NOT NULL,
+    child_branch_id TEXT NOT NULL,
+    input_item_id TEXT NOT NULL,
+    spec TEXT NOT NULL CHECK (json_valid(spec)),
+    CHECK (child_id <> parent_id),
+    FOREIGN KEY (source_item_id, source_branch_id, parent_id) REFERENCES items(id, branch_id, session_id),
+    FOREIGN KEY (input_item_id, child_branch_id, child_id) REFERENCES items(id, branch_id, session_id)
+) STRICT;
+CREATE INDEX flat_agent_creations_parent ON flat_agent_creations(parent_id, child_id);
+
+CREATE TABLE session_workspaces (
+    session_id TEXT PRIMARY KEY NOT NULL REFERENCES sessions(id),
+    project_id TEXT NOT NULL REFERENCES projects(id)
+) STRICT;
+
+-- Bot Web main-session management. External thread ownership is only checked
+-- at admission boundaries; the candidate never creates external threads.
+CREATE TABLE bots (
+    session_id TEXT PRIMARY KEY NOT NULL REFERENCES sessions(id),
+    enabled INTEGER NOT NULL CHECK (enabled IN (0,1)),
+    creation_spec TEXT NOT NULL CHECK (json_valid(creation_spec)),
+    model_override TEXT
+) STRICT;
+CREATE TABLE bot_workspaces (
+    project_id TEXT PRIMARY KEY NOT NULL REFERENCES projects(id),
+    bot_id TEXT UNIQUE REFERENCES bots(session_id) ON DELETE SET NULL
+) STRICT;
+CREATE TABLE bot_allowed_projects (
+    bot_id TEXT NOT NULL REFERENCES bots(session_id),
+    project_id TEXT NOT NULL REFERENCES projects(id),
+    PRIMARY KEY (bot_id, project_id)
+) STRICT;
+CREATE TABLE bot_threads (
+    session_id TEXT PRIMARY KEY NOT NULL REFERENCES bots(session_id),
+    owner_id TEXT NOT NULL REFERENCES bots(session_id),
+    CHECK (session_id <> owner_id)
+) STRICT;
+
+CREATE TABLE bot_schedules (
+    id TEXT PRIMARY KEY NOT NULL,
+    bot_id TEXT NOT NULL REFERENCES bots(session_id) ON DELETE CASCADE,
+    config TEXT NOT NULL CHECK (json_valid(config)),
+    next_at INTEGER NOT NULL,
+    revision INTEGER NOT NULL CHECK (revision > 0)
+) STRICT;
+CREATE INDEX bot_schedules_bot_id ON bot_schedules(bot_id, id);
+CREATE INDEX bot_schedules_next_at ON bot_schedules(next_at, id);
+
+CREATE TABLE bot_schedule_runs (
+    schedule_id TEXT NOT NULL REFERENCES bot_schedules(id) ON DELETE CASCADE,
+    scheduled_at INTEGER NOT NULL,
+    started_at INTEGER,
+    finished_at INTEGER,
+    result TEXT NOT NULL CHECK (json_valid(result)),
+    stdout TEXT NOT NULL DEFAULT '',
+    stderr TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (schedule_id, scheduled_at)
+) STRICT;
+CREATE UNIQUE INDEX bot_schedule_runs_unfinished ON bot_schedule_runs(schedule_id)
+    WHERE finished_at IS NULL;
+
+-- Check cuts at the point the writer installs them, after inserting the target
+-- Item or mark. The writer still owns the append order and high-water checks.
+CREATE VIEW flat_span_cuts AS
+    SELECT s.id AS span_id, s.session_id, i.position
+    FROM history_spans s JOIN items i ON i.branch_id=s.owner_branch_id AND i.session_id=s.session_id
+        AND i.position BETWEEN s.first_position AND s.last_position
+    UNION ALL
+    SELECT s.id, s.session_id, m.position
+    FROM history_spans s JOIN branch_marks m ON m.branch_id=s.owner_branch_id
+        AND m.position BETWEEN s.first_position AND s.last_position;
+
+CREATE TRIGGER branch_head_insert BEFORE INSERT ON branches
+WHEN NEW.head_position IS NOT NULL AND NOT EXISTS (
+    SELECT 1 FROM flat_span_cuts WHERE span_id=NEW.head_span_id AND session_id=NEW.session_id AND position=NEW.head_position
+) BEGIN SELECT RAISE(ABORT, 'invalid branch head cut'); END;
+CREATE TRIGGER branch_head_update BEFORE UPDATE OF head_span_id, head_position, session_id ON branches
+WHEN NEW.head_position IS NOT NULL AND NOT EXISTS (
+    SELECT 1 FROM flat_span_cuts WHERE span_id=NEW.head_span_id AND session_id=NEW.session_id AND position=NEW.head_position
+) BEGIN SELECT RAISE(ABORT, 'invalid branch head cut'); END;
+CREATE TRIGGER span_insert BEFORE INSERT ON history_spans BEGIN
+    SELECT RAISE(ABORT, 'invalid parent cut') WHERE NEW.parent_position IS NOT NULL AND NOT EXISTS (
+        SELECT 1 FROM flat_span_cuts WHERE span_id=NEW.parent_span_id AND session_id=NEW.session_id AND position=NEW.parent_position
+    );
+    SELECT RAISE(ABORT, 'overlapping spans') WHERE EXISTS (
+        SELECT 1 FROM history_spans WHERE owner_branch_id=NEW.owner_branch_id
+        AND first_position<=NEW.last_position AND last_position>=NEW.first_position
+    );
+END;
+CREATE TRIGGER span_extend BEFORE UPDATE ON history_spans BEGIN
+    SELECT RAISE(ABORT, 'immutable span prefix') WHERE NEW.id IS NOT OLD.id OR NEW.session_id IS NOT OLD.session_id
+        OR NEW.owner_branch_id IS NOT OLD.owner_branch_id OR NEW.first_position IS NOT OLD.first_position
+        OR NEW.parent_span_id IS NOT OLD.parent_span_id OR NEW.parent_position IS NOT OLD.parent_position
+        OR NEW.last_position<OLD.last_position;
+    SELECT RAISE(ABORT, 'overlapping spans') WHERE EXISTS (
+        SELECT 1 FROM history_spans WHERE owner_branch_id=NEW.owner_branch_id AND id<>OLD.id
+        AND first_position<=NEW.last_position AND last_position>=NEW.first_position
+    );
+END;
+
+CREATE TRIGGER item_insert BEFORE INSERT ON items
+WHEN NEW.position IS NOT NULL AND EXISTS (
+    SELECT 1 FROM branch_marks WHERE branch_id=NEW.branch_id AND position=NEW.position
+) BEGIN SELECT RAISE(ABORT, 'position already has a mark'); END;
+CREATE TRIGGER item_update BEFORE UPDATE ON items BEGIN
+    SELECT RAISE(ABORT, 'immutable confirmed Item') WHERE OLD.position IS NOT NULL;
+    SELECT RAISE(ABORT, 'claim must remove queue entry first') WHERE NEW.position IS NOT NULL
+        AND EXISTS (SELECT 1 FROM queue WHERE item_id=OLD.id);
+    SELECT RAISE(ABORT, 'position already has a mark') WHERE NEW.position IS NOT NULL
+        AND EXISTS (SELECT 1 FROM branch_marks WHERE branch_id=NEW.branch_id AND position=NEW.position);
+    SELECT RAISE(ABORT, 'queued Item must remain public text') WHERE (NEW.kind<>'message' OR NEW.visibility<>'public')
+        AND EXISTS (SELECT 1 FROM queue WHERE item_id=OLD.id);
+END;
+CREATE TRIGGER mark_insert BEFORE INSERT ON branch_marks
+WHEN EXISTS (SELECT 1 FROM items WHERE branch_id=NEW.branch_id AND position=NEW.position)
+BEGIN SELECT RAISE(ABORT, 'position already has an Item'); END;
+CREATE TRIGGER mark_update BEFORE UPDATE ON branch_marks
+BEGIN SELECT RAISE(ABORT, 'immutable branch mark'); END;
+CREATE TRIGGER queue_insert BEFORE INSERT ON queue
+WHEN NOT EXISTS (SELECT 1 FROM items WHERE id=NEW.item_id AND branch_id=NEW.branch_id
+    AND session_id=NEW.session_id AND position IS NULL AND kind='message' AND visibility='public')
+BEGIN SELECT RAISE(ABORT, 'queue requires an unpositioned public message'); END;
+CREATE TRIGGER queue_identity BEFORE UPDATE OF session_id, branch_id, queue_order, item_id ON queue
+BEGIN SELECT RAISE(ABORT, 'immutable queue identity'); END;

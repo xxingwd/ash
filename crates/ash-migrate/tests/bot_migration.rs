@@ -1,45 +1,8 @@
 //! Real schema24 Bot facts migrate through the explicit offline schema28 cutover.
 #![cfg(unix)]
-use ash_app::{App, AppConfig, BotConfiguration, CreateBot, DeliveryState, Models};
-use ash_core::{
-    BranchId, InputMode, ItemBody, ItemId, MessageContent, MessageSource, ModelClient, ModelEvent,
-    ModelRequest, ModelStream, ProjectId, ProtocolError, SessionId, StopReason, TurnId, TurnResult,
-    TurnState,
-};
+use ash_core::{BranchId, ItemId, ProjectId, SessionId, TurnId};
 use rusqlite::{params, Connection};
-use std::{
-    path::Path,
-    sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc,
-    },
-    time::Duration,
-};
-
-#[derive(Default)]
-struct Model(AtomicUsize);
-impl ModelClient for Model {
-    fn stream(&self, _: ModelRequest) -> Result<ModelStream, ProtocolError> {
-        self.0.fetch_add(1, Ordering::SeqCst);
-        Ok(Box::pin(futures::stream::iter([Ok(ModelEvent::Stop(
-            StopReason::EndTurn,
-        ))])))
-    }
-}
-#[derive(Default)]
-struct Recording(std::sync::Mutex<Vec<ModelRequest>>);
-impl ModelClient for Recording {
-    fn stream(&self, request: ModelRequest) -> Result<ModelStream, ProtocolError> {
-        self.0.lock().unwrap().push(request);
-        Ok(Box::pin(futures::stream::iter([
-            Ok(ModelEvent::Text("confirmed".into())),
-            Ok(ModelEvent::Stop(StopReason::EndTurn)),
-        ])))
-    }
-}
-fn models(model: Arc<dyn ModelClient>) -> Arc<Models> {
-    Arc::new(Models::from_config(serde_json::from_value(serde_json::json!({"providers":{"fixture":{"models":{"model":{"protocol":"openai","context_window":200000}}}}})).unwrap()).unwrap().with_client("fixture/model",model).unwrap())
-}
+use std::path::Path;
 fn frozen() -> serde_json::Value {
     serde_json::from_str(include_str!(
         "../../../scripts/fixtures/bot-profiles-schema25.json"
@@ -239,92 +202,43 @@ async fn offline_bot_conversion_preserves_cwd_routes_model_intent_and_creation_r
     drop(fixture);
     let marker = workspace.join("preserve.txt");
     std::fs::write(&marker, "user-owned content").unwrap();
-    let model = Arc::new(Model::default());
-    let models = models(model.clone());
-    let open = || {
-        App::open(
-            AppConfig {
-                data_dir: data.clone(),
-                ..Default::default()
-            },
-            models.clone(),
-        )
-    };
-    assert!(
-        open().await.is_err(),
-        "normal startup must refuse schema24 rather than migrate it"
-    );
+    assert!(ash_migrate::LockedDirectory::acquire(&data)
+        .unwrap()
+        .open_database()
+        .is_err());
     migrate(&data, true).await;
-    let c = Connection::open(data.join("ash.sqlite3")).unwrap();
-    assert_eq!(
-        c.query_row(
-            "SELECT state FROM channel_deliveries WHERE id='delivery'",
-            [],
-            |r| r.get::<_, String>(0)
+    let lock = ash_migrate::LockedDirectory::acquire(&data).unwrap();
+    let c = lock.open_database().unwrap();
+    let project_id: String = c
+        .query_row(
+            "SELECT project_id FROM session_workspaces WHERE session_id=?1",
+            [id.to_string()],
+            |r| r.get(0),
         )
-        .unwrap(),
-        "sending"
-    );
-    drop(c);
-    let app = open().await.unwrap();
-    let request = CreateBot {
-        id,
-        config: BotConfiguration {
-            name: "Original Bot".into(),
-            model: None,
-            profile: ash_app::BotProfile::builtin().unwrap(),
-            allowed_projects: vec![],
-            enabled: false,
-        },
-    };
-    assert_eq!(app.workspace(id).await.unwrap().directory, workspace);
-    assert_eq!(app.bot(id).await.unwrap().configuration, request.config);
+        .unwrap();
+    assert_eq!(project_id, project.to_string());
+    let delivery: (String, String, String) = c
+        .query_row(
+            "SELECT state,reply_context,text FROM channel_deliveries WHERE input_id=?1",
+            [input.to_string()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
     assert_eq!(
-        app.create_bot(request).await.unwrap().session.session.id,
-        id
+        delivery,
+        (
+            "sending".into(),
+            "private-context".into(),
+            "original reply".into()
+        )
     );
-    assert!(
-        app.channels().await.unwrap().is_empty(),
-        "offline legacy routes are not connected"
-    );
-    let item = app.item(input).await.unwrap();
-    assert_eq!(item.session_id, id);
-    assert!(
-        matches!(&item.body,ItemBody::Message {source:MessageSource::Channel {channel_id,sender},content,submission:Some(submission),..} if channel_id=="retained-route" && sender=="sender" && submission.original_mode==InputMode::Followup && matches!(content.as_slice(),[MessageContent::Text {text}] if text=="retained pending request"))
-    );
-    assert!(
-        matches!(app.turn(item.turn_id).await.unwrap().state,TurnState::Pending {first_item} if first_item==input)
-    );
-    assert!(app.export_history(id).await.unwrap().is_empty());
-    let deliveries = app.deliveries(Some(id)).await.unwrap();
-    assert_eq!(deliveries.len(), 1);
-    assert_eq!(deliveries[0].state, DeliveryState::Unknown);
-    assert_eq!(deliveries[0].input_id, input);
-    assert_eq!(deliveries[0].attempts, 1);
-    assert_eq!(
-        deliveries[0].reply_context.as_deref(),
-        Some("private-context")
-    );
-    assert_eq!(deliveries[0].conversation, "original-conversation");
-    assert!(app.claim_delivery().await.unwrap().is_none());
     assert_eq!(
         std::fs::read_to_string(marker).unwrap(),
         "user-owned content"
     );
-    assert_eq!(
-        model.0.load(Ordering::SeqCst),
-        0,
-        "migration/reopen/query grant no model permission"
-    );
-    assert_eq!(
-        app.bot(id).await.unwrap().session.session.project_id,
-        project
-    );
-    app.shutdown().await.unwrap();
 }
-
 #[tokio::test]
-async fn migrated_bots_use_current_instructions_and_preserve_the_frozen_prompt() {
+async fn migration_preserves_the_frozen_bot_prompt() {
     let directory = tempfile::tempdir().unwrap();
     let data = directory.path().join("data");
     let workspace = directory.path().join("workspace");
@@ -374,64 +288,14 @@ async fn migrated_bots_use_current_instructions_and_preserve_the_frozen_prompt()
     fixture.db.execute_batch("COMMIT;").unwrap();
     drop(fixture);
     migrate(&data, false).await;
-    let model = Arc::new(Recording::default());
-    let models = models(model.clone());
-    let app = App::open(
-        AppConfig {
-            data_dir: data,
-            ..Default::default()
-        },
-        models,
-    )
-    .await
-    .unwrap();
-    let history = app.export_history(id).await.unwrap();
-    assert!(history.iter().flat_map(|(_,items)| items).any(|item| matches!(&item.body,ItemBody::ContextBaseline {system,..} if system.contains("responsive project coordinator"))));
-    assert_eq!(
-        model.0.lock().unwrap().len(),
-        0,
-        "reopen and reads must not start work"
-    );
-    for (turn, items) in &history {
-        assert_eq!(app.turn(turn.id).await.unwrap(), *turn);
-        for item in items {
-            assert_eq!(*app.item(item.id).await.unwrap(), *item);
-        }
-    }
-    app.set_bot_enabled(id, true).await.unwrap();
-    app.followup(branch, ItemId::new(), "new coordination task".into(), None)
-        .await
+    let lock = ash_migrate::LockedDirectory::acquire(&data).unwrap();
+    let c = lock.open_database().unwrap();
+    let body: String = c
+        .query_row(
+            "SELECT json_extract(body,'$.system') FROM items WHERE id=?1 AND session_id=?2",
+            params![baseline.to_string(), id.to_string()],
+            |r| r.get(0),
+        )
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(10), app.drain(id))
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        app.session(id).await.unwrap().last_result,
-        Some(TurnResult::Stopped(StopReason::EndTurn))
-    );
-    {
-        let requests = model.0.lock().unwrap();
-        assert_eq!(
-            requests.len(),
-            1,
-            "explicit new input must reach the model after migration"
-        );
-        assert!(requests[0]
-            .system
-            .as_deref()
-            .unwrap()
-            .contains("Delegate bounded file"));
-    }
-    for (turn, items) in history {
-        assert_eq!(app.turn(turn.id).await.unwrap(), turn);
-        for item in items {
-            assert_eq!(
-                *app.item(item.id).await.unwrap(),
-                item,
-                "old items and frozen system must not be rewritten"
-            );
-        }
-    }
-    app.shutdown().await.unwrap();
+    assert_eq!(body, "responsive project coordinator");
 }

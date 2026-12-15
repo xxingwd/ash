@@ -193,51 +193,17 @@
   overflow: hidden;
   container-type: inline-size;
 }
-.resource-layout {
-  display: grid;
-  flex: 1;
-  height: 100%;
-  min-height: 0;
-  grid-template-columns: clamp(88px, var(--tree-ratio, 34%), calc(100% - 112px)) 4px minmax(0, 1fr);
-}
-.resource-layout.tree-hidden {
-  grid-template-columns: minmax(0, 1fr);
-}
 .git-areas {
   min-width: 0;
   max-width: 100%;
   overflow-x: auto;
   scrollbar-width: none;
 }
-.resource-layout.tree-hidden > :is(.resource-navigation, .tree-resize) {
-  display: none;
-}
-.tree-resize {
-  position: relative;
-  border: 0;
-  background: linear-gradient(var(--line), var(--line)) center / 1px 100% no-repeat;
-  cursor: col-resize;
-  touch-action: none;
-}
-.tree-resize::before {
-  content: '';
-  position: absolute;
-  inset: 0 -3px;
-}
-.tree-resize:hover {
-  background-color: var(--surface-2);
-}
-.resource-navigation,
-.resource-preview,
 .resource-detail {
   height: 100%;
   min-width: 0;
   min-height: 0;
   overflow: hidden;
-}
-.resource-navigation,
-.resource-preview {
-  container-type: inline-size;
 }
 .resource-pane {
   display: flex;
@@ -530,11 +496,9 @@
   left: 0;
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: var(--space-1);
   width: 100%;
-  height: 26px;
-  min-height: 26px;
-  padding: 0 6px;
+  height: 100%;
   border: 0;
   border-radius: 0;
   background: transparent;
@@ -567,19 +531,19 @@
   white-space: nowrap;
 }
 .file-type-icon {
-  width: 16px;
-  height: 16px;
+  width: var(--space-4);
+  height: var(--space-4);
   flex-shrink: 0;
   color: var(--muted);
 }
 .file-type-icon[data-kind='file'] {
-  width: 14px;
-  height: 14px;
-  margin-inline: 1px;
+  width: 0.875rem;
+  height: 0.875rem;
+  margin-inline: 0.0625rem;
 }
 .tree-symlink {
-  width: 12px;
-  height: 12px;
+  width: var(--space-3);
+  height: var(--space-3);
   color: var(--quiet);
 }
 .git-status {
@@ -604,9 +568,6 @@
   --git-lane-5: var(--diff-removed);
   --git-lane-6: var(--tool);
 }
-.resource-layout[data-resource='git'].history-navigation {
-  grid-template-columns: clamp(150px, var(--tree-ratio, 48%), calc(100% - 120px)) 4px minmax(0, 1fr);
-}
 .commit-list {
   position: relative;
   min-width: 0;
@@ -616,10 +577,9 @@
   left: 0;
   display: flex;
   align-items: stretch;
-  gap: 2px;
+  gap: 0.125rem;
   width: 100%;
-  min-height: 38px;
-  padding: 0 6px 0 0;
+  padding: 0 var(--control-radius) 0 0;
   border: 0;
   border-radius: 0;
   background: transparent;
@@ -640,10 +600,10 @@
   display: flex;
   flex-direction: column;
   justify-content: center;
-  gap: 1px;
+  gap: 0.0625rem;
   flex: 1;
   min-width: 0;
-  padding: 3px 0;
+  padding: 0.1875rem 0;
 }
 .commit-subject {
   min-width: 0;
@@ -656,7 +616,7 @@
 .commit-meta {
   display: flex;
   align-items: center;
-  gap: 5px;
+  gap: 0.3125rem;
   min-width: 0;
   overflow: hidden;
   color: var(--quiet);
@@ -678,7 +638,7 @@
 .commit-refs {
   display: flex;
   flex: 0 1 auto;
-  gap: 3px;
+  gap: 0.1875rem;
   min-width: 0;
   max-width: 60%;
   overflow: hidden;
@@ -686,10 +646,10 @@
 .commit-ref {
   flex-shrink: 1;
   min-width: 0;
-  max-width: 96px;
+  max-width: 6rem;
   overflow: hidden;
-  padding: 0 4px;
-  border-radius: 3px;
+  padding: 0 var(--space-1);
+  border-radius: 0.1875rem;
   background: var(--surface-2);
   color: var(--muted);
   text-overflow: ellipsis;
@@ -735,16 +695,6 @@
   .diff-pane[data-kind='commit'] :is(.diff-summary, .resource-kind) {
     display: none;
   }
-}
-.commit-more {
-  width: calc(100% - 12px);
-  margin: 4px 6px 8px;
-}
-.commit-limit {
-  margin: 4px 6px 8px;
-  color: var(--quiet);
-  font-size: var(--font-size-caption);
-  text-align: center;
 }
 .source-view,
 .diff-view {
@@ -955,15 +905,7 @@
   }
 }
 @media (pointer: coarse), (max-width: 1050px) {
-  .resource-layout[data-resource='git']:not(.tree-hidden) {
-    grid-template-columns: clamp(148px, var(--tree-ratio, 34%), calc(100% - 200px)) 4px minmax(0, 1fr);
-  }
-  .resource-layout[data-resource='files']:not(.tree-hidden) {
-    grid-template-columns: clamp(104px, var(--tree-ratio, 34%), calc(100% - 196px)) 4px minmax(0, 1fr);
-  }
   .file-tree-row {
-    height: 44px;
-    min-height: 44px;
     font-size: var(--font-size-label);
   }
   .workspace-tab,
@@ -997,24 +939,6 @@
   }
   .workspace-tab {
     max-width: 140px;
-  }
-  @container (max-width: 304px) {
-    .resource-layout[data-resource]:not(.tree-hidden) {
-      grid-template-columns: minmax(0, 1fr);
-      grid-template-rows: minmax(0, var(--tree-ratio, 34%)) minmax(0, 1fr);
-    }
-    .resource-layout > .tree-resize {
-      display: none;
-    }
-  }
-  @container (max-width: 352px) {
-    .resource-layout[data-resource='git']:not(.tree-hidden) {
-      grid-template-columns: minmax(0, 1fr);
-      grid-template-rows: minmax(0, var(--tree-ratio, 34%)) minmax(0, 1fr);
-    }
-    .resource-layout[data-resource='git'] > .tree-resize {
-      display: none;
-    }
   }
 }
 @media (hover: none) {

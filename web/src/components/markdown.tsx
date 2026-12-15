@@ -33,7 +33,7 @@ function RichBlock(props: {
   createRenderEffect(() => {
     const template = document.createElement('template');
     template.innerHTML = html();
-    splitTextRuns(template.content);
+    splitTextRuns(template.content, styles.chunk);
     const typing = untrack(props.typing);
     const bindTail = typing && stageMarkdownTail(template.content, roots);
     roots = [...template.content.childNodes].map((node, index) =>
@@ -98,8 +98,7 @@ export function Markdown(props: {
           element instanceof HTMLAnchorElement &&
           /^https?:\/\//i.test(element.getAttribute('href') ?? '')
         ) {
-          event.preventDefault();
-          inspect(workspace(), { kind: 'url', url: element.href });
+          if (inspect(workspace(), { kind: 'url', url: element.href })) event.preventDefault();
         } else if (props.directory && element && !element.closest('pre')) {
           const path = element.getAttribute('data-resource-path');
           if (path) {

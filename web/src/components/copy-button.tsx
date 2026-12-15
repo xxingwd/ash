@@ -1,5 +1,5 @@
 import { createEffect, createSignal, on, onCleanup } from 'solid-js';
-import { actions } from '../actions';
+import { copyText } from '../clipboard';
 import { errorDetails } from '../api';
 import { toast } from './feedback';
 import { Icon } from './icon';
@@ -36,7 +36,7 @@ export function StepCopyButton(props: { text: string | (() => Promise<string>) }
       const source = props.text;
       const text = typeof source === 'string' ? source : await source();
       if (current !== attempt) return;
-      success = await actions.copyText(text);
+      success = await copyText(text);
     } catch (error) {
       if (current === attempt) toast(errorDetails(error).message);
     }

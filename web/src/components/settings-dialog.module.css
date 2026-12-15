@@ -1,0 +1,88 @@
+.control {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-inline-size: 0;
+}
+.track {
+  position: relative;
+  display: flex;
+  flex: 1;
+  align-items: center;
+  min-block-size: var(--control-height);
+  margin-inline: var(--space-2);
+  cursor: pointer;
+  touch-action: pan-y;
+}
+.track::before,
+.fill {
+  position: absolute;
+  block-size: 4px;
+  border-radius: 999px;
+  pointer-events: none;
+}
+.track::before {
+  content: '';
+  inset-inline: 0;
+  background: var(--line-strong);
+}
+.fill {
+  background: var(--muted);
+}
+.thumb {
+  display: grid;
+  place-items: center;
+  inline-size: var(--control-height);
+  block-size: var(--control-height);
+  cursor: grab;
+}
+.thumb::before {
+  content: '';
+  inline-size: 0.875rem;
+  block-size: 0.875rem;
+  border-radius: 50%;
+  background: var(--text);
+}
+.thumb:active {
+  cursor: grabbing;
+}
+.thumb:focus-visible::before {
+  outline: 2px solid var(--muted);
+  outline-offset: 3px;
+}
+.value {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  flex: 0 0 5rem;
+  color: var(--muted);
+  font-size: var(--font-size-label);
+  font-variant-numeric: tabular-nums;
+}
+@media (pointer: coarse), (max-width: 1050px) {
+  .track {
+    min-block-size: var(--control-height-touch);
+    margin-inline: var(--space-3);
+  }
+  .thumb {
+    inline-size: var(--control-height-touch);
+    block-size: var(--control-height-touch);
+  }
+}
+@media (forced-colors: active) {
+  .track::before,
+  .fill,
+  .thumb::before {
+    forced-color-adjust: none;
+  }
+  .track::before {
+    background: GrayText;
+  }
+  .fill,
+  .thumb::before {
+    background: ButtonText;
+  }
+  .thumb:focus-visible::before {
+    outline-color: Highlight;
+  }
+}

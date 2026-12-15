@@ -17,6 +17,31 @@ use tokio::sync::Mutex;
 
 type Snapshots = Mutex<BTreeMap<PathBuf, (u64, PrepareOutput)>>;
 
+/// Use the same revision-aware observation during tool admission as at model preparation.
+pub(crate) struct Revalidate<T>(pub(crate) T);
+
+#[async_trait::async_trait]
+impl<T: Extension> Extension for Revalidate<T> {
+    fn id(&self) -> &str {
+        self.0.id()
+    }
+
+    fn tool_names(&self) -> &[&str] {
+        self.0.tool_names()
+    }
+
+    async fn prepare(&self, context: &PrepareContext<'_>) -> Result<PrepareOutput, AshError> {
+        self.0.prepare(context).await
+    }
+
+    async fn before_tools(
+        &self,
+        context: &PrepareContext<'_>,
+    ) -> Result<Option<PrepareOutput>, AshError> {
+        self.prepare(context).await.map(Some)
+    }
+}
+
 pub(crate) struct Skills {
     config: Arc<AppConfig>,
     revision: Arc<AtomicU64>,
@@ -604,6 +629,25 @@ mod tests {
         let cancellation = ash_core::CancellationToken::new();
         let next = context(directory, &cancellation, PrepareBoundary::ModelRequest);
         let output = scope.prepare(&next).await.unwrap();
+        assert!(mcp_servers(&output).is_empty());
+        assert!(output.tools.unwrap().tools.is_empty());
+        assert!(snapshot.upgrade().is_none());
+        assert_eq!(fixture.starts(), 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn revoked_mcp_is_not_available_at_tool_admission() {
+        let fixture = McpFixture::new();
+        let scope = Revalidate(fixture.resources.with_profile(None));
+        let directory = fixture.directory.path();
+        prepare(&scope.0, directory).await.unwrap();
+        let snapshot = fixture.snapshot(&scope.0).await;
+        fixture.configure(None);
+        fixture.resources.refresh();
+        let cancellation = ash_core::CancellationToken::new();
+        let boundary = context(directory, &cancellation, PrepareBoundary::ToolBatch);
+        let output = scope.before_tools(&boundary).await.unwrap().unwrap();
         assert!(mcp_servers(&output).is_empty());
         assert!(output.tools.unwrap().tools.is_empty());
         assert!(snapshot.upgrade().is_none());

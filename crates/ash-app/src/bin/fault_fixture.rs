@@ -1,10 +1,10 @@
 //! Deterministic host used to kill a real process at one crash window.
 //!
-//! `ASH_FAULT_MODE=claim` pauses after the claim transaction and before the turn
+//! `ASH_FAULT_MODE=claim` pauses after the claim transaction and before the execution
 //! task is spawned. `effect` writes a marker and blocks inside the tool, before
 //! Output commit. `commit` lets the tool finish, commits that Output, then holds
 //! the next model call so the process can be killed with the Output already durable.
-use ash_app::{App, AppConfig, Models};
+use ash_app::{App, AppConfig, Harness, Models};
 use ash_core::{
     ItemId, ModelClient, ModelEvent, ModelRequest, ModelStream, ProtocolError, SessionId,
     StopReason, ToolCallId,
@@ -26,7 +26,8 @@ struct FaultModel {
 impl ModelClient for FaultModel {
     fn stream(&self, _: ModelRequest) -> Result<ModelStream, ProtocolError> {
         let call = self.calls.fetch_add(1, Ordering::SeqCst);
-        if self.mode == "claim" || call > 0 {
+        if call > 0 {
+            std::fs::write(std::env::var_os("ASH_FAULT_READY").unwrap(), "committed").unwrap();
             return Ok(Box::pin(futures::stream::pending()));
         }
         let command = if self.mode == "effect" {
@@ -63,18 +64,22 @@ async fn main() -> anyhow::Result<()> {
         "providers": { "p": { "api_key": "test", "models": { "m": { "protocol": "openai", "context_window": 200000 } } } }
     }))?)?
     .with_client("p/m", Arc::new(FaultModel { mode, calls: AtomicUsize::new(0) }))?;
-    let app = App::open(
+    let bash = ash_tools::tools(&work)?
+        .into_iter()
+        .find(|tool| tool.name() == "bash")
+        .unwrap();
+    let app = App::open_with_harness(
         AppConfig {
             data_dir: data,
             ..Default::default()
         },
         Arc::new(models),
+        Harness::custom(vec![bash], vec![]),
     )
     .await?;
     let project = app.create_project(work, None).await?;
     let session = SessionId::new();
     let entry = ItemId::new();
-    app.create_session(session, project.id, None, None).await?;
     let mut output = stdout().lock();
     writeln!(
         output,
@@ -82,13 +87,8 @@ async fn main() -> anyhow::Result<()> {
         serde_json::json!({ "session_id": session.to_string(), "input_item_id": entry.to_string() })
     )?;
     output.flush()?;
-    app.followup(
-        app.session(session).await?.session.selected_branch_id,
-        entry,
-        "fault".into(),
-        None,
-    )
-    .await?;
+    app.start_session(session, project.id, "p/m".into(), entry, "fault".into())
+        .await?;
     std::future::pending::<()>().await;
     Ok(())
 }

@@ -1,20 +1,13 @@
 import assert from 'node:assert/strict';
-import { fileURLToPath } from 'node:url';
-import { chromium } from 'playwright';
-import { createServer } from 'vite-plus';
-import { conversationTurn, messageItem, mockTurnConversation, waitForApp } from './test-helpers.js';
+import { launchBrowser } from './test-fixtures/browser.js';
+import { mockTextConversation } from './test-fixtures/conversation.js';
 
-const server = await createServer({
-  root: fileURLToPath(new URL('.', import.meta.url)),
-  configFile: fileURLToPath(new URL('./vite.config.ts', import.meta.url)),
-  server: { host: '127.0.0.1', port: 0, open: false },
-});
 const replyText = 'Stable selection in the original reply';
 const copiedToast = '已复制到剪贴板';
 const failureToast = '无法访问剪贴板，请手动选中复制。';
 
 async function verifyVisualFeedback(page, button, reduced) {
-  const paragraph = page.locator('[data-turn="reply"] .markdown p');
+  const paragraph = page.locator('[data-item="render-session-output"] .markdown p');
   const check = button.locator('svg.lucide-check');
   await button.focus();
   const original = await button.elementHandle();
@@ -147,49 +140,29 @@ async function verifyFeedbackLifetime(page, button) {
   assert.ok(await focused.evaluate((node) => document.activeElement === node));
 }
 
-let browser;
-try {
-  await server.listen();
-  browser = await chromium.launch({
-    executablePath: process.env.ASH_WEB_BROWSER_PATH,
-    args: ['--no-sandbox'],
+for (const [width, colorScheme, reduced] of [
+  [1440, 'light', false],
+  [375, 'dark', true],
+]) {
+  const { browser, page, serve } = await launchBrowser('src/main.tsx', {
+    viewport: { width, height: width === 1440 ? 960 : 812 },
+    colorScheme,
+    reducedMotion: reduced ? 'reduce' : 'no-preference',
+    permissions: ['clipboard-read', 'clipboard-write'],
   });
-  for (const [width, colorScheme, reduced] of [
-    [1440, 'light', false],
-    [375, 'dark', true],
-  ]) {
-    const page = await browser.newPage({
-      viewport: { width, height: width === 1440 ? 960 : 812 },
-      colorScheme,
-      reducedMotion: reduced ? 'reduce' : 'no-preference',
-      permissions: ['clipboard-read', 'clipboard-write'],
-    });
+  try {
     const errors = [];
     page.on('pageerror', (error) => errors.push(error.message));
-    try {
-      const item = messageItem('reply', 'reply-text', 0, replyText);
-      const { has_detail: _preview, ...body } = item.body;
-      await mockTurnConversation(page, {
-        turns: [conversationTurn('reply')],
-        items: [item],
-        details: [{ ...item, body }],
-      });
-      await page.goto(server.resolvedUrls.local[0]);
-      await waitForApp(page);
-      const button = page
-        .locator('[data-turn="reply"] .message-actions')
-        .getByRole('button', { name: '复制', exact: true });
-      await verifyVisualFeedback(page, button, reduced);
-      if (!reduced) await verifyFeedbackLifetime(page, button);
-      assert.deepEqual(errors, []);
-    } finally {
-      await page.close();
-    }
+    await serve();
+    await mockTextConversation(page, replyText);
+    await page.goto('https://flat.test/sessions/render-session');
+    const button = page
+      .locator('[data-item="render-session-output"]')
+      .getByRole('button', { name: '复制', exact: true });
+    await verifyVisualFeedback(page, button, reduced);
+    if (!reduced) await verifyFeedbackLifetime(page, button);
+    assert.deepEqual(errors, []);
+  } finally {
+    await browser.close();
   }
-  console.log(
-    'Message copy confirmation preserves layout, focus and selection and respects motion preferences.',
-  );
-} finally {
-  await browser?.close();
-  await server.close();
 }

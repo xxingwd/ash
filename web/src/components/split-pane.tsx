@@ -1,76 +1,92 @@
 import { Button } from '@kobalte/core/button';
-import { onCleanup, type JSX, type Signal } from 'solid-js';
+import { createSignal, onCleanup, onMount, type JSX, type Signal } from 'solid-js';
+import { createMediaQuery } from '../media';
+import styles from './split-pane.module.css';
 
-/** Two retained panes; each panel owns its ratio and scroll position. */
+// Match the separator track in split-pane.module.css when reserving space for the detail.
+const separatorWidth = 4;
+const defaultSidebarWidth = 156;
+
+/** Retains both panes while the browser changes width or hides its navigation. */
 export function SplitPane(props: {
   name: 'files' | 'git';
-  ratio: Signal<number | undefined>;
+  width: Signal<number | undefined>;
   collapsed?: boolean;
-  defaultRatio?: number;
-  wideNavigation?: boolean;
-  separatorLabel?: string;
+  separatorLabel: string;
   navigation: JSX.Element;
   children: JSX.Element;
 }) {
-  const clamp = (value: number) => Math.max(10, Math.min(60, value));
-  const [savedRatio, setRatio] = props.ratio;
-  const defaultRatio = () => props.defaultRatio ?? 34;
-  const ratio = () => savedRatio() ?? defaultRatio();
+  const compact = createMediaQuery('(pointer: coarse), (max-width: 1050px)');
+  const [hostWidth, setHostWidth] = createSignal(0);
+  const min = () => (props.name === 'git' ? 148 : 104);
+  const detailMin = () => (compact() ? (props.name === 'git' ? 196 : 192) : 112);
+  const max = () => Math.max(min(), hostWidth() - detailMin() - separatorWidth);
+  const size = () => props.width[0]() ?? defaultSidebarWidth;
+  const stacked = () => hostWidth() < size() + detailMin() + separatorWidth;
+  const resize = (value: number) => props.width[1](Math.max(min(), Math.min(max(), value)));
   let root!: HTMLDivElement;
-  let drag: { x: number; ratio: number; width: number; pointer: number } | undefined;
+  let drag: { x: number; size: number; pointer: number } | undefined;
   const finish = () => {
+    if (!drag) return;
     drag = undefined;
     document.documentElement.classList.remove('resizing-panels');
   };
+  onMount(() => {
+    const observer = new ResizeObserver(() => setHostWidth(root.clientWidth));
+    setHostWidth(root.clientWidth);
+    observer.observe(root);
+    onCleanup(() => observer.disconnect());
+  });
   onCleanup(finish);
   return (
     <div
-      class="resource-layout"
+      class={`resource-layout ${styles.layout}`}
       tabIndex={-1}
       data-resource={props.name}
-      classList={{ 'tree-hidden': props.collapsed, 'history-navigation': props.wideNavigation }}
+      classList={{
+        [styles.collapsed]: props.collapsed,
+        [styles.stacked]: stacked(),
+      }}
       ref={root}
-      style={{ '--tree-ratio': `${ratio()}%` }}
+      style={{ '--navigation-size': `${size()}px` }}
     >
-      <div class="resource-navigation">{props.navigation}</div>
+      <div class="resource-preview">{props.children}</div>
       <Button
         as="div"
         role="separator"
         class="tree-resize"
         tabIndex={0}
-        aria-label={
-          props.separatorLabel ?? (props.name === 'files' ? '调整文件树与预览比例' : '调整 Git 树与差异比例')
-        }
+        aria-label={props.separatorLabel}
         aria-orientation="vertical"
-        aria-valuemin={10}
-        aria-valuemax={60}
-        aria-valuenow={Math.round(ratio())}
-        onDblClick={() => {
-          setRatio(defaultRatio());
-        }}
+        aria-valuemin={min()}
+        aria-valuemax={max()}
+        aria-valuenow={Math.round(size())}
+        aria-valuetext={`${Math.round(size())} 像素`}
+        onDblClick={() => resize(defaultSidebarWidth)}
         onPointerDown={(event) => {
           if (event.button !== 0) return;
-          drag = { x: event.clientX, ratio: ratio(), width: root.clientWidth, pointer: event.pointerId };
+          drag = { x: event.clientX, size: size(), pointer: event.pointerId };
           event.currentTarget.setPointerCapture(event.pointerId);
           document.documentElement.classList.add('resizing-panels');
           event.preventDefault();
         }}
         onPointerMove={(event) => {
-          if (drag?.pointer === event.pointerId && drag.width > 0)
-            setRatio(clamp(drag.ratio + ((event.clientX - drag.x) / drag.width) * 100));
+          if (drag?.pointer !== event.pointerId || hostWidth() === 0) return;
+          resize(drag.size + drag.x - event.clientX);
         }}
         onPointerUp={finish}
         onPointerCancel={finish}
         onLostPointerCapture={finish}
         onKeyDown={(event) => {
-          if (event.key === 'Home') setRatio(defaultRatio());
-          else if (event.key === 'ArrowLeft' || event.key === 'ArrowRight')
-            setRatio(clamp(ratio() + (event.key === 'ArrowRight' ? 1 : -1) * (event.shiftKey ? 10 : 2)));
-          else return;
+          if (event.key === 'Home') resize(defaultSidebarWidth);
+          else if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+            const direction = event.key === 'ArrowLeft' ? 1 : -1;
+            resize(size() + direction * (event.shiftKey ? 40 : 10));
+          } else return;
           event.preventDefault();
         }}
       />
-      <div class="resource-preview">{props.children}</div>
+      <div class="resource-navigation">{props.navigation}</div>
     </div>
   );
 }

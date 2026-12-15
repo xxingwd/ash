@@ -17,6 +17,9 @@ import {
 import type { GitCommit } from '../workspace-api';
 import { formatLocalTime } from '../time';
 import { createMediaQuery } from '../media';
+import { textScalePercent } from '../fonts';
+import { resizeVirtualRows } from '../virtual-rows';
+import styles from './git-history.module.css';
 
 type CommitRef = { label: string; kind: 'head' | 'tag' | 'remote' | 'branch' };
 
@@ -53,23 +56,38 @@ export function GitHistory(props: {
   loading: boolean;
   loaded: boolean;
   error?: Error;
-  hasMore: boolean;
-  truncated: boolean;
+  hasNext: boolean;
   active?: string;
   onOpen: (commit: GitCommit) => void;
-  onLoadMore: () => void;
+  onEndReached: () => void;
+  onRetry: () => void;
 }) {
   const initialLoading = createDelayedLoading(() => props.loading && !props.loaded);
-  // The list remounts after an error, so the scrollport must be reactive.
+  // The scrollport mounts only when there are commits to read.
   const [viewport, setViewport] = createSignal<HTMLDivElement | null>(null);
   // A ref fires before insertion; the virtualizer's observers need the element's window.
   const attachViewport = (element: HTMLDivElement) => queueMicrotask(() => setViewport(element));
+  const [tail, setTail] = createSignal<HTMLDivElement>();
+  createEffect(() => {
+    const root = viewport(),
+      end = tail();
+    if (!root || !end || !props.hasNext || props.loading || props.error) return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (root.clientHeight && entries.some((entry) => entry.isIntersecting)) props.onEndReached();
+      },
+      { root, rootMargin: '0px 0px 120px' },
+    );
+    observer.observe(end);
+    onCleanup(() => observer.disconnect());
+  });
   // Keep the focused option mounted until the destination receives focus.
   // Replacing the pin first unmounts that option; Kobalte does not retry focus.
   const [pinned, setPinned] = createSignal<readonly string[]>([]);
   // Touch targets match the file tree; pointer rows stay compact.
   const touch = createMediaQuery('(pointer: coarse), (max-width: 1050px)');
-  const rowHeight = () => (touch() ? TOUCH_COMMIT_ROW_HEIGHT : COMMIT_ROW_HEIGHT);
+  const rowHeight = () =>
+    Math.max(touch() ? TOUCH_COMMIT_ROW_HEIGHT : 0, COMMIT_ROW_HEIGHT * (textScalePercent() / 100));
   let updatingFocus: Element | null = null;
   const graph = createMemo(() => {
     // Capture before reactive row lookups can remove the focused option.
@@ -116,8 +134,8 @@ export function GitHistory(props: {
     const frame = requestAnimationFrame(() => virtual.measure());
     onCleanup(() => cancelAnimationFrame(frame));
   });
+  resizeVirtualRows(rowHeight, viewport, virtual);
   createEffect(() => {
-    rowHeight();
     if (graph().rows.length) queueMicrotask(() => virtual.measure());
   });
   const itemByHash = createMemo(
@@ -155,7 +173,7 @@ export function GitHistory(props: {
   };
   return (
     <Show
-      when={!props.error}
+      when={props.loaded || !props.error}
       fallback={
         <p class="resource-error" role="alert">
           {props.error?.message}
@@ -241,40 +259,43 @@ export function GitHistory(props: {
                 return keys;
               });
               return (
-                <div class="commit-list" style={{ height: `${virtual.getTotalSize()}px` }}>
-                  <For each={hashes()}>
-                    {(hash) => (
-                      <Show when={rowByHash().get(hash)}>
-                        {(row) => (
-                          <CommitRowView
-                            item={collection().getItem(hash)!}
-                            row={row()}
-                            lanes={graph().lanes}
-                            height={rowHeight()}
-                            top={itemByHash().get(hash)?.start ?? 0}
-                            onKeyDown={onItemKeyDown}
-                          />
-                        )}
-                      </Show>
-                    )}
-                  </For>
-                </div>
+                <>
+                  <div class="commit-list" style={{ height: `${virtual.getTotalSize()}px` }}>
+                    <For each={hashes()}>
+                      {(hash) => (
+                        <Show when={rowByHash().get(hash)}>
+                          {(row) => (
+                            <CommitRowView
+                              item={collection().getItem(hash)!}
+                              row={row()}
+                              lanes={graph().lanes}
+                              height={rowHeight()}
+                              top={itemByHash().get(hash)?.start ?? 0}
+                              onKeyDown={onItemKeyDown}
+                            />
+                          )}
+                        </Show>
+                      )}
+                    </For>
+                  </div>
+                  <div class={styles.tail} ref={setTail} aria-hidden="true" />
+                  <Show when={props.loading}>
+                    <p class="resource-empty" role="status">
+                      正在读取提交历史…
+                    </p>
+                  </Show>
+                </>
               );
             }}
           </Listbox>
-          <Show when={props.hasMore}>
-            <Button
-              class="text-button commit-more"
-              disabled={props.loading}
-              aria-busy={props.loading}
-              onClick={props.onLoadMore}
-            >
-              加载更多提交
-            </Button>
-          </Show>
-          <Show when={props.truncated}>
-            <p class="commit-limit">仅显示最近 1000 个提交</p>
-          </Show>
+        </Show>
+        <Show when={props.error}>
+          <p class="resource-error" role="alert">
+            {props.error?.message}
+          </p>
+          <Button class="text-button" onClick={props.onRetry}>
+            重试读取历史
+          </Button>
         </Show>
       </Show>
     </Show>

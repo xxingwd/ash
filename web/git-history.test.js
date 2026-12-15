@@ -20,6 +20,8 @@ const server = await createServer({
       import { GitHistory } from '/src/components/git-history.tsx';
       import { PreviewPanel } from '/src/components/preview-panel.tsx';
       import { createResourceView } from '/src/detail-state.ts';
+      import { selectTextScale } from '/src/fonts.ts';
+      window.setInterfaceScale = selectTextScale;
       import '/src/styles.css';
       import '/src/workspace.css';
       const hash = index => index.toString(16).padStart(40, '0');
@@ -44,7 +46,7 @@ const server = await createServer({
       render(() => createComponent(PreviewPanel, { get target() { return target(); }, view: createResourceView() }), document.querySelector('#preview'));
       render(() => createComponent(GitHistory, {
         get commits() { return commits(); }, get active() { return active(); },
-        get loading() { return loading(); }, get loaded() { return loaded(); }, hasMore: false, truncated: false, onLoadMore() {},
+        get loading() { return loading(); }, get loaded() { return loaded(); }, hasNext: false, onEndReached() {}, onRetry() {},
         onOpen(commit) { window.opened.push(commit.hash); setActive(commit.hash); },
       }), document.querySelector('#fixture'));
     `
@@ -277,6 +279,23 @@ try {
     assert.equal(await row(200).getAttribute('aria-setsize'), '201');
     assert.equal(await row(200).locator('.commit-graph circle').count(), 1, 'Commit graph is preserved');
     assert.equal(await row(200).evaluate((node) => node.getBoundingClientRect().height), touch ? 44 : 38);
+    for (const percent of [50, 150, 100]) {
+      await page.evaluate((value) => window.setInterfaceScale(value), percent);
+      await focused(200);
+      await row(199).waitFor();
+      const expected = Math.max(touch ? 44 : 0, (38 * percent) / 100);
+      assert.deepEqual(
+        await row(200).evaluate((node) => {
+          const rect = node.getBoundingClientRect();
+          const previous = node.parentElement.querySelector(
+            `[data-hash="${(199).toString(16).padStart(40, '0')}"]`,
+          );
+          return [rect.height, rect.top - previous.getBoundingClientRect().top];
+        }),
+        [expected, expected],
+        `row height and virtual placement agree at ${percent}%`,
+      );
+    }
     await page.keyboard.press('ArrowUp');
     await focused(199);
     assert.equal(await row(200).getAttribute('aria-selected'), 'false');

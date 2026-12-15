@@ -2,7 +2,7 @@ import { ContextMenu } from '@kobalte/core/context-menu';
 import { createSignal, type Component, type JSX } from 'solid-js';
 import { panelDescription, type Workspace } from '../panels';
 import { toggleSide } from '../layout';
-import { actions } from '../actions';
+import { copyText } from '../clipboard';
 import { MenuTrigger } from './context-menu';
 import { modalOpen } from '../overlays';
 
@@ -61,7 +61,7 @@ export function WorkspaceHeaderMenu(props: {
             disabled={!panel() || panel()!.fixed}
             onSelect={() => {
               const value = panel();
-              if (value) void actions.copyText(panelDescription(value));
+              if (value) void copyText(panelDescription(value));
             }}
           >
             {panel()?.spec.kind === 'web'

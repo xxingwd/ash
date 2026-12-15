@@ -2,35 +2,6 @@
   min-height: var(--transcript-row-height);
   justify-content: center;
 }
-.processLabel {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-1);
-  max-width: 100%;
-  min-height: var(--transcript-row-height);
-  color: var(--muted);
-  font-size: var(--font-size-label);
-  line-height: var(--line-height-body);
-}
-.disclosure {
-  padding: 0;
-  border: 0;
-  border-radius: var(--space-1);
-  background: transparent;
-  text-align: start;
-  cursor: pointer;
-}
-.summary:is(:hover, :focus-visible, [aria-expanded='true']) {
-  color: var(--text);
-}
-.chevron {
-  width: 1em;
-  height: 1em;
-  flex: none;
-}
-.summary[aria-expanded='true'] .chevron {
-  transform: rotate(90deg);
-}
 .summaryError {
   white-space: pre-wrap;
   overflow-wrap: anywhere;

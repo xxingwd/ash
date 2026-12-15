@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright';
 import { createServer } from 'vite-plus';
 import { waitForApp } from './test-helpers.js';
-import { previewFixture } from './image-preview-fixture.js';
+import { mockTextConversation } from './test-fixtures/conversation.js';
 
 // This suite owns its Vite server and intercepts every resource/RPC boundary: no real
 // backend, configuration writes, external images or already-running service is used.
@@ -226,12 +226,49 @@ try {
               body: '<svg xmlns="http://www.w3.org/2000/svg" width="2400" height="1000"><rect width="2400" height="1000" fill="#467ba6"/><circle cx="1200" cy="500" r="300" fill="#f4d06f"/></svg>',
             });
           });
-          const fixture = await previewFixture(
+          const update = await mockTextConversation(
             page,
             'An unrelated Markdown gallery.\n\n' +
               markdownImage('outside') +
               '\n\n' +
               'Earlier conversation text.\n\n'.repeat(30),
+            {
+              id: 'preview-session',
+              streaming: true,
+              liveId: 'preview-stream',
+              history: [
+                {
+                  id: 'preview-input',
+                  kind: 'message',
+                  source: { kind: 'user' },
+                  reply_to: null,
+                  break_before: true,
+                  submission: {
+                    original_branch_id: 'branch',
+                    original_mode: 'followup',
+                    queue_order: '2',
+                    created_at: '2026-12-08T00:00:00Z',
+                  },
+                  content: ['attachment-one', 'attachment-two'].map((alt, content_index) => ({
+                    kind: 'image',
+                    alt,
+                    content_index,
+                    media_type: 'image/svg+xml',
+                  })),
+                },
+                ...[
+                  ['preview-broken', markdownImage('broken')],
+                  ['preview-delayed', markdownImage('ready') + '\n\n' + markdownImage('delayed')],
+                ].map(([id, text]) => ({
+                  id,
+                  kind: 'message',
+                  source: { kind: 'assistant' },
+                  reply_to: null,
+                  submission: null,
+                  content: [{ kind: 'text', text, truncated: false }],
+                })),
+              ],
+            },
           );
           await page.goto(`${server.resolvedUrls.local[0]}sessions/preview-session`);
           await waitForApp(page);
@@ -241,7 +278,7 @@ try {
             reducedMotion === 'reduce',
           );
           let source = `Image preview regression.\n\n${markdownImage('first')}\n\n${markdownImage('second')}\n\nStreaming tail.`;
-          const message = fixture.addText('preview-stream', source);
+          update(source);
           const root = page.locator('[data-item="preview-stream"]');
           const first = root.locator('img[data-image-preview][alt="first"]');
           const second = root.locator('img[data-image-preview][alt="second"]');
@@ -332,7 +369,7 @@ try {
           // A background append must not replace either the thumbnail or the open gallery.
           const galleryNode = await dialog.elementHandle();
           source += `\n\n${markdownImage('third')}\n\nAppended while previewing.`;
-          fixture.update(message, source);
+          update(source);
           await root.getByText('Appended while previewing.', { exact: true }).waitFor();
           await assertRetained(first);
           assert.ok(
@@ -354,8 +391,11 @@ try {
             'The original reading anchor does not jump',
           );
 
-          fixture.finish(message);
-          await page.locator('[data-turn="preview-turn"] .message-actions').waitFor({ state: 'attached' });
+          update(source, true);
+          await root
+            .getByRole('button', { name: '复制', exact: true })
+            .first()
+            .waitFor({ state: 'attached' });
           await assertRetained(first);
           await openPreview(page, second, 'Enter');
           await currentImage(page, 'second');

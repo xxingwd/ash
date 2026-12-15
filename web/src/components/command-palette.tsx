@@ -8,21 +8,13 @@ import {
   commandPaletteOpen,
   takeCommandOrigin,
   setCommandPaletteOpen,
-  openSettings,
-  openProjectDialog,
 } from '../overlays';
-import { header, openedProject, openedSession, projects, projectName, sessionsFor, ui } from '../store';
-import { actions } from '../actions';
-import { compactReady } from '../pane-target';
-import { toggleSide } from '../layout';
-import { toggleTerminal, newTerminal } from '../terminal-state';
-import { shortcutLabel } from '../shortcuts';
 import { Icon } from './icon';
 import { ScrollArea } from './scroll-area';
 import { assignScroll } from '../reading';
 import styles from './command-palette.module.css';
 
-type Command = {
+export type Command = {
   id: string;
   label: string;
   detail: string;
@@ -32,138 +24,13 @@ type Command = {
   run: () => void;
 };
 
-export function CommandPalette() {
+export function CommandPalette(props: { commands: () => Command[] }) {
   const [query, setQuery] = createSignal('');
   const [revealRequest, setRevealRequest] = createSignal(0);
   let input!: HTMLInputElement;
   let returnFocus: HTMLElement | null = null;
   let executing: Command | null = null;
-  const commands = createMemo<Command[]>(() => {
-    header.version();
-    projects.version();
-    const project = openedProject();
-    const hasProject = !!project;
-    const session = openedSession();
-    const canCompact = compactReady(ui.opened, session);
-    return [
-      {
-        id: 'new-session',
-        label: '新建会话',
-        detail: '在当前项目中开始新的会话',
-        disabled: !hasProject,
-        run: () => project && actions.openProject(project),
-      },
-      { id: 'open-project', label: '打开项目', detail: '添加项目目录', run: openProjectDialog },
-      {
-        id: 'settings',
-        label: '全局设置',
-        detail: '设置与偏好',
-        keywords: 'settings',
-        keys: shortcutLabel('settings'),
-        run: () => openSettings(),
-      },
-      {
-        id: 'models',
-        label: '管理模型与供应商',
-        detail: '添加供应商、拉取和配置模型',
-        keywords: 'models provider',
-        run: () => openSettings('models'),
-      },
-      {
-        id: 'extensions',
-        label: '管理扩展',
-        detail: 'MCP 服务与技能',
-        keywords: 'extensions skills',
-        run: () => openSettings('extensions'),
-      },
-      {
-        id: 'appearance',
-        label: '外观设置',
-        detail: '亮色、暗色与跟随系统',
-        keywords: 'theme',
-        run: () => openSettings('appearance'),
-      },
-      {
-        id: 'shortcuts',
-        label: '键盘快捷键',
-        detail: '查看快捷键',
-        keywords: 'keyboard',
-        run: () => openSettings('shortcuts'),
-      },
-      {
-        id: 'archived',
-        label: '归档会话',
-        detail: '取消归档或永久删除会话',
-        keywords: 'archive',
-        run: () => openSettings('archived'),
-      },
-      {
-        id: 'bots',
-        label: '管理 Bot',
-        detail: 'Bot 配置、频道与投递',
-        keywords: 'bots channels delivery',
-        run: () => actions.showBots(),
-      },
-      {
-        id: 'refresh',
-        label: '刷新状态',
-        detail: '重新连接并同步项目与会话',
-        run: () => void actions.refresh(),
-      },
-      {
-        id: 'compact',
-        label: '压缩会话历史',
-        detail: '整理当前会话上下文',
-        disabled: !canCompact,
-        run: () => {
-          const view = ui.opened;
-          if (view) void actions.sessionAction('compact', { paneId: 'primary', view });
-        },
-      },
-      {
-        id: 'left-sidebar',
-        label: '显示 / 隐藏项目侧栏',
-        detail: '调整工作区布局',
-        keys: shortcutLabel('toggleNavigation'),
-        run: () => toggleSide('left'),
-      },
-      {
-        id: 'right-sidebar',
-        label: '显示 / 隐藏工作区侧栏',
-        detail: '文件、Git 与 Agent',
-        disabled: !hasProject,
-        keys: shortcutLabel('toggleWorkspace'),
-        run: () => toggleSide('right'),
-      },
-      {
-        id: 'terminal',
-        label: '显示 / 隐藏终端',
-        detail: '底部终端面板',
-        keywords: 'terminal',
-        disabled: !hasProject,
-        keys: shortcutLabel('toggleTerminal'),
-        run: toggleTerminal,
-      },
-      {
-        id: 'new-terminal',
-        label: '新建终端',
-        detail: '新的终端标签页',
-        keywords: 'terminal',
-        disabled: !hasProject,
-        keys: shortcutLabel('newTerminal'),
-        run: newTerminal,
-      },
-      ...ui.projects.flatMap((project) =>
-        sessionsFor(project).map((row) => ({
-          id: `session:${row.id}`,
-          label: row.title || '新会话',
-          detail: `切换会话 · ${projectName(project)}`,
-          run: () => actions.navigate(project, row.id),
-        })),
-      ),
-    ];
-  });
-  const filtered = createMemo(() => filterCommands(commands(), query()));
+  const filtered = createMemo(() => filterCommands(props.commands(), query()));
   const commandsById = createMemo(() => new Map(filtered().map((command) => [command.id, command])));
   const optionId = (id: string) => `command-option-${encodeURIComponent(id)}`;
   createEffect(() => {

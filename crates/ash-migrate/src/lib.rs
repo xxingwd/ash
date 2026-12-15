@@ -30,6 +30,7 @@ mod turn_storage;
 
 mod bot_specs;
 mod database;
+mod flat_preview;
 mod migration_files;
 mod rollback_45_to_43;
 mod to_v35;
@@ -46,10 +47,30 @@ mod to_v45;
 mod to_v46;
 mod to_v47;
 
+mod flat_candidate;
+mod flat_candidate_import;
+mod flat_collaboration_import;
+mod flat_context_import;
+mod flat_foundation_import;
+mod flat_history_import;
+mod flat_ingress_import;
+mod flat_output_import;
+mod flat_schedule_import;
+#[cfg(test)]
+mod flat_session_feasibility;
+mod flat_session_plan;
+mod flat_summary_import;
 #[cfg(test)]
 mod to_v40_tests;
 
 pub use database::{InspectionError, LockedDirectory};
+pub use flat_candidate::{
+    migrate_to_v48, prepare_flat_candidate, CandidateOutput, CandidateReport,
+};
+pub use flat_preview::{
+    initialize_flat_preview, initialize_item_schema, migrate_flat_preview, verify_flat_preview,
+    verify_item_schema, FLAT_PREVIEW_DATABASE, ITEM_SCHEMA_VERSION,
+};
 use migration::Inspection;
 use operations::OperationId;
 use records::{Goal, GoalRecord, GoalState, Origin, Project, Session};
@@ -107,7 +128,7 @@ pub fn apply(directory: &Path, backup: &Path) -> Result<Report, InspectionError>
 }
 
 fn prepare_apply(
-    source: &Connection,
+    source: &Transaction<'_>,
     target: &mut Connection,
 ) -> Result<(Report, bool), InspectionError> {
     let report = prepare(source, target, true)?;

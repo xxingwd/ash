@@ -80,7 +80,7 @@ pub(crate) struct Verified {
     pub domains: Vec<(&'static str, u64)>,
 }
 
-fn images(body: &mut ItemBody) -> impl Iterator<Item = (usize, &mut Arc<[u8]>)> {
+pub(crate) fn images(body: &mut ItemBody) -> impl Iterator<Item = (usize, &mut Arc<[u8]>)> {
     let (messages, attachments) = match body {
         ItemBody::Message { content, .. } => (Some(content), None),
         ItemBody::Tool {
@@ -304,7 +304,7 @@ pub(super) fn branch_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TurnBranch
     })
 }
 
-fn item_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Item> {
+pub(crate) fn item_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Item> {
     Ok(Item {
         id: id(row, "id")?,
         session_id: id(row, "session_id")?,

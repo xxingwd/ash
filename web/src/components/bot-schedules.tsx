@@ -1,7 +1,7 @@
 import { createDelayedLoading } from '../delayed-loading';
 import { Button } from '@kobalte/core/button';
 import { TextField } from '@kobalte/core/text-field';
-import { createSignal, For, onCleanup, onMount, Show } from 'solid-js';
+import { createEffect, createSignal, For, onCleanup, onMount, Show } from 'solid-js';
 import { errorDetails } from '../api';
 import {
   deleteSchedule,
@@ -37,7 +37,7 @@ const notifications: Record<RunSummary['notification'], string> = {
 };
 const time = (value: number) => new Date(value).toLocaleString();
 
-function History(props: { botId: string; schedule: Schedule }) {
+function History(props: { botId: string; schedule: Schedule; observe?: () => string | undefined }) {
   const lifetime = new AbortController();
   onCleanup(() => lifetime.abort());
   const [runs, setRuns] = createSignal<RunSummary[]>([]);
@@ -46,15 +46,44 @@ function History(props: { botId: string; schedule: Schedule }) {
   const [busy, setBusy] = createSignal(false);
   const [error, setError] = createSignal('');
   const [detail, setDetail] = createSignal<RunDetail>();
-  async function page(before: number | null) {
+  let requested: string | undefined;
+  async function page(before: number | null, refresh = false) {
     if (busy()) return;
     setBusy(true);
     setError('');
     try {
       const result = await loadRuns(props.botId, props.schedule.id, before, lifetime.signal);
       lifetime.signal.throwIfAborted();
-      setRuns((old) => (before === null ? result.runs : [...old, ...result.runs]));
-      setNext(result.next_before);
+      if (refresh && loaded()) {
+        const oldest = runs().at(-1)?.scheduled_at;
+        const refreshed = [...result.runs];
+        let cursor = result.next_before;
+        // Re-read the shown range from the bounded ledger so pruning cannot leave stale rows.
+        while (cursor !== null && oldest !== undefined && cursor > oldest) {
+          const page = await loadRuns(props.botId, props.schedule.id, cursor, lifetime.signal);
+          lifetime.signal.throwIfAborted();
+          refreshed.push(...page.runs);
+          cursor = page.next_before;
+        }
+        setRuns(refreshed);
+        setNext(cursor);
+        const selected = detail();
+        if (selected && !refreshed.some((run) => run.scheduled_at === selected.scheduled_at))
+          setDetail(undefined);
+        else if (selected?.status === 'running') {
+          const current = await loadRun(
+            props.botId,
+            props.schedule.id,
+            selected.scheduled_at,
+            lifetime.signal,
+          );
+          lifetime.signal.throwIfAborted();
+          setDetail(current);
+        }
+      } else {
+        setRuns((old) => (before === null ? result.runs : [...old, ...result.runs]));
+        setNext(result.next_before);
+      }
       setLoaded(true);
     } catch (cause) {
       if (!lifetime.signal.aborted) setError(errorDetails(cause).message);
@@ -77,7 +106,15 @@ function History(props: { botId: string; schedule: Schedule }) {
       if (!lifetime.signal.aborted) setBusy(false);
     }
   }
-  onMount(() => void page(null));
+  if (props.observe) {
+    createEffect(() => {
+      const version = props.observe!();
+      if (version !== undefined && requested !== version && !busy()) {
+        requested = version;
+        void page(null, true);
+      }
+    });
+  } else onMount(() => void page(null));
   return (
     <div class={styles.history}>
       <h3>运行历史 · {props.schedule.config.name}</h3>
@@ -85,18 +122,21 @@ function History(props: { botId: string; schedule: Schedule }) {
         <p>暂无运行记录。</p>
       </Show>
       <ul class={styles.list}>
-        <For each={runs()}>
-          {(run) => (
-            <li class={styles.run}>
-              <span>
-                {time(run.scheduled_at)} · 动作：{statuses[run.status]} · 通知：
-                {notifications[run.notification]}
-              </span>
-              <Button class="text-button" disabled={busy()} onClick={() => void showRun(run.scheduled_at)}>
-                查看输出
-              </Button>
-            </li>
-          )}
+        <For each={runs().map((run) => run.scheduled_at)}>
+          {(at) => {
+            const run = () => runs().find((entry) => entry.scheduled_at === at)!;
+            return (
+              <li class={styles.run}>
+                <span>
+                  {time(at)} · 动作：{statuses[run().status]} · 通知：
+                  {notifications[run().notification]}
+                </span>
+                <Button class="text-button" disabled={busy()} onClick={() => void showRun(at)}>
+                  查看输出
+                </Button>
+              </li>
+            );
+          }}
         </For>
       </ul>
       <Show when={next() !== null}>
@@ -144,11 +184,15 @@ function History(props: { botId: string; schedule: Schedule }) {
   );
 }
 
-export function BotSchedules(props: { botId: string }) {
+export function BotSchedules(props: { botId: string; observe?: () => string | undefined }) {
   const lifetime = new AbortController();
   onCleanup(() => lifetime.abort());
   const [schedules, setSchedules] = createSignal<Schedule[]>();
-  const [busy, setBusy] = createSignal(false);
+  const [reading, setReading] = createSignal(false);
+  const [saving, setSaving] = createSignal(false);
+  const busy = () => reading() || saving();
+  const [observed, setObserved] = createSignal<string>();
+  const canWrite = () => !props.observe || (props.observe() !== undefined && props.observe() === observed());
   const visibleLoading = createDelayedLoading(() => busy() && !schedules());
   const [error, setError] = createSignal('');
   const [editing, setEditing] = createSignal<Schedule | null>();
@@ -162,8 +206,9 @@ export function BotSchedules(props: { botId: string }) {
   const [notify, setNotify] = createSignal<'none' | 'inject' | 'followup'>('none');
   const [timeout, setTimeoutValue] = createSignal('30');
   const [confirmed, setConfirmed] = createSignal(false);
-  async function request(run: () => Promise<void>) {
-    if (busy()) return;
+  async function request(run: () => Promise<void>, read = false) {
+    if (busy() || (props.observe && props.observe() === undefined) || (!read && !canWrite())) return;
+    const setBusy = read ? setReading : setSaving;
     setBusy(true);
     setError('');
     try {
@@ -174,13 +219,24 @@ export function BotSchedules(props: { botId: string }) {
       if (!lifetime.signal.aborted) setBusy(false);
     }
   }
+  let requested: string | undefined;
   const load = () =>
     request(async () => {
+      const version = props.observe?.();
+      requested = version;
       const result = await loadSchedules(props.botId, lifetime.signal);
       lifetime.signal.throwIfAborted();
       setSchedules(result.schedules);
+      setObserved(version);
+      const shown = history();
+      if (shown && !result.schedules.some((schedule) => schedule.id === shown.id)) setHistory(undefined);
+    }, true);
+  if (props.observe) {
+    createEffect(() => {
+      const version = props.observe!();
+      if (version !== undefined && version !== requested && !busy()) void load();
     });
-  onMount(() => void load());
+  } else onMount(() => void load());
   function edit(schedule?: Schedule) {
     const config = schedule?.config;
     setEditing(schedule ?? null);
@@ -331,7 +387,11 @@ export function BotSchedules(props: { botId: string }) {
                         <Button class="secondary-button" disabled={busy()} onClick={() => edit(entry())}>
                           编辑
                         </Button>
-                        <Button class="secondary-button" disabled={busy()} onClick={() => toggle(entry())}>
+                        <Button
+                          class="secondary-button"
+                          disabled={busy() || !canWrite()}
+                          onClick={() => toggle(entry())}
+                        >
                           {entry().config.enabled ? '停用' : '启用'}
                         </Button>
                         <Button
@@ -375,7 +435,7 @@ export function BotSchedules(props: { botId: string }) {
               </Button>
               <Button
                 class="secondary-button danger-text"
-                disabled={busy()}
+                disabled={busy() || !canWrite()}
                 onClick={() => remove(current())}
               >
                 确认删除
@@ -387,13 +447,13 @@ export function BotSchedules(props: { botId: string }) {
       <Show when={editing() !== undefined}>
         <form class={styles.panel} onSubmit={save}>
           <h3>{editing() ? '编辑任务' : '添加任务'}</h3>
-          <FormField label="名称" value={name()} onChange={setName} disabled={busy()}>
+          <FormField label="名称" value={name()} onChange={setName} disabled={saving()}>
             <TextField.Input required />
           </FormField>
-          <FormField label="间隔（秒）" value={interval()} onChange={setInterval} disabled={busy()}>
+          <FormField label="间隔（秒）" value={interval()} onChange={setInterval} disabled={saving()}>
             <TextField.Input type="number" min="1" step="1" required />
           </FormField>
-          <CheckField label="启用" checked={enabled()} onChange={setEnabled} disabled={busy()}>
+          <CheckField label="启用" checked={enabled()} onChange={setEnabled} disabled={saving()}>
             启用
           </CheckField>
           <SelectField
@@ -404,7 +464,7 @@ export function BotSchedules(props: { botId: string }) {
               { value: 'prompt', label: '提示词' },
               { value: 'script', label: '脚本' },
             ]}
-            disabled={busy()}
+            disabled={saving()}
             onChange={(value) => {
               setKind(value as 'prompt' | 'script');
               setConfirmed(false);
@@ -414,7 +474,7 @@ export function BotSchedules(props: { botId: string }) {
             label={kind() === 'prompt' ? '提示词' : '脚本'}
             value={text()}
             onChange={setText}
-            disabled={busy()}
+            disabled={saving()}
           >
             <TextField.TextArea required rows={5} />
           </FormField>
@@ -424,7 +484,7 @@ export function BotSchedules(props: { botId: string }) {
               label="超时（秒，留空为不设超时）"
               value={timeout()}
               onChange={setTimeoutValue}
-              disabled={busy()}
+              disabled={saving()}
             >
               <TextField.Input type="number" min="1" step="1" />
             </FormField>
@@ -437,7 +497,7 @@ export function BotSchedules(props: { botId: string }) {
                 { value: 'inject', label: '注入（不唤醒）' },
                 { value: 'followup', label: '后续消息（请求推进）' },
               ]}
-              disabled={busy()}
+              disabled={saving()}
               onChange={(value) => setNotify(value as typeof notify extends () => infer T ? T : never)}
             />
             <p class={styles.help}>仅成功且 stdout 非空白时通知；入队不代表 AI 已处理。</p>
@@ -445,7 +505,7 @@ export function BotSchedules(props: { botId: string }) {
               label="确认脚本执行风险"
               checked={confirmed()}
               onChange={setConfirmed}
-              disabled={busy()}
+              disabled={saving()}
             >
               我确认以宿主权限执行此脚本及其通知设置
             </CheckField>
@@ -454,19 +514,19 @@ export function BotSchedules(props: { botId: string }) {
             <Button
               class="secondary-button"
               type="button"
-              disabled={busy()}
+              disabled={saving()}
               onClick={() => setEditing(undefined)}
             >
               取消
             </Button>
-            <Button class="primary-button" type="submit" disabled={busy()}>
+            <Button class="primary-button" type="submit" disabled={busy() || !canWrite()}>
               保存
             </Button>
           </div>
         </form>
       </Show>
       <Show when={history()} keyed>
-        {(schedule) => <History botId={props.botId} schedule={schedule} />}
+        {(schedule) => <History botId={props.botId} schedule={schedule} observe={props.observe} />}
       </Show>
       <Show when={error()}>
         <p class="form-error" role="alert">

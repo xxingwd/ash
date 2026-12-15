@@ -38,3 +38,36 @@ export function composerFromInput(input: Input): { message: string; attachments:
   }
   return { message: texts.join('\n'), attachments };
 }
+
+/** Keep Enter, Shift+Enter and IME handling identical in both composer owners. */
+export function submitComposerOnEnter(event: KeyboardEvent & { currentTarget: HTMLTextAreaElement }) {
+  if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
+    event.preventDefault();
+    event.currentTarget.form?.requestSubmit();
+  }
+}
+
+export const composerImageType = (file: File) => {
+  if (['image/png', 'image/jpeg', 'image/gif', 'image/webp'].includes(file.type)) return file.type;
+  const extension = file.name.split('.').pop()?.toLowerCase();
+  return { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp' }[
+    extension ?? ''
+  ];
+};
+
+export function readComposerFile(file: File, mode: 'data' | 'text') {
+  return new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = reader.result;
+      if (typeof result !== 'string') {
+        reject(new Error(`无法读取“${file.name}”。`));
+        return;
+      }
+      resolve(mode === 'data' ? result.split(',')[1] : result);
+    };
+    reader.onerror = () => reject(new Error(`无法读取“${file.name}”。`));
+    if (mode === 'data') reader.readAsDataURL(file);
+    else reader.readAsText(file);
+  });
+}

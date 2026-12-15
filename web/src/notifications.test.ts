@@ -1,6 +1,5 @@
 import { afterEach, expect, it, vi } from 'vite-plus/test';
 
-vi.mock('./store', () => ({ openedSessionId: () => null }));
 vi.mock('./overlays', () => ({ setNotice: vi.fn() }));
 vi.mock('./navigation', () => ({ sessionPath: (id: string) => `/sessions/${id}` }));
 

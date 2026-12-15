@@ -1359,3 +1359,298 @@ async fn a_threshold_summary_releases_the_initial_conversation_permit_before_its
     assert!(is_summary(&started[0]));
     assert!(!is_summary(&started[1]));
 }
+
+#[tokio::test]
+async fn confirmed_prefix_mode_uses_only_latest_complete_response() {
+    let model = Measured::new(|_| 10, vec![]);
+    let (mut runner, mut receiver) = confirmation_runner(
+        &model,
+        agent_with_budget(100),
+        ModelContext::default().with_current(Input::user("task"), vec![]),
+    );
+    runner.events = runner.events.with_confirmed_prefix_compaction();
+    assert!(runner.current_compaction(100).unwrap().is_none());
+    for text in ["first", "second"] {
+        let (result, _) = tokio::join!(
+            runner.output(vec![Part::text(text)], false, None),
+            accept_commit(&mut receiver)
+        );
+        result.unwrap();
+    }
+    let tail = runner.confirmed_tail.unwrap();
+    let plan = runner.current_compaction(100).unwrap().unwrap();
+    assert_eq!(
+        plan.covered,
+        ash_core::TurnCursor::ThroughItem {
+            turn_id: runner.committer.turn_id,
+            item_id: tail,
+        }
+    );
+    assert_eq!(plan.prefix.history().last().unwrap().1.len(), 4);
+
+    runner.confirmed_tail = Some(ItemId::new());
+    assert!(runner.current_compaction(100).unwrap().is_none());
+    runner.confirmed_tail = Some(tail);
+    runner
+        .state
+        .context
+        .append_current([Arc::new(ModelItem::Text("unclosed".into()))])
+        .unwrap();
+    assert!(runner.current_compaction(100).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn confirmed_prefix_mode_compacts_under_pressure_before_next_request() {
+    let model = Measured::new(
+        |request| {
+            if is_summary(request) {
+                10
+            } else if request.context.summary().is_some() {
+                20
+            } else {
+                99
+            }
+        },
+        vec![completed("compressed"), completed("continued")],
+    );
+    let (mut runner, mut receiver) = confirmation_runner(
+        &model,
+        agent_with_budget(100),
+        ModelContext::default()
+            .with_baseline(vec![], String::new())
+            .with_current(Input::user("task"), vec![]),
+    );
+    runner.events = runner
+        .events
+        .without_automatic_compaction()
+        .with_confirmed_prefix_compaction();
+    let (result, _) = tokio::join!(
+        runner.output(vec![Part::text("confirmed response")], false, None),
+        accept_commit(&mut receiver)
+    );
+    result.unwrap();
+    let tail = runner.confirmed_tail.unwrap();
+    let serve = async {
+        let parts = accept_commit(&mut receiver).await;
+        assert!(
+            matches!(&parts[0].body, PartBody::Output(ash_core::ItemBody::Summary {
+            progress: ash_core::ItemSummary::Finished { covered: ash_core::TurnCursor::ThroughItem { item_id, .. }, .. }
+        }) if *item_id == tail)
+        );
+        accept_commit(&mut receiver).await;
+    };
+    let (result, ()) = tokio::join!(runner.run_loop(), serve);
+    assert_eq!(result.unwrap(), TurnResult::Stopped(StopReason::EndTurn));
+    let started = model.started.lock().unwrap();
+    assert_eq!(started.len(), 2);
+    assert!(is_summary(&started[0]));
+    assert_eq!(started[1].context.summary(), Some("compressed"));
+}
+
+#[tokio::test]
+async fn confirmed_prefix_mode_compacts_before_accepting_reserved_input() {
+    let model = Measured::new(
+        |request| {
+            if is_summary(request) {
+                20
+            } else if request.context.summary().is_some() {
+                100
+            } else if request.context.current().unwrap().1.iter().any(|item| {
+                matches!(item.as_ref(), ModelItem::Input(input) if input.text() == "PENDING inbox task")
+            }) {
+                9000
+            } else {
+                7000
+            }
+        },
+        vec![completed("visual execution handoff")],
+    );
+    let original = image_input("old visual requirement");
+    let mut history = ModelContext::default().with_baseline(vec![], String::new());
+    history.push(
+        original.clone(),
+        vec![Arc::new(ModelItem::Text("history evidence".into()))],
+    );
+    let (mut runner, mut receiver) = confirmation_runner(
+        &model,
+        agent_with_budget(8000),
+        history.with_current(Input::user("current goal"), vec![]),
+    );
+    let old = format!("OLD {}", "a".repeat(10000));
+    let recent = format!("RECENT {}", "b".repeat(6000));
+    let (result, first) = tokio::join!(
+        runner.output(vec![Part::text(&old)], false, None),
+        accept_commit(&mut receiver)
+    );
+    result.unwrap();
+    let _first_cursor = first
+        .iter()
+        .find(|part| {
+            matches!(
+                part.body,
+                PartBody::Output(ash_core::ItemBody::ResponseEnd { .. })
+            )
+        })
+        .unwrap()
+        .id;
+    let (result, _) = tokio::join!(
+        runner.output(vec![Part::text(&recent)], false, None),
+        accept_commit(&mut receiver)
+    );
+    result.unwrap();
+    let cursor = runner.confirmed_tail.unwrap();
+    runner.events = runner
+        .events
+        .with_inbox()
+        .with_confirmed_prefix_compaction();
+    let receipt = PartId::new();
+    let input_id = ItemId::new();
+    let pending = Arc::new(Input::user("PENDING inbox task"));
+    let serve = async {
+        let EngineEvent::Inbox { reply, .. } = receiver.receiver.recv().await.unwrap() else {
+            panic!("expected inbox read");
+        };
+        assert!(reply
+            .send(Ok(Some(InputBatch {
+                part_id: receipt,
+                inputs: vec![InboxInput {
+                    id: input_id,
+                    content: pending.clone()
+                }],
+            })))
+            .is_ok());
+        let summary = accept_commit(&mut receiver).await;
+        assert!(summary
+            .iter()
+            .all(|part| part.id != receipt && !matches!(part.body, PartBody::Received { .. })));
+        let received = accept_commit(&mut receiver).await;
+        assert!(received.iter().any(|part| part.id == receipt
+            && matches!(&part.body, PartBody::Received { input_ids } if input_ids == &[input_id])));
+        summary
+    };
+    let (result, summary) = tokio::join!(runner.receive(), serve);
+    assert!(result.unwrap().is_some());
+    assert!(matches!(&summary[0].body,
+        PartBody::Output(ash_core::ItemBody::Summary { progress: ash_core::ItemSummary::Finished { covered: ash_core::TurnCursor::ThroughItem { turn_id, item_id }, .. } })
+        if *turn_id == runner.committer.turn_id && *item_id == cursor));
+    let (_, items) = runner.state.context.current().unwrap();
+    assert!(!items
+        .iter()
+        .any(|item| matches!(item.as_ref(), ModelItem::Text(text) if text == &recent)));
+    assert_eq!(
+        items
+            .iter()
+            .filter(|item| matches!(item.as_ref(), ModelItem::Input(input) if input == &pending))
+            .count(),
+        1
+    );
+    assert!(!items
+        .iter()
+        .any(|item| matches!(item.as_ref(), ModelItem::Text(text) if text == &old)));
+    assert!(runner.state.context.history().is_empty());
+    let started = model.started.lock().unwrap();
+    assert_eq!(started.len(), 1);
+    assert!(is_summary(&started[0]));
+    let summary_input = started[0].context.current().unwrap().0;
+    assert!(summary_input.content.contains(&original.content[1]));
+    assert!(summary_input.text().contains("OLD "));
+    assert!(summary_input.text().contains("history evidence"));
+    assert!(summary_input.text().contains("RECENT "));
+    assert!(!summary_input.text().contains("PENDING inbox task"));
+    assert!(receiver.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn large_input_wire_allowance_keeps_both_byte_and_token_admission() {
+    const INPUT_BYTES: usize = ash_core::MAX_INPUT_BYTES;
+    const WIRE_LIMIT: usize = 7 * INPUT_BYTES;
+    struct WireModel {
+        starts: AtomicUsize,
+        tokens: usize,
+        overhead: usize,
+    }
+    impl ModelClient for WireModel {
+        fn prepare(
+            &self,
+            request: ModelRequest,
+        ) -> Result<PreparedModelRequest<'_>, ProtocolError> {
+            let input = request.context.current().unwrap().0;
+            let [Content::Text(text)] = input.content.as_slice() else {
+                panic!("expected text");
+            };
+            let mut wire = ash_core::ByteCount(0);
+            serde_json::to_writer(&mut wire, text).unwrap();
+            assert_eq!(wire.0, 6 * INPUT_BYTES + 2);
+            Ok(PreparedModelRequest::with_estimate(
+                RequestEstimate {
+                    input_tokens: self.tokens,
+                    output_reserve: None,
+                    payload_bytes: Some(wire.0 + self.overhead),
+                    version: ash_core::REQUEST_ESTIMATE_VERSION,
+                },
+                move || {
+                    self.starts.fetch_add(1, Ordering::SeqCst);
+                    Ok(Box::pin(futures::stream::iter(completed("done"))))
+                },
+            ))
+        }
+        fn stream(&self, _: ModelRequest) -> Result<ModelStream, ProtocolError> {
+            unreachable!("prepared payload owns the stream")
+        }
+    }
+    for (tokens, overhead, should_start) in
+        [(10, 128, true), (200, 128, false), (10, INPUT_BYTES, false)]
+    {
+        let model = Arc::new(WireModel {
+            starts: AtomicUsize::new(0),
+            tokens,
+            overhead,
+        });
+        let (sender, mut receiver) = test_channel(64);
+        let turn = TurnId::new();
+        let task = tokio::spawn(run_with_failure(
+            model.clone(),
+            agent_with_budget(100),
+            ExecutionContext {
+                model: ModelContext::default()
+                    .with_current(Input::user("\u{0001}".repeat(INPUT_BYTES)), vec![]),
+                compaction: None,
+            },
+            Execution {
+                session_id: SessionId::new(),
+                kind: MessageKind::Normal,
+                events: Events::new(turn, "test".into(), sender.clone())
+                    .with_request_byte_limits(3 * INPUT_BYTES, WIRE_LIMIT),
+                committer: Committer::new(turn, sender),
+                cancellation: CancellationToken::new(),
+                limits: Limits {
+                    models: Arc::new(Semaphore::new(1)),
+                    tools: Arc::new(Semaphore::new(1)),
+                },
+            },
+        ));
+        let mut parts = ConfirmedParts::default();
+        while let Some(event) = receiver.recv().await {
+            if let TestEvent::Commit(request) = event {
+                parts.confirm(request);
+            }
+        }
+        let report = task.await.unwrap();
+        assert_eq!(
+            model.starts.load(Ordering::SeqCst),
+            usize::from(should_start),
+            "tokens={tokens}, overhead={overhead}, error={:?}",
+            report.error
+        );
+        if should_start {
+            assert!(report.error.is_none());
+        } else if tokens > 100 {
+            assert!(matches!(report.error, Some(AshError::Config(_))));
+        } else {
+            assert!(matches!(
+                report.error,
+                Some(AshError::App(AppError::PayloadTooLarge))
+            ));
+        }
+    }
+}

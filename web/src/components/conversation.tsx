@@ -1,1054 +1,628 @@
-import {
-  batch,
-  children,
-  createEffect,
-  createMemo,
-  createSignal,
-  For,
-  mapArray,
-  on,
-  onCleanup,
-  onMount,
-  Show,
-  untrack,
-} from 'solid-js';
 import { Button } from '@kobalte/core/button';
-import { facts, conversation, header, directoryMutationBlocked, ui } from '../store';
-import { usePane } from '../session-context';
-import { disclosureKey } from '../pane-state';
-import { sessionIdOf, directoryOf, projectOf, sessionOf, branchReady, viewOf } from '../pane-target';
-import { subscriptions } from '../subscriptions';
-import { actions } from '../actions';
-import { openCommandPalette, openProjectDialog } from '../overlays';
-import { createConversationScroll } from '../conversation-scroll';
-import { createDelayedLoading } from '../delayed-loading';
-import { bindTailPause, prepareDisclosure } from '../reading';
-import { isAssistantText, itemCursor, reconcileTimeline, type TimelineEntry } from '../timeline';
-import { displayToolName } from '../tool-display';
-import { turnStatsLabels } from '../turn-stats';
-import type { ItemCursor, TimelineRow, TurnView } from '../protocol';
+import { createEffect, createSignal, on, onCleanup, onMount, Show, type Accessor } from 'solid-js';
+import { composerImageType, readComposerFile, type ComposerAttachment } from '../composer-input';
+import {
+  canRestoreInput,
+  draftPayload,
+  inputError,
+  maxInputBytes,
+  maxInputParts,
+  restoreInput,
+  type createDraft,
+} from '../session-draft';
+import type { bindSession } from '../session-client';
+import type { SessionSummary, InputWithdrawal } from '../session-wire';
+import type { Models, Project } from '../protocol';
+import {
+  assignScroll,
+  bindTailPause,
+  isPlacedScroll,
+  nearScrollTail,
+  preserveSelection,
+  readingAnchorBox,
+  restoreReadingAnchor,
+  visibleReadingAnchor,
+  scrollEnd,
+  tailFollowBlocked,
+} from '../reading';
+import { RpcClient, RpcError } from '../rpc-client';
+import { paneDomId } from '../pane-state';
+import type { PaneId } from '../pane-state';
+import { bindPrimaryInput } from '../overlays';
+import { ComposerForm } from './composer-form';
+import type { Command } from './command-palette';
+import { SessionTranscript } from './session-transcript';
+import { PendingInputs } from './pending-inputs';
 import { ScrollArea } from './scroll-area';
-import { MessageList, type MessageListControls } from './message-list';
-import { ItemPlacement, type ItemNodes } from './item-placement';
-import { createProcessViewport } from './process-viewport';
-import { createTurnProcessScroll } from './turn-process-scroll';
-import { createDisclosureSlide } from './disclosure-slide';
-import { createTimelineReader, createGroupReader } from '../timeline-reader';
-import { ItemStep } from './step';
-import { ToolRow } from './tool-row';
-import { MessageStatus } from './message-status';
-import { StepCopyButton } from './copy-button';
-import { WithdrawInput } from './withdraw-input';
-import { IconButton } from './icon-button';
-import { Icon, Spinner } from './icon';
-import { ReturnToBottom } from './return-to-bottom';
-import { AshLogo } from './brand';
-import styles from './conversation.module.css';
+import { ModelPicker } from './model-select';
+import { MessageStatusLine } from './message-status';
+import { createClock } from '../clock';
+import { formatDuration } from '../format';
+import { DraftWelcome } from './workspace-welcome';
 
-export function Conversation() {
-  const pane = usePane();
-  const active = () => pane.active?.() !== false;
-  const ownerId = () => sessionIdOf(pane.target());
-  const botMode = createMemo(() => {
-    header.version();
-    return ui.surface.kind === 'bots';
-  });
-  let viewport!: HTMLDivElement;
-  let tail!: HTMLDivElement;
-  let list: MessageListControls | undefined;
-  const ids = createMemo(() => {
-    conversation.version();
-    const session = sessionIdOf(pane.target());
-    return session
-      ? facts
-          .content(session)
-          .history()
-          .map((turn) => turn.id)
-      : [];
-  });
-  type HistoryRead =
-    | { kind: 'loading'; direction: 'before' | 'after'; release?: (apply?: () => void) => void }
-    | { kind: 'failed'; message: string; direction: 'before' | 'after' };
-  const [historyRead, setHistoryRead] = createSignal<HistoryRead>();
-  const loading = () => historyRead()?.kind === 'loading';
-  const showHistoryLoading = createDelayedLoading(loading);
-  const error = () => {
-    const read = historyRead();
-    return read?.kind === 'failed' ? read.message : '';
+type Binding = ReturnType<typeof bindSession>;
+
+type Props = {
+  paneId: PaneId;
+  bot?: boolean;
+  rpc: RpcClient;
+  binding?: Binding;
+  project: Accessor<Project | undefined>;
+  models: Accessor<Models | undefined>;
+  session: Accessor<SessionSummary | undefined>;
+  draft: ReturnType<typeof createDraft>;
+  onStart: (id: string) => void;
+  registerCommands?: (commands: () => Command[]) => () => void;
+};
+
+export function Conversation(props: Props) {
+  const { rpc, binding, draft } = props;
+  const domId = (name: string) => paneDomId(props.paneId, name);
+  const { input, save, ready, sending, sendError, setSendError } = draft;
+  const { withdrawing, setWithdrawing } = draft;
+  const withdrawal = () => input().withdrawal;
+  const [readingFiles, setReadingFiles] = createSignal(false);
+  const editable = () => ready() && !input().pending && !sending();
+  const [controlError, setControlError] = createSignal('');
+  const [control, setControl] = createSignal<string>();
+  const [compacting, setCompacting] = createSignal(false);
+  const [modelChange, setModelChange] = createSignal<{
+    revision: string;
+    epoch: number;
+    phase: 'requesting' | 'acknowledged' | 'unknown';
+  }>();
+  const state = () => binding?.state();
+  const agentName = (id: string) => state()?.members.find((member) => member.id === id)?.name;
+  const observed = () => (binding?.ready() ? state() : undefined);
+  const executionStatus = () => {
+    const current = observed();
+    if (!current) return;
+    if (current.session.status === 'stopping') return '正在停止';
+    if (current.execution_id)
+      return current.session.current_step?.body.kind === 'summary' ? 'Compacting' : 'Working';
+    if (current.session.last_result?.kind === 'cancelled') return '已停止';
   };
-  const sessionLoadError = createMemo(() => {
-    const id = sessionIdOf(pane.target());
-    return id ? (subscriptions.sessionFailure(id) ?? actions.history.error(id)) : undefined;
-  });
-  const showInitialLoading = createDelayedLoading(
-    () => !sessionLoadError() && !!sessionIdOf(pane.target()) && !viewOf(pane.target())?.loaded,
-  );
-  const historyTarget = createMemo(() => {
-    conversation.version();
-    const session = sessionOf(pane.target());
-    const observed = session && subscriptions.identity(session.id);
-    return observed ? `${session.id}/${session.selected_branch_id}/${observed}` : undefined;
-  });
-  const clearHistoryRead = () => {
-    const read = historyRead();
-    if (read?.kind === 'loading') read.release?.();
-    setHistoryRead(undefined);
+  const now = createClock(() => !!observed()?.execution_id);
+  const executionElapsed = () => {
+    const start = observed()?.session.active_started_at;
+    return start && observed()?.execution_id ? formatDuration(Math.max(0, now() - Date.parse(start))) : '';
   };
-  let frame = 0;
-  const scroll = createConversationScroll({
-    reading: () => (active() ? pane.reading() : null),
-    host: () => viewport,
-    tail: () => tail,
-    restoreAnchor: (target, offset) => list?.restore(target, offset) ?? false,
-    onScrollAway: () => scheduleHistory(),
+  const retryLabel = () => {
+    const retry = observed()?.retry;
+    return retry ? `${retry.error.message} · 正在重试（第 ${retry.attempt}/${retry.max_attempts} 次）` : '';
+  };
+  const session = () => state()?.session ?? props.session();
+  const writable = () =>
+    !props.project()?.archived &&
+    !session()?.archived &&
+    (binding ? binding.ready() : rpc.identity() !== undefined && !!props.project());
+  const model = () => {
+    if (binding) return session()?.model;
+    if (input().pending) return input().model;
+    const models = props.models();
+    const selected = input().model;
+    return models?.choices.some(({ id }) => id === selected) ? selected : models?.current;
+  };
+  const hasModelChoice = () => props.models()?.choices.some(({ id }) => id !== model());
+  const modelDisabledTitle = () => {
+    if (!editable()) return '确认本次发送后可切换模型';
+    if (props.bot) return 'Bot 模型由其配置决定';
+    if (!binding) return hasModelChoice() ? undefined : '没有其他可用模型';
+    const current = state();
+    if (modelChange()) return '正在确认模型切换';
+    if (!writable() || !current) return '等待会话状态同步';
+    if (draft.storageError() || withdrawing() || (withdrawal() && !withdrawal()?.receipt))
+      return '确认草稿和撤回状态后可切换模型';
+    if (readingFiles() || control() || compacting()) return '当前操作结束后可切换模型';
+    if (current.execution_id || current.session.status !== 'idle') return '执行结束后可切换模型';
+    if (current.queue.total || current.session.queued)
+      return '有待执行输入。可在会话概览继续执行，队列清空后可切换模型';
+    return hasModelChoice() ? undefined : '没有其他可用模型';
+  };
+  // Only the session observation supplies the selected model. Success plus a
+  // newer revision (or a re-opened observation) releases the mutation guard.
+  createEffect(() => {
+    const pending = modelChange();
+    const current = state();
+    if (!pending || pending.phase === 'requesting' || !binding?.ready() || !current) return;
+    if (rpc.identity() !== pending.epoch || BigInt(current.revision) > BigInt(pending.revision))
+      setModelChange(undefined);
   });
-  const loadHistory = async (direction: 'before' | 'after', cursor: string) => {
-    const target = historyTarget();
-    const session = sessionOf(pane.target());
-    if (!active() || !target || !session || loading()) return;
-    const read: HistoryRead = { kind: 'loading', direction, release: list?.hold() };
-    setHistoryRead(read);
-    let failure: string | undefined;
-    try {
-      await actions.history.loadPage(session.id, session.selected_branch_id, {
-        kind: direction,
-        turn_id: cursor,
-      });
-    } catch (error) {
-      failure = error instanceof Error ? error.message : String(error);
-    }
-    if (historyRead() !== read) return;
-    if (historyTarget() !== target) {
-      clearHistoryRead();
+  async function chooseModel(next: string) {
+    if (modelDisabledTitle() || next === model() || !props.models()?.choices.some(({ id }) => id === next))
+      return;
+    if (!binding) {
+      await save({ ...input(), model: next });
       return;
     }
-    const apply = () =>
-      batch(() => {
-        setHistoryRead(failure ? { kind: 'failed', message: failure, direction } : undefined);
-        if (!failure) conversation.publish();
+    const current = state();
+    const epoch = rpc.identity();
+    if (!current || epoch === undefined) return;
+    const pending = { epoch, revision: current.revision, phase: 'requesting' as const };
+    setModelChange(pending);
+    setControlError('');
+    try {
+      await rpc.call<null>('session/setModel', {
+        session_id: current.session.id,
+        model: next,
+        expected_revision: pending.revision,
       });
-    if (read.release) read.release(apply);
-    else apply();
-    scheduleHistory();
+      if (alive) setModelChange({ ...pending, phase: 'acknowledged' });
+    } catch (error) {
+      if (!alive) return;
+      const unknown = !(error instanceof RpcError) || error.kind === 'OutcomeUnknown';
+      setControlError(error instanceof Error ? error.message : String(error));
+      setModelChange(unknown ? { ...pending, phase: 'unknown' } : undefined);
+    }
+  }
+  const hasInput = () =>
+    !!input().pending || !!input().original || !!input().text.trim() || !!input().attachments.length;
+  const canSend = () =>
+    writable() &&
+    ready() &&
+    !sending() &&
+    !modelChange() &&
+    !readingFiles() &&
+    !withdrawing() &&
+    hasInput() &&
+    (!!input().pending || !!binding || !!model());
+
+  async function addFiles(files: File[]) {
+    if (!files.length || !editable() || readingFiles()) return;
+    setReadingFiles(true);
+    setSendError('');
+    try {
+      const attachments = [...input().attachments];
+      if (attachments.length + files.length > maxInputParts)
+        throw new Error('一条消息最多包含 64 个文字或附件部分。');
+      let fileBytes = 0;
+      for (const file of files) {
+        fileBytes += file.size;
+        if (fileBytes > maxInputBytes) throw new Error('文字和附件合计不能超过 8 MiB。');
+        const media_type = composerImageType(file);
+        if (media_type) {
+          if (!file.size) throw new Error(`图片“${file.name}”为空。`);
+          attachments.push({ kind: 'image', media_type, data: await readComposerFile(file, 'data') });
+        } else {
+          if (/[\r\n]/.test(file.name)) throw new Error('附件名称不能包含换行。');
+          const text = await readComposerFile(file, 'text');
+          if (text.includes('\0')) throw new Error(`暂不支持二进制文件“${file.name}”。`);
+          attachments.push({ kind: 'file', name: file.name, text });
+        }
+        if (!alive || !editable()) return;
+      }
+      const next = { ...input(), attachments, original: undefined };
+      const error = inputError(draftPayload(next));
+      if (error) throw new Error(error);
+      await save(next);
+    } catch (error) {
+      if (alive) setSendError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setReadingFiles(false);
+    }
+  }
+
+  function removeAttachment(attachment: ComposerAttachment) {
+    if (editable() && !readingFiles())
+      void save({
+        ...input(),
+        attachments: input().attachments.filter((item) => item !== attachment),
+        original: undefined,
+      });
+  }
+
+  async function submit(event: SubmitEvent) {
+    event.preventDefault();
+    if (!canSend()) return;
+    const current = state()?.session;
+    const target = current
+      ? { session: current.id, branch: current.selected_branch_id }
+      : { project: props.project()!.id, model: model()! };
+    const started = await draft.submit(rpc, target, writable);
+    if (started) props.onStart(started);
+  }
+
+  async function command(method: string, params: object) {
+    const compact = method === 'session/compact';
+    if (!writable() || control() || (compact && (compacting() || modelChange()))) return;
+    if (compact) setCompacting(true);
+    else setControl(method);
+    setControlError('');
+    try {
+      await rpc.call<null>(method, params);
+    } catch (error) {
+      setControlError(error instanceof Error ? error.message : String(error));
+    } finally {
+      if (compact) setCompacting(false);
+      else setControl(undefined);
+    }
+  }
+
+  const execution = () => state()?.execution_id;
+  const stopping = () => control() === 'session/cancel' || session()?.status === 'stopping';
+  const stopPrimary = () => !!execution() && !hasInput() && !sending();
+  const canStop = () => writable() && !control() && !!execution() && !stopping();
+  const cancelExecution = () => {
+    const current = state();
+    if (!canStop() || !current?.execution_id) return;
+    void command('session/cancel', {
+      session_id: current.session.id,
+      execution_id: current.execution_id,
+    });
   };
-  function scheduleHistory() {
-    if (!active() || frame) return;
+
+  const mayWithdraw = () => writable() && ready() && !sending() && !control() && !withdrawing();
+  async function withdraw(item: string) {
+    const current = state();
+    const saved = withdrawal();
+    if (!current || !mayWithdraw() || (saved && (saved.item !== item || saved.receipt))) return;
+    const epoch = rpc.identity();
+    setWithdrawing(true);
+    setControlError('');
+    try {
+      if (!(await save({ ...input(), withdrawal: { item } })) || rpc.identity() !== epoch) return;
+      const receipt = await rpc.call<InputWithdrawal>('session/withdraw', {
+        session_id: current.session.id,
+        input_item_id: item,
+      });
+      const latest = input();
+      await save(
+        canRestoreInput(latest) && !readingFiles()
+          ? restoreInput(latest, receipt)
+          : { ...latest, withdrawal: { item, receipt } },
+      );
+    } catch (error) {
+      if (error instanceof RpcError && error.kind !== 'OutcomeUnknown')
+        await save({ ...input(), withdrawal: undefined });
+      setControlError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setWithdrawing(false);
+    }
+  }
+
+  const reading = draft.transcriptReading;
+  const [historyLoading, setHistoryLoading] = createSignal(false);
+  const [historyError, setHistoryError] = createSignal('');
+  const initialHistoryLoaded = () => {
+    const head = binding?.state()?.history_head;
+    if (head == null) return head === null;
+    const position = BigInt(head);
+    return (
+      binding
+        ?.rows()
+        .findLast((row) => row.position === position)
+        ?.value().kind === 'committed'
+    );
+  };
+  let viewport: HTMLDivElement;
+  let inputField: HTMLTextAreaElement | undefined;
+  let frame = 0;
+  let dragging = false;
+  let placed = false;
+  let alive = true;
+  function prepend(apply: () => void) {
+    if (!alive) return;
+    const anchor = visibleReadingAnchor(viewport);
+    const box = anchor && readingAnchorBox(viewport, anchor.item);
+    preserveSelection(viewport, apply);
+    if (box?.isConnected && anchor)
+      assignScroll(
+        viewport,
+        viewport.scrollTop +
+          box.getBoundingClientRect().top -
+          viewport.getBoundingClientRect().top -
+          anchor.offset,
+      );
+    if (placed) {
+      reading.top = viewport.scrollTop;
+      reading.anchor = visibleReadingAnchor(viewport);
+    }
+  }
+  async function loadOlder() {
+    if (!binding?.canLoadOlder() || historyLoading()) return;
+    setHistoryError('');
+    const pending = binding.loadOlder(prepend);
+    if (!pending) return;
+    setHistoryLoading(true);
+    try {
+      await pending;
+    } catch (error) {
+      if (alive) setHistoryError(String(error));
+    } finally {
+      if (alive) {
+        setHistoryLoading(false);
+        scheduleReading();
+      }
+    }
+  }
+  function scheduleReading() {
+    if (frame || !alive) return;
     frame = requestAnimationFrame(() => {
       frame = 0;
-      const session = sessionIdOf(pane.target());
       const height = viewport?.clientHeight;
-      if (
-        !active() ||
-        !session ||
-        !height ||
-        loading() ||
-        error() ||
-        scroll.dragging() ||
-        window.getSelection()?.toString() ||
-        !historyTarget()
-      )
-        return;
-      const top = viewport.scrollTop;
-      const lastTop = viewport.scrollHeight - height;
-      const threshold = Math.min(480, height / 2);
-      const nearBefore = pane.reading().following ? lastTop <= 1 : top <= threshold;
-      const nearAfter = lastTop - top <= threshold;
-      if (!nearBefore && !nearAfter) return;
-      const { before, after } = facts.content(session).historyEdges();
-      if (nearBefore && before) void loadHistory('before', before);
-      else if (nearAfter && after) void loadHistory('after', after);
+      if (!height || tailFollowBlocked(dragging)) return;
+      if (!reading.following && !initialHistoryLoaded()) return;
+      if (reading.following) assignScroll(viewport, scrollEnd(viewport));
+      else if (!placed) {
+        const result = restoreReadingAnchor(viewport, reading, !!binding?.canLoadOlder());
+        if (result === 'pending') {
+          if (!historyError()) void loadOlder();
+          return;
+        }
+        placed = true;
+      }
+      reading.top = viewport.scrollTop;
+      reading.anchor = visibleReadingAnchor(viewport);
+      const nearStart = reading.following
+        ? scrollEnd(viewport) <= 1
+        : viewport.scrollTop <= Math.min(480, height / 2);
+      if (nearStart && !historyError()) void loadOlder();
     });
   }
-  createEffect(() => {
-    if (!active()) return;
-    conversation.version();
-    scheduleHistory();
-    scroll.schedule();
-  });
   createEffect(
-    on(historyTarget, () => {
-      clearHistoryRead();
-      scheduleHistory();
-    }),
+    on(
+      () => rpc.identity(),
+      () => setHistoryError(''),
+    ),
   );
-  onMount(() => onCleanup(bindTailPause(viewport, () => scroll.beforeDisclosure())));
   createEffect(() => {
-    if (!active()) return;
-    document.addEventListener('selectionchange', scheduleHistory);
+    binding?.rows();
+    binding?.canLoadOlder();
+    initialHistoryLoaded();
+    scheduleReading();
+  });
+  onMount(() => {
+    if (props.paneId === 'primary' && inputField) onCleanup(bindPrimaryInput(inputField));
+    const release = bindTailPause(viewport, () => {
+      reading.following = false;
+    });
+    document.addEventListener('selectionchange', scheduleReading);
     onCleanup(() => {
-      document.removeEventListener('selectionchange', scheduleHistory);
+      alive = false;
+      release();
+      document.removeEventListener('selectionchange', scheduleReading);
       cancelAnimationFrame(frame);
-      frame = 0;
     });
   });
-  onCleanup(() => {
-    clearHistoryRead();
-  });
-  const origin = () => {
-    const view = viewOf(pane.target());
-    return view ? { paneId: pane.paneId, view } : null;
-  };
+
+  if (props.registerCommands) {
+    const release = props.registerCommands(() => {
+      const current = state();
+      if (!current) return [];
+      const resume =
+        current.queue.paused || (!props.bot && current.session.status === 'idle' && current.queue.total > 0);
+      return [
+        {
+          id: resume ? 'queue-resume' : 'queue-pause',
+          label: resume ? '恢复队列' : '暂停队列',
+          detail: '控制当前会话队列',
+          disabled: !writable() || !!control(),
+          run: () =>
+            void command(resume ? 'session/resume' : 'session/stop', {
+              root_id: current.session.root_id,
+            }),
+        },
+        {
+          id: 'compact',
+          label: '压缩会话历史',
+          detail: '整理当前会话上下文',
+          disabled:
+            !writable() ||
+            !!control() ||
+            !!modelChange() ||
+            compacting() ||
+            current.session.status !== 'idle' ||
+            !!current.execution_id ||
+            !!current.queue.total ||
+            !current.history_head,
+          run: () =>
+            void command('session/compact', {
+              session_id: current.session.id,
+              expected_revision: current.revision,
+            }),
+        },
+      ];
+    });
+    onCleanup(release);
+  }
+
   return (
-    <div class="transcript-frame">
-      <ScrollArea
-        id={pane.domId('conversation')}
-        ref={(node) => {
-          viewport = node;
-          pane.refs.host = node;
-        }}
-        class={`conversation ${styles.viewport}`}
-        tabIndex={0}
-        aria-label="会话历史"
-        data-pane={pane.paneId}
-        data-session={sessionIdOf(pane.target()) ?? ''}
-        onSizeChange={() => {
-          scroll.onSizeChange();
-          scheduleHistory();
-        }}
-        onScroll={scroll.onScroll}
-        onScrollDragChange={(dragging) => {
-          scroll.onDragChange(dragging);
-          if (!dragging) scheduleHistory();
-        }}
-        onTouchMove={scroll.pause}
-        onKeyDown={(event) => {
-          if (event.target !== viewport) return;
-          if (['ArrowUp', 'PageUp', 'Home'].includes(event.key)) scroll.pause();
-          if (['ArrowDown', 'PageDown', 'End'].includes(event.key)) scroll.interrupt();
-        }}
-        onWheel={(event) => {
-          if (event.ctrlKey || event.shiftKey) return;
-          if (event.deltaY < 0) {
-            scroll.pause();
-            scheduleHistory();
-          } else if (event.deltaY > 0) scroll.interrupt();
-        }}
-      >
-        <Show when={ownerId() && viewOf(pane.target())?.pendingCopy && !directoryMutationBlocked(ownerId()!)}>
-          <Button
-            class="secondary-button"
-            onClick={() => {
-              const value = origin();
-              if (value) void actions.confirmCopy(value);
-            }}
-          >
-            确认上次复制结果
-          </Button>
-        </Show>
-        <Show
-          when={
-            viewOf(pane.target())?.pendingBranch &&
-            branchReady(viewOf(pane.target()), sessionOf(pane.target()))
-          }
+    <>
+      <Show when={controlError()}>
+        {(message) => (
+          <p class="notice" role="alert">
+            {message()}
+          </p>
+        )}
+      </Show>
+      <div class="transcript-frame">
+        <ScrollArea
+          id={domId('conversation')}
+          class="conversation"
+          ref={(node) => {
+            viewport = node;
+          }}
+          onSizeChange={scheduleReading}
+          onScroll={(event) => {
+            if (event.target !== viewport || isPlacedScroll(viewport)) return;
+            reading.top = viewport.scrollTop;
+            reading.following = !dragging && nearScrollTail(viewport, 24);
+            reading.anchor = visibleReadingAnchor(viewport);
+            scheduleReading();
+          }}
+          onScrollDragChange={(active) => {
+            dragging = active;
+            if (active) reading.following = false;
+            else scheduleReading();
+          }}
+          aria-label="会话历史"
+          tabIndex={0}
         >
-          <Button
-            class="secondary-button"
-            onClick={() => {
-              const value = origin();
-              if (value) void actions.confirmBranch(value);
-            }}
-          >
-            确认上次分支结果
-          </Button>
-        </Show>
-        <Show when={sessionOf(pane.target())?.origin}>
-          {(source) => (
-            <Button
-              class="secondary-button"
-              onClick={() => {
-                const project = projectOf(pane.target());
-                if (project) actions.navigate(project, source().session_id);
-              }}
-            >
-              打开源会话
-            </Button>
-          )}
-        </Show>
-        <Show
-          when={viewOf(pane.target())}
-          fallback={
-            <div class="welcome">
-              <AshLogo />
-              <Show
-                when={pane.paneId === 'primary' && botMode()}
-                fallback={
-                  <>
-                    <h2>从一个想法开始</h2>
-                    <p>打开项目，和 Ash 一起把想法变成代码。</p>
-                    <div class="welcome-actions">
-                      <Button class="primary-button" onClick={openProjectDialog}>
-                        <Icon name="folder" />
-                        打开项目
-                      </Button>
-                      <IconButton
-                        class="icon-button"
-                        onClick={() => openCommandPalette()}
-                        aria-label="搜索会话与命令"
-                        tooltip="搜索会话与命令"
-                      >
-                        <Icon name="search" />
-                      </IconButton>
-                    </div>
-                  </>
-                }
-              >
-                <h2>与 Bot 对话</h2>
-                <p>从左侧菜单选择或新建 Bot，即可开始对话。</p>
-              </Show>
-            </div>
-          }
-        >
-          <Show when={error()}>
-            <div class="read-error" role="alert">
-              {error()}{' '}
-              <Button
-                class="text-button"
-                onClick={() => {
-                  const read = historyRead();
-                  const id = sessionIdOf(pane.target());
-                  const cursor =
-                    id && read?.kind === 'failed' && facts.content(id).historyEdges()[read.direction];
-                  if (read?.kind === 'failed' && cursor) void loadHistory(read.direction, cursor);
-                }}
-              >
-                重试
-              </Button>
-            </div>
-          </Show>
-          <Show when={showHistoryLoading() && historyRead()?.direction === 'before'}>
-            <TranscriptLoading />
-          </Show>
-          <Show when={sessionLoadError()}>
-            {(failure) => (
-              <div class="read-error" role="alert">
-                会话加载失败：{failure().message}{' '}
-                <Button
-                  class="text-button"
-                  onClick={() => {
-                    const id = sessionIdOf(pane.target());
-                    if (id) {
-                      if (subscriptions.sessionFailure(id)) subscriptions.retrySession(id);
-                      else void actions.history.invalidate(id);
-                    }
-                  }}
-                >
-                  重试
-                </Button>
+          <Show when={historyError()}>
+            {(message) => (
+              <div class="notice" role="alert">
+                {message()} <Button onClick={() => void loadOlder()}>重试读取早期记录</Button>
               </div>
             )}
           </Show>
-          <Show when={showInitialLoading()}>
-            <p class="resource-empty" role="status">
-              <Spinner /> 正在加载会话…
-            </p>
-          </Show>
-          <Show
-            when={
-              !ids().length &&
-              !pane.readOnly() &&
-              (pane.target().kind === 'project' || viewOf(pane.target())?.loaded)
-            }
-          >
-            <div class="welcome draft-welcome">
-              <AshLogo />
-              <h2>想做点什么？</h2>
-              <p>描述任务，剩下的交给 Ash。</p>
-              <div class="suggestion-grid">
-                <For
-                  each={
-                    [
-                      { icon: 'code', label: '了解项目', text: '帮我了解这个项目的结构和主要功能' },
-                      { icon: 'search', label: '排查问题', text: '检查这个项目，找出需要修复的问题' },
-                      { icon: 'pencil', label: '改进代码', text: '审查代码并提出具体的改进建议' },
-                    ] as const
-                  }
-                >
-                  {(suggestion) => (
-                    <Button
-                      class="suggestion"
-                      onClick={() => {
-                        const view = viewOf(pane.target());
-                        if (!view) return;
-                        view.setComposer('message', suggestion.text);
-                        actions.draftChanged(view);
-                        pane.refs.input?.focus();
-                      }}
-                    >
-                      <Icon name={suggestion.icon} />
-                      {suggestion.label}
-                    </Button>
-                  )}
-                </For>
-              </div>
-            </div>
-          </Show>
-          <Show when={pane.readOnly()}>
-            <p class="resource-empty">外部会话 · 网页只读</p>
-          </Show>
-          <MessageList
-            ids={ids()}
-            ref={(value) => {
-              list = value;
-            }}
-            render={(id) => <TurnRow id={id} latest={ids().at(-1) === id} />}
-          />
-          <Show when={showHistoryLoading() && historyRead()?.direction === 'after'}>
-            <TranscriptLoading />
-          </Show>
-        </Show>
-        <div ref={tail} aria-hidden="true" />
-      </ScrollArea>
-      <ReturnToBottom
-        onClick={() => scroll.toBottom()}
-        id={pane.domId('scroll-bottom')}
-        visible={!scroll.atBottom()}
-      />
-    </div>
-  );
-}
-
-function TurnRow(props: { id: string; latest: boolean }) {
-  const pane = usePane();
-  const turn = createMemo(() => {
-    conversation.version();
-    return viewOf(pane.target())?.content?.turns.get(props.id);
-  });
-  const items = createMemo(() => {
-    conversation.version();
-    const session = sessionIdOf(pane.target());
-    const branch = session && facts.sessions.get(session)?.selected_branch_id;
-    return session && branch ? facts.content(session).visibleItemsFor(branch, props.id) : [];
-  });
-  const [protectedOuter, setProtectedOuter] = createSignal(false);
-  let outerBody!: HTMLDivElement;
-  const phase = createMemo<{ running: boolean; held: boolean }>(
-    (previous) => {
-      const running = turn()?.state.kind === 'running';
-      if (previous.running === running) return previous;
-      const held =
-        !running &&
-        untrack(() => {
-          if (pane.active?.() === false || !outerBody?.clientHeight) return false;
-          if (protectedOuter() || process.readingAway()) return true;
-          prepareDisclosure(outerBody, false);
-          return false;
-        });
-      return { running, held };
-    },
-    { running: false, held: false },
-  );
-  const running = () => phase().running;
-  const outerKey = () => disclosureKey(props.id, running());
-  const outerOpen = createMemo(() => pane.reading().disclosures[outerKey()] ?? (running() || phase().held));
-  const process = createTurnProcessScroll({
-    id: props.id,
-    reading: pane.reading,
-    active: () => pane.active?.() !== false,
-    open: outerOpen,
-  });
-  const outerSlide = createDisclosureSlide(
-    () => outerBody,
-    outerOpen,
-    () => directoryReady(),
-  );
-  onMount(() => {
-    const protect = () => {
-      if (pane.active?.() === false) return;
-      const selection = window.getSelection();
-      setProtectedOuter(
-        outerBody.contains(document.activeElement) ||
-          !!(
-            selection?.rangeCount &&
-            !selection.isCollapsed &&
-            selection.getRangeAt(0).intersectsNode(outerBody)
-          ),
-      );
-    };
-    document.addEventListener('selectionchange', protect);
-    outerBody.addEventListener('focusin', protect);
-    outerBody.addEventListener('focusout', protect);
-    onCleanup(() => {
-      document.removeEventListener('selectionchange', protect);
-      outerBody.removeEventListener('focusin', protect);
-      outerBody.removeEventListener('focusout', protect);
-    });
-  });
-  const observed = () => sessionIdOf(pane.target());
-  const reader = createTimelineReader({
-    target: () => {
-      const session = observed();
-      const value = turn();
-      return session && value ? { observed: session, session: value.session_id, turn: value.id } : undefined;
-    },
-    open: outerOpen,
-    running,
-    active: pane.active,
-  });
-  const { pages, rows: directory, load, loading, error: pageError, retry } = reader;
-  const members = createMemo(() => items().map(({ id, position }) => ({ id, position })), [], {
-    equals: (a, b) =>
-      a.length === b.length &&
-      a.every((item, index) => item.id === b[index].id && item.position === b[index].position),
-  });
-  const initialInput = () => {
-    const first = items()[0];
-    return first?.position === 0 && first.body.kind === 'message' && first.body.source.kind !== 'assistant'
-      ? first.id
-      : undefined;
-  };
-  const isUserInput = (id: string) => {
-    const body = items().find((item) => item.id === id)?.body;
-    return id === initialInput() && body?.kind === 'message' && body.source.kind === 'user';
-  };
-  const canRegenerate = () => {
-    const input = initialInput();
-    return !pane.readOnly() && props.latest && !!input && isUserInput(input) && !!turn()?.has_output;
-  };
-  const regenerateDisabled = () => {
-    header.version();
-    const view = viewOf(pane.target());
-    return !!view?.pendingBranch || !branchReady(view, sessionOf(pane.target()));
-  };
-  const finalItem = createMemo(() => {
-    if (running()) return undefined;
-    const visible = items();
-    if (pages().at(-1)?.range.after === null) {
-      const last = directory().at(-1);
-      const item =
-        last?.kind === 'item' ? visible.find((item) => item.id === last.cursor.item_id) : undefined;
-      return item && isAssistantText(item) ? item.id : undefined;
-    }
-    const session = observed();
-    const histories = session
-      ? [...facts.content(session).ranges.values()].filter(({ range }) => range.turn_ids.includes(props.id))
-      : [];
-    const item = visible.findLast(({ id }) => histories.some(({ ids }) => ids.has(id)));
-    return item && isAssistantText(item) ? item.id : undefined;
-  });
-  const copyBranch = createMemo(() => {
-    conversation.version();
-    const session = observed();
-    return session ? facts.sessions.get(session)?.selected_branch_id : undefined;
-  });
-  const copyItem = createMemo(() => {
-    conversation.version();
-    const session = observed();
-    return session ? facts.content(session).copyItemFor(props.id) : undefined;
-  });
-  const copyReply = createMemo(() => {
-    const session = observed();
-    const branch = copyBranch();
-    const item = copyItem();
-    if (!session || !branch || !item) return undefined;
-    return () => readReplyText(session, branch, props.id, item);
-  });
-  const [retireVersion, setRetireVersion] = createSignal(0);
-  let retireFrame = 0;
-  let retiring = false;
-  onCleanup(() => cancelAnimationFrame(retireFrame));
-  const groups = createMemo<{
-    current: DisplayRow[];
-    display: DisplayRow[];
-    outside?: string;
-    staging: boolean;
-  }>(
-    (previous) => {
-      retireVersion();
-      const rows = directory().filter((row) => row.kind !== 'item' || row.cursor.item_id !== initialInput());
-      const outside = finalItem();
-      const final = outside && items().find((item) => item.id === outside);
-      if (final && !rows.some((row) => row.kind === 'item' && row.cursor.item_id === outside))
-        rows.push({ kind: 'item', cursor: itemCursor(final) });
-      const preferred = new Set(
-        previous.current
-          .filter(
-            (row) =>
-              row.kind === 'group' &&
-              untrack(() => pane.reading().disclosures[disclosureKey(row.id, running())]) === true,
-          )
-          .map((row) => row.id),
-      );
-      const current = reconcileTimeline(rows, previous.current, preferred).map((row): DisplayRow =>
-        row.kind === 'item'
-          ? row
-          : {
-              ...row,
-              ids: members()
-                .filter((item) => row.start.position <= item.position && item.position <= row.end.position)
-                .map((item) => item.id),
-            },
-      );
-      const byId = new Map(current.map((row) => [row.id, row]));
-      const changed =
-        previous.current.some((old) => {
-          const next = byId.get(old.id);
-          return (
-            !next ||
-            (old.kind === 'group' &&
-              next.kind === 'group' &&
-              (old.ids.length !== next.ids.length || old.ids.some((id, index) => id !== next.ids[index])))
-          );
-        }) || outside !== previous.outside;
-      const staging = !retiring && (previous.staging || changed);
-      const display = staging
-        ? [
-            ...previous.display.map((row) => byId.get(row.id) ?? row),
-            ...current.filter((row) => !previous.display.some((old) => old.id === row.id)),
-          ]
-        : current;
-      retiring = false;
-      if (staging && !retireFrame)
-        retireFrame = requestAnimationFrame(() => {
-          retireFrame = 0;
-          retiring = true;
-          setRetireVersion((version) => version + 1);
-        });
-      return { current, display, outside, staging };
-    },
-    { current: [], display: [], staging: false },
-  );
-  const directIds = createMemo(() =>
-    directory().flatMap((row) => (row.kind === 'item' ? [row.cursor.item_id] : [])),
-  );
-  const demand = facts.reader();
-  const [memberDemand, setMemberDemand] = createSignal(new Map<string, readonly string[]>());
-  createEffect(() => {
-    const session = observed();
-    if (session) demand.use(session, [props.id, ...directIds(), ...[...memberDemand().values()].flat()]);
-  });
-  onCleanup(demand.release);
-  const demandMembers = (group: string, ids: readonly string[]) => {
-    setMemberDemand((previous) => {
-      const old = previous.get(group) ?? [];
-      if (old.length === ids.length && old.every((id, index) => id === ids[index])) return previous;
-      const next = new Map(previous);
-      if (ids.length) next.set(group, ids);
-      else next.delete(group);
-      return next;
-    });
-  };
-  const entries = mapArray(
-    () => {
-      const direct = new Set(directIds());
-      if (initialInput()) direct.add(initialInput()!);
-      if (finalItem()) direct.add(finalItem()!);
-      for (const ids of memberDemand().values()) for (const id of ids) direct.add(id);
-      return items()
-        .filter((item) => direct.has(item.id))
-        .map((item) => item.id);
-    },
-    (id) => {
-      const overview = createMemo(() => {
-        conversation.version();
-        return viewOf(pane.target())?.content?.readItem(id);
-      });
-      const content = children(() => (
-        <Show when={turn() && !!observed() && overview()}>
-          {(item) => (
-            <ItemStep
-              observed={observed()!}
-              sessionId={turn()!.session_id}
-              item={item()}
-              running={running()}
-              directory={directoryOf(pane.target())}
-              expanded={pane.reading().expanded}
-              actions={isUserInput(id) ? <InputActions id={id} turnId={props.id} /> : undefined}
-              process={id !== initialInput()}
-            />
-          )}
-        </Show>
-      ));
-      return { id, content };
-    },
-  );
-  const nodes = () => new Map(entries().map((entry) => [entry.id, entry.content]));
-  const outerBoundary = (edge: 'before' | 'after') =>
-    (edge === 'before' ? pages()[0] : pages().at(-1))?.range[edge];
-  const rowEntries = mapArray(
-    () => groups().display.map((row) => row.id),
-    (id) => {
-      const row = () => groups().display.find((candidate) => candidate.id === id);
-      const active = () => groups().current.some((candidate) => candidate.id === id);
-      const content = children(() => (
-        <Show when={row()}>
-          {(current) => (
-            <Show
-              when={current().kind === 'group'}
-              fallback={<ItemPlacement ids={[id]} nodes={nodes()} active={active()} />}
-            >
-              <ProcessGroup
-                turn={turn()!}
-                disclosureRunning={running() || phase().held}
-                viewport={process.viewport}
-                anchor={process.anchor}
-                onLayout={process.schedule}
-                pinGroup={process.pinGroup}
-                row={current() as DirectoryGroup}
-                active={active() && outerOpen()}
-                parentExiting={active() && outerSlide.exiting()}
-                staging={groups().staging}
-                nodes={nodes()}
-                demand={(ids) => demandMembers(id, ids)}
-              />
-            </Show>
-          )}
-        </Show>
-      ));
-      return { id, content };
-    },
-  );
-  const rowNodes = () => new Map(rowEntries().map((entry) => [entry.id, entry.content]));
-  const hasProcess = () =>
-    !pages().length ||
-    !!outerBoundary('before') ||
-    !!outerBoundary('after') ||
-    groups().current.some((row) => row.id !== finalItem());
-  const showDirectoryLoading = createDelayedLoading(
-    () => outerOpen() && !running() && loading() && !pages().length,
-  );
-  const directoryRows = createMemo(() =>
-    groups()
-      .display.filter((row) => row.id !== finalItem())
-      .map((row) => row.id),
-  );
-  const directoryReady = () => directoryRows().length > 0 || showDirectoryLoading();
-  const directoryVisible = () => ((outerOpen() && hasProcess()) || protectedOuter()) && directoryReady();
-  return (
-    <Show when={turn()}>
-      {(value) => (
-        <div class="conversation-entry" data-turn={props.id} aria-busy={running()}>
-          <Show when={initialInput()}>{(id) => <ItemPlacement ids={[id()]} nodes={nodes()} />}</Show>
-          <div
-            class="conversation-message assistant-message"
-            classList={{ [styles.afterInput]: !!initialInput() }}
-          >
-            <MessageStatus
-              turn={value()}
-              toggle={hasProcess()}
-              open={outerOpen()}
-              onToggle={(node) => {
-                prepareDisclosure(node, false);
-                const next = !outerOpen();
-                batch(() => {
-                  if (next || (directoryVisible() && !protectedOuter())) outerSlide.play(next);
-                  pane.reading().setDisclosure(outerKey(), next);
-                });
+          <Show when={!binding || (writable() && initialHistoryLoaded() && !binding.rows().length)}>
+            <DraftWelcome
+              disabled={!editable() || readingFiles()}
+              suggest={(text) => {
+                void save({ ...input(), text, original: undefined });
+                inputField?.focus();
               }}
             />
-            <Show when={pageError()}>
-              <div class="read-error" role="alert">
-                {pageError()}{' '}
-                <Button class="text-button" onClick={retry}>
-                  重试
+          </Show>
+          <Show when={binding}>
+            {(reader) => (
+              <SessionTranscript
+                rows={reader().rows}
+                copy={reader()}
+                coverage={reader().coverage}
+                running={() => state()?.tail_closed === false}
+                loadOlder={() => {
+                  if (!historyError()) void loadOlder();
+                }}
+                executionStatus={
+                  <Show when={executionStatus()}>
+                    {(label) => (
+                      <div class="conversation-message assistant-message">
+                        <MessageStatusLine
+                          label={label()}
+                          running={!!observed()?.execution_id}
+                          elapsed={executionElapsed()}
+                          labels={retryLabel() ? [retryLabel()] : []}
+                        />
+                      </div>
+                    )}
+                  </Show>
+                }
+                message={reader().message}
+                input={reader().input}
+                reasoning={reader().reasoning}
+                summary={reader().summary}
+                tool={reader().tool}
+                sessionId={props.session()!.id}
+                directory={props.project()?.directory}
+                hostResources={rpc.hostResources()}
+                inputReading={draft.inputReading}
+                agentName={agentName}
+                isDirectChild={(id) =>
+                  state()?.members.some(
+                    (member) => member.id === id && member.parent_id === props.session()?.id,
+                  ) ?? false
+                }
+              />
+            )}
+          </Show>
+        </ScrollArea>
+      </div>
+      <Show when={binding}>
+        {(reader) => (
+          <PendingInputs
+            rpc={rpc}
+            binding={reader()}
+            agentName={agentName}
+            enabled={() => writable() && !control()}
+            command={command}
+            withdraw={withdraw}
+            withdrawalEnabled={() => mayWithdraw() && !withdrawal()}
+          />
+        )}
+      </Show>
+      <Show when={withdrawal()}>
+        {(pending) => (
+          <div class="notice" role="status">
+            <Show
+              when={pending().receipt}
+              fallback={
+                <Button disabled={!mayWithdraw()} onClick={() => void withdraw(pending().item)}>
+                  确认上次撤回
                 </Button>
-              </div>
-            </Show>
-            <div
-              ref={outerBody}
-              class={styles.disclosure}
-              hidden={!directoryVisible() && !outerSlide.exiting()}
-              inert={outerSlide.exiting() && !directoryVisible()}
+              }
             >
-              <div class={styles.disclosureTrack}>
-                <ScrollArea
-                  ref={process.setViewport}
-                  class={`process-window ${styles.processWindow}`}
-                  tabIndex={0}
-                  aria-label="执行过程"
-                  onSizeChange={process.schedule}
-                  onScroll={process.onScroll}
-                  onScrollDragChange={process.onDragChange}
-                  onTouchMove={process.pause}
-                  onWheel={(event) => {
-                    if (!event.ctrlKey && !event.shiftKey && event.deltaY < 0) process.pause();
-                  }}
-                  onKeyDown={(event) => {
-                    if (
-                      event.target === event.currentTarget &&
-                      ['ArrowUp', 'PageUp', 'Home'].includes(event.key)
-                    )
-                      process.pause();
-                  }}
-                >
-                  <div class={styles.directory}>
-                    <ItemBoundary
-                      cursor={outerOpen() ? outerBoundary('before') : null}
-                      loading={loading()}
-                      error={pageError()}
-                      load={(cursor) => void load({ kind: 'before', cursor })}
-                    />
-                    <Show when={showDirectoryLoading()}>
-                      <TranscriptLoading />
-                    </Show>
-                    <ItemPlacement ids={directoryRows()} nodes={rowNodes()} staging={groups().staging} />
-                    <ItemBoundary
-                      cursor={outerOpen() ? outerBoundary('after') : null}
-                      loading={loading()}
-                      error={pageError()}
-                      load={(cursor) => void load({ kind: 'after', cursor })}
-                    />
-                  </div>
-                </ScrollArea>
-              </div>
-            </div>
-            <ItemPlacement
-              ids={finalItem() ? [finalItem()!] : []}
-              nodes={rowNodes()}
-              staging={groups().staging}
-            />
-            <Show when={!running() && turn()?.state.kind === 'finished' && (copyReply() || canRegenerate())}>
-              <div class="message-actions">
-                <Show when={copyReply()}>{(text) => <StepCopyButton text={text()} />}</Show>
-                <Show when={canRegenerate()}>
-                  <IconButton
-                    variant="action"
-                    aria-label="重新生成"
-                    tooltip="重新生成"
-                    disabled={regenerateDisabled()}
+              {(receipt) => (
+                <>
+                  已保留撤回的消息。现有草稿清空后可以恢复。
+                  <Button
+                    disabled={!editable() || readingFiles() || withdrawing() || !canRestoreInput(input())}
                     onClick={() => {
-                      const view = viewOf(pane.target());
-                      if (view && canRegenerate() && !regenerateDisabled())
-                        void actions.branch('regenerate', props.id, { paneId: pane.paneId, view });
+                      if (editable() && !readingFiles() && !withdrawing() && canRestoreInput(input()))
+                        void save(restoreInput(input(), receipt()));
                     }}
                   >
-                    <Icon name="refresh" />
-                  </IconButton>
-                </Show>
-              </div>
+                    恢复到草稿
+                  </Button>
+                </>
+              )}
             </Show>
           </div>
-        </div>
-      )}
-    </Show>
-  );
-}
-function TranscriptLoading() {
-  return (
-    <div class={styles.loadingRow} role="status">
-      <Spinner /> 正在加载…
-    </div>
-  );
-}
-function ItemBoundary(props: {
-  cursor: ItemCursor | null | undefined;
-  loading: boolean;
-  error: string;
-  load: (cursor: import('../protocol').ItemCursor) => void;
-}) {
-  const pane = usePane();
-  let host!: HTMLDivElement;
-  const [near, setNear] = createSignal(false);
-  onMount(() => {
-    const observer = new IntersectionObserver(
-      (entries) => setNear(entries.some((entry) => entry.isIntersecting)),
-      { root: host.closest('.process-window'), rootMargin: '200px' },
-    );
-    observer.observe(host);
-    onCleanup(() => observer.disconnect());
-  });
-  createEffect(() => {
-    const cursor = props.cursor;
-    if (pane.active?.() !== false && near() && cursor && !props.loading && !props.error)
-      untrack(() => props.load(cursor));
-  });
-  return <div ref={host} class={styles.itemBoundary} />;
-}
-function InputActions(props: { id: string; turnId: string }) {
-  const pane = usePane();
-  const busy = () => {
-    header.version();
-    const view = viewOf(pane.target());
-    return !!view?.pendingBranch || !branchReady(view, sessionOf(pane.target()));
-  };
-  return (
-    <>
-      <Show when={!pane.readOnly()}>
-        <WithdrawInput id={props.id} />
-        <IconButton
-          variant="action"
-          aria-label="从此输入分支"
-          tooltip="从此输入分支"
-          disabled={busy()}
-          onClick={() => {
-            const view = viewOf(pane.target());
-            if (view)
-              void actions.forkAt(
-                { kind: 'through_item', turn_id: props.turnId, item_id: props.id },
-                { paneId: pane.paneId, view },
-              );
-          }}
-        >
-          <Icon name="git" />
-        </IconButton>
+        )}
       </Show>
-      <StepCopyButton
-        text={() => {
-          const session = sessionIdOf(pane.target());
-          const turn = viewOf(pane.target())?.content?.turns.get(props.turnId);
-          return session && turn
-            ? copyInputText(session, turn.session_id, props.id)
-            : Promise.reject(new Error('复制目标不可用'));
+      <Show when={draft.storageError() || sendError()}>
+        {(error) => (
+          <p class="notice" role="alert">
+            {error()}
+          </p>
+        )}
+      </Show>
+      <ComposerForm
+        ids={{ form: domId('composer'), input: domId('message-input'), send: domId('send') }}
+        inputRef={(node) => {
+          inputField = node;
         }}
+        text={input().text}
+        readOnly={!editable()}
+        busy={sending() || readingFiles()}
+        phase={stopping() ? 'cancelling' : execution() ? 'running' : 'idle'}
+        onChange={(text) => {
+          if (editable()) void save({ ...input(), text, original: undefined });
+        }}
+        inputNotice={
+          <Show when={input().original}>
+            <p class="notice">已恢复撤回的消息。不编辑内容即可按原顺序重新发送。</p>
+          </Show>
+        }
+        attachments={{
+          scope: draft,
+          items: input().attachments,
+          disabled: !editable() || readingFiles(),
+          onRemove: removeAttachment,
+        }}
+        picker={{
+          maxFiles: Number.POSITIVE_INFINITY,
+          disabled: !editable() || readingFiles(),
+          onFiles: (files) => void addFiles(files),
+        }}
+        controls={
+          <ModelPicker
+            current={model()}
+            options={props.models()?.choices ?? []}
+            onChange={(next) => void chooseModel(next)}
+            disabledTitle={modelDisabledTitle()}
+          />
+        }
+        primary={{
+          label: stopPrimary()
+            ? stopping()
+              ? '正在停止'
+              : '停止执行'
+            : sending()
+              ? '正在发送消息'
+              : input().pending
+                ? '确认上次发送'
+                : execution()
+                  ? '添加到执行队列'
+                  : '发送消息',
+          disabled: stopPrimary() ? !canStop() : !canSend(),
+          working: stopPrimary() ? stopping() : sending(),
+        }}
+        stop={
+          execution() ? { primary: stopPrimary(), disabled: !canStop(), onClick: cancelExecution } : undefined
+        }
+        onSubmit={(event) => void submit(event)}
       />
     </>
-  );
-}
-async function readReplyText(session: string, branch: string, turnId: string, id: string) {
-  const owner = facts.content(session).turns.get(turnId)?.session_id;
-  if (!owner) throw new Error('复制目标不可用');
-  const lease = subscriptions.retainDetail(session, owner, id);
-  try {
-    const detail = await lease.load();
-    if (
-      facts.sessions.get(session)?.selected_branch_id !== branch ||
-      facts.content(session).copyItemFor(turnId) !== id ||
-      detail?.turn_id !== turnId ||
-      detail.durability !== 'confirmed' ||
-      detail.body.kind !== 'message' ||
-      detail.body.source.kind !== 'assistant'
-    )
-      throw new Error('复制目标不可用');
-    const text = detail.body.content.findLast((part) => part.kind === 'text');
-    if (!text || text.truncated) throw new Error('复制目标不可用');
-    return text.text;
-  } finally {
-    lease.release();
-  }
-}
-
-async function copyInputText(observed: string, session: string, id: string) {
-  const preview = facts.content(observed).items.get(id)?.body;
-  if (!preview || preview.kind !== 'message') throw new Error('复制目标不可用');
-  const lease = preview.has_detail ? subscriptions.retainDetail(observed, session, id) : undefined;
-  try {
-    const detail = (await lease?.load())?.body;
-    const content = detail?.kind === 'message' ? detail.content : preview.content;
-    const texts = content.flatMap((part) => (part.kind === 'text' ? [part.text] : []));
-    if (lease && detail?.kind !== 'message') throw new Error('复制目标不可用');
-    return texts.join('\n');
-  } finally {
-    lease?.release();
-  }
-}
-
-type DirectoryGroup = Extract<TimelineRow, { kind: 'group' }> & { id: string; ids: string[] };
-type DisplayRow = Extract<TimelineEntry, { kind: 'item' }> | DirectoryGroup;
-function ProcessGroup(props: {
-  turn: TurnView;
-  disclosureRunning: boolean;
-  viewport: ReturnType<typeof createTurnProcessScroll>['viewport'];
-  anchor: () => string | undefined;
-  onLayout: () => void;
-  pinGroup: ReturnType<typeof createTurnProcessScroll>['pinGroup'];
-  row: DirectoryGroup;
-  active: boolean;
-  parentExiting: boolean;
-  staging: boolean;
-  nodes: ItemNodes;
-  demand: (ids: readonly string[]) => void;
-}) {
-  const labels = createMemo(() => turnStatsLabels(props.row.stats, `${props.row.item_count} 条记录`));
-  const pane = usePane();
-  const key = () => disclosureKey(props.row.id, props.disclosureRunning);
-  const open = () => pane.reading().disclosures[key()] ?? false;
-  const tool = () => props.row.tool_preview;
-  const toolName = () => {
-    const preview = tool();
-    return preview ? displayToolName(preview.name) : '执行过程';
-  };
-  const description = () => tool()?.description.trim();
-  const overview = () => labels().join(' · ');
-  const reader = createGroupReader({
-    target: () => {
-      const observed = sessionIdOf(pane.target());
-      return observed ? { observed, session: props.turn.session_id, turn: props.turn.id } : undefined;
-    },
-    group: () => ({ start: props.row.start, end: props.row.end }),
-    open,
-    active: () => pane.active?.() !== false && props.active,
-  });
-  const { load, loading, error, before, after, retry } = reader;
-  let frame!: HTMLDivElement;
-  const showGroupLoading = createDelayedLoading(
-    () => props.active && open() && loading() && !props.row.ids.length,
-  );
-  const groupReady = () => props.row.ids.length > 0 || showGroupLoading() || !!error();
-  const slide = createDisclosureSlide(() => frame, open, groupReady);
-  const process = createProcessViewport({
-    viewport: props.viewport,
-    anchor: props.anchor,
-    onLayout: props.onLayout,
-    attached: pane.active,
-    ids: () => props.row.ids,
-    nodes: () => props.nodes,
-    active: () => props.active,
-    staging: () => props.staging,
-    open,
-    present: () => (props.active && (open() || slide.exiting())) || (props.parentExiting && open()),
-    loading,
-    error,
-    before,
-    after,
-    load,
-    demand: (ids) => props.demand(ids),
-  });
-  return (
-    <div class={`transcript ${styles.transcript}`} data-process-group={props.row.id}>
-      <Button
-        class={styles.groupTrigger}
-        aria-expanded={open()}
-        aria-label={open() ? '收起过程分组' : '展开过程分组'}
-        aria-description={
-          props.row.active
-            ? [toolName(), description()].filter(Boolean).join(' · ')
-            : overview() + (props.row.failed ? ' · 有失败' : '')
-        }
-        onClick={(event) => {
-          const next = !open();
-          prepareDisclosure(event.currentTarget, false);
-          props.pinGroup(event.currentTarget);
-          batch(() => {
-            if (next || (groupReady() && !process.protected())) slide.play(next);
-            pane.reading().setDisclosure(key(), next);
-          });
-        }}
-      >
-        <Show
-          when={props.row.active}
-          fallback={
-            <ToolRow>
-              {overview()}
-              <Show when={props.row.failed}>
-                <span class={styles.groupFailure}> · 有失败</span>
-              </Show>
-            </ToolRow>
-          }
-        >
-          <ToolRow active name={toolName()} description={description()} />
-        </Show>
-        <Icon name="chevron" class={styles.groupIcon} />
-      </Button>
-      <div
-        ref={frame}
-        class={`process-frame ${styles.processFrame} ${styles.disclosure}`}
-        hidden={!(open() && groupReady()) && !slide.exiting() && !process.protected()}
-        inert={!open() && slide.exiting() && !process.protected()}
-      >
-        <div class={styles.disclosureTrack}>
-          <Show when={error()}>
-            <div class="read-error" role="alert">
-              {error()}{' '}
-              <Button class="text-button" onClick={retry}>
-                重试
-              </Button>
-            </div>
-          </Show>
-          <Show when={showGroupLoading()}>
-            <TranscriptLoading />
-          </Show>
-          <div ref={process.hostRef} />
-        </div>
-      </div>
-    </div>
   );
 }

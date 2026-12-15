@@ -115,3 +115,69 @@ export function revealProcessExpansion(node: HTMLElement) {
     if (shift) assignScroll(host, top + shift);
   });
 }
+
+export function shouldWaitForReadingAnchor(
+  anchorMissing: boolean,
+  savedTop: number,
+  maxTop: number,
+  canLoadOlder: boolean,
+) {
+  return canLoadOlder && (anchorMissing || savedTop > maxTop);
+}
+
+/** Keep a saved reading offset until older pages can no longer reveal its Item anchor. */
+export function restoreReadingAnchor(
+  viewport: HTMLElement,
+  saved: { top: number; anchor?: { item: string; offset: number } },
+  canLoadOlder: boolean,
+) {
+  const rows = [...viewport.querySelectorAll<HTMLElement>(':scope > :is([data-item], [data-reading-item])')];
+  const row = saved.anchor && rows.find((candidate) => candidate.dataset.item === saved.anchor?.item);
+  const box =
+    row &&
+    [row, ...row.querySelectorAll<HTMLElement>('*')].find((node) => {
+      const rect = node.getBoundingClientRect();
+      return node.getClientRects().length > 0 && rect.height > 0;
+    });
+  if (box && saved.anchor) {
+    assignScroll(
+      viewport,
+      viewport.scrollTop +
+        box.getBoundingClientRect().top -
+        viewport.getBoundingClientRect().top -
+        saved.anchor.offset,
+    );
+    return 'restored' as const;
+  }
+  if (shouldWaitForReadingAnchor(!!saved.anchor && !box, saved.top, scrollEnd(viewport), canLoadOlder))
+    return 'pending' as const;
+  assignScroll(viewport, saved.top);
+  return 'clamped' as const;
+}
+
+export function readingAnchorBox(viewport: HTMLElement, item: string) {
+  const row = [
+    ...viewport.querySelectorAll<HTMLElement>(':scope > :is([data-item], [data-reading-item])'),
+  ].find((candidate) => (candidate.dataset.readingItem ?? candidate.dataset.item) === item);
+  return (
+    row &&
+    [row, ...row.querySelectorAll<HTMLElement>('*')].find((node) => {
+      const rect = node.getBoundingClientRect();
+      return node.getClientRects().length > 0 && rect.height > 0;
+    })
+  );
+}
+
+export function visibleReadingAnchor(viewport: HTMLElement) {
+  const top = viewport.getBoundingClientRect().top;
+  for (const row of viewport.querySelectorAll<HTMLElement>(
+    ':scope > :is([data-item], [data-reading-item])',
+  )) {
+    const box = readingAnchorBox(viewport, (row.dataset.readingItem ?? row.dataset.item)!);
+    if (box && box.getBoundingClientRect().bottom > top)
+      return {
+        item: (row.dataset.readingItem ?? row.dataset.item)!,
+        offset: box.getBoundingClientRect().top - top,
+      };
+  }
+}

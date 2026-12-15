@@ -305,6 +305,9 @@ impl Host {
     ) -> Result<(), AppError> {
         use engine::EngineEvent;
         match event {
+            EngineEvent::Retry { reply, .. } => {
+                let _ = reply.send(Ok(false));
+            }
             EngineEvent::AcceptInput { turn_id, reply } => {
                 let result = if cancellation.is_cancelled() {
                     Err(AshError::Cancelled)

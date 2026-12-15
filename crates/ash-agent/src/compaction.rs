@@ -164,6 +164,7 @@ pub(crate) fn prune_tool_results(context: &ModelContext, from: usize) -> ModelCo
             text: clipped,
             attachments: output.attachments.clone(),
             changes: output.changes,
+            receipt: output.receipt.clone(),
             effects: output.effects.clone(),
             control: output.control,
         });

@@ -19,20 +19,21 @@
   --font-size-title: 1rem;
   --line-height-body: 1.5;
   --line-height-description: 1.6;
-  --space-1: 4px;
-  --space-2: 8px;
-  --space-3: 12px;
-  --space-4: 16px;
+  /* Content spacing scales with type; viewport geometry keeps its own bounds. */
+  --space-1: 0.25rem;
+  --space-2: 0.5rem;
+  --space-3: 0.75rem;
+  --space-4: 1rem;
   --field-gap: var(--space-1);
-  --control-height-compact: 30px;
-  --control-height: 30px;
-  --control-height-touch: 44px;
-  --control-padding: 4px 8px;
-  --control-radius: 6px;
-  --field-height: 36px;
-  --field-padding: 7px 10px;
-  --field-radius: 7px;
-  --action-height: 32px;
+  --control-height-compact: 1.875rem;
+  --control-height: var(--control-height-compact);
+  --control-height-touch: max(44px, var(--action-height));
+  --control-padding: var(--space-1) var(--space-2);
+  --control-radius: 0.375rem;
+  --field-height: 2.25rem;
+  --field-padding: 0.4375rem 0.625rem;
+  --field-radius: 0.4375rem;
+  --action-height: 2rem;
   --workspace-header-height: 44px;
   /* Shared interaction rhythm; effect keyframes stay with their owning component. */
   --motion-fast: 120ms;
@@ -155,7 +156,7 @@ html[data-keyboard] .app-shell {
   flex-shrink: 0;
   gap: var(--field-gap);
   min-height: var(--control-height-compact);
-  padding: 5px 8px;
+  padding: 0.3125rem var(--space-2);
   border: 0;
   border-radius: var(--control-radius);
   background: transparent;
@@ -166,24 +167,24 @@ html[data-keyboard] .app-shell {
 .icon-button {
   width: var(--control-height-compact);
   height: var(--control-height-compact);
-  padding: 6px;
+  padding: var(--control-radius);
 }
 :is(.icon-button, .copy-button, .step-action, .model-trigger):is(:hover, :focus-visible):not(:disabled) {
   background: var(--surface-2);
   color: var(--text);
 }
 :is(.copy-button, .step-action, .model-trigger) svg {
-  width: 15px;
-  height: 15px;
+  width: 0.9375rem;
+  height: 0.9375rem;
 }
 .text-button {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 4px;
-  min-height: 28px;
+  gap: var(--space-1);
+  min-height: 1.75rem;
   max-width: 100%;
-  padding: 4px 0;
+  padding: var(--space-1) 0;
   border: 0;
   border-radius: 0;
   background: transparent;
@@ -198,8 +199,8 @@ html[data-keyboard] .app-shell {
   color: var(--text);
 }
 .text-button svg {
-  width: 15px;
-  height: 15px;
+  width: 0.9375rem;
+  height: 0.9375rem;
 }
 .read-error {
   color: var(--danger);
@@ -211,9 +212,9 @@ html[data-keyboard] .app-shell {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 7px;
+  gap: 0.4375rem;
   min-height: var(--action-height);
-  padding: 6px 12px;
+  padding: var(--control-radius) var(--space-3);
   border: 0;
   border-radius: var(--field-radius);
   font-size: var(--font-size-label);
@@ -1198,65 +1199,6 @@ html[data-keyboard] .app-shell {
 .markdown tr:last-child td {
   border-bottom: 0;
 }
-.tool-card {
-  min-width: 0;
-}
-.disclosure-content,
-.tool-card-body {
-  display: flex;
-  flex-direction: column;
-  gap: 0.25rem;
-  margin-top: 0.25rem;
-  padding-left: 0.75rem;
-  border-left: 1px solid var(--line);
-}
-.tool-card-body > * {
-  margin-block: 0;
-}
-.tool-output img {
-  max-width: 100%;
-}
-.tool-section {
-  min-width: 0;
-}
-.tool-section-heading {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  min-height: 24px;
-}
-.tool-section .markdown {
-  font-size: inherit;
-  font-weight: inherit;
-}
-.process-window > .scroll-overlay {
-  margin-bottom: calc(-1 * var(--step-gap));
-}
-.tool-name,
-.disclosure-content .prose,
-.disclosure-content .markdown,
-.disclosure-content .markdown blockquote,
-.disclosure-content .markdown :is(h1, h2, h3, h4, h5, h6, p, li, strong),
-.tool-output .markdown,
-.tool-output .markdown blockquote,
-.tool-output .markdown :is(h1, h2, h3, h4, h5, h6, p, li, strong) {
-  color: var(--tool);
-  font-size: var(--step-font-size, var(--font-size-label));
-  font-weight: 500;
-  line-height: 1.6;
-}
-.tool-section-heading,
-.tool-card-body,
-.disclosure-content {
-  color: var(--muted);
-  font-size: var(--step-font-size, var(--font-size-label));
-  font-weight: 400;
-  line-height: 1.6;
-}
-.tool-card.failed .tool-name {
-  color: var(--danger);
-}
 .pending-inputs {
   flex-shrink: 0;
   width: min(var(--conversation-width), calc(100% - 2 * var(--conversation-gutter)));
@@ -1377,13 +1319,13 @@ html[data-keyboard] .app-shell {
 }
 .composer {
   --composer-line: 1.625rem;
-  --composer-control: 1.875rem;
+  --composer-control: var(--control-height);
   flex-shrink: 0;
   width: min(var(--conversation-width), calc(100% - 2 * var(--conversation-gutter)));
-  margin: 6px auto 12px;
-  padding: 6px 8px;
+  margin: var(--control-radius) auto var(--space-3);
+  padding: var(--control-radius) var(--space-2);
   border: 0;
-  border-radius: 12px;
+  border-radius: var(--space-3);
   background: var(--surface);
 }
 .composer:focus-within {
@@ -1397,7 +1339,7 @@ html[data-keyboard] .app-shell {
   field-sizing: content;
   min-height: calc(2 * var(--composer-line));
   max-height: max(calc(2 * var(--composer-line)), min(240px, 30dvh));
-  padding: 0 4px;
+  padding: 0 var(--space-1);
   resize: none;
   overflow-y: auto;
   border-radius: 0;
@@ -1421,25 +1363,25 @@ html[data-keyboard] .app-shell {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: var(--space-2);
   height: var(--composer-control);
 }
 .composer-controls {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: var(--space-2);
   flex: 1;
   min-width: 0;
 }
 .composer-actions {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: var(--space-1);
   flex-shrink: 0;
 }
 .composer-stop svg {
-  width: 12px;
-  height: 12px;
+  width: var(--space-3);
+  height: var(--space-3);
   fill: currentColor;
 }
 .send-button {
@@ -1448,22 +1390,22 @@ html[data-keyboard] .app-shell {
   flex-shrink: 0;
   width: var(--composer-control);
   height: var(--composer-control);
-  padding: 7px;
+  padding: 0.4375rem;
   border: 0;
-  border-radius: 8px;
+  border-radius: var(--space-2);
   background: var(--text);
   color: var(--canvas);
 }
 .send-button svg {
-  width: 16px;
-  height: 16px;
+  width: var(--space-4);
+  height: var(--space-4);
 }
 .send-button:not(:disabled):hover {
   opacity: 0.8;
 }
 .send-button .loading-spinner {
-  width: 16px;
-  height: 16px;
+  width: var(--space-4);
+  height: var(--space-4);
 }
 .model-select {
   min-width: 0;
@@ -1897,7 +1839,7 @@ kbd {
   }
   .composer {
     --composer-line: var(--transcript-row-height);
-    --composer-control: 2.75rem;
+    --composer-control: max(2.75rem, var(--control-height-touch));
   }
   .composer textarea {
     min-height: var(--composer-line);

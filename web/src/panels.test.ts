@@ -19,13 +19,36 @@ const file = (path = '/project/a.md', line?: number) => ({
 });
 
 describe('panel instances', () => {
+  it('keeps the fixed information tab for a project draft without opening legacy resource tabs', () => {
+    let session: string | null = null;
+    const rail = createWorkspace(() => session);
+    const info = rail.find('info');
+    expect(rail.panels().map(({ id }) => id)).toEqual(['info']);
+    expect(rail.active()).toBe('info');
+    expect(info?.spec).toMatchObject({ sessionId: null });
+    session = 'created';
+    rail.close('info');
+    expect(rail.find('info')).toBe(info);
+    expect(info?.spec).toMatchObject({ sessionId: 'created' });
+  });
+  it('exposes resource tabs and previews only for the authorized workspace', () => {
+    const limited = createWorkspace(() => 'session');
+    const trusted = createWorkspace(() => 'session', '/project');
+    expect(limited.panels().map(({ id }) => id)).toEqual(['info']);
+    expect(trusted.panels().map(({ id }) => id)).toEqual(['info', 'files', 'git']);
+    expect(inspect(limited, file())).toBeUndefined();
+    expect(inspect(limited, { kind: 'url', url: 'https://example.invalid' })).toBeUndefined();
+    expect(limited.open({ kind: 'agent', sessionId: 'other', name: 'Other' })).toBeDefined();
+    expect(inspect(trusted, { ...file(), directory: '/other' })).toBeUndefined();
+    expect(inspect(trusted, file())).toBeDefined();
+  });
   it('keeps fixed panels open and opens links as independent browsers', async () => {
     const id = inspect(workspace, file())!;
     await Promise.resolve();
     expect(workspace.active()).toBe(id);
     workspace.close('files');
-    expect(workspace.panels()).toHaveLength(5);
-    expect(workspace.panels().filter((panel) => panel.fixed)).toHaveLength(4);
+    expect(workspace.panels()).toHaveLength(4);
+    expect(workspace.panels().filter((panel) => panel.fixed)).toHaveLength(3);
     expect(workspace.find(id)?.spec).toEqual({
       kind: 'explorer',
       directory: '/project',
@@ -36,7 +59,7 @@ describe('panel instances', () => {
   it('reuses relative and absolute file links and updates the requested line', () => {
     const id = inspect(workspace, file('a.md', 2))!;
     expect(inspect(workspace, file('/project/a.md', 42))).toBe(id);
-    expect(workspace.panels()).toHaveLength(5);
+    expect(workspace.panels()).toHaveLength(4);
     expect(workspace.find(id)?.spec).toMatchObject({ line: 42 });
   });
   it('binds independent agent instances to explicit session ids', () => {
@@ -79,30 +102,30 @@ describe('panel instances', () => {
     await Promise.resolve();
     workspace.close(id);
     expect(workspace.find(id)).toBeUndefined();
-    expect(workspace.active()).toBe('debug');
+    expect(workspace.active()).toBe('git');
   });
   it('bounds retained instances without evicting fixed panels', () => {
     for (let i = 0; i < 20; i++) inspect(workspace, file(`/project/${i}.txt`));
-    expect(workspace.panels()).toHaveLength(12);
+    expect(workspace.panels().filter((panel) => !panel.fixed)).toHaveLength(8);
     expect(
       workspace
         .panels()
-        .slice(0, 4)
+        .filter((panel) => panel.fixed)
         .map((panel) => panel.id),
-    ).toEqual(['info', 'files', 'git', 'debug']);
+    ).toEqual(['info', 'files', 'git']);
     expect(workspace.find(inspect(workspace, file('/project/19.txt'))!)).toBeDefined();
   });
   it('rejects unsafe and malformed web links', () => {
     inspect(workspace, { kind: 'url', url: 'https://example.invalid' });
     inspect(workspace, { kind: 'url', url: 'javascript:alert(1)' });
     inspect(workspace, { kind: 'url', url: 'invalid' });
-    expect(workspace.panels()).toHaveLength(5);
+    expect(workspace.panels()).toHaveLength(4);
   });
   it('isolates targets, active tabs and panel lifetime between sessions', async () => {
     const other = createWorkspace(() => 'other', '/other');
     const id = inspect(workspace, file())!;
     await Promise.resolve();
-    expect(other.panels()).toHaveLength(4);
+    expect(other.panels()).toHaveLength(3);
     expect(other.active()).toBe('info');
     expect(other.find('files')?.spec).toEqual({ kind: 'explorer', directory: '/other' });
     other.close(id);

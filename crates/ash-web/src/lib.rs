@@ -2,33 +2,34 @@
 mod assets;
 mod attachments;
 mod bots;
-mod channels;
 mod dto;
-mod feishu_ws;
-mod qq;
 mod rpc;
+pub use rpc::session_transport;
 mod settings;
 mod terminal;
 #[cfg(test)]
 mod tests;
-mod weixin;
-mod weixin_login;
 mod workspace;
 use anyhow::Context;
 use ash_app::{App, Project};
+#[cfg(test)]
+use axum::routing::post;
 use axum::{
     extract::Request,
-    http::{header, StatusCode, Uri},
+    http::{header, HeaderMap, StatusCode, Uri},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{delete, get, post},
+    routing::{get, MethodRouter},
     serve::ListenerExt,
     Json, Router,
 };
 use serde::Serialize;
-use std::{net::SocketAddr, path::PathBuf, sync::Arc};
+use std::{
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 use tokio::net::TcpListener;
-use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 #[derive(Clone)]
 struct WebState {
@@ -36,9 +37,6 @@ struct WebState {
     shutdown: CancellationToken,
     terminal_slots: Arc<tokio::sync::Semaphore>,
     read_slots: Arc<tokio::sync::Semaphore>,
-    outbox: Arc<Notify>,
-    inbound: Arc<Notify>,
-    weixin_login: Arc<weixin_login::Flows>,
 }
 impl WebState {
     fn new(app: Arc<App>, shutdown: CancellationToken) -> Self {
@@ -47,9 +45,6 @@ impl WebState {
             shutdown,
             terminal_slots: Arc::new(tokio::sync::Semaphore::new(8)),
             read_slots: Arc::new(tokio::sync::Semaphore::new(4)),
-            outbox: Arc::new(Notify::new()),
-            inbound: Arc::new(Notify::new()),
-            weixin_login: Arc::default(),
         }
     }
 }
@@ -117,29 +112,150 @@ impl IntoResponse for ApiError {
 struct ErrorResponse {
     error: String,
 }
-pub fn router(app: Arc<App>) -> Router {
+pub fn router(app: Arc<App>) -> anyhow::Result<Router> {
+    finish_model_router(
+        public_routes().fallback_service(assets::service(assets::asset)),
+        app,
+        CancellationToken::new(),
+    )
+}
+
+#[cfg(test)]
+fn fixture_router(app: Arc<App>) -> Router {
     router_with_state(WebState::new(app, CancellationToken::new()))
 }
-fn router_with_state(state: WebState) -> Router {
+/// Build an isolated router around an already-constructed flat App and an
+/// explicit normal Web build directory containing `index.html`. This starts no
+/// listener or background service and is not used by production startup.
+#[doc(hidden)]
+pub fn model_router(
+    app: Arc<App>,
+    dist: &Path,
+    shutdown: CancellationToken,
+) -> anyhow::Result<Router> {
+    let assets = assets::WebAssets::load(dist)?;
+    finish_model_router(with_assets(public_routes(), assets), app, shutdown)
+}
+
+fn public_routes() -> Router<WebState> {
+    model_routes(get(rpc::upgrade))
+        .route(
+            "/api/settings/models",
+            get(|| async {
+                ApiError::Unavailable("model settings are unavailable on the flat host".into())
+            }),
+        )
+        .route(
+            "/api/settings/extensions",
+            get(|| async {
+                ApiError::Unavailable("extension settings are unavailable on the flat host".into())
+            }),
+        )
+        .route(
+            "/api/settings/skills",
+            get(|| async {
+                ApiError::Unavailable("skill settings are unavailable on the flat host".into())
+            }),
+        )
+}
+
+/// Build the flat operator UI with host settings and workspace routes enabled.
+/// `authorize` must authenticate an operator on every request, including the
+/// WebSocket upgrade. It must not accept unverified metadata from a client.
+/// The default LAN preview does not use this constructor.
+pub fn authenticated_model_router(
+    app: Arc<App>,
+    dist: &Path,
+    shutdown: CancellationToken,
+    authorize: impl Fn(&HeaderMap) -> bool + Clone + Send + Sync + 'static,
+) -> anyhow::Result<Router> {
+    let assets = assets::WebAssets::load(dist)?;
+    finish_operator_router(
+        with_assets(operator_routes(), assets),
+        app,
+        shutdown,
+        authorize,
+    )
+}
+
+/// Serve the embedded operator UI and Item protocol under the same authorization.
+#[cfg(feature = "embedded-ui")]
+pub fn authenticated_embedded_model_router(
+    app: Arc<App>,
+    shutdown: CancellationToken,
+    authorize: impl Fn(&HeaderMap) -> bool + Clone + Send + Sync + 'static,
+) -> anyhow::Result<Router> {
+    finish_operator_router(
+        operator_routes().fallback_service(assets::service(assets::asset)),
+        app,
+        shutdown,
+        authorize,
+    )
+}
+
+fn operator_routes() -> Router<WebState> {
+    workspace::routes(settings::routes(model_routes(get(
+        rpc::upgrade_with_trusted_settings,
+    ))))
+    .route("/api/workspace/terminal", get(terminal::upgrade))
+}
+
+fn finish_operator_router(
+    router: Router<WebState>,
+    app: Arc<App>,
+    shutdown: CancellationToken,
+    authorize: impl Fn(&HeaderMap) -> bool + Clone + Send + Sync + 'static,
+) -> anyhow::Result<Router> {
+    Ok(
+        finish_model_router(router, app, shutdown)?.layer(middleware::from_fn(
+            move |request: Request, next: Next| {
+                let allowed = authorize(request.headers());
+                async move {
+                    if !allowed {
+                        return StatusCode::UNAUTHORIZED.into_response();
+                    }
+                    next.run(request).await
+                }
+            },
+        )),
+    )
+}
+
+fn model_routes(rpc: MethodRouter<WebState>) -> Router<WebState> {
+    bot_schedule_routes(bots::flat::routes(base_routes(rpc)))
+        .route("/api/profiles", get(settings::profiles))
+}
+
+fn with_assets(router: Router<WebState>, assets: assets::WebAssets) -> Router<WebState> {
+    let assets = Arc::new(assets);
+    router.fallback_service(assets::service(move |uri: Uri| {
+        let assets = assets.clone();
+        async move { assets.response(uri) }
+    }))
+}
+
+fn finish_model_router(
+    router: Router<WebState>,
+    app: Arc<App>,
+    shutdown: CancellationToken,
+) -> anyhow::Result<Router> {
+    Ok(router
+        .layer(middleware::from_fn(same_origin))
+        .with_state(WebState::new(app, shutdown)))
+}
+
+fn base_routes(rpc: MethodRouter<WebState>) -> Router<WebState> {
     Router::new()
         .route(
             "/api/health",
             get(|| async { Json(serde_json::json!({"status":"ok"})) }),
         )
-        .route("/rpc", get(rpc::upgrade))
+        .route("/rpc", rpc)
         .route("/api/session/attachment", get(attachments::read))
-        .route("/api/profiles", get(settings::profiles))
-        .route("/api/bots", get(bots::bots).post(bots::create_bot))
-        .route("/api/bots/resources", get(bots::bot_resources))
-        .route(
-            "/api/bots/{id}",
-            get(bots::bot)
-                .put(bots::update_bot)
-                .delete(bots::delete_bot),
-        )
-        .route("/api/bots/{id}/pause", post(bots::pause_bot))
-        .route("/api/bots/{id}/resume", post(bots::resume_bot))
-        .route("/api/bots/{id}/deliveries", get(bots::bot_deliveries))
+}
+
+fn bot_schedule_routes(router: Router<WebState>) -> Router<WebState> {
+    router
         .route(
             "/api/bots/{id}/schedules",
             get(bots::bot_schedules).post(bots::create_bot_schedule),
@@ -156,22 +272,11 @@ fn router_with_state(state: WebState) -> Router {
             "/api/bots/{id}/schedules/{schedule_id}/runs/{scheduled_at}",
             get(bots::bot_schedule_run),
         )
-        .route("/api/bot-sessions/{id}/bot", get(bots::bot_for_session))
-        .route(
-            "/api/bots/{id}/accounts",
-            get(bots::accounts).post(bots::save_account),
-        )
-        .route(
-            "/api/bots/{id}/accounts/{account_id}",
-            delete(bots::delete_account),
-        )
-        .route("/api/bots/{id}/weixin-login", post(weixin_login::start))
-        .route(
-            "/api/bots/{id}/weixin-login/{flow_id}",
-            get(weixin_login::poll).delete(weixin_login::cancel),
-        )
-        .route("/api/channels", get(bots::channels))
-        .route("/api/deliveries/{id}/retry", post(bots::retry_delivery))
+}
+
+#[cfg(test)]
+fn router_with_state(state: WebState) -> Router {
+    model_routes(get(rpc::upgrade))
         .route(
             "/api/settings/models",
             get(settings::models).put(settings::save_models),
@@ -195,7 +300,7 @@ fn router_with_state(state: WebState) -> Router {
         .route("/api/workspace/git/diff", get(workspace::git_diff))
         .route("/api/workspace/edit-diff", post(workspace::edit_diff))
         .route("/api/workspace/terminal", get(terminal::upgrade))
-        .fallback(assets::asset)
+        .fallback_service(assets::service(assets::asset))
         .layer(middleware::from_fn(same_origin))
         .with_state(state)
 }
@@ -242,19 +347,19 @@ pub async fn serve(app: Arc<App>, listener: TcpListener) -> anyhow::Result<()> {
         }
     });
     let shutdown = CancellationToken::new();
-    let state = WebState::new(app, shutdown.clone());
-    let outbox = channels::start_outbox(state.clone()).context("build platform HTTP client")?;
-    let inbound = channels::start_inbound(state.clone());
+    let router = finish_model_router(
+        public_routes().fallback_service(assets::service(assets::asset)),
+        app,
+        shutdown.clone(),
+    )?;
     let graceful = shutdown.clone();
-    let served = axum::serve(listener, router_with_state(state))
+    let served = axum::serve(listener, router)
         .with_graceful_shutdown(async move {
             let _ = tokio::signal::ctrl_c().await;
             graceful.cancel();
         })
         .await;
     shutdown.cancel();
-    inbound.await.context("join channel inbound host")?;
-    outbox.await.context("join channel outbox")?;
     served.context("web server stopped")
 }
 

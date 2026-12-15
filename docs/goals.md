@@ -1,5 +1,7 @@
 # 可选 Goal 状态：事实不等于续跑许可
 
+> 历史设计记录。Goal 入口及其示例已退役。升级前请核对[迁移指南](../MIGRATING.md)。
+
 Goal 是一个根 Session 的可选、带修订的目标事实。普通请求无需创建 Goal；不把所有用户约束
 结构化，也不把固定步骤改写成目标循环。当前交付**状态服务、可信操作、模型投影和显式有限续跑**。
 续跑资格只在进程内，不是持久Workflow、目标费用账本或独立验收器。
@@ -234,12 +236,6 @@ cargo run -p ash-migrate --locked -- --data-dir /explicit/stopped/data --apply -
 为准；迁移本身不运行 recovery 或授予执行权，之后正常启动才处理遗留 Running／Sending。
 
 ### 确定性示例与回归范围
-
-```sh
-cargo run -p ash-app --example goals --locked
-cargo run -p ash-app --example goal_continuation --locked
-cargo test -p ash-app --test goals --test goal_continuation --test goal_compaction --locked
-```
 
 示例只用临时数据和确定性模型，明确 Activate 后零调用、显式输入后才执行一次，用已确认
 Item 引用提出完成主张，Clear 后历史仍完整。续跑例子无普通 Followup，只在显式 arm 后完成

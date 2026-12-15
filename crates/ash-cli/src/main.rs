@@ -1,4 +1,5 @@
 mod modes;
+mod session;
 
 use clap::{CommandFactory, Parser, Subcommand};
 use cli_updater::{Config, Updater};

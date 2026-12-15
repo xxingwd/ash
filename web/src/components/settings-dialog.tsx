@@ -4,8 +4,9 @@ import * as Dialog from '@kobalte/core/dialog';
 import { Tabs } from '@kobalte/core/tabs';
 import { Combobox } from '@kobalte/core/combobox';
 import { Button } from '@kobalte/core/button';
+import { NumberField } from '@kobalte/core/number-field';
 import { Slider } from '@kobalte/core/slider';
-import { createEffect, createSignal, For, onCleanup, onMount, Show } from 'solid-js';
+import { batch, createEffect, createSignal, For, onCleanup, onMount, Show } from 'solid-js';
 import {
   restoreOverlayFocus,
   settingsOpen,
@@ -26,7 +27,9 @@ import { SelectField } from './select-field';
 import { fontGroups, fonts, selectFonts, selectTextScale, textScalePercent, textScaleRange } from '../fonts';
 import { createMediaQuery } from '../media';
 import { assignScroll } from '../reading';
-import sliderStyles from './slider.module.css';
+import type { Models, Project } from '../protocol';
+import type { RpcClient } from '../rpc-client';
+import sliderStyles from './settings-dialog.module.css';
 
 const sections = [
   { id: 'appearance', label: '外观', icon: 'appearance' },
@@ -48,7 +51,7 @@ const sections = [
     id: 'extensions',
     label: '扩展',
     icon: 'extensions',
-    description: '管理 MCP 服务与技能，配置修改后保存；安装技能会立即生效。',
+    description: '管理普通会话使用的 MCP 服务与技能，配置修改后保存。',
   },
   {
     id: 'archived',
@@ -58,7 +61,13 @@ const sections = [
   },
 ] as const;
 
-export function SettingsDialog() {
+export function SettingsDialog(props: {
+  rpc: RpcClient;
+  projects: readonly Project[];
+  archiveVersion: number | undefined;
+  directory: string | undefined;
+  refreshModels: () => Promise<Models>;
+}) {
   const mobile = createMediaQuery('(max-width: 700px)');
   const [footer, setFooter] = createSignal<HTMLElement>();
   let panels: HTMLDivElement | undefined;
@@ -145,16 +154,25 @@ export function SettingsDialog() {
                         <ShortcutsList />
                       </Show>
                       <Show when={section.id === 'models'}>
-                        <ModelsSettings />
+                        <Show when={props.rpc.hostResources()} fallback={<UnavailableSettings />}>
+                          <ModelsSettings rpc={props.rpc} refreshModels={props.refreshModels} />
+                        </Show>
                       </Show>
                       <Show when={section.id === 'profiles'}>
                         <ProfilesSettings active={settingsTab() === 'profiles'} />
                       </Show>
                       <Show when={section.id === 'archived'}>
-                        <ArchivedSessionsSettings />
+                        <ArchivedSessionsSettings
+                          rpc={props.rpc}
+                          projects={props.projects}
+                          version={props.archiveVersion}
+                          active={settingsTab() === 'archived'}
+                        />
                       </Show>
                       <Show when={section.id === 'extensions'}>
-                        <ExtensionsSettings footerMount={footer()} />
+                        <Show when={props.rpc.hostResources()} fallback={<UnavailableSettings />}>
+                          <ExtensionsSettings footerMount={footer()} directory={props.directory} />
+                        </Show>
                       </Show>
                     </Tabs.Content>
                   )}
@@ -167,6 +185,10 @@ export function SettingsDialog() {
       </Dialog.Portal>
     </Dialog.Root>
   );
+}
+
+function UnavailableSettings() {
+  return <p class="settings-empty">此预览不提供服务器配置。请通过已认证的设置入口管理。</p>;
 }
 
 function AppearanceSettings() {
@@ -189,27 +211,7 @@ function AppearanceSettings() {
           ]}
         />
       </label>
-      <Slider
-        class="appearance-field"
-        value={[textScalePercent()]}
-        minValue={textScaleRange.min}
-        maxValue={textScaleRange.max}
-        step={0.1}
-        onChange={([percent]) => selectTextScale(percent)}
-        getValueLabel={({ values: [percent] }) => `${percent}%`}
-      >
-        <Slider.Label as="span">文字大小</Slider.Label>
-        <div class={sliderStyles.control}>
-          <Slider.Track class={sliderStyles.track}>
-            <Slider.Fill class={sliderStyles.fill} />
-            <Slider.Thumb class={sliderStyles.thumb} />
-          </Slider.Track>
-          <Slider.ValueLabel class={sliderStyles.value} aria-hidden="true" />
-          <Button class="text-button" aria-label="重置文字大小" onClick={() => selectTextScale(100)}>
-            重置
-          </Button>
-        </div>
-      </Slider>
+      <TextScaleSettings />
       <For each={fontGroups}>{(group) => <FontSelect group={group} />}</For>
       <div class="appearance-preview">
         <strong>字体预览</strong>
@@ -217,6 +219,79 @@ function AppearanceSettings() {
         <code>const idea = await ash.run();</code>
       </div>
     </div>
+  );
+}
+
+function TextScaleSettings() {
+  const [pending, setPending] = createSignal<number>();
+  const [draft, setDraft] = createSignal<string>();
+  const value = () => pending() ?? textScalePercent();
+  const { min, max } = textScaleRange;
+  let timer: number | undefined;
+  const commit = (percent: number) => {
+    window.clearTimeout(timer);
+    batch(() => {
+      selectTextScale(percent);
+      setPending(undefined);
+    });
+  };
+  const commitInput = () => {
+    const input = draft()?.trim();
+    commit(input ? Number(input) : value());
+    setDraft(undefined);
+  };
+  const schedule = (percent: number) => {
+    setPending(percent);
+    window.clearTimeout(timer);
+    // The control follows the pointer without reflowing the whole workspace on every move.
+    timer = window.setTimeout(() => commit(value()), 120);
+  };
+  onCleanup(() => {
+    if (pending() !== undefined || draft() !== undefined) commitInput();
+  });
+  return (
+    <Slider
+      class="appearance-field"
+      value={[value()]}
+      minValue={min}
+      maxValue={max}
+      step={1}
+      onChange={([percent]) => schedule(percent)}
+      onChangeEnd={() => commit(value())}
+    >
+      <Slider.Label as="span">界面缩放</Slider.Label>
+      <div class={sliderStyles.control}>
+        <Slider.Track class={sliderStyles.track}>
+          <Slider.Fill class={sliderStyles.fill} />
+          <Slider.Thumb class={sliderStyles.thumb} aria-valuetext={`${value()}%`} />
+        </Slider.Track>
+        <div class={sliderStyles.value}>
+          <NumberField
+            class="form-field"
+            value={draft() ?? String(value())}
+            minValue={min}
+            maxValue={max}
+            step={1}
+            format={false}
+            changeOnWheel={false}
+            onChange={setDraft}
+          >
+            <NumberField.Input
+              aria-label="界面缩放百分比"
+              inputMode="numeric"
+              onBlur={commitInput}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter' && !event.isComposing) commitInput();
+              }}
+            />
+          </NumberField>
+          <span aria-hidden="true">%</span>
+        </div>
+        <Button class="text-button" aria-label="重置界面缩放" onClick={() => commit(100)}>
+          重置
+        </Button>
+      </div>
+    </Slider>
   );
 }
 

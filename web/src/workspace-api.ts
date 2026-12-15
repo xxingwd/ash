@@ -13,7 +13,7 @@ export type GitCommit = {
   subject: string;
   refs: string[];
 };
-export type GitLog = { root: string; commits: GitCommit[]; has_more: boolean };
+export type GitLog = { root: string; commits: GitCommit[]; next_cursor: string | null };
 type GitCommitDetail = { commit: GitCommit; diff: string };
 export type FilePreview = { text: string | null; image: string | null };
 export type DiffPreview = { path: string; diff: string };
@@ -26,10 +26,10 @@ export function readTree(directory: string, path: string, signal: AbortSignal) {
 export function readGit(directory: string, signal: AbortSignal, path = '') {
   return api<GitStatus>(resourceUrl('git', directory, path), { signal });
 }
-export function readGitLog(directory: string, limit: number, signal: AbortSignal) {
-  return api<GitLog>(`/api/workspace/git/log?${new URLSearchParams({ directory, limit: String(limit) })}`, {
-    signal,
-  });
+export function readGitLog(directory: string, cursor: string | null, signal: AbortSignal) {
+  const query = new URLSearchParams({ directory, limit: '50' });
+  if (cursor !== null) query.set('cursor', cursor);
+  return api<GitLog>(`/api/workspace/git/log?${query}`, { signal });
 }
 function readGitCommit(directory: string, hash: string, signal: AbortSignal) {
   return api<GitCommitDetail>(`/api/workspace/git/commit?${new URLSearchParams({ directory, hash })}`, {

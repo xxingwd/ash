@@ -19,8 +19,6 @@ export function ResourceBrowser(props: {
   browser: BrowserState;
   active: boolean;
   empty: string;
-  defaultRatio?: number;
-  wideNavigation?: boolean;
   navigationLabel?: string;
   separatorLabel?: string;
 }) {
@@ -88,11 +86,9 @@ export function ResourceBrowser(props: {
   return (
     <SplitPane
       name={props.name}
-      ratio={props.browser.ratio}
+      width={props.browser.sidebarWidth}
       collapsed={!treeVisible()}
-      defaultRatio={props.defaultRatio}
-      wideNavigation={props.wideNavigation}
-      separatorLabel={props.separatorLabel}
+      separatorLabel={props.separatorLabel ?? (props.name === 'files' ? '调整文件树宽度' : '调整 Git 树宽度')}
       navigation={<Show when={treeOpened()}>{props.navigation}</Show>}
     >
       <Show when={!shown()}>

@@ -1,0 +1,485 @@
+//! Atomic, independent whole-session copy.
+use super::super::{bots, encode, get_session, now, query, workspaces};
+use super::{
+    compaction, db, id, optional_id, params, position, provider, BranchId, BranchScope, Cut,
+    ItemId, Result, TextBody, TextPreview, Transaction, Uuid,
+};
+use crate::{Origin, Session};
+use ash_core::{AppError, AshError, SessionId};
+use std::collections::HashMap;
+
+struct Ids {
+    destination: SessionId,
+    branches: HashMap<BranchId, BranchId>,
+    spans: HashMap<Uuid, Uuid>,
+}
+
+impl Ids {
+    fn branch(&self, original: BranchId) -> Result<BranchId> {
+        self.branches
+            .get(&original)
+            .copied()
+            .ok_or(AppError::Conflict.into())
+    }
+
+    fn span(&self, original: Uuid) -> Result<Uuid> {
+        self.spans
+            .get(&original)
+            .copied()
+            .ok_or(AppError::Conflict.into())
+    }
+
+    fn item(&self, original: ItemId) -> ItemId {
+        copy_id(self.destination, "item", Uuid::from(original)).into()
+    }
+}
+
+fn copy_id(destination: SessionId, domain: &str, original: impl std::fmt::Display) -> Uuid {
+    Uuid::new_v5(
+        &destination.into(),
+        format!("ash.flat-copy/{domain}/{original}").as_bytes(),
+    )
+}
+
+struct BranchRow {
+    id: BranchId,
+    head: Option<Cut>,
+    history: Option<i64>,
+    next_position: i64,
+    next_queue: i64,
+    provider_floor: Option<i64>,
+}
+
+struct SpanRow {
+    id: Uuid,
+    owner: BranchId,
+    first: i64,
+    last: i64,
+    parent: Option<Cut>,
+}
+
+fn branch_rows(tx: &Transaction<'_>, source: &str) -> Result<Vec<BranchRow>> {
+    query(
+        tx,
+        "SELECT * FROM branches WHERE session_id=?1 ORDER BY id",
+        [source],
+        |r| {
+            let head = optional_id(r, "head_span_id")?
+                .zip(position(r, "head_position")?)
+                .map(|(span, position)| Cut { span, position });
+            Ok(BranchRow {
+                id: id(r, "id")?,
+                head,
+                history: r.get("history_head")?,
+                next_position: r.get("next_position")?,
+                next_queue: r.get("next_queue")?,
+                provider_floor: r.get("provider_floor")?,
+            })
+        },
+    )
+}
+
+fn span_rows(tx: &Transaction<'_>, source: &str) -> Result<Vec<SpanRow>> {
+    // A parent's first position is <= its cut and the cut is < the child's
+    // first position, so this ordering satisfies the real span-insert trigger.
+    query(
+        tx,
+        "SELECT * FROM history_spans WHERE session_id=?1 ORDER BY first_position,id",
+        [source],
+        |r| {
+            let parent = optional_id(r, "parent_span_id")?
+                .zip(position(r, "parent_position")?)
+                .map(|(span, position)| Cut { span, position });
+            Ok(SpanRow {
+                id: id(r, "id")?,
+                owner: id(r, "owner_branch_id")?,
+                first: r.get("first_position")?,
+                last: r.get("last_position")?,
+                parent,
+            })
+        },
+    )
+}
+
+fn mapped_cut(ids: &Ids, cut: Option<Cut>) -> Result<(Option<String>, Option<i64>)> {
+    match cut {
+        Some(cut) => Ok((
+            Some(ids.span(cut.span)?.to_string()),
+            Some(super::integer(cut.position.get())?),
+        )),
+        None => Ok((None, None)),
+    }
+}
+
+struct ItemRow {
+    branch: BranchId,
+    at: Option<i64>,
+    kind: String,
+    visibility: String,
+    body: String,
+    preview: Option<String>,
+    tool_attachments: String,
+    withdrawn_at: Option<String>,
+    summary_elapsed_seconds: Option<i64>,
+}
+
+fn remap_item(ids: &Ids, item: &mut ItemRow) -> Result<()> {
+    if item.at.is_none() && (item.kind != "message" || item.visibility != "public") {
+        // Recovery retains an abandoned tool reservation as a private
+        // identity, not as a tool result or a position in history.
+        return if item.kind == "tool"
+            && item.visibility == "private"
+            && item.body == "null"
+            && item.preview.is_none()
+        {
+            Ok(())
+        } else {
+            Err(AppError::Conflict.into())
+        };
+    }
+    match item.kind.as_str() {
+        "provider_response" | "provider_erased"
+            if item.at.is_some() && item.visibility == "private" && item.preview.is_none() =>
+        {
+            // Keep the exact response proof and its cut, but never copy opaque state.
+            let mut boundary: provider::Boundary = serde_json::from_str(&item.body).map_err(db)?;
+            boundary.execution = copy_id(ids.destination, "execution", boundary.execution);
+            item.kind = "provider_erased".into();
+            item.body = encode(&boundary)?;
+        }
+        "message" => {
+            let mut body: TextBody = serde_json::from_str(&item.body).map_err(db)?;
+            let Some(preview) = item.preview.as_mut() else {
+                return Err(AppError::Conflict.into());
+            };
+            let mut projected: TextPreview = serde_json::from_str(preview).map_err(db)?;
+            match (&mut body, &mut projected) {
+                (
+                    TextBody::User { submission, .. },
+                    TextPreview::User {
+                        submission: view, ..
+                    },
+                ) if *submission == *view => {
+                    submission.original_branch_id = ids.branch(submission.original_branch_id)?;
+                    *view = submission.clone();
+                    item.body = encode(&body)?;
+                    *preview = encode(&projected)?;
+                }
+                (
+                    TextBody::ScheduledTask {
+                        submission,
+                        schedule_id,
+                        scheduled_at,
+                        ..
+                    },
+                    TextPreview::ScheduledTask {
+                        submission: view,
+                        schedule_id: projected_id,
+                        scheduled_at: projected_at,
+                        ..
+                    },
+                ) if *submission == *view
+                    && schedule_id == projected_id
+                    && scheduled_at == projected_at =>
+                {
+                    // Schedules are external provenance, not copied Bot configuration.
+                    submission.original_branch_id = ids.branch(submission.original_branch_id)?;
+                    *view = submission.clone();
+                    item.body = encode(&body)?;
+                    *preview = encode(&projected)?;
+                }
+                (
+                    TextBody::Agent {
+                        origin, submission, ..
+                    },
+                    TextPreview::Agent {
+                        origin: projected_origin,
+                        submission: view,
+                        ..
+                    },
+                ) if origin == projected_origin && *submission == *view => {
+                    // The first child delivery refers to the original parent,
+                    // which is not part of an independent whole-session copy.
+                    submission.original_branch_id = ids.branch(submission.original_branch_id)?;
+                    *view = submission.clone();
+                    item.body = encode(&body)?;
+                    *preview = encode(&projected)?;
+                }
+                (
+                    TextBody::AgentFinished {
+                        report, submission, ..
+                    },
+                    TextPreview::AgentFinished {
+                        report: projected_report,
+                        submission: view,
+                        ..
+                    },
+                ) if report == projected_report && *submission == *view => {
+                    // The source child and its execution remain outside this copy.
+                    submission.original_branch_id = ids.branch(submission.original_branch_id)?;
+                    *view = submission.clone();
+                    item.body = encode(&body)?;
+                    *preview = encode(&projected)?;
+                }
+                (TextBody::Assistant { .. }, TextPreview::Assistant { .. })
+                    if item.at.is_some() => {}
+                _ => return Err(AppError::Conflict.into()),
+            }
+        }
+        "summary" => {
+            let mut body: compaction::Body = serde_json::from_str(&item.body).map_err(db)?;
+            if let compaction::Body::Finished { covered, .. }
+            | compaction::Body::LiveFinished { covered, .. } = &mut body
+            {
+                covered.span = ids.span(covered.span)?;
+                item.body = encode(&body)?;
+            }
+        }
+        "context" => {
+            let mut body: super::context::Body = serde_json::from_str(&item.body).map_err(db)?;
+            body.execution = copy_id(ids.destination, "execution", body.execution);
+            item.body = encode(&body)?;
+        }
+        "tool" => {
+            let mut body: super::tool::Body = serde_json::from_str(&item.body).map_err(db)?;
+            let Some(preview) = item.preview.as_mut() else {
+                return Err(AppError::Conflict.into());
+            };
+            let mut view: super::tool::Preview = serde_json::from_str(preview).map_err(db)?;
+            if body.call_id != view.call_id || body.name != view.name {
+                return Err(AppError::Conflict.into());
+            }
+            let mapped = ash_core::ToolCallId::from_provider(
+                copy_id(ids.destination, "call", body.call_id.as_str()).to_string(),
+            );
+            body.call_id = mapped.clone();
+            view.call_id = mapped;
+            *preview = encode(&view)?;
+            item.body = encode(&body)?;
+        }
+        "reasoning" | "error" | "summary_baseline" => {}
+        // Do not copy a new codec with unrecognized internal references.
+        _ => return Err(AppError::Conflict.into()),
+    }
+    Ok(())
+}
+
+fn copy_items(tx: &Transaction<'_>, ids: &Ids, source: &str, destination: &str) -> Result<()> {
+    let originals: Vec<ItemId> = query(
+        tx,
+        "SELECT id FROM items WHERE session_id=?1 ORDER BY id",
+        [source],
+        |row| id(row, "id"),
+    )?;
+    let mut read = tx.prepare_cached(
+        "SELECT branch_id,position,kind,visibility,body,preview,tool_attachments,withdrawn_at,summary_elapsed_seconds FROM items WHERE id=?1 AND session_id=?2",
+    ).map_err(db)?;
+    for original in originals {
+        let key = original.to_string();
+        let mut item = read
+            .query_row(params![key, source], |r| {
+                Ok(ItemRow {
+                    branch: id(r, "branch_id")?,
+                    at: r.get("position")?,
+                    kind: r.get("kind")?,
+                    visibility: r.get("visibility")?,
+                    body: r.get("body")?,
+                    preview: r.get("preview")?,
+                    tool_attachments: r.get("tool_attachments")?,
+                    withdrawn_at: r.get("withdrawn_at")?,
+                    summary_elapsed_seconds: r.get("summary_elapsed_seconds")?,
+                })
+            })
+            .map_err(db)?;
+        remap_item(ids, &mut item)?;
+        let item_id = ids.item(original).to_string();
+        tx.execute(
+            "INSERT INTO items(id,session_id,branch_id,kind,visibility,body,preview,tool_attachments,withdrawn_at,summary_elapsed_seconds)
+            VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+            params![
+                item_id,
+                destination,
+                ids.branch(item.branch)?.to_string(),
+                item.kind,
+                item.visibility,
+                item.body,
+                item.preview,
+                item.tool_attachments,
+                item.withdrawn_at,
+                item.summary_elapsed_seconds
+            ],
+        )
+        .map_err(db)?;
+        // Message attachments must be inserted before the copied Item is positioned.
+        tx.execute(
+            "INSERT INTO item_images(item_id,content_index,data)
+            SELECT ?2,content_index,data FROM item_images WHERE item_id=?1",
+            params![key, item_id],
+        )
+        .map_err(db)?;
+        if let Some(at) = item.at {
+            tx.execute(
+                "UPDATE items SET position=?2,tool_receipt=(SELECT tool_receipt FROM items WHERE id=?3) WHERE id=?1",
+                params![item_id, at, key],
+            )
+            .map_err(db)?;
+        }
+    }
+    Ok(())
+}
+
+fn copy_marks_and_queue(
+    tx: &Transaction<'_>,
+    ids: &Ids,
+    source: &str,
+    destination: &str,
+) -> Result<()> {
+    let mut marks = tx.prepare("SELECT m.* FROM branch_marks m JOIN branches b ON b.id=m.branch_id WHERE b.session_id=?1").map_err(db)?;
+    let mut rows = marks.query([source]).map_err(db)?;
+    while let Some(row) = rows.next().map_err(db)? {
+        let owner = ids.branch(id(row, "branch_id").map_err(db)?)?;
+        let execution = copy_id(
+            ids.destination,
+            "execution",
+            id::<Uuid>(row, "execution_id").map_err(db)?,
+        );
+        tx.execute(
+            "INSERT INTO branch_marks(branch_id,position,kind,execution_id,result,elapsed_ms)
+            VALUES (?1,?2,?3,?4,?5,?6)",
+            params![
+                owner.to_string(),
+                row.get::<_, i64>("position").map_err(db)?,
+                row.get::<_, String>("kind").map_err(db)?,
+                execution.to_string(),
+                row.get::<_, Option<String>>("result").map_err(db)?,
+                row.get::<_, Option<i64>>("elapsed_ms").map_err(db)?
+            ],
+        )
+        .map_err(db)?;
+    }
+    let mut queue = tx.prepare("SELECT branch_id,queue_order,item_id,mode FROM queue WHERE session_id=?1 ORDER BY branch_id,queue_order").map_err(db)?;
+    let mut rows = queue.query([source]).map_err(db)?;
+    while let Some(row) = rows.next().map_err(db)? {
+        let owner = ids.branch(id(row, "branch_id").map_err(db)?)?;
+        let item = ids.item(id(row, "item_id").map_err(db)?);
+        tx.execute(
+            "INSERT INTO queue(session_id,branch_id,queue_order,item_id,mode)
+            VALUES (?1,?2,?3,?4,?5)",
+            params![
+                destination,
+                owner.to_string(),
+                row.get::<_, i64>("queue_order").map_err(db)?,
+                item.to_string(),
+                row.get::<_, String>("mode").map_err(db)?
+            ],
+        )
+        .map_err(db)?;
+    }
+    Ok(())
+}
+
+/// The writer owns the transaction and stages the new owner/catalog before
+/// commit. `None` is an exact destination replay, not another copy or grant.
+pub(in crate::storage) fn copy_in(
+    tx: &Transaction<'_>,
+    original: &Session,
+    destination: SessionId,
+    before_new: impl FnOnce() -> Result<()>,
+) -> Result<Option<BranchScope>> {
+    let source = original.id;
+    if source == destination {
+        return Err(AppError::Conflict.into());
+    }
+    if bots::bot_thread_owner(tx, source)?.is_some() {
+        return Err(AppError::Forbidden.into());
+    }
+    let origin = Some(Origin { session_id: source });
+    match get_session(tx, destination) {
+        Ok(found) => {
+            return if found.origin == origin
+                && found.project_id == original.project_id
+                && found.parent_id.is_none()
+                && found.root_id == destination
+            {
+                Ok(None)
+            } else {
+                Err(AppError::Conflict.into())
+            }
+        }
+        Err(AshError::App(AppError::NotFound)) => {}
+        Err(error) => return Err(error),
+    }
+    before_new()?;
+    let source_key = source.to_string();
+    let destination_key = destination.to_string();
+    let active = tx
+        .query_row(
+            "SELECT execution_id IS NOT NULL FROM sessions WHERE id=?1",
+            [&source_key],
+            |r| r.get::<_, bool>(0),
+        )
+        .map_err(db)?;
+    if active {
+        return Err(AppError::Busy.into());
+    }
+    let branches = branch_rows(tx, &source_key)?;
+    let spans = span_rows(tx, &source_key)?;
+    let ids = Ids {
+        destination,
+        branches: branches
+            .iter()
+            .map(|b| {
+                (
+                    b.id,
+                    copy_id(destination, "branch", Uuid::from(b.id)).into(),
+                )
+            })
+            .collect(),
+        spans: spans
+            .iter()
+            .map(|s| (s.id, copy_id(destination, "span", s.id)))
+            .collect(),
+    };
+    let selected = ids.branch(original.selected_branch_id)?;
+    tx.execute("INSERT INTO sessions(id,project_id,root_id,selected_branch_id,name,title,config,origin,
+        created_at,updated_at,usage,dispatch_state,last_result)
+        SELECT ?2,project_id,?2,?3,name,title,config,?4,?5,?5,usage,'paused',last_result FROM sessions WHERE id=?1",
+        params![source_key, destination_key, selected.to_string(), encode(&origin)?, now()]).map_err(db)?;
+    workspaces::bind_in(tx, destination, workspaces::project_in(tx, source)?)?;
+    for b in &branches {
+        tx.execute(
+            "INSERT INTO branches(id,session_id,next_position,next_queue,provider_floor) VALUES (?1,?2,?3,?4,?5)",
+            params![
+                ids.branch(b.id)?.to_string(),
+                destination_key,
+                b.next_position,
+                b.next_queue,
+                b.provider_floor
+            ],
+        )
+        .map_err(db)?;
+    }
+    copy_items(tx, &ids, &source_key, &destination_key)?;
+    copy_marks_and_queue(tx, &ids, &source_key, &destination_key)?;
+    for s in spans {
+        let (parent, parent_position) = mapped_cut(&ids, s.parent)?;
+        tx.execute("INSERT INTO history_spans(id,session_id,owner_branch_id,first_position,last_position,parent_span_id,parent_position)
+            VALUES (?1,?2,?3,?4,?5,?6,?7)", params![ids.span(s.id)?.to_string(), destination_key, ids.branch(s.owner)?.to_string(), s.first, s.last, parent, parent_position]).map_err(db)?;
+    }
+    for b in branches {
+        let (span, at) = mapped_cut(&ids, b.head)?;
+        tx.execute(
+            "UPDATE branches SET head_span_id=?2,head_position=?3,history_head=?4 WHERE id=?1",
+            params![ids.branch(b.id)?.to_string(), span, at, b.history],
+        )
+        .map_err(db)?;
+    }
+    Ok(Some(BranchScope {
+        session_id: destination,
+        branch_id: selected,
+    }))
+}
+
+#[cfg(test)]
+#[path = "session_copy_tests.rs"]
+mod tests;

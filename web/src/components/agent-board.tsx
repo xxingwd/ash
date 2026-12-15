@@ -1,28 +1,14 @@
 import { preserveListMoves } from '../list-moves';
 import { TextField } from '@kobalte/core/text-field';
 import { Button } from '@kobalte/core/button';
-import { createEffect, createMemo, For, onCleanup, Show } from 'solid-js';
-import { actions } from '../actions';
-import { boardCardStatus, filterAgents } from '../board';
-import { boardFilters, boardStatus, boardStatuses } from '../pane-state';
-import {
-  facts,
-  header,
-  phaseLabel,
-  previewSessionId,
-  projectName,
-  projectRegistry,
-  projects,
-  statusLine,
-  ui,
-  unread,
-  sessionCounts,
-  sessionDescendantCounts,
-  type DescendantCounts,
-  visibleSessionIds,
-} from '../store';
-import { rpc } from '../rpc';
-import { subscriptions } from '../subscriptions';
+import { createMemo, createSignal, For, Show, type Accessor } from 'solid-js';
+import { catalogChildren } from '../session-catalog';
+import { boardCardStatus, filterAgents, type BoardFilters as Filters } from '../board';
+import { boardFilters, boardStatus, boardStatuses, saveBoardFilters } from '../pane-state';
+import { projectName, visibleSessionIds } from '../store';
+import type { SessionWorkspace } from '../session-workspace';
+import type { SessionSummary } from '../session-wire';
+import { boardPath, boardProjectPath } from '../navigation';
 import { createDelayedLoading } from '../delayed-loading';
 import { shortNumber, formatDuration } from '../format';
 import { createClock } from '../clock';
@@ -35,104 +21,90 @@ import { CheckField } from './check-field';
 import { createSessionLimit } from '../sidebar-state';
 import { Icon } from './icon';
 import { IconButton } from './icon-button';
-import { RowMenu, closeContextMenu } from './context-menu';
+import { revealRight } from '../layout';
+import type { Project } from '../protocol';
+import { closeContextMenu, RowMenu, type RowMenuAction } from './context-menu';
 import { SessionGroup } from './session-group';
 
-function filters() {
-  header.version();
-  projects.version();
-  return boardFilters();
-}
-
-export function BoardLayout() {
+export function BoardLayout(props: {
+  workspace: SessionWorkspace;
+  sessionMenu: (id: string) => readonly RowMenuAction[];
+  projectMenu: (project: Project) => readonly RowMenuAction[];
+  unread: (id: string) => boolean;
+}) {
+  const preview = (path: string) => {
+    props.workspace.panel().select('conversation');
+    revealRight();
+    props.workspace.open(path);
+  };
   return (
     <>
       <main id="main-content" class="center-workspace" tabIndex="-1">
-        <AgentBoard />
+        <AgentBoard
+          workspace={props.workspace}
+          sessionMenu={props.sessionMenu}
+          projectMenu={props.projectMenu}
+          unread={props.unread}
+          preview={preview}
+        />
       </main>
-      <BoardPanel />
+      <BoardPanel workspace={props.workspace} />
     </>
   );
 }
 
-function AgentBoard() {
-  const roots = createMemo(() => {
-    projects.version();
-    const { showChildren, projectId } = filters();
-    if (!showChildren) return '';
-    return [...facts.sessions.values()]
-      .filter(
-        (row) =>
-          !row.parent_id && row.child_count && !row.archived && (!projectId || row.project_id === projectId),
-      )
-      .map((row) => row.id)
-      .sort()
-      .join(' ');
-  });
-  createEffect(() => {
-    const ids = roots();
-    if (!ids) return;
-    const demand = ids.split(' ').map((id) => subscriptions.retainCollaboration(id));
-    let active = true;
-    onCleanup(() => {
-      active = false;
-      for (const entry of demand) entry.release();
-    });
-    void (async () => {
-      for (const entry of demand) {
-        if (!active) return;
-        await entry.ready.catch((error) => subscriptions.detailError(error));
-      }
-    })();
-  });
+function AgentBoard(props: {
+  preview: (path: string) => void;
+  workspace: SessionWorkspace;
+  sessionMenu: (id: string) => readonly RowMenuAction[];
+  projectMenu: (project: Project) => readonly RowMenuAction[];
+  unread: (id: string) => boolean;
+}) {
+  const workspace = props.workspace;
+  const [filters, setFilters] = createSignal(boardFilters());
+  const changeFilters = (patch: Partial<Filters>) => {
+    const next = { ...filters(), ...patch };
+    setFilters(next);
+    saveBoardFilters(next);
+  };
   const position = { top: 0 };
   try {
     position.top = Number(sessionStorage.getItem('ash.board.scroll') || 0);
   } catch {
     /* Reading position is optional when browser storage is unavailable. */
   }
+  const projects = createMemo(() => workspace.projects().filter((project) => !project.archived));
+  const sessions = createMemo(() => new Map(workspace.sessions().map((row) => [row.id, row])));
   const ids = createMemo(() => {
-    projects.version();
+    const active = new Set(projects().map((project) => project.id));
+    const state = filters();
     return filterAgents(
-      [...facts.sessions.values()].filter((session) => {
-        const project = projectRegistry.get(session.project_id);
-        return project && !project.archived;
-      }),
-      filters(),
+      workspace.sessions().filter((session) => active.has(session.project_id)),
+      state.projectId && !active.has(state.projectId) ? { ...state, projectId: null } : state,
     );
   });
-  const directoryScopes = createMemo(() => {
-    projects.version();
-    return [
-      { kind: 'projects' as const },
-      ...ui.projects.map((project) => ({ kind: 'project' as const, project_id: project.id })),
-    ];
-  });
-  const directoryFailed = createMemo(() => directoryScopes().some((scope) => subscriptions.isFailed(scope)));
-  const directoryPending = createMemo(() => directoryScopes().some((scope) => !subscriptions.isReady(scope)));
-  const loading = createDelayedLoading(
-    () => rpc.connected && directoryPending() && !directoryFailed() && !ids().length,
-  );
-  const ticking = createMemo(() => ids().some((id) => !!facts.sessions.get(id)?.active_started_at));
+  const pending = () => !workspace.ready();
+  const loading = createDelayedLoading(() => pending() && !workspace.alert() && !ids().length);
+  const ticking = createMemo(() => ids().some((id) => !!sessions().get(id)?.active_started_at));
   const now = createClock(ticking);
   return (
     <section class="board-list" aria-label="看板">
       <header class="board-header">
         <SidebarToggle side="left" />
         <h1>看板</h1>
-        <Show when={ids().length || (!directoryPending() && !directoryFailed())}>
+        <Show when={ids().length || !pending()}>
           <span class="board-count" aria-label={`${ids().length} 个 Agent`}>
             {ids().length}
           </span>
         </Show>
-        <Show when={!rpc.connected}>
+        <Show when={pending() && workspace.alert()}>
           <span class="board-stale" role="status">
-            已断线，状态可能过期
+            {workspace.alert()}
           </span>
         </Show>
         <SidebarToggle side="right" />
       </header>
-      <BoardFilters />
+      <BoardFilters workspace={workspace} filters={filters} change={changeFilters} />
       <ScrollArea
         class="board-scroll"
         onScroll={(event) => {
@@ -147,7 +119,7 @@ function AgentBoard() {
       >
         <Show when={!ids().length}>
           <Show
-            when={!directoryPending() && !directoryFailed()}
+            when={!pending()}
             fallback={
               <Show when={loading()}>
                 <p class="empty-copy" role="status">
@@ -159,35 +131,82 @@ function AgentBoard() {
             <p class="empty-copy">没有符合筛选的未归档 Agent。</p>
           </Show>
         </Show>
-        <BoardGroups ids={ids()} now={now} />
+        <BoardGroups
+          ids={ids()}
+          now={now}
+          workspace={workspace}
+          filters={filters}
+          projects={projects}
+          sessions={sessions}
+          sessionMenu={props.sessionMenu}
+          projectMenu={props.projectMenu}
+          unread={props.unread}
+          preview={props.preview}
+        />
       </ScrollArea>
     </section>
   );
 }
 
-function BoardGroups(props: { ids: string[]; now: () => number }) {
-  const descendants = createMemo(sessionDescendantCounts);
+function BoardGroups(props: {
+  preview: (path: string) => void;
+  ids: string[];
+  now: Accessor<number>;
+  workspace: SessionWorkspace;
+  filters: Accessor<Filters>;
+  projects: () => readonly Project[];
+  sessions: Accessor<ReadonlyMap<string, SessionSummary>>;
+  sessionMenu: (id: string) => readonly RowMenuAction[];
+  projectMenu: (project: Project) => readonly RowMenuAction[];
+  unread: (id: string) => boolean;
+}) {
   const range = createSessionLimit();
-  const recent = () => {
-    header.version();
-    return visibleSessionIds(props.ids, range.limit(), previewSessionId());
-  };
-  const counts = (ids: readonly string[]) => {
-    projects.version();
-    return sessionCounts(ids.map((id) => facts.sessions.get(id)!));
-  };
-  const groups = createMemo(() => {
-    projects.version();
-    const state = filters();
-    return ui.projects
-      .filter((p) => !state.projectId || p.id === state.projectId)
-      .filter(
-        (p) =>
-          (!state.query.trim() && state.status === 'all') ||
-          props.ids.some((key) => facts.sessions.get(key)?.project_id === p.id),
-      )
-      .map((p) => p.id);
+  const selected = props.workspace.sessionId;
+  const children = createMemo(() => catalogChildren(props.workspace.sessions()));
+  const recent = () => visibleSessionIds(props.ids, range.limit(), selected() ?? null);
+  const running = (ids: readonly string[]) =>
+    ids.filter((id) => props.sessions().get(id)?.status !== 'idle').length;
+  const byProject = createMemo(() => {
+    const groups = new Map<string, string[]>();
+    for (const id of props.ids) {
+      const project = props.sessions().get(id)!.project_id;
+      const group = groups.get(project);
+      if (group) group.push(id);
+      else groups.set(project, [id]);
+    }
+    return groups;
   });
+  const groups = createMemo(() => {
+    const state = props.filters();
+    const projectId = props.projects().some(({ id }) => id === state.projectId) ? state.projectId : null;
+    return props
+      .projects()
+      .filter(
+        ({ id }) =>
+          (!projectId || projectId === id) &&
+          ((!state.query.trim() && state.status === 'all') || byProject().has(id)),
+      )
+      .map(({ id }) => id);
+  });
+  const card = (id: string) => {
+    const content = (
+      <AgentCard
+        row={() => props.sessions().get(id)}
+        now={props.now}
+        selected={selected() === id}
+        unread={props.unread(id)}
+        childCount={children().get(id)?.length ?? 0}
+        open={() => props.preview(boardPath(id))}
+      />
+    );
+    return props.sessions().get(id)?.parent_id === null ? (
+      <RowMenu label="会话操作" actions={props.sessionMenu(id)}>
+        {content}
+      </RowMenu>
+    ) : (
+      content
+    );
+  };
   return (
     <div ref={preserveListMoves}>
       <Show when={props.ids.length}>
@@ -196,12 +215,11 @@ function BoardGroups(props: { ids: string[]; now: () => number }) {
           title="最近"
           icon={<Icon name="message" />}
           onCollapse={range.reset}
-          {...counts(props.ids)}
+          running={running(props.ids)}
+          unread={props.ids.filter(props.unread).length}
         >
           <div ref={preserveListMoves} class="agent-cards" data-board-recent>
-            <For each={recent()}>
-              {(id) => <AgentCard id={id} now={props.now} descendants={descendants().get(id)} />}
-            </For>
+            <For each={recent()}>{card}</For>
           </div>
           <Show when={recent().length < props.ids.length}>
             <Button class="more-sessions" onClick={range.more}>
@@ -213,15 +231,9 @@ function BoardGroups(props: { ids: string[]; now: () => number }) {
       <For each={groups()}>
         {(id) => {
           const range = createSessionLimit();
-          const project = () => {
-            projects.version();
-            return projectRegistry.get(id)!;
-          };
-          const ids = () => props.ids.filter((key) => facts.sessions.get(key)?.project_id === id);
-          const visible = () => {
-            header.version();
-            return visibleSessionIds(ids(), range.limit(), previewSessionId());
-          };
+          const project = () => props.projects().find((row) => row.id === id)!;
+          const ids = () => byProject().get(id) ?? [];
+          const visible = () => visibleSessionIds(ids(), range.limit(), selected() ?? null);
           return (
             <SessionGroup
               preference={`ash.board.project.${id}.collapsed`}
@@ -229,7 +241,7 @@ function BoardGroups(props: { ids: string[]; now: () => number }) {
               icon={<Icon name="folder" />}
               onCollapse={range.reset}
               headingMenu={(heading) => (
-                <RowMenu project={project()}>
+                <RowMenu label="项目操作" actions={props.projectMenu(project())}>
                   <div class="board-project-heading">{heading}</div>
                 </RowMenu>
               )}
@@ -238,19 +250,18 @@ function BoardGroups(props: { ids: string[]; now: () => number }) {
                   class="icon-button board-new-session"
                   type="button"
                   data-new={project().directory}
-                  onClick={() => actions.openProject(project())}
+                  onClick={() => props.preview(boardProjectPath(id))}
                   aria-label={`在 ${projectName(project())} 中新建会话`}
                   tooltip="新建会话"
                 >
                   <Icon name="plus" />
                 </IconButton>
               }
-              {...counts(ids())}
+              running={running(ids())}
+              unread={ids().filter(props.unread).length}
             >
               <div ref={preserveListMoves} class="agent-cards" data-board-project={id}>
-                <For each={visible()}>
-                  {(key) => <AgentCard id={key} now={props.now} descendants={descendants().get(key)} />}
-                </For>
+                <For each={visible()}>{card}</For>
               </div>
               <Show when={visible().length < ids().length}>
                 <Button class="more-sessions" onClick={range.more}>
@@ -265,15 +276,19 @@ function BoardGroups(props: { ids: string[]; now: () => number }) {
   );
 }
 
-function BoardFilters() {
-  const state = createMemo(() => filters());
-  const choices = createMemo(() => {
-    projects.version();
-    return [
-      { value: '', label: '全部项目' },
-      ...ui.projects.map((project) => ({ value: project.id, label: projectName(project) })),
-    ];
-  });
+function BoardFilters(props: {
+  workspace: SessionWorkspace;
+  filters: Accessor<Filters>;
+  change: (patch: Partial<Filters>) => void;
+}) {
+  const state = props.filters;
+  const choices = createMemo(() => [
+    { value: '', label: '全部项目' },
+    ...props.workspace
+      .projects()
+      .filter((project) => !project.archived)
+      .map((project) => ({ value: project.id, label: projectName(project) })),
+  ]);
   const statuses = Object.entries(boardStatuses).map(([value, label]) => ({ value, label }));
   return (
     <div class="board-filters">
@@ -281,14 +296,10 @@ function BoardFilters() {
         variant="filter"
         label="项目筛选"
         options={choices()}
-        value={state().projectId ?? ''}
-        onChange={(value) => actions.filterBoard({ projectId: value || null })}
+        value={choices().some(({ value }) => value === state().projectId) ? state().projectId! : ''}
+        onChange={(value) => props.change({ projectId: value || null })}
       />
-      <TextField
-        class="board-search"
-        value={state().query}
-        onChange={(query) => actions.filterBoard({ query })}
-      >
+      <TextField class="board-search" value={state().query} onChange={(query) => props.change({ query })}>
         <TextField.Label class="sr-only">搜索 Agent</TextField.Label>
         <TextField.Input class="text-input" placeholder="搜索" />
       </TextField>
@@ -297,13 +308,13 @@ function BoardFilters() {
         label="状态筛选"
         options={statuses}
         value={state().status}
-        onChange={(value) => actions.filterBoard({ status: boardStatus(value) })}
+        onChange={(value) => props.change({ status: boardStatus(value) })}
       />
       <CheckField
         class="board-child-toggle"
         label="显示子 Agent"
         checked={state().showChildren}
-        onChange={(showChildren) => actions.filterBoard({ showChildren })}
+        onChange={(showChildren) => props.change({ showChildren })}
       >
         显示子 Agent
       </CheckField>
@@ -311,45 +322,27 @@ function BoardFilters() {
   );
 }
 
-function AgentCard(props: { id: string; now: () => number; descendants?: DescendantCounts }) {
-  const hasChildren = createMemo(() => {
-    projects.version();
-    const row = facts.sessions.get(props.id);
-    return !!row?.child_count && !row.parent_id;
-  });
-  createEffect(() => {
-    if (!hasChildren()) return;
-    const demand = subscriptions.retainCollaboration(props.id);
-    void demand.ready.catch((error) => subscriptions.detailError(error));
-    onCleanup(demand.release);
-  });
-  const session = createMemo(() => {
-    projects.version();
-    return facts.sessions.get(props.id);
-  });
-  const name = () => {
-    const current = session();
-    return current?.parent_id ? current.name || 'Agent' : current?.title || '新会话';
-  };
-  const selected = () => {
-    header.version();
-    return previewSessionId() === props.id;
-  };
-  const hasUnread = () => {
-    projects.version();
-    return unread.has(props.id);
-  };
-  const status = () => boardCardStatus(session()!);
-  const open = () => {
-    void actions.previewSession(props.id);
-  };
+function AgentCard(props: {
+  row: Accessor<SessionSummary | undefined>;
+  now: Accessor<number>;
+  selected: boolean;
+  unread: boolean;
+  childCount: number;
+  open: () => void;
+}) {
   return (
-    <Show when={session()}>
-      {(view) => (
-        <RowMenu project={projectRegistry.get(view().project_id)!} session={props.id}>
+    <Show when={props.row()}>
+      {(view) => {
+        const name = () => view().title || view().name || '新会话';
+        const status = createMemo(() => boardCardStatus(view()));
+        const label = () =>
+          status().kind === 'running' && view().current_step?.body.kind === 'summary'
+            ? '正在压缩'
+            : status().label;
+        return (
           <article
             class="agent-card"
-            classList={{ selected: selected() }}
+            classList={{ selected: props.selected }}
             data-session={view().id}
             data-status={status().kind}
             onClick={(event) => {
@@ -371,26 +364,26 @@ function AgentCard(props: { id: string; now: () => number; descendants?: Descend
               const selection = window.getSelection();
               if (selection && !selection.isCollapsed && event.currentTarget.contains(selection.anchorNode))
                 return;
-              open();
+              props.open();
             }}
           >
             <div class="agent-card-heading">
               <Button
                 type="button"
                 class="agent-card-title"
-                aria-haspopup="menu"
-                aria-current={selected() ? 'true' : undefined}
-                onClick={open}
+                aria-haspopup={view().parent_id === null ? 'menu' : undefined}
+                aria-current={props.selected ? 'true' : undefined}
+                onClick={props.open}
               >
                 <span title={name()}>{name()}</span>
               </Button>
-              <span class="agent-card-status" data-status={status().kind} title={statusLine(view())}>
+              <span class="agent-card-status" data-status={status().kind} title={label()}>
                 <Show when={status().kind === 'running'} fallback={<Icon name={status().icon} />}>
                   <span class="agent-status-dot" aria-hidden="true" />
                 </Show>
-                {status().kind === 'running' ? phaseLabel(view()) : status().label}
+                {label()}
               </span>
-              <Show when={hasUnread()}>
+              <Show when={props.unread}>
                 <span class="card-unread" aria-label="有未读结果">
                   <Icon name="bell" />
                   未读
@@ -409,20 +402,17 @@ function AgentCard(props: { id: string; now: () => number; descendants?: Descend
                     {view().model.split('/').at(-1)}
                   </span>
                 </Show>
-                <Show when={view().active_turn_id && view().active_started_at}>
+                <Show when={view().status !== 'idle' && view().active_started_at}>
                   {(startedAt) => (
                     <span class="agent-card-elapsed" title="本轮已执行时间，包含工具执行和等待">
                       已执行 {formatDuration(Math.max(0, props.now() - Date.parse(startedAt())))}
                     </span>
                   )}
                 </Show>
-                <Show when={props.descendants}>
-                  {(counts) => (
-                    <span class="agent-card-children" title="全部未归档后代 Agent，包含嵌套子级">
-                      子 Agent {counts().total}
-                      <Show when={counts().running}> · 运行 {counts().running}</Show>
-                    </span>
-                  )}
+                <Show when={props.childCount}>
+                  <span class="agent-card-children" title="直属子 Agent">
+                    子 Agent {props.childCount}
+                  </span>
                 </Show>
                 <Show when={view().queued}>
                   <span>排队 {view().queued}</span>
@@ -435,8 +425,8 @@ function AgentCard(props: { id: string; now: () => number; descendants?: Descend
               </div>
             </div>
           </article>
-        </RowMenu>
-      )}
+        );
+      }}
     </Show>
   );
 }

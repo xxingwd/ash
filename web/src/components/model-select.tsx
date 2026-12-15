@@ -1,40 +1,28 @@
 import { Select } from '@kobalte/core/select';
 import { createMemo, Show } from 'solid-js';
-import { actions } from '../actions';
-import { header, ui } from '../store';
-import { usePane } from '../session-context';
-import { modelReady, sessionOf, viewOf } from '../pane-target';
+
 import type { ModelOption } from '../protocol';
 import { Icon } from './icon';
 import { ScrollArea } from './scroll-area';
 
-export function ModelSelect() {
-  const pane = usePane();
-  const state = createMemo(() => {
-    header.version();
-    const target = pane.target();
-    const local = viewOf(target);
-    const view = sessionOf(target);
-    const pending = local?.target();
-    const creating = pending?.kind === 'creating';
-    return {
-      models: ui.models,
-      current: view?.model ?? (creating ? pending.request.model : (local?.draftModel ?? ui.models?.current)),
-      creating,
-      disabled: !modelReady(local, view),
-    };
-  });
-  const choices = () => {
-    const options = state().models?.choices ?? [];
-    const current = state().current;
+export function ModelPicker(props: {
+  current?: string;
+  options: ModelOption[];
+  disabledTitle?: string;
+  onOpen?: () => void;
+  onChange?: (model: string) => void;
+}) {
+  const choices = createMemo(() => {
+    const options = props.options;
+    const current = props.current;
     return !current || options.some((option) => option.id === current)
       ? options
       : [
           { id: current, name: current, provider: current.split('/')[0], current: true, recent: false },
           ...options,
         ];
-  };
-  const selected = () => choices().find((choice) => choice.id === state().current);
+  });
+  const selected = () => choices().find((choice) => choice.id === props.current);
   return (
     <Show when={choices().length}>
       <Select<ModelOption>
@@ -44,14 +32,12 @@ export function ModelSelect() {
         optionValue="id"
         optionTextValue="name"
         allowDuplicateSelectionEvents={false}
-        disabled={state().disabled}
+        disabled={!!props.disabledTitle || !props.onChange}
         onOpenChange={(open) => {
-          if (open) void actions.refreshModels();
+          if (open) props.onOpen?.();
         }}
         onChange={(choice) => {
-          const view = viewOf(pane.target());
-          if (choice && view && choice.id !== state().current)
-            void actions.selectModel(choice.id, { paneId: pane.paneId, view });
+          if (choice && choice.id !== props.current) props.onChange?.(choice.id);
         }}
         placement="top-start"
         gutter={8}
@@ -73,14 +59,8 @@ export function ModelSelect() {
       >
         <Select.Trigger
           class="model-trigger"
-          aria-label="切换模型"
-          title={
-            state().creating
-              ? '确认会话创建结果后可切换模型'
-              : state().disabled
-                ? '执行结束后可切换模型'
-                : selected()?.name
-          }
+          aria-label={props.onChange ? '切换模型' : '当前模型'}
+          title={props.disabledTitle ?? selected()?.name}
         >
           <Select.Value<ModelOption>>{(value) => value.selectedOption()?.name ?? '选择模型'}</Select.Value>
         </Select.Trigger>

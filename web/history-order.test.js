@@ -1,259 +1,179 @@
+import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { chromium } from 'playwright';
-import { fixtureMetadata, setFixtureBranch, notifyChange, anchorHistory } from './test-fixtures/rpc.js';
-import { makeTurnSession, mockTurnRpc, turnFixture, waitForApp, zeroUsage } from './test-helpers.js';
+import { launchBrowser } from './test-fixtures/browser.js';
 
-const url = process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:8092';
-const browser = await chromium.launch({
-  executablePath: process.env.ASH_WEB_BROWSER_PATH,
-  args: ['--no-sandbox'],
-});
-const page = await browser.newPage({ viewport: { width: 1440, height: 960 } });
-const errors = [];
-page.on('pageerror', (error) => errors.push(error.message));
-const project = {
-  id: 'history-order-project',
-  name: '历史顺序',
-  directory: '/fixture/history-order',
+const date = '2026-12-08T00:00:00Z';
+const scope = { session_id: 'session', branch_id: 'branch' };
+const queue = { paused: false, total: 0, version: '0', next: null, entries: [] };
+const session = {
+  id: scope.session_id,
+  project_id: 'project',
+  root_id: scope.session_id,
+  parent_id: null,
+  selected_branch_id: scope.branch_id,
+  name: 'History order fixture',
+  title: null,
+  model: 'fixture/model',
   archived: false,
+  created_at: date,
+  updated_at: date,
+  usage: { input_tokens: 0, output_tokens: 0, generation_ms: 0 },
+  queued: 0,
+  child_count: 0,
+  current_step: null,
+  status: 'idle',
+  active_started_at: null,
+  last_result: null,
 };
-const session = makeTurnSession('order-session', project.id, { title: '超过二十条的会话' });
-const other = makeTurnSession('order-other', project.id, { title: '切换离开' });
-const cursor = (turn_id) => ({ kind: 'end_of_turn', turn_id });
-const turns = Array.from({ length: 22 }, (_, index) => ({
-  id: `live-${index}`,
-  session_id: session.id,
-  branch_id: session.selected_branch_id,
-  created_at: session.created_at,
-  state: {
-    kind: 'finished',
-    execution: 'conversation',
-    parent: index ? cursor(`live-${index - 1}`) : null,
-    started_at: session.created_at,
-    finished_at: session.created_at,
-    result: { kind: 'stopped', reason: 'end_turn' },
-    usage: zeroUsage,
-    consumed_through: null,
-  },
-  has_output: true,
-  stats: { tool_calls: 0, edited_files: 0, coverage: 'complete' },
-}));
-const items = turns.map((turn, index) => ({
-  id: `item-${index}`,
-  turn_id: turn.id,
-  position: 0,
-  durability: 'confirmed',
-  body: {
-    kind: 'message',
-    source: { kind: 'assistant' },
-    content: [
-      {
-        kind: 'text',
-        text: Array.from({ length: 8 }, () => `现场 ${index} ${'占满阅读区以免补页。'.repeat(18)}`).join(
-          '\n\n',
-        ),
-        truncated: false,
-      },
-    ],
-    submission: null,
-    reply_to: null,
-    has_detail: false,
-  },
-}));
-let detailId,
-  branchHead = null,
-  deliverLatest,
-  holdLatest = false;
-const latestRequested = Promise.withResolvers();
-const sockets = await mockTurnRpc(
-  page,
-  (call, _socket, rpcState) => {
-    switch (call.method) {
-      case 'model/list':
-        return { current: '', choices: [] };
-      case 'subscription/unsubscribe':
-        if (JSON.stringify(call.params.scope) === detailId) detailId = undefined;
-        return null;
-      case 'session/history': {
-        if (call.params.position.kind === 'anchor') {
-          assert.equal(call.params.limit, 1);
-          const visible = turns.slice(0, turns.findIndex((turn) => turn.id === branchHead) + 1);
-          return anchorHistory(
-            {
-              range: {
-                branch_id: session.selected_branch_id,
-                visible_cursor: cursor(branchHead),
-                visible_ends: visible.map((turn) => cursor(turn.id)),
-                messages_complete: true,
-                turn_ids: visible.map((turn) => turn.id),
-                before: null,
-                after: null,
-              },
-              turns: visible,
-              items: items.slice(0, visible.length),
-            },
-            call.params.position.turn_id,
-          );
-        }
-        if (call.params.position.kind === 'latest') {
-          if (call.params.session_id === other.id) {
-            const fixture = turnFixture(
-              { kind: 'session', session_id: other.id },
-              [project],
-              [session, other],
-              '另一个会话的正文',
-            );
-            return fixture.history;
-          }
-          const count = branchHead ? turns.findIndex((turn) => turn.id === branchHead) + 1 : 0;
-          const recent = turns.slice(Math.max(0, count - 20), count);
-          const result = {
-            range: {
-              branch_id: session.selected_branch_id,
-              visible_cursor: branchHead ? cursor(branchHead) : null,
-              visible_ends: recent.map((turn) => cursor(turn.id)),
-              messages_complete: true,
-              turn_ids: recent.map((turn) => turn.id),
-              before: count > 20 ? recent[0].id : null,
-              after: null,
-            },
-            turns: recent,
-            items: items.slice(Math.max(0, count - 20), count),
-          };
-          if (holdLatest) {
-            holdLatest = false;
-            const gate = Promise.withResolvers();
-            deliverLatest = gate.resolve;
-            latestRequested.resolve();
-            return gate.promise.then(() => result);
-          }
-          return result;
-        }
-        throw new Error(`Unexpected history position ${JSON.stringify(call.params.position)}`);
-      }
-      case 'subscription/subscribe': {
-        const scope = call.params.scope;
-        const snapshot = turnFixture(
-          scope,
-          [project],
-          [session, other],
-          scope.session_id === other.id ? '另一个会话的正文' : undefined,
-        );
-        if (scope.session_id === session.id) {
-          detailId = JSON.stringify(scope);
-          if (branchHead) {
-            const recent = turns.slice(-20);
-            snapshot.branches[0].head = { kind: 'fixed', cursor: cursor(branchHead) };
-            snapshot.history = {
-              range: {
-                branch_id: session.selected_branch_id,
-                visible_cursor: cursor(branchHead),
-                visible_ends: recent.map((turn) => cursor(turn.id)),
-                messages_complete: true,
-                turn_ids: recent.map((turn) => turn.id),
-                before: recent[0].id,
-                after: null,
-              },
-              turns: recent,
-              items: items.slice(-20),
-            };
-          }
-        }
-        rpcState.seed(snapshot);
-        return null;
-      }
-      default:
-        throw new Error(`Unexpected ${call.method}`);
-    }
-  },
-  { history: true },
-);
-function publish(socket, event) {
-  notifyChange(socket, detailId, event);
-}
-const frames = () =>
-  page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-const order = () =>
-  page.locator('#conversation [data-turn]').evaluateAll((nodes) => nodes.map((node) => node.dataset.turn));
-try {
-  await page.goto(url);
-  await waitForApp(page);
-  await page.locator(`.session-row[data-session="${session.id}"]`).first().click();
-  await page.locator('.draft-welcome').waitFor();
-  assert.deepEqual(await order(), []);
-  for (let i = 0; i < turns.length; i++) {
-    branchHead = turns[i].id;
-    for (const socket of sockets) {
-      (() => {
-        const branch = {
-          id: session.selected_branch_id,
-          session_id: session.id,
-          fork: null,
-          head: { kind: 'fixed', cursor: cursor(branchHead) },
-        };
-        setFixtureBranch(fixtureMetadata(socket), branch);
-        return publish(socket, { kind: 'branches_changed', session_id: branch.session_id });
-      })();
-      publish(socket, { kind: 'history_changed', session_id: session.id });
-      publish(socket, { kind: 'turn_changed', session_id: session.id, turn_id: turns[i].id });
-    }
-    await frames();
-  }
-  await page.locator('[data-turn="live-21"]').waitFor();
-  assert.deepEqual(
-    await order(),
-    turns.map((turn) => turn.id),
-    'Live turns remain in path order',
-  );
-  assert.equal(
-    await page.locator('#scroll-bottom').getAttribute('aria-hidden'),
-    'true',
-    'Live arrivals keep the tail in view',
-  );
-  await page.locator(`.session-row[data-session="${other.id}"]`).first().click();
-  await page.locator('[data-turn="order-other-turn"]').waitFor();
-  assert.deepEqual(await order(), ['order-other-turn']);
-  holdLatest = true;
-  const returnStart = sockets.calls.length;
-  await page.locator(`.session-row[data-session="${session.id}"]`).first().click();
-  await page.locator('[data-turn="live-21"]').waitFor();
-  await latestRequested.promise;
-  assert.deepEqual(
-    await order(),
-    turns.map((turn) => turn.id),
-    'Cached confirmed turns remain visible while latest is held',
-  );
-  const firstNode = await page.locator('[data-turn="live-0"]').elementHandle();
-  deliverLatest();
-  await page.waitForFunction(async () => {
-    const { facts } = await import('/src/store.ts');
-    return !facts.content('order-session').historyRecovering();
-  });
-  const keys = await order();
-  assert.deepEqual(
-    keys,
-    turns.map((turn) => turn.id),
-    'Latest confirms all turns in path order',
-  );
-  assert.equal(new Set(keys).size, keys.length, 'Returning does not duplicate turns');
-  assert.ok(
-    await firstNode.evaluate((node) => node.isConnected),
-    'Latest installation preserves the visible cached turn',
-  );
-  const reads = sockets.calls
-    .slice(returnStart)
-    .filter(
-      (call) =>
-        call.method === 'session/history' &&
-        call.params.session_id === session.id &&
-        call.params.position.kind === 'latest',
-    );
-  assert.equal(reads.length, 1, 'Returning requests latest once');
+const state = (history_head) => ({
+  session,
+  revision: '1',
+  members: [],
+  tasks: [],
+  history_head,
+  tail_closed: false,
+  execution_id: null,
+  held_input_ids: [],
+  retry: null,
+  queue,
+});
+const message = (position, live = false) => ({
+  id: `item-${position}`,
+  position: String(position),
+  kind: 'message',
+  source: { kind: 'assistant' },
+  content: [{ kind: 'text', text: `Ordered reply ${position}`, truncated: false }],
+  submission: null,
+  reply_to: null,
+  ...(live ? { open_text: [0] } : {}),
+});
+const items = Array.from({ length: 26 }, (_, index) => message(index + 1));
+const expected = (through) => items.slice(0, through).map(({ id }) => id);
 
-  assert.deepEqual(errors, []);
-  console.log(
-    'PASS history order: cached turns remain while latest is held; latest preserves ordered history without duplicate turns',
-  );
-} finally {
-  await browser.close();
-}
+await test('live Items stay ordered while fixed-cut history is held and reconnect fills only the gap', async () => {
+  const { browser, page, serve } = await launchBrowser();
+  try {
+    await serve();
+    const errors = [];
+    const requests = [];
+    const sockets = [];
+    const historyRequested = Promise.withResolvers();
+    page.on('pageerror', (error) => errors.push(error.message));
+    const envelope = (fields) => ({ jsonrpc: '2.0', ...fields });
+    await page.routeWebSocket('**/rpc', (socket) => {
+      const connection = sockets.length + 1;
+      sockets.push(socket);
+      socket.onMessage((raw) => {
+        const call = JSON.parse(raw);
+        requests.push(call);
+        const reply = (result) => socket.send(JSON.stringify(envelope({ id: call.id, result })));
+        switch (call.method) {
+          case 'initialize':
+            return reply({ protocol_version: 22, instance_id: 'history-order' });
+          case 'watch/open':
+            assert.deepEqual(call.params, { kind: 'session', ...scope });
+            return reply({
+              watch_id: String(connection),
+              seq: '0',
+              live_items: [],
+              state: state(connection === 1 ? null : '24'),
+            });
+          case 'session/history':
+            assert.deepEqual(call.params, { ...scope, after: '22', through: '24' });
+            return historyRequested.resolve(() =>
+              reply({ items: items.slice(22, 24), through: '24', more: false }),
+            );
+          default:
+            assert.fail(`Unexpected RPC ${call.method}`);
+        }
+      });
+    });
+    const emit = (seq, events) =>
+      sockets.at(-1).send(
+        JSON.stringify(
+          envelope({
+            method: 'watch.events',
+            params: { watch_id: String(sockets.length), seq: String(seq), events },
+          }),
+        ),
+      );
+    const order = () =>
+      page.locator('[data-item]').evaluateAll((nodes) => nodes.map((node) => node.dataset.item));
+    const sameNode = (handle, id) =>
+      handle.evaluate(
+        (node, itemId) => node.isConnected && node === document.querySelector(`[data-item="${itemId}"]`),
+        id,
+      );
+
+    await page.goto('https://flat.test/');
+    await page.evaluate(() => window.fixture.connect());
+
+    for (let position = 1; position <= 22; position++) {
+      emit(position, [{ type: 'message.started', item: message(position, true) }]);
+    }
+    await page.locator('[data-item="item-22"]').waitFor();
+    assert.deepEqual(await order(), expected(22), 'Live arrivals render in Item position order');
+
+    const first = await page.locator('[data-item="item-1"]').elementHandle();
+    const cachedTail = await page.locator('[data-item="item-22"]').elementHandle();
+    for (let position = 1; position <= 22; position++) {
+      emit(22 + position, [{ type: 'message.ended', item: message(position) }]);
+    }
+    emit(45, [{ type: 'tail.updated', closed: true }]);
+    await page.waitForFunction(() => window.fixture.idle());
+    assert.deepEqual(
+      await order(),
+      expected(22),
+      'Confirming live replies does not reorder or duplicate rows',
+    );
+    assert.equal(await sameNode(first, 'item-1'), true, 'The first live row survives confirmation');
+    assert.equal(await sameNode(cachedTail, 'item-22'), true, 'The last live row survives confirmation');
+
+    const reconnect = page.evaluate(() => window.fixture.connect());
+    const deliverHistory = await historyRequested.promise;
+    assert.deepEqual(
+      await order(),
+      expected(22),
+      'Cached committed rows remain visible while the gap read is held',
+    );
+    assert.equal(await sameNode(first, 'item-1'), true, 'Reconnect retains the first cached row');
+    assert.equal(await sameNode(cachedTail, 'item-22'), true, 'Reconnect retains the last cached row');
+
+    emit(1, [
+      { type: 'message.started', item: message(25, true) },
+      { type: 'message.ended', item: message(25) },
+      { type: 'message.started', item: message(26, true) },
+      { type: 'message.ended', item: message(26) },
+    ]);
+    await page.locator('[data-item="item-26"]').waitFor();
+    const liveTail = await page.locator('[data-item="item-26"]').elementHandle();
+    assert.deepEqual(
+      await order(),
+      [...expected(22), 'item-25', 'item-26'],
+      'Newer live rows remain ordered around an unloaded history gap',
+    );
+
+    deliverHistory();
+    await reconnect;
+    await page.locator('[data-item="item-24"]').waitFor();
+    assert.deepEqual(
+      await order(),
+      expected(26),
+      'The fixed-cut fill joins cached and newer rows exactly once',
+    );
+    assert.equal(new Set(await order()).size, 26, 'History fill does not duplicate Items');
+    assert.equal(await sameNode(first, 'item-1'), true, 'History fill preserves the first cached node');
+    assert.equal(
+      await sameNode(cachedTail, 'item-22'),
+      true,
+      'History fill preserves the previous tail node',
+    );
+    assert.equal(await sameNode(liveTail, 'item-26'), true, 'History fill preserves the newer live node');
+
+    const reads = requests.filter(({ method }) => method === 'session/history');
+    assert.equal(reads.length, 1, 'Reconnect requests the missing fixed-cut range once');
+    assert.deepEqual(errors, []);
+  } finally {
+    await browser.close();
+  }
+});

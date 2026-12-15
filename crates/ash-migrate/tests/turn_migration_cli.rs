@@ -1,6 +1,5 @@
 //! Exercise the real migration binary only against explicit temporary directories.
-use ash_app::{App, AppConfig, Models};
-use std::{path::Path, process::Output, sync::Arc, time::Duration};
+use std::{path::Path, process::Output, time::Duration};
 
 async fn invoke(path: &Path, extra: &[&str]) -> Output {
     let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_ash-migrate"));
@@ -32,18 +31,7 @@ fn source_fixture(path: &Path) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn binary_rejects_live_hosts_and_requires_explicit_backup() {
     let live = tempfile::tempdir().unwrap();
-    let models = Models::from_config(serde_json::from_value(serde_json::json!({
-        "providers":{"fixture":{"models":{"model":{"protocol":"openai","context_window":200000}}}}
-    })).unwrap()).unwrap();
-    let app = App::open(
-        AppConfig {
-            data_dir: live.path().into(),
-            ..Default::default()
-        },
-        Arc::new(models),
-    )
-    .await
-    .unwrap();
+    let app = open_fixture(live.path()).unwrap();
     let denied = invoke(live.path(), &[]).await;
     assert!(!denied.status.success());
     assert!(denied.stdout.is_empty());
@@ -59,7 +47,7 @@ async fn binary_rejects_live_hosts_and_requires_explicit_backup() {
     assert!(!denied_apply.status.success());
     assert!(denied_apply.stdout.is_empty());
     assert!(!live_backup.exists());
-    app.shutdown().await.unwrap();
+    drop(app);
 
     let directory = tempfile::tempdir().unwrap();
     source_fixture(directory.path());
@@ -451,33 +439,17 @@ async fn apply_migrates_committed_wal_running_and_pinned_queue_without_recovery(
     assert!(pending.contains("followup"));
 }
 
-async fn open_fixture(data: &Path) -> Result<App, ash_core::AshError> {
-    App::open(
-        AppConfig {
-            data_dir: data.into(),
-            ..Default::default()
-        },
-        Arc::new(
-            Models::from_config(
-                serde_json::from_value(serde_json::json!({
-                    "providers": {"fixture": {"api_key": "test", "models": {"model": {
-                        "protocol": "openai", "context_window": 8192
-                    }}}}
-                }))
-                .unwrap(),
-            )
-            .unwrap(),
-        ),
-    )
-    .await
+fn open_fixture(data: &Path) -> Result<ash_migrate::LockedDirectory, ash_migrate::InspectionError> {
+    let lock = ash_migrate::LockedDirectory::acquire(data)?;
+    lock.open_database()?;
+    Ok(lock)
 }
-
 #[tokio::test]
 async fn current_database_is_a_noop_and_a_spoofed_version_is_rejected() {
     let directory = tempfile::tempdir().unwrap();
     let data = directory.path().join("data");
-    let app = open_fixture(&data).await.unwrap();
-    app.shutdown().await.unwrap();
+    let app = open_fixture(&data).unwrap();
+    drop(app);
     let database = data.join("ash.sqlite3");
     let backup = directory.path().join("backup.sqlite3");
     let original = std::fs::read(&database).unwrap();
@@ -498,7 +470,7 @@ async fn current_database_is_a_noop_and_a_spoofed_version_is_rejected() {
     c.close().unwrap();
     let rejected = invoke(&data, &[]).await;
     assert!(!rejected.status.success());
-    let error = open_fixture(&data).await.err().unwrap();
+    let error = open_fixture(&data).err().unwrap();
     assert!(
         error.to_string().contains("layout does not match"),
         "{error}"
@@ -513,11 +485,10 @@ async fn app_refuses_old_schema_then_reopens_after_explicit_offline_migration() 
     source_fixture(data);
     let database = data.join("ash.sqlite3");
     let before = std::fs::read(&database).unwrap();
-    let error = open_fixture(data).await.err().unwrap();
+    let error = open_fixture(data).err().unwrap();
     assert!(matches!(
         error,
-        ash_core::AshError::Storage(source)
-            if matches!(source.downcast_ref::<ash_migrate::InspectionError>(), Some(ash_migrate::InspectionError::UnsupportedVersion(27)))
+        ash_migrate::InspectionError::UnsupportedVersion(27)
     ));
     assert_eq!(std::fs::read(&database).unwrap(), before);
     assert_eq!(std::fs::read_dir(data).unwrap().count(), 2);
@@ -528,7 +499,7 @@ async fn app_refuses_old_schema_then_reopens_after_explicit_offline_migration() 
         "{}",
         String::from_utf8_lossy(&migrated.stderr)
     );
-    let app = open_fixture(data).await.unwrap();
+    let app = open_fixture(data).unwrap();
     let open = |path| rusqlite::Connection::open(path).unwrap();
     let version = |c: &rusqlite::Connection| {
         c.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
@@ -552,8 +523,8 @@ async fn app_refuses_old_schema_then_reopens_after_explicit_offline_migration() 
     assert_eq!(preference(&backup_db), "DO_NOT_EXPORT_PRIVATE");
     backup_db.close().unwrap();
     assert!(!invoke(data, &[]).await.status.success());
-    app.shutdown().await.unwrap();
-    open_fixture(data).await.unwrap().shutdown().await.unwrap();
+    drop(app);
+    drop(open_fixture(data).unwrap());
     assert_eq!(std::fs::read(&backup).unwrap(), saved);
 }
 

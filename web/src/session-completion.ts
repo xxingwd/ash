@@ -1,37 +1,33 @@
-import type { Session } from './protocol';
+import type { SessionSummary } from './session-wire';
 
-/** Unread receipts also apply to child agents; branch changes and compaction stay quiet. */
-export function hasNewResult(previous: Session | undefined, next: Session) {
-  return (
-    !!previous?.active_turn_id &&
-    !next.active_turn_id &&
-    !!next.last_result &&
-    previous.selected_branch_id === next.selected_branch_id &&
-    previous.current_step?.body.kind !== 'summary'
-  );
-}
+type CompletionState = Pick<
+  SessionSummary,
+  | 'status'
+  | 'active_started_at'
+  | 'selected_branch_id'
+  | 'current_step'
+  | 'parent_id'
+  | 'archived'
+  | 'queued'
+  | 'last_result'
+>;
 
-/** Compare canonical facts, so overlapping subscriptions and reconnect snapshots deduplicate naturally. */
-export function completionText(previous: Session | undefined, next: Session) {
+export function sessionCompletion(previous: CompletionState | undefined, session: CompletionState) {
   if (
-    !previous?.active_turn_id ||
-    previous.selected_branch_id !== next.selected_branch_id ||
-    next.active_turn_id ||
-    next.parent_id ||
-    next.archived ||
-    (next.queued > 0 && next.dispatch_enabled)
+    !previous?.active_started_at ||
+    previous.status === 'idle' ||
+    session.status !== 'idle' ||
+    previous.selected_branch_id !== session.selected_branch_id ||
+    previous.current_step?.body.kind === 'summary' ||
+    session.parent_id ||
+    session.archived ||
+    session.queued
   )
     return;
-  switch (next.last_result?.kind) {
+  switch (session.last_result?.kind) {
     case 'stopped':
       return '任务已完成';
     case 'failed':
       return '任务执行失败，请查看会话';
-    case 'interrupted':
-    case 'truncated':
-      return '任务已中断，请查看会话';
-    case 'cancelled':
-    case 'yielded':
-      return;
   }
 }

@@ -1,0 +1,189 @@
+import { batch, createSignal } from 'solid-js';
+import { RpcClient, RpcError } from './rpc-client';
+import type { CatalogBatch, CatalogSnapshot, SessionClosed } from './session-wire';
+
+/** Compare one bounded DTO, including nested previews/usage, independent of JSON key order. */
+function sameRecord(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object') return false;
+  const left = a as Record<string, unknown>;
+  const right = b as Record<string, unknown>;
+  const keys = Object.keys(left);
+  return (
+    keys.length === Object.keys(right).length &&
+    keys.every((key) => Object.hasOwn(right, key) && sameRecord(left[key], right[key]))
+  );
+}
+
+function reconcile<T>(previous: readonly T[], next: readonly T[], key: (row: T) => string): readonly T[] {
+  if (previous === next) return previous;
+  const known = new Map(previous.map((row) => [key(row), row]));
+  const rows = next.map((row) => {
+    const old = known.get(key(row));
+    return old && sameRecord(old, row) ? old : row;
+  });
+  return rows.length === previous.length && rows.every((row, index) => row === previous[index])
+    ? previous
+    : rows;
+}
+
+/** Parent and child membership come from the same committed catalog cut. */
+export function catalogChildren<T extends { id: string; parent_id: string | null; archived: boolean }>(
+  sessions: readonly T[],
+): ReadonlyMap<string, readonly string[]> {
+  const children = new Map<string, string[]>();
+  for (const { id, parent_id: parent, archived } of sessions) {
+    if (parent === null || archived) continue;
+    const siblings = children.get(parent);
+    if (siblings) siblings.push(id);
+    else children.set(parent, [id]);
+  }
+  for (const siblings of children.values()) siblings.sort();
+  return children;
+}
+
+/** One owner per app, independent of the current conversation route. */
+export function bindCatalog(rpc: RpcClient) {
+  const [record, setRecord] = createSignal<{ instance: string; snapshot: CatalogSnapshot }>();
+  const snapshot = () => {
+    const identity = rpc.identity();
+    const value = record();
+    return identity === undefined || value?.instance === rpc.instanceId ? value?.snapshot : undefined;
+  };
+  function install(next: CatalogSnapshot) {
+    const prior = snapshot();
+    setRecord({
+      instance: rpc.instanceId,
+      snapshot: prior
+        ? {
+            ...next,
+            projects: reconcile(prior.projects, next.projects, (row) => row.id),
+            sessions: reconcile(prior.sessions, next.sessions, (row) => row.id),
+            bots: reconcile(prior.bots, next.bots, (row) => row.session.id),
+          }
+        : next,
+    });
+  }
+  const [botVersion, bumpBots] = createSignal(0);
+  const [scheduleVersions, setScheduleVersions] = createSignal<ReadonlyMap<string, string>>(new Map());
+  const [openingVersion, bumpOpening] = createSignal(0);
+  const [archiveVersion, bumpArchives] = createSignal(0);
+  const [failure, fail] = createSignal<Error>();
+  const [epoch, setEpoch] = createSignal<number>();
+  let opening: Promise<CatalogSnapshot> | undefined;
+  let generation: number | undefined;
+  const ready = () => epoch() !== undefined && epoch() === rpc.identity();
+  const stop = rpc.listenNotifications((method, params) => {
+    const current = snapshot();
+    if (!ready() || !current) return;
+    if (method === 'watch.closed' && (params as SessionClosed).watch_id === current.watch_id) {
+      generation = undefined;
+      batch(() => {
+        setEpoch(undefined);
+        fail(new RpcError('目录观察已关闭', (params as SessionClosed).reason));
+      });
+    }
+    if (method !== 'watch.events') return;
+    const frame = params as CatalogBatch;
+    if (frame.watch_id !== current.watch_id || BigInt(frame.seq) <= BigInt(current.seq)) return;
+    if (BigInt(frame.seq) !== BigInt(current.seq) + 1n) {
+      generation = undefined;
+      batch(() => {
+        setEpoch(undefined);
+        fail(new RpcError('目录事件不连续，正在重新读取目录', 'Conflict'));
+      });
+      void rpc.call('watch/close', { watch_id: current.watch_id }).catch(() => {});
+      return;
+    }
+    let projects = current.projects;
+    let sessions: Map<string, CatalogSnapshot['sessions'][number]> | undefined;
+    let bots: Map<string, CatalogSnapshot['bots'][number]> | undefined;
+    const scheduleIds = new Set<string>();
+    let botsChanged = false;
+    let archivesChanged = false;
+    for (const event of frame.events) {
+      switch (event.type) {
+        case 'bot_sessions.updated':
+          bots ??= new Map(current.bots.map((row) => [row.session.id, row]));
+          for (const id of event.removed) bots.delete(id);
+          for (const row of event.sessions) bots.set(row.session.id, row);
+          break;
+        case 'bots.updated':
+          botsChanged = true;
+          break;
+        case 'schedules.updated':
+          scheduleIds.add(event.bot_id);
+          break;
+        case 'archives.invalidated':
+          archivesChanged = true;
+          break;
+        case 'projects.updated':
+          projects = event.projects;
+          break;
+        case 'sessions.updated':
+          sessions ??= new Map(current.sessions.map((row) => [row.id, row]));
+          for (const id of event.removed) sessions.delete(id);
+          for (const row of event.sessions) sessions.set(row.id, row);
+          break;
+      }
+    }
+    batch(() => {
+      install({
+        ...current,
+        seq: frame.seq,
+        projects,
+        sessions: sessions ? [...sessions.values()] : current.sessions,
+        bots: bots ? [...bots.values()] : current.bots,
+      });
+      if (archivesChanged) bumpArchives((n) => n + 1);
+      if (botsChanged) bumpBots((n) => n + 1);
+      if (scheduleIds.size)
+        setScheduleVersions((previous) => {
+          const next = new Map(previous);
+          for (const id of scheduleIds) next.set(id, frame.seq);
+          return next;
+        });
+    });
+  });
+  function open() {
+    const identity = rpc.identity();
+    if (identity === undefined) throw new RpcError('连接尚未就绪');
+    if (generation === identity) return opening!;
+    generation = identity;
+    fail(undefined);
+    return (opening = rpc
+      .call<CatalogSnapshot>('watch/open', { kind: 'catalog' }, (next) => {
+        if (rpc.identity() !== identity) return;
+        if (!Array.isArray(next.bots)) {
+          void rpc.call('watch/close', { watch_id: next.watch_id }).catch(() => {});
+          throw new RpcError('目录协议版本不匹配，请同步更新 Web 与后端', 'ProtocolMismatch');
+        }
+        batch(() => {
+          install(next);
+          bumpArchives((n) => n + 1);
+          bumpOpening((n) => n + 1);
+          bumpBots((n) => n + 1);
+          setScheduleVersions(new Map());
+          setEpoch(identity);
+        });
+      })
+      .catch((error: Error) => {
+        if (rpc.identity() === identity) {
+          generation = undefined;
+          fail(error);
+        }
+        throw error;
+      }));
+  }
+  return {
+    snapshot,
+    open,
+    ready,
+    failure,
+    dispose: stop,
+    archiveVersion: () => (ready() ? archiveVersion() : undefined),
+    botVersion: () => (ready() ? botVersion() : undefined),
+    scheduleVersion: (id: string) =>
+      ready() ? `${openingVersion()}:${scheduleVersions().get(id) ?? '0'}` : undefined,
+  };
+}

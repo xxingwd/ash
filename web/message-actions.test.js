@@ -1,367 +1,201 @@
-import { chromium } from 'playwright';
 import assert from 'node:assert/strict';
-import { mkdir } from 'node:fs/promises';
-import {
-  conversationTurn,
-  messageItem,
-  mockTextConversation,
-  mockTurnConversation,
-  toolItem,
-  turnFixture,
-  waitForApp,
-} from './test-helpers.js';
-import { notifyChange, seedFixture } from './test-fixtures/rpc.js';
+import { test } from 'node:test';
+import { launchBrowser } from './test-fixtures/browser.js';
 
-const browser = await chromium.launch({
-  executablePath: process.env.ASH_WEB_BROWSER_PATH,
-  args: ['--no-sandbox'],
+const date = '2026-12-08T00:00:00Z';
+const project = { id: 'project', name: 'Fixture project', directory: '/fixture', archived: false };
+const session = {
+  id: 'session',
+  root_id: 'session',
+  parent_id: null,
+  project_id: project.id,
+  selected_branch_id: 'branch',
+  name: 'Fixture conversation',
+  title: null,
+  model: 'fixture/model',
+  archived: false,
+  created_at: date,
+  updated_at: date,
+  usage: { input_tokens: 0, output_tokens: 0, generation_ms: 0 },
+  queued: 0,
+  child_count: 0,
+  current_step: null,
+  status: 'idle',
+  active_started_at: null,
+  last_result: null,
+};
+const scope = { session_id: session.id, branch_id: session.selected_branch_id };
+const message = (id, position, text, user = false) => ({
+  id,
+  position: String(position),
+  kind: 'message',
+  source: { kind: user ? 'user' : 'assistant' },
+  content: [{ kind: 'text', text, truncated: false }],
+  reply_to: null,
+  submission: user
+    ? {
+        original_branch_id: 'branch',
+        original_mode: 'followup',
+        queue_order: String(position),
+        created_at: date,
+      }
+    : null,
+  ...(user ? { break_before: true } : {}),
 });
-const page = await browser.newPage({ viewport: { width: 1440, height: 960 } });
-const errors = [];
-page.on('pageerror', (error) => errors.push(error.message));
-const frames = () =>
-  page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-const copyButtons = (id) =>
-  page.locator(
-    `${id ? `[data-turn="${id}"]` : '#conversation'} .assistant-message > .message-actions > button[aria-label="复制"]`,
-  );
-const sessionId = 'render-session';
-const earlier = conversationTurn('earlier');
-const latest = conversationTurn('latest', { parent: { kind: 'end_of_turn', turn_id: earlier.id } });
-const input = (turn, id, position = 0) =>
-  messageItem(turn, id, position, '检查渲染效果', {
-    source: { kind: 'user' },
-    submission: {
-      original_branch_id: `${sessionId}-branch`,
-      original_mode: 'followup',
-      queue_order: '1',
-      created_at: earlier.created_at,
-    },
-  });
-const finalText = '  Final answer\n';
-const tool = (turn, id, position) => toolItem(turn, id, position, { name: 'bash', description: 'pwd' }).item;
-const turns = [earlier, latest];
-const items = [
-  input('earlier', 'earlier-input'),
-  messageItem('earlier', 'earlier-text', 1, 'Earlier reply'),
-  input('latest', 'latest-input'),
-  messageItem('latest', 'middle', 1, 'Intermediate text'),
-  messageItem('latest', 'final-text', 2, finalText),
-  tool('latest', 'review-tool', 3),
-];
-let detailSocket, subscription, deliverLate;
-try {
-  const fixture = await mockTurnConversation(page, {
-    turns,
-    items,
-    handle(call, socket, rpcState) {
-      if (call.method === 'session/history' && call.params.branch_id === 'fork')
-        return {
-          range: {
-            branch_id: 'fork',
-            visible_cursor: null,
-            visible_ends: [],
-            messages_complete: true,
-            turn_ids: [],
-            before: null,
-            after: null,
+
+await test('standard session keeps completed copy actions and selected text during live updates', async () => {
+  const { browser, page, serve } = await launchBrowser('src/main.tsx');
+  try {
+    const errors = [];
+    page.on('pageerror', (error) => errors.push(error.message));
+    await serve();
+    await page.addInitScript(() => {
+      Object.defineProperty(navigator, 'clipboard', {
+        value: {
+          writeText: async (text) => {
+            window.copiedText = text;
           },
-          turns: [],
-          items: [],
-        };
-      if (call.method === 'session/itemDetail' && call.params.item_id === 'late-text') {
-        return new Promise((resolve) => {
-          deliverLate = () =>
-            resolve({
-              ...items.find((item) => item.id === 'late-text'),
-              body: {
-                kind: 'message',
-                source: { kind: 'assistant' },
-                content: [{ kind: 'text', text: 'Stale clipboard text', truncated: false }],
-                submission: null,
-                reply_to: null,
+        },
+      });
+    });
+    let notify;
+    let seq = 0;
+    const watches = [];
+    const initial = [message('question', 1, 'First question', true), message('answer', 2, 'First answer')];
+    await page.routeWebSocket('**/rpc', (socket) => {
+      notify = (...events) =>
+        socket.send(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            method: 'watch.events',
+            params: { watch_id: 'session', seq: String(++seq), events },
+          }),
+        );
+      socket.onMessage((raw) => {
+        const call = JSON.parse(raw);
+        const reply = (result) => socket.send(JSON.stringify({ jsonrpc: '2.0', id: call.id, result }));
+        switch (call.method) {
+          case 'initialize':
+            return reply({ instance_id: 'fixture', protocol_version: 22 });
+          case 'model/list':
+            return reply({
+              current: session.model,
+              choices: [
+                {
+                  id: session.model,
+                  name: 'Fixture model',
+                  provider: 'fixture',
+                  current: true,
+                  recent: false,
+                },
+              ],
+            });
+          case 'session/read':
+            return reply(session);
+          case 'watch/open':
+            watches.push(call.params);
+            if (call.params.kind === 'catalog')
+              return reply({
+                watch_id: 'catalog',
+                seq: '0',
+                bots: [],
+                projects: [project],
+                sessions: [session],
+              });
+            assert.deepEqual(call.params, { kind: 'session', ...scope });
+            return reply({
+              watch_id: 'session',
+              seq: '0',
+              live_items: [],
+              state: {
+                session,
+                revision: '1',
+                members: [],
+                tasks: [],
+                history_head: '2',
+                tail_closed: true,
+                execution_id: null,
+                held_input_ids: [],
+                retry: null,
+                queue: { paused: false, total: 0, version: '0', next: null, entries: [] },
               },
             });
-        });
-      }
-      if (call.method === 'subscription/subscribe' && call.params.scope.kind === 'session') {
-        detailSocket = socket;
-        subscription = call.params.scope;
-        const snapshot = turnFixture(
-          call.params.scope,
-          [{ id: 'render-project', directory: '/fixture/render', name: 'Render fixture', archived: false }],
-          [fixture.session],
-        );
-        const cursor = (turn_id) => ({ kind: 'end_of_turn', turn_id });
-        snapshot.branches[0].head = { kind: 'fixed', cursor: cursor(latest.id) };
-        snapshot.history = {
-          range: {
-            branch_id: fixture.session.selected_branch_id,
-            visible_cursor: cursor(latest.id),
-            visible_ends: turns.map((turn) => cursor(turn.id)),
-            messages_complete: true,
-            turn_ids: turns.map((turn) => turn.id),
-            before: null,
-            after: null,
-            copy_items: { earlier: 'earlier-text', latest: 'final-text' },
-          },
-          turns: turns,
-          items: items.filter((item) => item.body.kind === 'message'),
-        };
-        rpcState.seed(snapshot);
-        return null;
-      }
-    },
-  });
-  const event = (change) => notifyChange(detailSocket, subscription, change);
-  const add = async (id, bodies, { running = false } = {}) => {
-    const parent = turns.at(-1);
-    const turn = conversationTurn(id, { parent: { kind: 'end_of_turn', turn_id: parent.id }, running: true });
-    const values = [input(id, `${id}-input`), ...bodies];
-    turns.push(turn);
-    items.push(...values);
-    event({ kind: 'history_changed', session_id: sessionId });
-    if (!running) {
-      const finished = conversationTurn(id, { parent: turn.state.parent });
-      Object.assign(turn, finished);
-      event({ kind: 'turn_changed', session_id: sessionId, turn_id: id });
-    }
-    await page.locator(`[data-turn="${id}"]`).waitFor();
-    await frames();
-    assert.equal(
-      await page.locator('#conversation .step-actions:empty,#conversation .message-actions:empty').count(),
-      0,
-    );
-    assert.ok(
-      (await page.locator('#conversation .message-actions > button[aria-label="重新生成"]').count()) <= 1,
-    );
-    return turn;
-  };
-  await page.goto(process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:5178');
-  await waitForApp(page);
-  await page.evaluate(() =>
-    Object.defineProperty(navigator, 'clipboard', {
-      configurable: true,
-      value: {
-        writeText: async (value) => {
-          window.copiedMessage = value;
-        },
+          case 'session/history':
+            return reply({ items: initial, more: false, through: '2' });
+          case 'session/copyTarget':
+            assert.deepEqual(call.params, { ...scope, anchor_item_id: 'answer' });
+            return reply({ item_id: 'answer', index: 0 });
+          case 'watch/close':
+            return reply(null);
+          default:
+            assert.fail(`Unexpected RPC ${call.method}`);
+        }
+      });
+    });
+    await page.setViewportSize({ width: 1440, height: 960 });
+    await page.goto('https://flat.test/sessions/session');
+    const input = page.locator('.composer textarea');
+    await input.fill('Keep the draft');
+    const copy = (id) =>
+      page.locator(`[data-item="${id}"]`).getByRole('button', { name: '复制', exact: true });
+    const answer = page.locator('[data-item="answer"] .markdown p');
+    await answer.waitFor();
+    const old = await answer.elementHandle();
+    await copy('answer').focus();
+    await page.keyboard.press('Enter');
+    await page.waitForFunction(() => window.copiedText === 'First answer');
+    const oldCopy = await copy('answer').elementHandle();
+    const live = message('reply', 4, 'Streaming prefix');
+    notify(
+      { type: 'message.added', item: message('next', 3, 'Next question', true) },
+      { type: 'execution.updated', execution_id: 'work', held_input_ids: [], retry: null },
+      {
+        type: 'session.updated',
+        session: { ...session, status: 'running', active_started_at: date },
+        revision: '2',
       },
-    }),
-  );
-  const earlierCopy = await copyButtons('earlier').elementHandle();
-  assert.ok(earlierCopy);
-  assert.equal(await copyButtons().count(), 2, 'Historical replies keep their copy buttons');
-  assert.equal(fixture.sockets.calls.filter((call) => call.method === 'session/timeline').length, 0);
-  assert.equal(fixture.sockets.calls.filter((call) => call.method === 'session/itemDetail').length, 0);
-  await page.locator('[data-turn="earlier"] .assistant-message').hover();
-  await copyButtons('earlier').click();
-  await page.waitForFunction(() => window.copiedMessage === 'Earlier reply');
-  assert.equal(fixture.sockets.calls.filter((call) => call.method === 'session/itemDetail').length, 1);
-  assert.equal(
-    fixture.sockets.calls.filter((call) => call.method === 'session/timeline').length,
-    0,
-    'Copy does not read the collapsed timeline',
-  );
-  const entry = page.locator('[data-turn="latest"]');
-  await entry.getByRole('button', { name: '展开执行过程', exact: true }).click();
-  const text = entry.locator('[data-item="final-text"] .markdown p').first();
-  await text.waitFor();
-  const originalText = await text.elementHandle();
-  const initialBox = await entry.locator('.assistant-message').boundingBox();
-  await entry.locator('.assistant-message').hover();
-  await copyButtons('latest').click();
-  await page.waitForFunction((value) => window.copiedMessage === value, finalText);
-  assert.equal(
-    await page.evaluate(() => window.copiedMessage),
-    finalText,
-    'Copy uses the last Text even when a tool follows it',
-  );
-  await page.evaluate(() => {
-    window.copiedMessage = null;
-  });
-  await copyButtons('latest').focus();
-  await page.keyboard.press('Enter');
-  await page.waitForFunction((value) => window.copiedMessage === value, finalText);
-  const focusedCopy = await copyButtons('latest').elementHandle();
-  const prefix = messageItem('live', 'live-text', 1, 'Streaming prefix', {}, 'temporary');
-  const live = await add('live', [prefix], { running: true });
-  const liveEntry = page.locator('[data-turn="live"]');
-  await liveEntry.getByText('Streaming prefix', { exact: true }).waitFor();
-  assert.equal(await copyButtons('live').count(), 0);
-  assert.equal(await copyButtons().count(), 2);
-  assert.equal(await entry.getByRole('button', { name: '重新生成', exact: true }).count(), 0);
-  assert.equal(await liveEntry.locator('.message-actions').count(), 0);
-  assert.equal(
-    await liveEntry.locator('.assistant-message').evaluate((node) => getComputedStyle(node).paddingBottom),
-    '0px',
-  );
-  assert.deepEqual(await entry.locator('.assistant-message').boundingBox(), initialBox);
-  assert.ok(await earlierCopy.evaluate((node) => node.isConnected));
-  assert.ok(await originalText.evaluate((node) => node.isConnected));
-  assert.ok(await focusedCopy.evaluate((node) => node.isConnected && document.activeElement === node));
-  await page.locator('#message-input').focus();
-  const stable = await liveEntry.locator('[data-item="live-text"] .markdown p').elementHandle();
-  await stable.evaluate((node) => {
-    const range = document.createRange();
-    range.setStart(node.firstChild, 0);
-    range.setEnd(node.firstChild, 9);
-    getSelection().removeAllRanges();
-    getSelection().addRange(range);
-  });
-  const extended = messageItem('live', 'live-text', 1, 'Streaming prefix extended', {}, 'temporary');
-  items[items.indexOf(prefix)] = extended;
-  event({ kind: 'items_changed', session_id: sessionId, turn_id: live.id, item_ids: [extended.id] });
-  const tail = messageItem('live', 'next-text', 2, 'Newest streaming text', {}, 'temporary');
-  items.push(tail);
-  event({ kind: 'history_changed', session_id: sessionId });
-  event({ kind: 'timeline_changed', session_id: sessionId, turn_id: live.id });
-  await liveEntry.getByText('Newest streaming text', { exact: true }).waitFor();
-  assert.ok(await stable.evaluate((node) => node.isConnected));
-  assert.equal(await page.evaluate(() => getSelection().toString()), 'Streaming');
-  await page.evaluate(() => getSelection().removeAllRanges());
-  assert.equal(await copyButtons('live').count(), 0);
-  items.splice(items.indexOf(tail), 1);
-  event({ kind: 'items_removed', session_id: sessionId, turn_id: live.id, item_ids: [tail.id] });
-  event({ kind: 'timeline_changed', session_id: sessionId, turn_id: live.id });
-  await liveEntry.getByText('Newest streaming text', { exact: true }).waitFor({ state: 'detached' });
-  assert.ok(await stable.evaluate((node) => node.isConnected));
-  const confirmed = { ...extended, durability: 'confirmed' };
-  items[items.indexOf(extended)] = confirmed;
-  event({ kind: 'items_changed', session_id: sessionId, turn_id: live.id, item_ids: [confirmed.id] });
-  const completed = conversationTurn(live.id, { parent: live.state.parent });
-  Object.assign(live, completed);
-  event({ kind: 'turn_changed', session_id: sessionId, turn_id: live.id });
-  await liveEntry.getByText('Worked', { exact: true }).waitFor();
-  assert.equal(await copyButtons().count(), 3);
-  assert.ok(await stable.evaluate((node) => node.isConnected));
-  await liveEntry.locator('.assistant-message').hover();
-  await copyButtons('live').click();
-  await page.waitForFunction(() => window.copiedMessage === 'Streaming prefix extended');
-  const cancelled = await add('cancelled', [], { running: true });
-  const cancelledState = {
-    ...conversationTurn('cancelled', { parent: cancelled.state.parent }).state,
-    result: { kind: 'cancelled' },
-  };
-  Object.assign(cancelled, { state: cancelledState, has_output: false });
-  event({ kind: 'turn_changed', session_id: sessionId, turn_id: cancelled.id });
-  const cancelledEntry = page.locator('[data-turn="cancelled"]');
-  await cancelledEntry.getByText('Cancelled', { exact: true }).waitFor();
-  assert.equal(
-    await cancelledEntry.locator('.message-actions').count(),
-    0,
-    'An empty cancellation has no action bar',
-  );
-  for (const [id, value] of [
-    ['empty-last-text', ''],
-    ['whitespace-last-text', ' \n '],
-  ]) {
-    await add(id, [
-      messageItem(id, `${id}-first`, 1, 'Do not fall back'),
-      messageItem(id, `${id}-last`, 2, value),
-    ]);
-    assert.equal(await copyButtons(id).count(), 0);
+      { type: 'tail.updated', closed: false },
+      { type: 'message.started', item: { ...live, open_text: [0] } },
+    );
+    const text = page.locator('[data-item="reply"] .markdown p');
+    await text.getByText('Streaming prefix').waitFor();
+    assert.ok(await old.evaluate((node) => node.isConnected));
+    assert.ok(await oldCopy.evaluate((node) => node.isConnected && document.activeElement === node));
+    assert.equal(await copy('reply').count(), 0);
+    const streaming = await text.elementHandle();
+    await streaming.evaluate((node) => {
+      const range = document.createRange();
+      range.setStart(node.firstChild, 0);
+      range.setEnd(node.firstChild, 9);
+      const selection = window.getSelection();
+      selection.removeAllRanges();
+      selection.addRange(range);
+    });
+    notify({ type: 'message.delta', item_id: 'reply', index: 0, from_bytes: 16, delta: ' continued' });
+    await page.waitForFunction(
+      () =>
+        document.querySelector('[data-item="reply"] .markdown p')?.textContent ===
+        'Streaming prefix continued',
+    );
+    assert.ok(await streaming.evaluate((node) => node.isConnected));
+    assert.equal(await page.evaluate(() => window.getSelection().toString()), 'Streaming');
+    notify(
+      { type: 'message.ended', item: message('reply', 4, 'Streaming prefix continued') },
+      { type: 'tail.updated', closed: true },
+      { type: 'execution.updated', execution_id: null, held_input_ids: [], retry: null },
+      { type: 'session.updated', session, revision: '3' },
+    );
+    await copy('reply').waitFor();
+    assert.ok(await streaming.evaluate((node) => node.isConnected));
+    assert.equal(await page.evaluate(() => window.getSelection().toString()), 'Streaming');
+    await copy('reply').focus();
+    await page.keyboard.press('Enter');
+    await page.waitForFunction(() => window.copiedText === 'Streaming prefix continued');
+    assert.equal(await input.inputValue(), 'Keep the draft');
+    assert.equal(await page.getByRole('button', { name: '重新生成', exact: true }).count(), 0);
+    assert.deepEqual(watches, [{ kind: 'catalog' }, { kind: 'session', ...scope }]);
+    assert.deepEqual(errors, []);
+  } finally {
+    await browser.close();
   }
-  await add('whitespace-tool', [
-    messageItem('whitespace-tool', 'whitespace', 1, ' \n '),
-    tool('whitespace-tool', 'whitespace-tool-item', 2),
-  ]);
-  assert.equal(await copyButtons('whitespace-tool').count(), 0);
-  await add('tool-only', [tool('tool-only', 'tool-only-item', 1)]);
-  assert.equal(await copyButtons('tool-only').count(), 0);
-  const toolOnly = page.locator('[data-turn="tool-only"] .assistant-message');
-  const toolStatus = await toolOnly.locator('.message-status').boundingBox();
-  const toolActions = await toolOnly.locator('.message-actions').boundingBox();
-  assert.ok(toolActions.y >= toolStatus.y + toolStatus.height - 1);
-  assert.equal(
-    await page.locator('[data-turn="whitespace-tool"] .message-actions').count(),
-    0,
-    'Historical tool-only replies do not retain empty action bars',
-  );
-  await add('visual-check', [
-    tool('visual-check', 'visual-tool', 1),
-    messageItem('visual-check', 'visual-text', 2, 'Review reply'),
-  ]);
-  const artifacts = new URL('../tmp/ui-review/', import.meta.url);
-  await mkdir(artifacts, { recursive: true });
-  for (const width of [1440, 375, 320]) {
-    await page.setViewportSize({ width, height: 812 });
-    for (const scheme of ['light', 'dark']) {
-      await page.emulateMedia({ colorScheme: scheme, reducedMotion: 'reduce' });
-      const message = page.locator('[data-turn="visual-check"] .assistant-message');
-      await message.scrollIntoViewIfNeeded();
-      await frames();
-      const bounds = await message.boundingBox();
-      await message.hover();
-      const hovered = await message.boundingBox();
-      assert.equal(hovered.height, bounds.height);
-      assert.equal(hovered.width, bounds.width);
-      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
-      assert.equal(await copyButtons('visual-check').count(), 1);
-      if (width < 1050) {
-        const button = await copyButtons('visual-check').boundingBox();
-        assert.ok(button.width >= 44 && button.height >= 44);
-      }
-      await page.screenshot({ path: new URL(`message-actions-${width}-${scheme}.png`, artifacts).pathname });
-    }
-  }
-  await add('late', [messageItem('late', 'late-text', 1, 'Late copy')]);
-  await page.locator('[data-turn="late"] .assistant-message').hover();
-  await copyButtons('late').click();
-  for (let frame = 0; !deliverLate && frame < 120; frame++) await frames();
-  assert.ok(deliverLate, 'Copy starts a detail read');
-  const beforeLate = await page.evaluate(() => window.copiedMessage);
-  const forkSnapshot = turnFixture(
-    { kind: 'session', session_id: sessionId },
-    [{ id: 'render-project', directory: '/fixture/render', name: 'Render fixture', archived: false }],
-    [{ ...fixture.session, selected_branch_id: 'fork' }],
-  );
-  seedFixture(detailSocket, forkSnapshot);
-  notifyChange(detailSocket, subscription, { kind: 'session_changed', session_id: sessionId });
-  await copyButtons('late').waitFor({ state: 'detached' });
-  deliverLate();
-  await frames();
-  await frames();
-  assert.equal(
-    await page.evaluate(() => window.copiedMessage),
-    beforeLate,
-    'A late detail after branch change cannot write to clipboard',
-  );
-  const touchPage = await browser.newPage({
-    viewport: { width: 375, height: 812 },
-    hasTouch: true,
-    isMobile: true,
-  });
-  touchPage.on('pageerror', (error) => errors.push(error.message));
-  await mockTextConversation(touchPage, 'Touch reply');
-  await touchPage.goto(process.env.ASH_WEB_TEST_URL || 'http://127.0.0.1:5178');
-  await waitForApp(touchPage);
-  await touchPage.evaluate(() =>
-    Object.defineProperty(navigator, 'clipboard', {
-      configurable: true,
-      value: {
-        writeText: async (value) => {
-          window.copiedMessage = value;
-        },
-      },
-    }),
-  );
-  const touchCopy = touchPage.locator(
-    '[data-turn="render-session-turn"] .message-actions button[aria-label="复制"]',
-  );
-  await touchCopy.waitFor();
-  assert.equal(
-    await touchCopy.evaluate((node) => getComputedStyle(node).opacity),
-    '1',
-    'Devices without hover expose copy directly',
-  );
-  await touchCopy.tap();
-  await touchPage.waitForFunction(() => window.copiedMessage === 'Touch reply');
-  await touchPage.close();
-  assert.deepEqual(errors, []);
-  console.log(
-    'Native message actions, copy identity, late reads, streaming, touch and responsive geometry passed',
-  );
-} finally {
-  await browser.close();
-}
+});

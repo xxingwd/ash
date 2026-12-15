@@ -78,8 +78,12 @@ export function patchMarkdownChildren(node: Node, desired: Node, after: ChildNod
   while (node.lastChild && node.lastChild !== last) node.lastChild.remove();
 }
 
-// Bound native text shaping runs without changing text or wrapping.
-export function splitTextRuns(root: Node) {
+// Let the browser defer offscreen layout in exceptionally long plain paragraphs.
+// Keep every text node in the DOM for selection, find and copy.
+const chunkSize = 8192;
+const graphemes = new Intl.Segmenter();
+
+export function splitTextRuns(root: Node, chunkClass: string) {
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
   const nodes: Text[] = [];
   while (walker.nextNode()) nodes.push(walker.currentNode as Text);
@@ -87,12 +91,30 @@ export function splitTextRuns(root: Node) {
     if (node.parentElement?.closest('pre, code') || node.length <= 512) continue;
     const source = node.data,
       fragment = document.createDocumentFragment();
-    for (let offset = 0; offset < source.length;) {
-      const end = source.charCodeAt(offset + 511);
-      const length = end >= 0xd800 && end <= 0xdbff ? 513 : 512;
-      fragment.append(document.createTextNode(source.slice(offset, offset + length)));
-      offset += length;
-    }
+    const paragraph = node.parentElement;
+    const chunked =
+      source.length > chunkSize * 2 && paragraph?.tagName === 'P' && paragraph.childNodes.length === 1;
+    if (chunked) {
+      const segments = graphemes.segment(source);
+      for (let offset = 0; offset < source.length;) {
+        const end = segments.containing(Math.min(offset + chunkSize, source.length) - 1)!;
+        const next = end.index + end.segment.length;
+        // Keep the first text runs in place when a preview expands or a stream grows.
+        const target = offset === 0 ? fragment : fragment.appendChild(document.createElement('span'));
+        if (target instanceof HTMLSpanElement) target.className = chunkClass;
+        appendTextRuns(target, source.slice(offset, next));
+        offset = next;
+      }
+    } else appendTextRuns(fragment, source);
     node.replaceWith(fragment);
+  }
+}
+
+function appendTextRuns(parent: Node, source: string) {
+  for (let offset = 0; offset < source.length;) {
+    const end = source.charCodeAt(offset + 511);
+    const length = end >= 0xd800 && end <= 0xdbff ? 513 : 512;
+    parent.appendChild(document.createTextNode(source.slice(offset, offset + length)));
+    offset += length;
   }
 }

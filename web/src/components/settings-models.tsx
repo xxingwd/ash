@@ -11,8 +11,7 @@ import { Collapsible } from '@kobalte/core/collapsible';
 import { createEffect, createMemo, createSignal, For, on, onMount, Show } from 'solid-js';
 import { v4 as newId } from 'uuid';
 import { api } from '../api';
-import { actions } from '../actions';
-import { rpc } from '../rpc';
+import type { RpcClient } from '../rpc-client';
 import type { ModelDefaults, Models } from '../protocol';
 import {
   loadProviders,
@@ -63,7 +62,9 @@ export function SettingsFeedback(props: ReturnType<typeof useSettingsRequest>) {
   );
 }
 
-function ModelDefaultsSettings(props: { catalogVersion: number }) {
+type ModelSettingsConnection = { rpc: RpcClient; refreshModels: () => Promise<Models> };
+
+function ModelDefaultsSettings(props: ModelSettingsConnection & { catalogVersion: number }) {
   const request = useSettingsRequest();
   const loading = createDelayedLoading(request.busy);
   const [state, setState] = createSignal<{ defaults: ModelDefaults; models: Models }>();
@@ -79,10 +80,9 @@ function ModelDefaultsSettings(props: { catalogVersion: number }) {
   const childOptions = createMemo(() => [{ value: '', label: '跟随普通默认' }, ...options()]);
   const read = async () => {
     const [defaults, models] = await Promise.all([
-      rpc.call<ModelDefaults>('model/defaults', {}),
-      actions.refreshModels(),
+      props.rpc.call<ModelDefaults>('model/defaults'),
+      props.refreshModels(),
     ]);
-    if (!models) throw new Error('模型目录已变化或未能加载，请重新读取默认模型。');
     return { defaults, models };
   };
   async function load() {
@@ -90,16 +90,13 @@ function ModelDefaultsSettings(props: { catalogVersion: number }) {
     if (result) setState(result);
   }
   createEffect(
-    on(
-      () => props.catalogVersion,
-      () => {
-        void load();
-      },
-    ),
+    on([() => props.catalogVersion, () => props.rpc.identity()], ([, connection]) => {
+      if (connection !== undefined) void load();
+    }),
   );
   async function select(kind: 'ordinary' | 'child', model: string) {
     const result = await request.run(async () => {
-      await rpc.call(kind === 'ordinary' ? 'model/setDefault' : 'model/setChildDefault', {
+      await props.rpc.call(kind === 'ordinary' ? 'model/setDefault' : 'model/setChildDefault', {
         model: kind === 'child' ? model || null : model,
       });
       return read();
@@ -128,7 +125,9 @@ function ModelDefaultsSettings(props: { catalogVersion: number }) {
                 fieldLabel="普通默认模型"
                 value={current().defaults.model}
                 options={options()}
-                disabled={request.busy() || !current().models.choices.length}
+                disabled={
+                  request.busy() || props.rpc.identity() === undefined || !current().models.choices.length
+                }
                 onChange={(model) => {
                   void select('ordinary', model);
                 }}
@@ -138,7 +137,7 @@ function ModelDefaultsSettings(props: { catalogVersion: number }) {
                 fieldLabel="子 Agent 默认模型"
                 value={current().defaults.child_model ?? ''}
                 options={childOptions()}
-                disabled={request.busy()}
+                disabled={request.busy() || props.rpc.identity() === undefined}
                 onChange={(model) => {
                   void select('child', model);
                 }}
@@ -164,7 +163,7 @@ function ModelDefaultsSettings(props: { catalogVersion: number }) {
   );
 }
 
-export function ModelsSettings() {
+export function ModelsSettings(props: ModelSettingsConnection) {
   const request = useSettingsRequest();
   const loading = createDelayedLoading(request.busy);
   const [providers, setProviders] = createSignal<ProviderDraft[]>([]);
@@ -236,7 +235,7 @@ export function ModelsSettings() {
           </div>
         }
       >
-        <ModelDefaultsSettings catalogVersion={catalogVersion()} />
+        <ModelDefaultsSettings {...props} catalogVersion={catalogVersion()} />
         <form onSubmit={save} aria-busy={request.busy()} noValidate>
           <fieldset disabled={request.busy()}>
             <div class="settings-list">

@@ -1,6 +1,10 @@
 //! Kill a real host after claim, after an external tool effect, and after Output commit.
+use ash_app::{
+    session::{HistoryCut, HistoryDirection, HistoryItem, HistoryRead, HISTORY_PAGE_LIMIT},
+    session_publication::{BranchScope, ErrorInfo, ExecutionResult, ToolEndPhase},
+};
 use ash_app::{App, AppConfig, Models};
-use ash_core::{ItemBody, ItemId, ModelClient, SessionId, ToolProgress, TurnResult, TurnState};
+use ash_core::{ItemId, ModelClient, SessionId};
 use std::{
     fs,
     io::{BufRead, BufReader},
@@ -15,10 +19,13 @@ async fn killing_after_claim_does_not_spawn_or_replay() {
     let observed = kill_window("claim").await;
     assert!(observed.marker.is_none(), "model must not run before spawn");
     assert_eq!(observed.outputs, 0);
-    assert_eq!(observed.result, Some(TurnResult::Interrupted));
+    assert_eq!(
+        observed.result,
+        Some(ExecutionResult::Failed(ErrorInfo::Interrupted))
+    );
     assert!(!observed.pending);
     assert_eq!(observed.usage_input, 0);
-    assert!(!observed.dispatch_enabled);
+    assert!(!observed.running);
     assert_eq!(observed.replay_calls, 0);
 }
 
@@ -28,9 +35,12 @@ async fn killing_after_external_effect_keeps_the_effect_and_does_not_commit() {
     let observed = kill_window("effect").await;
     assert_eq!(observed.marker.as_deref(), Some("effect"));
     assert_eq!(observed.outputs, 0);
-    assert_eq!(observed.result, Some(TurnResult::Interrupted));
+    assert_eq!(
+        observed.result,
+        Some(ExecutionResult::Failed(ErrorInfo::Interrupted))
+    );
     assert!(!observed.pending);
-    assert!(!observed.dispatch_enabled);
+    assert!(!observed.running);
     assert_eq!(observed.replay_calls, 0);
 }
 
@@ -40,20 +50,23 @@ async fn killing_after_output_commit_keeps_usage_and_does_not_replay() {
     let observed = kill_window("commit").await;
     assert_eq!(observed.marker.as_deref(), Some("commit"));
     assert_eq!(observed.outputs, 1);
-    assert_eq!(observed.result, Some(TurnResult::Interrupted));
+    assert_eq!(
+        observed.result,
+        Some(ExecutionResult::Failed(ErrorInfo::Interrupted))
+    );
     assert!(!observed.pending);
     assert_eq!(observed.usage_input, 4);
-    assert!(!observed.dispatch_enabled);
+    assert!(!observed.running);
     assert_eq!(observed.replay_calls, 0);
 }
 
 struct Observed {
     marker: Option<String>,
     outputs: usize,
-    result: Option<TurnResult>,
+    result: Option<ExecutionResult>,
     pending: bool,
     usage_input: u64,
-    dispatch_enabled: bool,
+    running: bool,
     replay_calls: usize,
 }
 
@@ -70,10 +83,6 @@ async fn kill_window(mode: &str) -> Observed {
         .env("ASH_FAULT_MODE", mode)
         .env("ASH_FAULT_MARKER", &marker)
         .env("ASH_FAULT_READY", &ready)
-        .env(
-            "ASH_FAULT_AT",
-            if mode == "claim" { "after_claim" } else { "" },
-        )
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -96,7 +105,7 @@ async fn kill_window(mode: &str) -> Observed {
     match mode {
         "claim" => wait_for_file(&ready),
         "effect" => wait_for_file(&marker),
-        "commit" => wait_for_output(&data),
+        "commit" => wait_for_file(&ready),
         _ => unreachable!(),
     }
     let descendants = descendants(child.id());
@@ -123,33 +132,46 @@ async fn kill_window(mode: &str) -> Observed {
     )
     .await
     .unwrap();
-    let view = app.session(session).await.unwrap();
-    app.resume(session).await.unwrap();
-    app.drain(session).await.unwrap();
-    let after = app.session(session).await.unwrap();
-    let input = app.item(entry).await.unwrap();
-    let turn = app.turn(input.turn_id).await.unwrap();
-    let history = app.export_history(session).await.unwrap();
+    let host = &app;
+    let view = host.read_session(session).await.unwrap();
+    let scope = BranchScope {
+        session_id: session,
+        branch_id: view.session.selected_branch_id,
+    };
+    let snapshot = host.watch_session(scope).await.unwrap();
+    let baseline = &snapshot.snapshot().baseline;
+    let history = host
+        .history(
+            scope,
+            HistoryRead {
+                cut: HistoryCut::Fixed(baseline.history_head),
+                direction: HistoryDirection::Recent,
+                limit: HISTORY_PAGE_LIMIT,
+            },
+        )
+        .await
+        .unwrap();
     let outputs = history
+        .items
         .iter()
-        .flat_map(|(_, items)| items)
-        .filter(|item| {
-            matches!(
-                &item.body,
-                ItemBody::Tool {
-                    progress: ToolProgress::Finished { .. },
-                    ..
-                }
-            )
-        })
+        .filter(
+            |item| matches!(item,HistoryItem::Tool(tool) if tool.phase == ToolEndPhase::Finished),
+        )
         .count();
+    assert!(history.items.iter().any(|item| item.id() == entry));
+    app.resume(session).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), app.drain(session))
+        .await
+        .unwrap()
+        .unwrap();
+    let after = host.read_session(session).await.unwrap();
     let observed = Observed {
         marker: fs::read_to_string(&marker).ok(),
         outputs,
         result: view.last_result,
-        pending: matches!(turn.state, TurnState::Pending { .. }),
+        pending: baseline.queue.total != 0,
         usage_input: view.usage.input_tokens,
-        dispatch_enabled: after.dispatch_enabled,
+        running: after.status == ash_app::session_publication::SessionStatus::Running,
         replay_calls: replay.calls(),
     };
     app.shutdown().await.unwrap();
@@ -171,31 +193,6 @@ fn wait_for_file(path: &Path) {
         );
         std::thread::sleep(Duration::from_millis(20));
     }
-}
-
-fn wait_for_output(data: &Path) {
-    let start = Instant::now();
-    let database = data.join("ash.sqlite3");
-    while output_count(&database) == 0 {
-        assert!(
-            start.elapsed() < Duration::from_secs(20),
-            "timed out waiting for a committed Output"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
-}
-
-fn output_count(database: &Path) -> i64 {
-    let Ok(connection) = rusqlite::Connection::open(database) else {
-        return 0;
-    };
-    connection
-        .query_row(
-            "SELECT count(*) FROM items WHERE kind='tool' AND json_extract(body,'$.progress.kind')='finished'",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap_or(0)
 }
 
 fn descendants(root: u32) -> Vec<u32> {

@@ -226,11 +226,7 @@ impl Drop for Terminals {
 
 impl App {
     async fn terminal_project(&self, id: ProjectId) -> Result<Project, AshError> {
-        self.projects()
-            .await?
-            .into_iter()
-            .find(|project| project.id == id)
-            .ok_or_else(|| AppError::NotFound.into())
+        self.listed_project(id).await
     }
     pub async fn terminals(&self, project: ProjectId) -> Result<Vec<Terminal>, AshError> {
         self.terminal_project(project).await?;

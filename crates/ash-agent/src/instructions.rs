@@ -14,6 +14,17 @@ impl Instructions {
     pub fn new(global_directory: Option<PathBuf>) -> Self {
         Self { global_directory }
     }
+
+    /// Read the registered project's own instruction file, without global rules.
+    pub async fn workspace(directory: PathBuf) -> Result<ContextUpdate, AshError> {
+        let files = tokio::task::spawn_blocking(move || read_file(&directory, false))
+            .await
+            .map_err(|error| AshError::Config(error.into()))?
+            .map_err(|error| AshError::Config(error.into()))?;
+        Ok(ContextUpdate::Instructions {
+            files: files.into_iter().collect(),
+        })
+    }
 }
 
 #[async_trait::async_trait]
@@ -63,6 +74,10 @@ struct InstructionReadError {
 const MAX_INSTRUCTION_BYTES: usize = 64 * 1024;
 
 fn read(directory: &Path) -> std::io::Result<Option<InstructionFile>> {
+    read_file(directory, true)
+}
+
+fn read_file(directory: &Path, follow_links: bool) -> std::io::Result<Option<InstructionFile>> {
     let path = directory.join("AGENTS.md");
     let with_path = |source: std::io::Error| {
         std::io::Error::new(
@@ -77,8 +92,20 @@ fn read(directory: &Path) -> std::io::Result<Option<InstructionFile>> {
     options.read(true);
     #[cfg(unix)]
     {
+        use rustix::fs::OFlags;
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
+        let mut flags = OFlags::NONBLOCK;
+        if !follow_links {
+            flags |= OFlags::NOFOLLOW;
+        }
+        options.custom_flags(flags.bits() as i32);
+    }
+    #[cfg(not(unix))]
+    if !follow_links && std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_symlink()) {
+        return Err(with_path(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "instructions must not be a symlink",
+        )));
     }
     let file = match options.open(&path) {
         Ok(file) => file,

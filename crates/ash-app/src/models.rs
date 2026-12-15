@@ -104,11 +104,14 @@ impl ModelClient for BoundModel {
 }
 
 /// Execution metadata resolved from one configured route and its prepared client.
-pub(crate) struct ExecutionModel<'a> {
+pub(crate) struct ExecutionModel {
     pub client: Arc<dyn ModelClient>,
-    pub api_model: &'a str,
+    #[cfg(test)]
+    pub api_model: String,
+    #[cfg(test)]
     pub continuation_protocol: &'static str,
     pub context_window: usize,
+    #[cfg(test)]
     pub input_budget: usize,
 }
 
@@ -248,13 +251,16 @@ impl Models {
         self.prepare_entry(id).map(|_| ())
     }
 
-    pub(crate) fn prepare_execution_model(&self, id: &str) -> Result<ExecutionModel<'_>> {
+    pub(crate) fn prepare_execution_model(&self, id: &str) -> Result<ExecutionModel> {
         let (entry, client) = self.prepare_entry(id)?;
         Ok(ExecutionModel {
             client: client.clone(),
-            api_model: client.api_model.as_str(),
+            #[cfg(test)]
+            api_model: client.api_model.to_string(),
+            #[cfg(test)]
             continuation_protocol: entry.provider.protocol.continuation_protocol(),
             context_window: entry.context_window,
+            #[cfg(test)]
             input_budget: entry.input_budget(client.as_ref()),
         })
     }

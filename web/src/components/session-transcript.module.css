@@ -1,0 +1,6 @@
+.userInput {
+  padding-block-end: var(--step-gap);
+}
+.sectionStart {
+  padding-block-start: var(--space-4);
+}

@@ -1,9 +1,7 @@
 use ash_agent::AgentConfig;
-use ash_core::{
-    BranchId, ItemId, ProjectId, SessionId, TurnCursor, TurnHead, TurnId, TurnResult, Usage,
-};
+use ash_core::{BranchId, ProjectId, SessionId};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::Arc};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Project {
@@ -30,53 +28,10 @@ pub struct Session {
     /// Reads, metadata edits, Inject submissions and execution completion do not change it.
     pub updated_at: String,
 }
-#[derive(Debug, Clone, Serialize)]
-pub struct SessionView {
-    #[serde(flatten)]
-    pub session: Session,
-    /// Fixed resource identity, separate from product ownership.
-    pub workspace_id: ProjectId,
-    pub active_turn_id: Option<TurnId>,
-    /// Start of the active execution, unchanged by session or progress updates.
-    pub active_started_at: Option<String>,
-    pub last_result: Option<TurnResult>,
-    pub queued: usize,
-    pub dispatch_enabled: bool,
-    /// Persistent Bot enablement; `None` for ordinary sessions.
-    pub bot_enabled: Option<bool>,
-    pub stopping: bool,
-    pub usage: Usage,
-    pub current_step: Option<crate::StepPreview>,
-    pub child_count: u32,
-}
 /// Provenance only: a copy owns all its records independently.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Origin {
     pub session_id: SessionId,
-}
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum Scope {
-    Projects,
-    Project { project_id: ProjectId },
-    Session { session_id: SessionId },
-}
-#[derive(Debug, Clone, Serialize)]
-pub struct BranchView {
-    pub id: BranchId,
-    pub session_id: SessionId,
-    pub fork: Option<TurnCursor>,
-    pub head: Option<TurnHead>,
-}
-impl From<&ash_core::TurnBranch> for BranchView {
-    fn from(branch: &ash_core::TurnBranch) -> Self {
-        Self {
-            id: branch.id,
-            session_id: branch.session_id,
-            fork: branch.fork,
-            head: branch.head.clone(),
-        }
-    }
 }
 /// A root session and the revision captured when the batch was selected.
 #[derive(Debug, Clone, Copy)]
@@ -85,90 +40,23 @@ pub struct SessionArchiveTarget {
     pub expected_revision: u64,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-pub enum Change {
-    ProjectChanged {
-        project_id: ProjectId,
+pub enum MessageContentView {
+    Text {
+        text: String,
+        truncated: bool,
     },
-    ProjectsChanged,
-    ArchivesChanged,
-    SessionChanged {
-        session_id: SessionId,
-    },
-    SessionsChanged {
-        project_id: ProjectId,
-    },
-    SessionDeleted {
-        session_id: SessionId,
-    },
-    BranchesChanged {
-        session_id: SessionId,
-    },
-    HistoryChanged {
-        session_id: SessionId,
-    },
-    QueueChanged {
-        session_id: SessionId,
-    },
-    TurnChanged {
-        session_id: SessionId,
-        turn_id: TurnId,
-    },
-    TimelineChanged {
-        session_id: SessionId,
-        turn_id: TurnId,
-    },
-    ItemsChanged {
-        session_id: SessionId,
-        turn_id: TurnId,
-        item_ids: Vec<ItemId>,
-    },
-    ItemsRemoved {
-        session_id: SessionId,
-        turn_id: TurnId,
-        item_ids: Vec<ItemId>,
+    Image {
+        #[cfg_attr(feature = "typescript", ts(type = "number"))]
+        content_index: u64,
+        media_type: String,
+        alt: Option<String>,
     },
 }
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum BranchPreparation {
-    Replay,
-    Apply,
-}
-
 #[derive(Debug, Clone)]
-pub(crate) enum BranchAction {
-    Fork {
-        branch_id: BranchId,
-        after: Option<TurnCursor>,
-    },
-    Regenerate {
-        branch_id: BranchId,
-        turn_id: TurnId,
-        input_item_id: ItemId,
-    },
-    Edit {
-        branch_id: BranchId,
-        item_id: ItemId,
-    },
-    Select {
-        branch_id: BranchId,
-    },
-}
-impl BranchAction {
-    pub fn branch_id(&self) -> BranchId {
-        match self {
-            Self::Fork { branch_id, .. }
-            | Self::Regenerate { branch_id, .. }
-            | Self::Edit { branch_id, .. }
-            | Self::Select { branch_id } => *branch_id,
-        }
-    }
-}
-#[derive(Debug, Clone, Serialize)]
-pub struct BranchChange {
-    pub session: SessionView,
-    pub branches: Vec<BranchView>,
-    pub draft: Option<ash_core::Input>,
+pub struct Attachment {
+    pub media_type: String,
+    pub data: Arc<[u8]>,
 }

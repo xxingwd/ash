@@ -1,6 +1,5 @@
 import { Tabs } from '@kobalte/core/tabs';
-import { createEffect, createMemo, For, onCleanup, onMount, Show } from 'solid-js';
-import { Bug } from 'lucide-solid';
+import { createEffect, createMemo, For, onCleanup, onMount, Show, type JSX } from 'solid-js';
 import { PanelSidebar } from './panel-sidebar';
 import { panelTitle, panelDescription, type Workspace, type PanelInstance } from '../panels';
 import { collapsed } from '../layout';
@@ -12,17 +11,25 @@ import { Icon } from './icon';
 import { FileIcon } from './file-icon';
 import { WorkspaceHeaderMenu } from './workspace-menu';
 import { createListMotion } from '../list-motion';
+import { ObservedAgentOverview, type ObservedAgentInfo } from './observed-agent-overview';
+import { PinnedAgentOverview } from './pinned-agent-overview';
+import type { SessionWorkspace } from '../session-workspace';
 
 function PanelIcon(props: { panel: PanelInstance }) {
   const spec = props.panel.spec;
-  if (spec.kind === 'debug') return <Bug aria-hidden="true" />;
   if (spec.kind === 'web') return <Icon name="web" />;
   if (spec.kind === 'explorer' && spec.path) return <FileIcon path={spec.path} />;
   return <Icon name={spec.kind === 'agent' ? 'info' : spec.kind === 'explorer' ? 'folder' : 'git'} />;
 }
 
 /** The host owns tab lifecycle; content and resource state belong to each plugin instance. */
-export function WorkspacePanel(props: { workspace: Workspace }) {
+export function WorkspacePanel(
+  props: { workspace: Workspace } & (
+    | { info?: never }
+    | { info: ObservedAgentInfo; source: SessionWorkspace }
+  ),
+) {
+  const info = 'info' in props ? props.info : undefined;
   const workspace = props.workspace;
   // The board's conversation tab belongs to its layout, not the resource list.
   if (!workspace.find(workspace.active())) workspace.select('info');
@@ -36,7 +43,20 @@ export function WorkspacePanel(props: { workspace: Workspace }) {
           heading={MenuHeader}
           tabs={<WorkspaceTabs workspace={workspace} />}
         >
-          <WorkspaceContents workspace={workspace} />
+          <WorkspaceContents
+            workspace={workspace}
+            agentSource={'source' in props ? props.source : undefined}
+            selectAgent={info?.select}
+            renderInfo={
+              info &&
+              (() => (
+                <ObservedAgentOverview
+                  {...info}
+                  pin={(id, name) => workspace.open({ kind: 'agent', sessionId: id, name })}
+                />
+              ))
+            }
+          />
         </PanelSidebar>
       )}
     </WorkspaceHeaderMenu>
@@ -97,7 +117,12 @@ export function WorkspaceTabs(props: { workspace: Workspace }) {
   );
 }
 
-export function WorkspaceContents(props: { workspace: Workspace; selectAgent?: (id: string) => void }) {
+export function WorkspaceContents(props: {
+  workspace: Workspace;
+  selectAgent?: (id: string) => void;
+  agentSource?: SessionWorkspace;
+  renderInfo?: () => JSX.Element;
+}) {
   const workspace = props.workspace;
   const desktop = createMediaQuery('(min-width: 1051px)');
   const visible = () => (desktop() ? !collapsed().right : drawer() === 'agents');
@@ -117,11 +142,19 @@ export function WorkspaceContents(props: { workspace: Workspace; selectAgent?: (
             hidden={workspace.active() !== id}
           >
             <Show when={panel().opened[0]()}>
-              <PanelContent
-                panel={panel()}
-                active={visible() && workspace.active() === id}
-                selectAgent={props.selectAgent}
-              />
+              {id === 'info' && props.renderInfo ? (
+                props.renderInfo()
+              ) : props.agentSource && panel().spec.kind === 'agent' && !panel().fixed ? (
+                <PinnedAgentOverview
+                  source={props.agentSource}
+                  id={(panel().spec as Extract<PanelInstance['spec'], { kind: 'agent' }>).sessionId!}
+                  active={visible() && workspace.active() === id}
+                  select={(target) => props.selectAgent?.(target)}
+                  pin={(id, name) => workspace.open({ kind: 'agent', sessionId: id, name })}
+                />
+              ) : (
+                <PanelContent panel={panel()} active={visible() && workspace.active() === id} />
+              )}
             </Show>
           </Tabs.Content>
         );

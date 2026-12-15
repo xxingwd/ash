@@ -12,7 +12,6 @@ import { createMemo, createSignal, For, onMount, Show, type JSX } from 'solid-js
 import { Portal } from 'solid-js/web';
 import { v4 as newId } from 'uuid';
 import { api } from '../api';
-import { header, openedProject } from '../store';
 import {
   useSettingsRequest,
   jsonArgs,
@@ -28,7 +27,10 @@ import { SelectField } from './select-field';
 import styles from './settings-extensions.module.css';
 
 type EditableServer = McpServer & { key: string; argsText?: string; envText?: string };
-export function ExtensionsSettings(props: { footerMount: HTMLElement | undefined }) {
+export function ExtensionsSettings(props: {
+  footerMount: HTMLElement | undefined;
+  directory: string | undefined;
+}) {
   const request = useSettingsRequest();
   const [loaded, setLoaded] = createSignal(false);
   const [saving, setSaving] = createSignal(false);
@@ -46,10 +48,6 @@ export function ExtensionsSettings(props: { footerMount: HTMLElement | undefined
   const [installOpen, setInstallOpen] = createSignal(false);
   const [gitUrl, setGitUrl] = createSignal('');
   const [scope, setScope] = createSignal('project');
-  const directory = createMemo(() => {
-    header.version();
-    return openedProject()?.directory;
-  });
   const keys = createMemo(() => servers().map((s) => s.key));
   const skillNames = createMemo(() => skills().map((skill) => skill.name));
   const serverDraft = createMemo(() =>
@@ -80,7 +78,7 @@ export function ExtensionsSettings(props: { footerMount: HTMLElement | undefined
     setSavedServers(serverDraft());
   }
   const skillUrl = () =>
-    `/api/settings/skills${directory() ? `?directory=${encodeURIComponent(directory()!)}` : ''}`;
+    `/api/settings/skills${props.directory ? `?directory=${encodeURIComponent(props.directory)}` : ''}`;
   async function load() {
     const result = await request.run(async (signal) => {
       const [config, skills] = await Promise.all([
@@ -148,7 +146,7 @@ export function ExtensionsSettings(props: { footerMount: HTMLElement | undefined
     setSaving(false);
     if (result) {
       markSaved();
-      request.setMessage('扩展配置已保存，后续执行立即使用新配置。');
+      request.setMessage('扩展配置已保存，后续普通会话执行将使用新配置。');
     }
   }
   async function installSkills() {
@@ -157,7 +155,7 @@ export function ExtensionsSettings(props: { footerMount: HTMLElement | undefined
       const installed = await api<{ names: string[]; directory: string }>('/api/settings/skills', {
         method: 'POST',
         signal,
-        body: { url: gitUrl().trim(), directory: scope() === 'project' ? (directory() ?? null) : null },
+        body: { url: gitUrl().trim(), directory: scope() === 'project' ? (props.directory ?? null) : null },
       });
       const skills = await api<Skill[]>(skillUrl(), { signal });
       return { installed, skills };
@@ -167,7 +165,7 @@ export function ExtensionsSettings(props: { footerMount: HTMLElement | undefined
       setSkills(result.skills);
       setInstallOpen(false);
       setGitUrl('');
-      request.setMessage(`已安装 ${result.installed.names.join('、')}，后续执行立即可用。`);
+      request.setMessage(`已安装 ${result.installed.names.join('、')}，后续普通会话可使用。`);
     }
   }
   return (
@@ -307,11 +305,11 @@ export function ExtensionsSettings(props: { footerMount: HTMLElement | undefined
                         <SelectField
                           fieldLabel="安装到"
                           label="技能安装位置"
-                          value={directory() ? scope() : 'user'}
+                          value={props.directory ? scope() : 'user'}
                           disabled={request.busy()}
                           onChange={setScope}
                           options={[
-                            ...(directory() ? [{ value: 'project', label: '当前项目' }] : []),
+                            ...(props.directory ? [{ value: 'project', label: '当前项目' }] : []),
                             { value: 'user', label: '用户目录' },
                           ]}
                         />
@@ -328,8 +326,8 @@ export function ExtensionsSettings(props: { footerMount: HTMLElement | undefined
                         </Button>
                       </div>
                       <p class="settings-field-hint">
-                        {scope() === 'project' && directory()
-                          ? `${directory()}/.agents/skills`
+                        {scope() === 'project' && props.directory
+                          ? `${props.directory}/.agents/skills`
                           : '~/.agents/skills'}
                       </p>
                     </div>

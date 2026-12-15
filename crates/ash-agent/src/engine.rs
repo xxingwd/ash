@@ -67,12 +67,32 @@ const RETRY_BASE: Duration = Duration::from_secs(1);
 const RETRY_MAX: Duration = Duration::from_secs(10);
 const MAX_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
 
+#[derive(Clone, Copy, Debug)]
+pub enum RetryCause {
+    ProviderUnavailable,
+    Truncated,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct RetryAttempt {
+    pub attempt: u32,
+    pub max_attempts: u32,
+    pub cause: RetryCause,
+}
+
 pub enum EngineEvent {
     /// The prepared normal request is ready to stream. This confirms model-input
     /// projection, not network delivery; the host must atomically accept or reject it.
     AcceptInput {
         turn_id: TurnId,
         reply: oneshot::Sender<Result<(), AshError>>,
+    },
+    /// The engine intends to reissue the same prepared request. The host may
+    /// veto if it cannot safely settle the previous attempt's exposed tail.
+    Retry {
+        turn_id: TurnId,
+        attempt: RetryAttempt,
+        reply: oneshot::Sender<Result<bool, AshError>>,
     },
     Inbox {
         turn_id: TurnId,
@@ -124,6 +144,12 @@ pub struct Events {
     inbox: Option<inbox::Inbox>,
     tools_hash: Option<String>,
     historical_quotes: Option<Arc<HistoricalQuotes>>,
+    retain_truncated_tail: bool,
+    report_retries: bool,
+    automatic_compaction: bool,
+    confirmed_prefix_compaction: bool,
+    request_payload_limit: usize,
+    context_byte_limit: usize,
     sender: Sender,
 }
 impl Events {
@@ -134,9 +160,56 @@ impl Events {
             route,
             tools_hash: None,
             historical_quotes: None,
+            retain_truncated_tail: false,
+            report_retries: false,
+            automatic_compaction: true,
+            confirmed_prefix_compaction: false,
+            request_payload_limit: MAX_OUTPUT_BYTES,
+            context_byte_limit: MAX_OUTPUT_BYTES,
             sender,
         }
     }
+    /// Let the host settle the exposed tail when retries end without a provider
+    /// stop event, instead of confirming those parts as a normal response.
+    pub fn with_unconfirmed_truncation(mut self) -> Self {
+        self.retain_truncated_tail = true;
+        self
+    }
+    /// Require a complete request instead of rewriting the prefix to fit.
+    pub fn without_automatic_compaction(mut self) -> Self {
+        self.automatic_compaction = false;
+        self
+    }
+    /// Compact only the entire confirmed current exchange at its latest response
+    /// boundary. The host must resolve that boundary to its exact durable cut.
+    pub fn with_confirmed_prefix_compaction(mut self) -> Self {
+        self.automatic_compaction = true;
+        self.confirmed_prefix_compaction = true;
+        self
+    }
+    /// Bound resident context and its encoded request independently of output and tokens.
+    pub fn with_request_byte_limits(mut self, context: usize, encoded: usize) -> Self {
+        self.context_byte_limit = context;
+        self.request_payload_limit = encoded;
+        self
+    }
+    pub fn with_reported_retries(mut self) -> Self {
+        self.report_retries = true;
+        self
+    }
+
+    async fn begin_retry(&self, attempt: RetryAttempt) -> Result<bool, AshError> {
+        let (reply, result) = oneshot::channel();
+        self.sender
+            .send(EngineEvent::Retry {
+                turn_id: self.turn_id,
+                attempt,
+                reply,
+            })
+            .await?;
+        result.await.map_err(|_| AppError::StorageUnavailable)?
+    }
+
     pub fn with_inbox(mut self) -> Self {
         self.inbox = Some(inbox::Inbox::new(self.turn_id, self.sender.clone()));
         self
@@ -317,6 +390,7 @@ pub async fn run_with_failure(
         limits,
     } = execution;
     let state = State {
+        context_byte_limit: events.context_byte_limit,
         capabilities: Capabilities::new(&agent),
         context: context.model,
         compaction: context.compaction.map(Arc::new),
@@ -381,6 +455,7 @@ struct Runner<'a> {
 
 #[derive(Clone)]
 struct State {
+    context_byte_limit: usize,
     capabilities: Capabilities,
     context: ModelContext,
     compaction: Option<Arc<CompactionPlan>>,
@@ -406,6 +481,9 @@ struct ValidatedTransition {
     parts: Vec<Part>,
     next: State,
 }
+
+/// Error recorded for a tool proposal invalidated before admission.
+pub const TOOL_CONTEXT_CHANGED: &str = "Not executed: instructions changed. Read the following context update and decide again for the entire tool batch.";
 
 impl State {
     fn transition(
@@ -468,7 +546,7 @@ impl State {
     fn validate(&self) -> Result<(), AshError> {
         crate::extension::validate_catalogs(&self.context.effective_context())?;
         if context_bytes(&self.context).saturating_add(self.context.system().map_or(0, str::len))
-            > MAX_OUTPUT_BYTES
+            > self.context_byte_limit
         {
             return Err(AppError::PayloadTooLarge.into());
         }
@@ -478,7 +556,29 @@ impl State {
 
 impl<'a> Runner<'a> {
     fn current_compaction(&self, budget: usize) -> Result<Option<Arc<CompactionPlan>>, AshError> {
+        if !self.events.automatic_compaction {
+            return Ok(None);
+        }
         let context = &self.state.context;
+        if self.events.confirmed_prefix_compaction {
+            let Some(tail) = self.confirmed_tail else {
+                return Ok(None);
+            };
+            if self.response_boundaries.last() != Some(&tail)
+                || !context.current().is_some_and(|(_, items)| {
+                    matches!(
+                        items.last().map(AsRef::as_ref),
+                        Some(ash_core::ModelItem::ResponseEnd)
+                    )
+                })
+            {
+                return Ok(None);
+            }
+            return Ok(
+                CompactionPlan::for_execution(context, self.committer.turn_id, Some(tail))
+                    .map(Arc::new),
+            );
+        }
         let count = compaction::execution_prefix_len(context, budget, |tail| {
             let mut request = self.request(tail.clone());
             request.tools.clear();
@@ -695,9 +795,10 @@ impl<'a> Runner<'a> {
     ) -> Result<PreparedRequest<'a>, ProtocolError> {
         let mut original = self.prepare_request(request)?;
         let window = self.agent.max_context_tokens();
-        if compaction::pressure(original.tokens, original.wire_input_budget(window))
-            != CompactionPressure::None
-            || validate_payload(&original.adapter).is_err()
+        if self.events.automatic_compaction
+            && (compaction::pressure(original.tokens, original.wire_input_budget(window))
+                != CompactionPressure::None
+                || self.validate_payload(&original.adapter).is_err())
         {
             if let Some(candidate) = self.try_light_prune(&mut original)? {
                 return Ok(candidate);
@@ -735,7 +836,7 @@ impl<'a> Runner<'a> {
             let budget = candidate.wire_input_budget(window);
             if candidate.tokens >= original.tokens
                 || candidate.tokens > compaction::light_target(budget)
-                || validate_payload(&candidate.adapter).is_err()
+                || self.validate_payload(&candidate.adapter).is_err()
             {
                 continue;
             }
@@ -774,8 +875,20 @@ impl<'a> Runner<'a> {
         error
     }
 
+    fn validate_payload(&self, prepared: &PreparedModelRequest<'_>) -> Result<(), AshError> {
+        if prepared
+            .estimate()
+            .payload_bytes
+            .is_some_and(|bytes| bytes > self.events.request_payload_limit)
+        {
+            return Err(AppError::PayloadTooLarge.into());
+        }
+        Ok(())
+    }
+
     fn check_payload(&mut self, prepared: &PreparedModelRequest<'_>) -> Result<(), AshError> {
-        validate_payload(prepared).map_err(|error| self.reject_request(error))
+        self.validate_payload(prepared)
+            .map_err(|error| self.reject_request(error))
     }
 
     async fn run_loop(&mut self) -> Result<TurnResult, AshError> {
@@ -793,7 +906,7 @@ impl<'a> Runner<'a> {
             };
             let budget = request.wire_input_budget(self.agent.max_context_tokens());
             let tokens = request.tokens;
-            let pressure = if validate_payload(&request.adapter).is_err() {
+            let pressure = if self.validate_payload(&request.adapter).is_err() {
                 CompactionPressure::Overflow
             } else if compaction::needs_window_rebuild(tokens, budget) {
                 compaction::pressure(tokens, budget)
@@ -828,7 +941,9 @@ impl<'a> Runner<'a> {
                 ModelResponse::Cancelled { .. } => return Err(AshError::Cancelled),
                 ModelResponse::Failed { error, .. } => return Err(error),
                 ModelResponse::Truncated { content, .. } => {
-                    self.output(content, false, None).await?;
+                    if !self.events.retain_truncated_tail {
+                        self.output(content, false, None).await?;
+                    }
                     return Ok(TurnResult::Truncated);
                 }
                 ModelResponse::Stopped {
@@ -890,13 +1005,15 @@ impl<'a> Runner<'a> {
             ) {
                 self.last_prompt = prompt;
             }
-            if matches!(
-                &response,
-                ModelResponse::Failed {
-                    error: AshError::Protocol(ProtocolError::ContextLimit { .. }),
-                    ..
-                }
-            ) && !recovered
+            if self.events.automatic_compaction
+                && matches!(
+                    &response,
+                    ModelResponse::Failed {
+                        error: AshError::Protocol(ProtocolError::ContextLimit { .. }),
+                        ..
+                    }
+                )
+                && !recovered
             {
                 if !prune_checked && !compaction::prune_offsets(&source.context).is_empty() {
                     let mut original = self.prepare_request(source)?;
@@ -1033,11 +1150,26 @@ impl<'a> Runner<'a> {
                 attempt = self.stats.attempts,
                 outcome
             );
-            if !should_retry(&response) || *attempts_left == 0 {
+            let Some(cause) = retry_cause(&response).filter(|_| *attempts_left > 0) else {
                 return Ok(response);
-            }
+            };
             if stream_tail {
-                self.events.replace_parts(Vec::new(), self.usage).await;
+                if self.events.report_retries {
+                    let next = attempt + 2;
+                    if !self
+                        .events
+                        .begin_retry(RetryAttempt {
+                            attempt: next,
+                            max_attempts: next + *attempts_left as u32 - 1,
+                            cause,
+                        })
+                        .await?
+                    {
+                        return Ok(response);
+                    }
+                } else {
+                    self.events.replace_parts(Vec::new(), self.usage).await;
+                }
             }
             tracing::debug!(phase = "retry_wait", attempt = self.stats.attempts);
             tokio::select! {
@@ -1076,7 +1208,10 @@ impl<'a> Runner<'a> {
                                 ToolProgress::Running { input }
                                 | ToolProgress::Finished { input, .. } => input.clone(),
                             };
-                            *progress = ToolProgress::Finished { input, result: Err("Not executed: instructions changed. Read the following context update and decide again for the entire tool batch.".into()) };
+                            *progress = ToolProgress::Finished {
+                                input,
+                                result: Err(TOOL_CONTEXT_CHANGED.into()),
+                            };
                             part.provider = None;
                         }
                     }
@@ -1378,7 +1513,7 @@ impl<'a> Runner<'a> {
         let mut quoted = next.clone();
         quoted.context = quoted.context.with_summary(quoted_summary.clone());
         let candidate = self.prepare_request(self.request_with(&quoted, quoted.context.clone()))?;
-        if validate_payload(&candidate.adapter).is_ok()
+        if self.validate_payload(&candidate.adapter).is_ok()
             && compaction::validate_gain(
                 before,
                 candidate.tokens,
@@ -1475,17 +1610,6 @@ impl<'a> Runner<'a> {
         Err(last_error.unwrap_or_else(|| compaction::CompactionError::AttemptsExhausted.into()))
     }
 }
-fn validate_payload(prepared: &PreparedModelRequest<'_>) -> Result<(), AshError> {
-    if prepared
-        .estimate()
-        .payload_bytes
-        .is_some_and(|bytes| bytes > MAX_OUTPUT_BYTES)
-    {
-        return Err(AppError::PayloadTooLarge.into());
-    }
-    Ok(())
-}
-
 fn tools_hash(tools: &[ash_core::ToolDefinition]) -> Result<String, AshError> {
     use sha2::{Digest, Sha256};
     let bytes = serde_json::to_vec(tools).map_err(|error| AshError::Config(error.into()))?;
@@ -1867,15 +1991,14 @@ const fn retryable(error: &ProtocolError) -> bool {
     )
 }
 
-fn should_retry(response: &ModelResponse) -> bool {
+fn retry_cause(response: &ModelResponse) -> Option<RetryCause> {
     match response {
         ModelResponse::Failed {
             error: AshError::Protocol(error),
             ..
-        } => retryable(error),
-        ModelResponse::Failed { .. } => false,
-        ModelResponse::Truncated { .. } => true,
-        ModelResponse::Stopped { .. } | ModelResponse::Cancelled { .. } => false,
+        } if retryable(error) => Some(RetryCause::ProviderUnavailable),
+        ModelResponse::Truncated { .. } => Some(RetryCause::Truncated),
+        _ => None,
     }
 }
 
