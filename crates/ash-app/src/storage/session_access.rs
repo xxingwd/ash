@@ -136,6 +136,35 @@ pub(super) fn insert_root(tx: &Transaction<'_>, session: &Session) -> Result<()>
     workspaces::bind_in(tx, session.id, session.project_id)
 }
 
+fn authorize(
+    c: &Connection,
+    session: SessionId,
+    expected_branch: Option<BranchId>,
+    route: &str,
+    access: &Access,
+) -> Result<Session> {
+    let session = get_session(c, session)?;
+    let selected = scope(&session);
+    // Implicit resource scope comes from the current selection, never
+    // from the Item's writing branch or an earlier database read.
+    let requested = BranchScope {
+        branch_id: expected_branch.unwrap_or(selected.branch_id),
+        ..selected
+    };
+    if requested != selected {
+        return Err(AppError::Conflict.into());
+    }
+    let allowed = if !matches!(access, Access::Edit) && session.parent_id.is_some() {
+        collaboration::visible_member(c, &session, route)?
+    } else {
+        allows_input(c, &session, route, false)?
+    };
+    if !allowed {
+        return Err(AppError::Forbidden.into());
+    }
+    Ok(session)
+}
+
 enum Access {
     Read,
     Watch,
@@ -333,6 +362,29 @@ impl Store {
             .await
     }
 
+    pub(crate) async fn history(
+        &self,
+        scope: BranchScope,
+        route: Arc<str>,
+        read: super::session::HistoryRead,
+    ) -> Result<super::session::HistoryPage> {
+        let control = self.control.clone();
+        self.read(move |c| {
+            if control.read().shutdown {
+                return Err(AppError::StorageUnavailable.into());
+            }
+            authorize(
+                c,
+                scope.session_id,
+                Some(scope.branch_id),
+                &route,
+                &Access::Read,
+            )?;
+            super::session::history(c, scope, read)
+        })
+        .await
+    }
+
     pub(crate) async fn watch_session(
         &self,
         scope: BranchScope,
@@ -380,25 +432,8 @@ impl Store {
             if flags.shutdown {
                 return Err(AppError::StorageUnavailable.into());
             }
-            let session = get_session(c, session)?;
+            let session = authorize(c, session, expected_branch, &route, &access)?;
             let selected = scope(&session);
-            // Implicit resource scope comes from the current selection, never
-            // from the Item's writing branch or an earlier database read.
-            let requested = BranchScope {
-                branch_id: expected_branch.unwrap_or(selected.branch_id),
-                ..selected
-            };
-            if requested != selected {
-                return Err(AppError::Conflict.into());
-            }
-            let allowed = if !matches!(access, Access::Edit) && session.parent_id.is_some() {
-                collaboration::visible_member(c, &session, &route)?
-            } else {
-                allows_input(c, &session, &route, false)?
-            };
-            if !allowed {
-                return Err(AppError::Forbidden.into());
-            }
             let stopping = flags.is_stopping(&session);
             let owner = owners.sessions()?.load(c, selected)?;
             if matches!(access, Access::Watch) && owner.publication.observed_root().is_none() {

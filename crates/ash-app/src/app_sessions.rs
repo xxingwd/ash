@@ -443,12 +443,7 @@ impl App {
     pub async fn history(&self, scope: BranchScope, read: HistoryRead) -> Result<HistoryPage> {
         self.ensure_open()?;
         self.store
-            .read_session(
-                scope.session_id,
-                Some(scope.branch_id),
-                self.model_route.clone(),
-                move |c, owner, _, _| owner.history(c, scope, read),
-            )
+            .history(scope, self.model_route.clone(), read)
             .await
     }
 }

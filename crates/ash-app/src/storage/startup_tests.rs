@@ -203,10 +203,15 @@ async fn catalog_scale() {
         rss()
     );
     let start = Instant::now();
-    let (second, third, write) = tokio::join!(
+    let (second, third, write) = tokio::join!(biased;
         store.open_catalog(),
         store.open_catalog(),
-        store.rename_session(root, "changed".into(), 0, None)
+        async {
+            let queued=Instant::now();
+            let result=store.rename_session(root,"changed".into(),0,None).await;
+            eprintln!("write queued behind both snapshots {:?}",queued.elapsed());
+            result
+        }
     );
     write.unwrap();
     eprintln!(
@@ -215,7 +220,9 @@ async fn catalog_scale() {
         second.is_ok() && third.is_ok(),
         rss()
     );
-    drop((first, second, third));
+    for opening in [first, second, third] {
+        assert_eq!(opening.unwrap().snapshot().sessions.len(), 10_000);
+    }
     let start = Instant::now();
     store
         .rename_session(root, "updated".into(), 1, None)
@@ -406,5 +413,123 @@ async fn only_observed_idle_sessions_stay_loaded_until_the_last_watch_drops() {
     assert_eq!(loaded(&store).await, 1);
     drop(b);
     assert_eq!(loaded(&store).await, 0);
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn history_reads_the_committed_authorization_while_the_writer_is_busy() {
+    use crate::session::{HistoryCut, HistoryDirection, HistoryRead};
+    let (_dir, store, id) = catalog_fixture(1).await;
+    store.initialize_host("fixture/model".into()).await.unwrap();
+    let opening = store.open_catalog().await.unwrap();
+    let scope = crate::storage::session_access::scope(&opening.snapshot().sessions[0].session);
+    let history = |scope| {
+        store.history(
+            scope,
+            "fixture/model".into(),
+            HistoryRead {
+                cut: HistoryCut::Head,
+                direction: HistoryDirection::Recent,
+                limit: 10,
+            },
+        )
+    };
+    let (ready, wait) = tokio::sync::oneshot::channel();
+    let (release, hold) = std::sync::mpsc::channel();
+    let writer = store.clone();
+    let task = tokio::spawn(async move {
+        writer
+            .call(move |c| {
+                let tx = c.transaction().map_err(db)?;
+                tx.execute(
+                    "UPDATE sessions SET archived=1 WHERE id=?1",
+                    [id.to_string()],
+                )
+                .map_err(db)?;
+                ready.send(()).unwrap();
+                hold.recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap();
+                tx.commit().map_err(db)
+            })
+            .await
+            .unwrap();
+    });
+    wait.await.unwrap();
+    let page = tokio::time::timeout(std::time::Duration::from_secs(2), history(scope)).await;
+    release.send(()).unwrap();
+    task.await.unwrap();
+    assert!(page.unwrap().unwrap().items.is_empty());
+    assert!(matches!(
+        history(scope).await,
+        Err(AshError::App(AppError::Forbidden))
+    ));
+    assert!(matches!(
+        history(BranchScope {
+            branch_id: BranchId::new(),
+            ..scope
+        })
+        .await,
+        Err(AshError::App(AppError::Conflict))
+    ));
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn catalog_preview_uses_the_inherited_cut_in_long_history() {
+    let (_dir, store, root) = catalog_fixture(1).await;
+    fn seed_history(c: &mut Connection, root: SessionId) -> Result<ItemId> {
+        let tx = c.transaction().map_err(db)?;
+        let session = super::super::get_session(&tx, root)?;
+        let parent = BranchId::new().to_string();
+        let selected = session.selected_branch_id.to_string();
+        let id = root.to_string();
+        tx.execute(
+            "INSERT INTO branches(id,session_id) VALUES(?1,?2)",
+            [&parent, &id],
+        )
+        .map_err(db)?;
+        let span = uuid::Uuid::new_v4().to_string();
+        let child = uuid::Uuid::new_v4().to_string();
+        tx.execute(
+            "INSERT INTO history_spans VALUES(?1,?2,?3,1,10001,NULL,NULL)",
+            [&span, &id, &parent],
+        )
+        .map_err(db)?;
+        let expected = ItemId::new();
+        {
+            let mut insert=tx.prepare("INSERT INTO items(id,session_id,branch_id,position,kind,visibility,body,preview) VALUES(?1,?2,?3,?4,'message','public',?5,?5)").map_err(db)?;
+            for i in 1..=10_001 {
+                let item = if i == 10_000 { expected } else { ItemId::new() };
+                let body=serde_json::json!({"source":"assistant","text":format!("answer {i}"),"truncated":false,"incomplete":false}).to_string();
+                insert
+                    .execute(params![item.to_string(), id, parent, i, body])
+                    .map_err(db)?;
+            }
+        }
+        tx.execute(
+            "INSERT INTO history_spans VALUES(?1,?2,?3,10001,10001,?4,10000)",
+            [&child, &id, &selected, &span],
+        )
+        .map_err(db)?;
+        tx.execute("INSERT INTO items(id,session_id,branch_id,position,kind,visibility,body,preview) VALUES(?1,?2,?3,10001,'message','public',?4,?4)",params![ItemId::new().to_string(),id,selected,r#"{"source":"user","text":"new question"}"#]).map_err(db)?;
+        for (branch, head) in [(&parent, &span), (&selected, &child)] {
+            tx.execute("UPDATE branches SET head_span_id=?2,head_position=10001,history_head=10001,next_position=10002 WHERE id=?1",[branch,head]).map_err(db)?;
+        }
+        tx.commit().map_err(db)?;
+        Ok(expected)
+    }
+    let expected = store.call(move |c| seed_history(c, root)).await.unwrap();
+    store.initialize_host("fixture/model".into()).await.unwrap();
+    let start = std::time::Instant::now();
+    let catalog = store.open_catalog().await.unwrap();
+    eprintln!("inherited preview {:?}", start.elapsed());
+    assert_eq!(
+        catalog.snapshot().sessions[0]
+            .current_step
+            .as_ref()
+            .unwrap()
+            .id,
+        expected
+    );
     store.close().await.unwrap();
 }

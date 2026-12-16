@@ -1241,7 +1241,7 @@ impl SessionOwner {
         })))
     }
 
-    /// Read one page from the selected branch, independently of any subscription.
+    #[cfg(test)]
     pub fn history(
         &self,
         c: &mut Connection,
@@ -1249,11 +1249,7 @@ impl SessionOwner {
         read: HistoryRead,
     ) -> Result<HistoryPage> {
         self.check_scope(target)?;
-        let tx = c.transaction().map_err(db)?;
-        let selected = branch(&tx, target)?;
-        let page = history(&tx, target, &selected, read)?;
-        tx.commit().map_err(db)?;
-        Ok(page)
+        history(c, target, read)
     }
 
     pub(crate) fn reserve_inbox(
@@ -2949,16 +2945,16 @@ pub(super) fn attachment(
     })
 }
 
-fn history(
-    tx: &Transaction<'_>,
+pub(super) fn history(
+    tx: &Connection,
     scope: BranchScope,
-    selected: &Branch,
     read: HistoryRead,
 ) -> Result<HistoryPage> {
     const BYTES: usize = 512 * 1024;
     if !(1..=HISTORY_PAGE_LIMIT).contains(&read.limit) {
         return Err(AppError::Conflict.into());
     }
+    let selected = branch(tx, scope)?;
     let through = match read.cut {
         HistoryCut::Head => selected.history_head,
         HistoryCut::Fixed(through) => through,

@@ -1487,3 +1487,38 @@ async fn rpc_retries_and_withdraws_a_worst_case_eight_mib_submission() {
     }
     app.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+#[ignore = "isolated 10k session RPC payload benchmark"]
+async fn catalog_wire_scale() {
+    let (app, project) = App::session_fixture(Arc::new(TextModel(Arc::new(Semaphore::new(0)))))
+        .await
+        .unwrap();
+    for _ in 0..10_000 {
+        app.create_session(SessionId::new(), project, None)
+            .await
+            .unwrap();
+    }
+    let app = Arc::new(app);
+    let (c, mut out, _terminal) = connection_with_budget(app.clone(), MAX_OUTBOUND_FRAME);
+    initialize(&c, &mut out).await;
+    let start = std::time::Instant::now();
+    request(
+        &c,
+        json!({"jsonrpc":"2.0","id":1,"method":"watch/open","params":{"kind":"catalog"}}),
+    )
+    .await;
+    let frame = out.try_recv().unwrap();
+    eprintln!(
+        "catalog RPC frame {} bytes in {:?}",
+        frame.text.len(),
+        start.elapsed()
+    );
+    let value: Value = serde_json::from_str(&frame.text).unwrap();
+    assert_eq!(
+        value["result"]["sessions"].as_array().unwrap().len(),
+        10_000
+    );
+    c.closed.cancel();
+    app.shutdown().await.unwrap();
+}
