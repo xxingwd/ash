@@ -1,7 +1,7 @@
 //! Derive session summaries from the selected branch and current execution.
 use super::{
-    db, id, integer, read_branch, result, span, BranchScope, Commit, Connection, MessageText,
-    Result, SessionCommit, SessionStatus, SessionSummary, Usage,
+    db, id, integer, read_branch, result, span, Branch, BranchScope, Commit, Connection,
+    MessageText, Result, SessionCommit, SessionStatus, SessionSummary, Usage,
 };
 use crate::{
     preview::PREVIEW_CHARS,
@@ -21,7 +21,7 @@ pub(super) fn decorate(
     stopping: bool,
 ) -> Result<SessionCommit> {
     let summary = enabled
-        .then(|| read(c, scope, None, live, stopping))
+        .then(|| read(c, scope, None, live, stopping).map(|(summary, _)| summary))
         .transpose()?;
     Ok(SessionCommit {
         change: commit,
@@ -57,7 +57,7 @@ pub(super) fn read(
     loaded: Option<Session>,
     live: Option<&MessageText>,
     stopping: bool,
-) -> Result<Arc<SessionSummary>> {
+) -> Result<(Arc<SessionSummary>, Branch)> {
     let mut stmt = c.prepare_cached(
         "SELECT s.*, b.head_span_id, b.head_position, b.history_head, b.next_position, b.queue_version,
                 (SELECT count(*) FROM queue q WHERE q.session_id=s.id AND q.branch_id=b.id) AS queued,
@@ -103,7 +103,7 @@ pub(super) fn read(
         }
         latest
     };
-    Ok(Arc::new(SessionSummary {
+    let summary = SessionSummary {
         session: match loaded {
             Some(session) => session,
             None => session(row).map_err(db)?,
@@ -115,7 +115,8 @@ pub(super) fn read(
         active_started_at,
         status,
         last_result: result(selected.last_result.as_deref())?,
-    }))
+    };
+    Ok((Arc::new(summary), selected))
 }
 
 fn step(id: ash_core::ItemId, text: &str) -> StepPreview {

@@ -1258,7 +1258,8 @@ fn summary_reads_session_facts_together_and_prefers_live_text() {
     f.owner.text_summaries = true;
     let session = get_session(&f.c, f.scope.session_id).unwrap();
     let empty = count_selects(&mut f.c, |c| {
-        let summary = SessionOwner::catalog_summary(c, session).unwrap();
+        let watch = f.owner.open_text_view(c, session, false).unwrap();
+        let summary = watch.snapshot().summary.as_ref().unwrap();
         assert_eq!(summary.status, SessionStatus::Idle);
         assert_eq!(summary.queued, 0);
         assert!(summary.current_step.is_none());

@@ -355,13 +355,16 @@ impl SessionOwner {
         Ok(owner)
     }
 
-    /// Authorization of the caller is external; exact session/branch ownership
-    /// and selection are checked on the writer before capturing the watch cut.
+    #[cfg(test)]
     pub fn open(&mut self, c: &Connection, target: BranchScope) -> Result<OpeningWatch> {
         self.check_scope(target)?;
         let selected = self.current_branch(c)?;
-        let elapsed_ms = if let Some(cut) = selected.head {
-            let owner = span(c, target, cut)?.owner;
+        self.open_at(c, selected.head)
+    }
+
+    fn open_at(&mut self, c: &Connection, head: Option<Cut>) -> Result<OpeningWatch> {
+        let elapsed_ms = if let Some(cut) = head {
+            let owner = span(c, self.publication.scope(), cut)?.owner;
             boundaries::read_close(c, owner, integer(cut.position.get())?)?
                 .and_then(|close| close.elapsed_ms)
         } else {
@@ -377,11 +380,8 @@ impl SessionOwner {
         c: &Connection,
         session: crate::Session,
     ) -> Result<Arc<SessionSummary>> {
-        let scope = BranchScope {
-            session_id: session.id,
-            branch_id: session.selected_branch_id,
-        };
-        summary::read(c, scope, Some(session), None, false)
+        let scope = super::session_access::scope(&session);
+        summary::read(c, scope, Some(session), None, false).map(|(summary, _)| summary)
     }
 
     pub(crate) fn text_summary(
@@ -390,6 +390,16 @@ impl SessionOwner {
         session: crate::Session,
         stopping: bool,
     ) -> Result<Arc<SessionSummary>> {
+        self.text_view(c, session, stopping)
+            .map(|(summary, _)| summary)
+    }
+
+    fn text_view(
+        &self,
+        c: &Connection,
+        session: crate::Session,
+        stopping: bool,
+    ) -> Result<(Arc<SessionSummary>, Branch)> {
         if !self.text_summaries {
             return Err(AppError::StorageUnavailable.into());
         }
@@ -406,12 +416,12 @@ impl SessionOwner {
     pub(crate) fn open_text_view(
         &mut self,
         c: &Connection,
-        target: BranchScope,
         session: crate::Session,
         stopping: bool,
     ) -> Result<OpeningWatch> {
-        let summary = self.text_summary(c, session, stopping)?;
-        Ok(self.open(c, target)?.with_summary(summary)?)
+        let (summary, selected) = self.text_view(c, session, stopping)?;
+        self.check_current(&selected)?;
+        Ok(self.open_at(c, selected.head)?.with_summary(summary)?)
     }
 
     #[cfg(test)]
@@ -532,12 +542,17 @@ impl SessionOwner {
     }
 
     fn current_branch(&self, c: &Connection) -> Result<Branch> {
-        self.publication.check_valid()?;
         let selected = branch(c, self.publication.scope())?;
+        self.check_current(&selected)?;
+        Ok(selected)
+    }
+
+    fn check_current(&self, selected: &Branch) -> Result<()> {
+        self.publication.check_valid()?;
         if selected.execution != self.publication.execution() {
             return Err(AppError::Conflict.into());
         }
-        Ok(selected)
+        Ok(())
     }
 
     pub(super) fn stage_catalog_metadata(

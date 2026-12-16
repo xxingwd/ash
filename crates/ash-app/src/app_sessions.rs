@@ -351,9 +351,7 @@ impl App {
                 scope.session_id,
                 Some(scope.branch_id),
                 self.model_route.clone(),
-                move |c, owner, session, stopping| {
-                    owner.open_text_view(c, scope, session, stopping)
-                },
+                |c, owner, session, stopping| owner.open_text_view(c, session, stopping),
             )
             .await
     }
