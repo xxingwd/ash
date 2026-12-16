@@ -45,7 +45,6 @@ fn main(c: &Connection, bot: SessionId) -> Result<Option<Bot>> {
     .map_err(db)
 }
 
-/// Only main Web Bot roots with their dedicated workspace enter the Bot catalog.
 pub(super) fn owns_project(c: &Connection, project: ProjectId) -> Result<bool> {
     c.query_row(
         "SELECT EXISTS(SELECT 1 FROM bot_workspaces WHERE project_id=?1)",
@@ -332,6 +331,7 @@ impl Store {
                 owners.get_mut(&owner).ok_or(AppError::StorageUnavailable)?.publication.publish(plan);
             }
             // Runtime's existing root scope cancels and settles all descendants.
+            catalog.lock().mark_members(id);
             if stop { store.track_committed_stop(&mut flags, id, [id]); }
             if resume { store.input_changes.ready.notify_one(); }
             catalog.lock().bots_updated();

@@ -1469,6 +1469,7 @@ pub(crate) struct SessionPublication {
     state: State,
     watches: HashMap<WatchId, Mailbox<Event>>,
     catalog: Option<CatalogOwner>,
+    observed_root: Option<SessionId>,
     members: Arc<[Arc<SessionSummary>]>,
     tasks: Arc<[TaskSummary]>,
     pending: Vec<Event>,
@@ -1512,6 +1513,7 @@ impl SessionPublication {
             state,
             watches: HashMap::new(),
             catalog: None,
+            observed_root: None,
             members: Arc::from([]),
             tasks: Arc::from([]),
             pending: Vec::new(),
@@ -1643,7 +1645,6 @@ impl SessionPublication {
             catalog.mark_detail(self.scope.session_id);
             for event in events.iter() {
                 if let Event::SessionUpdated(row) = event {
-                    catalog.mark_members(row.session.root_id);
                     catalog.upsert(row.clone());
                 }
             }
@@ -1707,6 +1708,49 @@ impl SessionPublication {
         let events = Arc::from([Event::TasksUpdated(self.tasks.clone())]);
         self.watches
             .retain(|&id, mailbox| mailbox.send(id, &events));
+    }
+
+    pub(crate) fn observed_root(&self) -> Option<SessionId> {
+        self.observed_root
+            .filter(|_| self.watches.values().any(|w| !w.sender.is_closed()))
+    }
+
+    pub(crate) fn observe(&mut self, root: SessionId, group: &[Arc<SessionSummary>]) {
+        self.observed_root = Some(root);
+        self.members = group
+            .iter()
+            .filter(|row| row.session.id != self.scope.session_id)
+            .cloned()
+            .collect();
+    }
+
+    pub(crate) fn changed_summary(&self) -> Option<Arc<SessionSummary>> {
+        self.pending.iter().rev().find_map(|event| match event {
+            Event::SessionUpdated(row) => Some(row.clone()),
+            _ => None,
+        })
+    }
+
+    pub(crate) fn update_members(
+        &mut self,
+        changes: &HashMap<SessionId, Arc<SessionSummary>>,
+    ) -> bool {
+        if self.observed_root().is_none()
+            || !self
+                .members
+                .iter()
+                .any(|r| changes.contains_key(&r.session.id))
+        {
+            return false;
+        }
+        self.members = self
+            .members
+            .iter()
+            .map(|r| changes.get(&r.session.id).unwrap_or(r).clone())
+            .collect();
+        self.pending
+            .push(Event::MembersUpdated(self.members.clone()));
+        true
     }
 
     pub(crate) fn stage_members(&mut self, group: &[Arc<SessionSummary>]) -> bool {

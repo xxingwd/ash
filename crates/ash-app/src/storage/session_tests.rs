@@ -1760,36 +1760,42 @@ fn member_refresh_shares_root_checks_and_clears_archived_peers() {
             owners.insert(id, SessionOwner::load_text_in(&tx, scope, true).unwrap());
         }
         tx.commit().unwrap();
-        let mut refresh = |c: &mut Connection| {
-            let mut dirty = BTreeSet::new();
-            let reads = count_selects(c, |c| {
-                members::refresh(
-                    c,
-                    &mut owners,
-                    root,
-                    "fixture/model",
-                    &LiveControl::default(),
-                    &mut dirty,
-                )
-                .unwrap();
-            });
-            // One membership lookup and one empty-history summary per child.
-            let budget = if children == 0 { 1 } else { 7 + 2 * children };
-            assert!(
-                reads <= budget,
-                "{children} children required {reads} reads"
-            );
-            dirty.len()
-        };
-        let affected = if children == 0 { 0 } else { children + 1 };
-        assert_eq!(refresh(&mut c), affected);
-        assert_eq!(refresh(&mut c), 0);
+        let flags = LiveControl::default();
+        let mut dirty = BTreeSet::new();
+        let idle = count_selects(&mut c, |c| {
+            members::refresh(c, &mut owners, root, "fixture/model", &flags, &mut dirty).unwrap()
+        });
+        assert_eq!(idle, 0);
+        let mut group = Vec::new();
+        let first = count_selects(&mut c, |c| {
+            group = members::read(c, &owners, root, project, &flags).unwrap();
+        });
+        assert_eq!(group.len(), children + 1);
+        assert_eq!(first, 1);
+        let mut watches = Vec::new();
+        for owner in owners.values_mut() {
+            owner.publication.observe(root, &group);
+            let opening = owner.publication.open_current().unwrap();
+            assert_eq!(opening.snapshot().members.len(), children);
+            watches.push(opening.start_after_snapshot());
+        }
+        let mut changed = group.iter().find(|r| r.session.id == root).unwrap().clone();
+        Arc::make_mut(&mut changed).session.revision += 1;
+        let changes = HashMap::from([(root, changed)]);
+        let update = count_selects(&mut c, |_| {
+            for (&id, owner) in &mut owners {
+                assert_eq!(owner.publication.update_members(&changes), id != root);
+            }
+        });
+        assert_eq!(update, 0);
+        eprintln!("children={children} first={first} update={update} unobserved={idle}");
         c.execute(
             "UPDATE sessions SET archived=1 WHERE parent_id IS NOT NULL",
             [],
         )
         .unwrap();
-        assert_eq!(refresh(&mut c), affected);
+        members::refresh(&c, &mut owners, root, "fixture/model", &flags, &mut dirty).unwrap();
+        assert_eq!(dirty.len(), if children == 0 { 0 } else { children + 1 });
         for owner in owners.values_mut() {
             let view = owner.publication.open_current().unwrap();
             assert!(view.snapshot().members.is_empty());

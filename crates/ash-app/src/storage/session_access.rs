@@ -136,6 +136,12 @@ pub(super) fn insert_root(tx: &Transaction<'_>, session: &Session) -> Result<()>
     workspaces::bind_in(tx, session.id, session.project_id)
 }
 
+enum Access {
+    Read,
+    Watch,
+    Edit,
+}
+
 impl Store {
     pub(crate) async fn open_catalog(&self) -> Result<crate::session_publication::OpeningCatalog> {
         let control = self.control.clone();
@@ -313,7 +319,7 @@ impl Store {
             + Send
             + 'static,
     ) -> Result<T> {
-        self.access_session(session, expected_branch, route, true, read)
+        self.access_session(session, expected_branch, route, Access::Read, read)
             .await
     }
 
@@ -326,8 +332,23 @@ impl Store {
             + Send
             + 'static,
     ) -> Result<T> {
-        self.access_session(session, expected_branch, route, false, read)
+        self.access_session(session, expected_branch, route, Access::Edit, read)
             .await
+    }
+
+    pub(crate) async fn watch_session(
+        &self,
+        scope: BranchScope,
+        route: Arc<str>,
+    ) -> Result<crate::session_publication::OpeningWatch> {
+        self.access_session(
+            scope.session_id,
+            Some(scope.branch_id),
+            route,
+            Access::Watch,
+            |c, owner, session, stopping| owner.open_text_view(c, session, stopping),
+        )
+        .await
     }
 
     async fn access_session<T: Send + 'static>(
@@ -335,7 +356,7 @@ impl Store {
         session: SessionId,
         expected_branch: Option<BranchId>,
         route: Arc<str>,
-        allow_member: bool,
+        access: Access,
         read: impl FnOnce(&mut Connection, &mut SessionOwner, Session, bool) -> Result<T>
             + Send
             + 'static,
@@ -359,7 +380,7 @@ impl Store {
                 ..selected
             };
             owner.check_scope(requested)?;
-            let allowed = if allow_member && session.parent_id.is_some() {
+            let allowed = if !matches!(access, Access::Edit) && session.parent_id.is_some() {
                 collaboration::visible_member(c, &session, &route)?
             } else {
                 allows_input(c, &session, &route, false)?
@@ -368,6 +389,14 @@ impl Store {
                 return Err(AppError::Forbidden.into());
             }
             let stopping = flags.is_stopping(&session);
+            if matches!(access, Access::Watch) && owner.publication.observed_root().is_none() {
+                let owners = owners.sessions()?;
+                let group =
+                    super::members::read(c, owners, session.root_id, session.project_id, &flags)?;
+                let owner = owners.get_mut(&session.id).ok_or(AppError::NotFound)?;
+                owner.publication.observe(session.root_id, &group);
+                return read(c, owner, session, stopping);
+            }
             read(c, owner, session, stopping)
         })
         .await

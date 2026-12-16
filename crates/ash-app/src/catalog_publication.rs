@@ -161,9 +161,10 @@ impl CatalogPublication {
         if self.pending.is_empty() {
             return;
         }
-        let (bots, sessions): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending)
+        let (bots, mut sessions): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending)
             .into_values()
             .partition(|r| self.bots.contains(&r.session.id));
+        sessions.sort_by_key(|r| r.session.parent_id.is_some());
         let mut events = Vec::new();
         if !sessions.is_empty() {
             events.push(CatalogEvent::SessionsUpdated {

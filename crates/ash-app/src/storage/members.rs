@@ -1,77 +1,90 @@
-//! Full same-root member summaries, refreshed at a committed writer cut.
-use super::{collaboration, query, session, LiveControl, Result};
-use crate::{session::SessionOwner, session_publication::SessionSummary, Session};
-use ash_core::{AppError, SessionId};
+//! Member projections exist only while someone is watching the group.
+use super::{collaboration, db, get_session, session, session_access, LiveControl, Result};
+use crate::{session::SessionOwner, session_publication::SessionSummary};
+use ash_core::{ProjectId, SessionId};
 use rusqlite::Connection;
 use std::{
     collections::{BTreeSet, HashMap},
     sync::Arc,
 };
 
+type Sessions = HashMap<SessionId, SessionOwner>;
+
+pub(super) fn read(
+    c: &Connection,
+    owners: &Sessions,
+    root: SessionId,
+    project: ProjectId,
+    flags: &LiveControl,
+) -> Result<Vec<Arc<SessionSummary>>> {
+    let fields = session::summary::FIELDS;
+    let mut stmt=c.prepare_cached(&format!("SELECT {fields}, imported.child_id IS NOT NULL AS imported
+        FROM sessions s JOIN branches b ON b.id=s.selected_branch_id AND b.session_id=s.id
+        LEFT JOIN imported_agent_creations imported ON imported.child_id=s.id AND imported.parent_id=?1
+        WHERE s.root_id=?1 AND s.project_id=?2 AND NOT s.archived
+        AND NOT EXISTS(SELECT 1 FROM bot_threads WHERE owner_id=?1)
+        AND (s.id=?1 OR NOT EXISTS(SELECT 1 FROM bots WHERE session_id=s.id))
+        ORDER BY s.created_at,s.id")).map_err(db)?;
+    let mut query = stmt
+        .query([root.to_string(), project.to_string()])
+        .map_err(db)?;
+    let mut group = Vec::new();
+    while let Some(row) = query.next().map_err(db)? {
+        let session = session(row).map_err(db)?;
+        if !collaboration::member_config(&session, row.get("imported").map_err(db)?) {
+            continue;
+        }
+        let live = owners
+            .get(&session.id)
+            .and_then(|owner| owner.publication.latest_message());
+        let stopping = flags.is_stopping(&session);
+        let (summary, _) = session::summary::from_row(
+            session_access::scope(&session),
+            row,
+            session,
+            live,
+            stopping,
+        )?;
+        group.push(summary);
+    }
+    Ok(group)
+}
+
 pub(super) fn refresh(
     c: &Connection,
-    owners: &mut HashMap<SessionId, SessionOwner>,
+    owners: &mut Sessions,
     root: SessionId,
     route: &str,
     flags: &LiveControl,
     detail: &mut BTreeSet<SessionId>,
 ) -> Result<()> {
-    let sessions = query(
-        c,
-        "SELECT * FROM sessions WHERE root_id=?1 ORDER BY created_at,id",
-        [root.to_string()],
-        session,
-    )?;
-    let ids: Vec<_> = sessions.iter().map(|s| s.id).collect();
-    let rows = read(c, owners, root, sessions, route, flags).inspect_err(|_| {
-        for id in &ids {
+    let watching: Vec<_> = owners
+        .iter()
+        .filter_map(|(&id, owner)| (owner.publication.observed_root() == Some(root)).then_some(id))
+        .collect();
+    if watching.is_empty() {
+        return Ok(());
+    }
+    let group = (|| {
+        let parent = get_session(c, root)?;
+        if !collaboration::allows_managed_root(c, &parent, route, false)? {
+            return Ok(Vec::new());
+        }
+        read(c, owners, root, parent.project_id, flags)
+    })()
+    .inspect_err(|_| {
+        for id in &watching {
             if let Some(owner) = owners.get_mut(id) {
                 owner.publication.invalidate();
             }
         }
     })?;
-    for id in ids {
+    for id in watching {
         if let Some(owner) = owners.get_mut(&id) {
-            if owner.publication.stage_members(&rows) {
+            if owner.publication.stage_members(&group) {
                 detail.insert(id);
             }
         }
     }
     Ok(())
-}
-
-fn read(
-    c: &Connection,
-    owners: &HashMap<SessionId, SessionOwner>,
-    root: SessionId,
-    sessions: Vec<Session>,
-    route: &str,
-    flags: &LiveControl,
-) -> Result<Vec<Arc<SessionSummary>>> {
-    if sessions.len() <= 1 {
-        return Ok(Vec::new());
-    }
-    let parent = sessions
-        .iter()
-        .find(|s| s.id == root)
-        .ok_or(AppError::NotFound)?;
-    // A readable root without managed children has no peers to publish.
-    if !collaboration::allows_managed_root(c, parent, route, false)? {
-        return Ok(Vec::new());
-    }
-    let project = parent.project_id;
-    let mut rows = Vec::with_capacity(sessions.len());
-    for session in sessions {
-        if session.id != root
-            && (session.project_id != project || !collaboration::attached_member(c, &session)?)
-        {
-            continue;
-        }
-        let owner = owners
-            .get(&session.id)
-            .ok_or(AppError::StorageUnavailable)?;
-        let stopping = flags.is_stopping(&session);
-        rows.push(owner.text_summary(c, session, stopping)?);
-    }
-    Ok(rows)
 }

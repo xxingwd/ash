@@ -141,11 +141,7 @@ fn rows(
     let mut rows = Rows::default();
     while let Some(row) = query.next().map_err(db)? {
         let session = super::session(row).map_err(db)?;
-        if session.parent_id.is_some()
-            && !row.get::<_, bool>("imported").map_err(db)?
-            && session.config
-                != ash_agent::AgentConfig::new(session.config.model.clone(), None, None)
-        {
+        if !super::collaboration::member_config(&session, row.get("imported").map_err(db)?) {
             continue;
         }
         let live = owners
@@ -417,6 +413,17 @@ impl super::Store {
             })();
             match super::commit_staged(tx, staged) {
                 Ok((value, projects, added, removed, archives, plans)) => {
+                    if archives || !removed.is_empty() || !added.is_empty() {
+                        let mut publication = catalog.lock();
+                        for id in removed
+                            .iter()
+                            .copied()
+                            .chain(added.iter().map(|s| s.session.root_id))
+                            .chain(plans.iter().map(|(id, _)| *id))
+                        {
+                            publication.mark_members(id);
+                        }
+                    }
                     for (id, plan) in plans {
                         owners
                             .get_mut(&id)

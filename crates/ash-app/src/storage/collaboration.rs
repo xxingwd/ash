@@ -79,6 +79,12 @@ pub(super) fn managed_root(c: &Connection, root: SessionId) -> Result<bool> {
     .map_err(db)
 }
 
+pub(super) fn member_config(session: &Session, imported: bool) -> bool {
+    session.parent_id.is_none()
+        || imported
+        || session.config == ash_agent::AgentConfig::new(session.config.model.clone(), None, None)
+}
+
 fn child_creation(c: &Connection, session: &Session, include_imported: bool) -> Result<bool> {
     if session.archived
         || session.parent_id != Some(session.root_id)
@@ -86,8 +92,7 @@ fn child_creation(c: &Connection, session: &Session, include_imported: bool) -> 
     {
         return Ok(false);
     }
-    let standard =
-        session.config == ash_agent::AgentConfig::new(session.config.model.clone(), None, None);
+    let standard = member_config(session, false);
     c.query_row(
         "SELECT NOT EXISTS(SELECT 1 FROM bots WHERE session_id=?1)
          AND ((?3 AND EXISTS(SELECT 1 FROM flat_agent_creations WHERE child_id=?1 AND parent_id=?2))
@@ -337,6 +342,7 @@ impl Store {
                 }
             })?;
             if let Some((mut child, child_row, publication)) = staged {
+                catalog.lock().mark_members(parent_id);
                 catalog.lock().created(child_row);
                 child.publication.bind_catalog(catalog.clone());
                 owners.insert(request.child, child);

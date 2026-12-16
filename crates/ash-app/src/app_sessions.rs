@@ -347,12 +347,7 @@ impl App {
     pub async fn watch_session(&self, scope: BranchScope) -> Result<OpeningWatch> {
         self.ensure_open()?;
         self.store
-            .read_session(
-                scope.session_id,
-                Some(scope.branch_id),
-                self.model_route.clone(),
-                |c, owner, session, stopping| owner.open_text_view(c, session, stopping),
-            )
+            .watch_session(scope, self.model_route.clone())
             .await
     }
 

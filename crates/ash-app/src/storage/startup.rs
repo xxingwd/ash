@@ -37,6 +37,20 @@ impl Owners {
         catalog.lock().flush();
         let (mut detail, roots) = catalog.lock().take_detail_work();
         let flags = control.read();
+        let changes: HashMap<_, _> = detail
+            .iter()
+            .filter_map(|id| {
+                let row = owners.sessions.get(id)?.publication.changed_summary()?;
+                (!roots.contains(&row.session.root_id)).then_some((*id, row))
+            })
+            .collect();
+        if !changes.is_empty() {
+            for (&id, owner) in &mut owners.sessions {
+                if owner.publication.update_members(&changes) {
+                    detail.insert(id);
+                }
+            }
+        }
         for root in roots {
             match super::members::refresh(c, &mut owners.sessions, root, route, &flags, &mut detail)
             {
@@ -214,15 +228,6 @@ fn boot(c: &mut Connection, route: Option<&str>) -> Result<OwnerRegistry> {
             let catalog = CatalogPublication::new();
             for owner in sessions.values_mut() {
                 owner.publication.bind_catalog(catalog.clone());
-            }
-            let roots = query(
-                &tx,
-                "SELECT DISTINCT root_id FROM sessions WHERE parent_id IS NOT NULL",
-                [],
-                |r| id(r, "root_id"),
-            )?;
-            for root in roots {
-                catalog.lock().mark_members(root);
             }
             Some(catalog)
         } else {
