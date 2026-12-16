@@ -4,11 +4,8 @@
 //! It installs each publication after SQL commit and before the job returns.
 //! Storage allocates positions and Item IDs. Transport delivers snapshots in order.
 
-use crate::{storage::db, MessageContentView};
-use ash_core::{
-    AppError, AshError, BranchId, InputMode, ItemId, QueueOrder, SessionId, Submission,
-};
-use rusqlite::{Connection, Transaction};
+use crate::MessageContentView;
+use ash_core::{AppError, BranchId, InputMode, ItemId, QueueOrder, SessionId, Submission};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     num::NonZeroU64,
@@ -821,12 +818,6 @@ impl Commit {
     }
 }
 
-/// Result of staging SQL in a writer job. Both paths can return a typed receipt.
-pub(crate) enum WriteDecision<T> {
-    Commit { value: T, publication: Commit },
-    Rollback(T),
-}
-
 #[derive(Clone)]
 struct State {
     history_head: Option<Position>,
@@ -1623,67 +1614,6 @@ impl SessionPublication {
         Ok(())
     }
 
-    /// Run a flat write inside one serialized `Store::call` job. Stage SQL for
-    /// `scope` and derive `Commit` from the transaction's returned or read rows.
-    /// The closure must not issue outer transaction control or publish anything.
-    /// A successful receipt means COMMIT or explicit rollback completed. After
-    /// `OutcomeUnknown`, rebuild at a durable cut; do not reuse the writer
-    /// connection if it could not return to autocommit.
-    pub fn write<T>(
-        &mut self,
-        connection: &mut Connection,
-        stage: impl FnOnce(
-            &Transaction<'_>,
-            BranchScope,
-        ) -> std::result::Result<WriteDecision<T>, AshError>,
-    ) -> std::result::Result<T, AshError> {
-        self.check_valid()?;
-        let tx = connection.transaction().map_err(db)?;
-        let decision = stage(&tx, self.scope);
-        if tx.is_autocommit() {
-            // A statement or hook may have ended the outer transaction. Do not
-            // infer the outcome solely from seeing autocommit restored.
-            self.invalidate();
-            return Err(AppError::OutcomeUnknown.into());
-        }
-        let (value, publication) = match decision.and_then(|decision| match decision {
-            WriteDecision::Commit { value, publication } => {
-                Ok((value, Some(self.plan_commit(publication)?)))
-            }
-            WriteDecision::Rollback(value) => Ok((value, None)),
-        }) {
-            Ok((value, Some(publication))) => (value, publication),
-            result => {
-                if tx.rollback().is_err() {
-                    self.invalidate();
-                    return Err(AppError::OutcomeUnknown.into());
-                }
-                return result.map(|(value, _)| value);
-            }
-        };
-        let prepared = PreparedCommit::new(self, publication);
-        // Transaction::commit consumes the handle and tries rollback on Drop,
-        // hiding whether the transaction was still active after a COMMIT error.
-        match tx.execute_batch("COMMIT") {
-            Ok(()) => {
-                prepared.committed();
-                Ok(value)
-            }
-            Err(error) if !tx.is_autocommit() && tx.rollback().is_ok() => {
-                prepared.rejected();
-                Err(db(error))
-            }
-            Err(_) => Err(AppError::OutcomeUnknown.into()),
-        }
-    }
-
-    #[cfg(test)]
-    fn prepare_commit(&mut self, commit: Commit) -> Result<PreparedCommit<'_>> {
-        self.check_valid()?;
-        let publication = self.plan_commit(commit)?;
-        Ok(PreparedCommit::new(self, publication))
-    }
-
     pub(crate) fn plan_commit(&self, commit: Commit) -> Result<Publication> {
         let mut state = self.state.clone();
         let mut events = Vec::new();
@@ -1823,44 +1753,6 @@ impl SessionPublication {
 impl Drop for SessionPublication {
     fn drop(&mut self) {
         close_all(&mut self.watches, CloseReason::StorageUnavailable);
-    }
-}
-
-/// A checked transition awaiting a storage result. Dropping it unresolved closes
-/// the watches and prevents more opens on the stale baseline. Rebuild from an
-/// authoritative cut before admitting another watch after uncertainty.
-#[must_use = "resolve the storage outcome before returning to the ordered owner"]
-struct PreparedCommit<'a> {
-    publication: Option<Publication>,
-    owner: &'a mut SessionPublication,
-}
-
-impl<'a> PreparedCommit<'a> {
-    fn new(owner: &'a mut SessionPublication, publication: Publication) -> Self {
-        Self {
-            publication: Some(publication),
-            owner,
-        }
-    }
-
-    /// Call only after storage confirms the matching transaction is durable.
-    fn committed(mut self) {
-        if let Some(publication) = self.publication.take() {
-            self.owner.publish(publication);
-        }
-    }
-
-    /// Discard only when storage confirms the proposed write did not commit.
-    fn rejected(mut self) {
-        self.publication.take();
-    }
-}
-
-impl Drop for PreparedCommit<'_> {
-    fn drop(&mut self) {
-        if self.publication.is_some() {
-            self.owner.invalidate();
-        }
     }
 }
 

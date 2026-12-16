@@ -232,7 +232,7 @@ fn commit_schedule<T>(
     catalog: crate::session_publication::CatalogOwner,
     bot: SessionId,
 ) -> Result<T> {
-    let outcome = super::startup::commit_staged(tx, staged);
+    let outcome = super::commit_staged(tx, staged);
     match &outcome {
         Ok(_) => catalog.lock().schedules_updated(bot),
         Err(AshError::App(AppError::OutcomeUnknown)) => catalog.lock().invalidate(),

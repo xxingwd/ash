@@ -1,4 +1,17 @@
 use super::*;
+use crate::storage::{
+    db,
+    write::{write_session, WriteDecision},
+};
+use ash_core::AshError;
+use rusqlite::Connection;
+
+impl SessionPublication {
+    fn commit(&mut self, commit: Commit) {
+        let plan = self.plan_commit(commit).unwrap();
+        self.publish(plan);
+    }
+}
 use std::{future::Future, task::Poll, time::Duration};
 
 fn position(value: u64) -> Position {
@@ -186,10 +199,7 @@ fn claims_must_match_visible_entries_or_validate_beyond_the_window() {
         next: Some(visible.submission.queue_order),
         entries: vec![visible.clone()],
     };
-    publication
-        .prepare_commit(Commit::Queue(Arc::new(pending)))
-        .unwrap()
-        .committed();
+    publication.commit(Commit::Queue(Arc::new(pending)));
     let claim = |entry| Commit::Execution {
         id: ExecutionId(Uuid::new_v4()),
         change: ExecutionCommit::Start,
@@ -204,21 +214,15 @@ fn claims_must_match_visible_entries_or_validate_beyond_the_window() {
     hidden.submission.queue_order = QueueOrder(2);
     let mut invalid = hidden.clone();
     invalid.submission.original_branch_id = BranchId::new();
-    assert!(publication.prepare_commit(claim(invalid)).is_err());
-    publication
-        .prepare_commit(claim(hidden))
-        .unwrap()
-        .committed();
+    assert!(publication.plan_commit(claim(invalid)).is_err());
+    publication.commit(claim(hidden));
 }
 
 #[tokio::test]
 async fn claim_publishes_the_original_id_with_the_new_queue_only_after_commit() {
     let (mut publication, scope) = fixture(None);
     let entry = entry(scope);
-    publication
-        .prepare_commit(Commit::Queue(queue(2, vec![entry.clone()])))
-        .unwrap()
-        .committed();
+    publication.commit(Commit::Queue(queue(2, vec![entry.clone()])));
     let mut watch = publication.open(scope).unwrap().start_after_snapshot();
     let id = ExecutionId(Uuid::new_v4());
     let commit = |entry| Commit::Execution {
@@ -233,19 +237,16 @@ async fn claim_publishes_the_original_id_with_the_new_queue_only_after_commit() 
     };
     let mut changed = entry.clone();
     changed.mode = InputMode::Steer;
-    assert!(publication.prepare_commit(commit(changed)).is_err());
-    let prepared = publication.prepare_commit(commit(entry.clone())).unwrap();
+    assert!(publication.plan_commit(commit(changed)).is_err());
+    let prepared = publication.plan_commit(commit(entry.clone())).unwrap();
     assert_pending(&mut watch).await;
-    prepared.rejected();
+    drop(prepared);
     let before = publication.open(scope).unwrap();
     assert_eq!(
         before.snapshot().baseline.queue.entries,
         std::slice::from_ref(&entry)
     );
-    publication
-        .prepare_commit(commit(entry.clone()))
-        .unwrap()
-        .committed();
+    publication.commit(commit(entry.clone()));
 
     let delivered = batch(&mut watch).await;
     assert_eq!(delivered.seq, 1);
@@ -277,7 +278,7 @@ async fn invalid_later_commit_neither_changes_prefix_nor_emits_a_partial_batch()
             .unwrap();
     }
     let mut watch = publication.open(scope).unwrap().start_after_snapshot();
-    let attempt = publication.prepare_commit(settle(
+    let attempt = publication.plan_commit(settle(
         id,
         ExecutionCommit::Continue,
         vec![first.clone(), last.clone()],
@@ -288,19 +289,16 @@ async fn invalid_later_commit_neither_changes_prefix_nor_emits_a_partial_batch()
     let reopened = publication.open(scope).unwrap();
     assert_eq!(reopened.snapshot().baseline.history_head, Some(position(2)));
     assert_eq!(reopened.snapshot().baseline.live_items.len(), 3);
-    publication
-        .prepare_commit(settle(
-            id,
-            ExecutionCommit::Continue,
-            vec![first, pending, last],
-        ))
-        .unwrap()
-        .committed();
+    publication.commit(settle(
+        id,
+        ExecutionCommit::Continue,
+        vec![first, pending, last],
+    ));
     assert!(matches!(batch(&mut watch).await.events.as_ref(), [
         Event::MessageEnded(a), Event::MessageEnded(b), Event::MessageEnded(c)
     ] if [a.item.position, b.item.position, c.item.position] == [position(5), position(8), position(10)]));
     assert!(matches!(
-        publication.prepare_commit(Commit::ReserveMessage {
+        publication.plan_commit(Commit::ReserveMessage {
             execution_id: id,
             live: LiveMessage {
                 item: message(6, "past hole"),
@@ -332,14 +330,11 @@ async fn failure_settles_live_message_and_adds_terminal_error_in_one_batch() {
         position: position(9),
         error: ErrorInfo::ProviderUnavailable,
     };
-    publication
-        .prepare_commit(settle(
-            id,
-            ExecutionCommit::Finish(Finish::Failed(error.clone())),
-            vec![partial.clone()],
-        ))
-        .unwrap()
-        .committed();
+    publication.commit(settle(
+        id,
+        ExecutionCommit::Finish(Finish::Failed(error.clone())),
+        vec![partial.clone()],
+    ));
     assert!(matches!(batch(&mut watch).await.events.as_ref(), [
         Event::MessageEnded(Message { item, source: MessageSource::Assistant { incomplete: true } }),
         Event::ErrorAdded(added), Event::ExecutionUpdated(None, _, None),
@@ -358,15 +353,9 @@ async fn failure_settles_live_message_and_adds_terminal_error_in_one_batch() {
 async fn cancellation_without_output_consumes_no_public_position() {
     let id = ExecutionId(Uuid::new_v4());
     let (mut publication, scope) = fixture(Some(id));
-    publication
-        .prepare_commit(Commit::Tail(false))
-        .unwrap()
-        .committed();
+    publication.commit(Commit::Tail(false));
     let mut watch = publication.open(scope).unwrap().start_after_snapshot();
-    publication
-        .prepare_commit(execution(id, ExecutionCommit::Finish(Finish::Cancelled)))
-        .unwrap()
-        .committed();
+    publication.commit(execution(id, ExecutionCommit::Finish(Finish::Cancelled)));
     assert_eq!(
         batch(&mut watch).await.events.as_ref(),
         &[
@@ -379,18 +368,29 @@ async fn cancellation_without_output_consumes_no_public_position() {
     assert_eq!(reopened.snapshot().baseline.history_head, Some(position(2)));
     assert_eq!(reopened.snapshot().baseline.execution_id, None);
     assert!(matches!(
-        publication.prepare_commit(execution(id, ExecutionCommit::Continue)),
+        publication.plan_commit(execution(id, ExecutionCommit::Continue)),
         Err(AppError::Conflict)
     ));
 }
 
 #[tokio::test]
-async fn unresolved_storage_outcome_closes_watches_without_confirmation() {
+async fn premature_commit_invalidates_the_watch_without_publishing() {
     let (mut publication, scope) = fixture(None);
     let opening = publication.open(scope).unwrap();
     let watch_id = opening.snapshot().watch_id;
     let mut watch = opening.start_after_snapshot();
-    drop(publication.prepare_commit(Commit::Tail(false)).unwrap());
+    let mut c = Connection::open_in_memory().unwrap();
+    let result = write_session(&mut c, &mut publication, |tx, _| {
+        tx.execute_batch("COMMIT").map_err(db)?;
+        Ok(WriteDecision::Commit {
+            value: (),
+            publication: Commit::Tail(false),
+        })
+    });
+    assert!(matches!(
+        result,
+        Err(AshError::App(AppError::OutcomeUnknown))
+    ));
 
     assert_eq!(
         receive(&mut watch).await,
@@ -414,10 +414,7 @@ async fn a_full_mailbox_closes_only_its_watch() {
     let mut slow = opening.start_after_snapshot();
     let mut fast = publication.open(scope).unwrap().start_after_snapshot();
     for index in 0..=MAILBOX_BATCHES {
-        publication
-            .prepare_commit(Commit::Tail(index % 2 == 1))
-            .unwrap()
-            .committed();
+        publication.commit(Commit::Tail(index % 2 == 1));
         assert_eq!(batch(&mut fast).await.seq, index as u64 + 1);
     }
     assert_eq!(
@@ -488,7 +485,7 @@ async fn oversized_batch_is_rejected_without_advancing_the_head() {
     let mut watch = publication.open(scope).unwrap().start_after_snapshot();
     let items = vec![message(3, "oversized"); MAX_RECORDS + 1];
     assert!(matches!(
-        publication.prepare_commit(settle(id, ExecutionCommit::Continue, items)),
+        publication.plan_commit(settle(id, ExecutionCommit::Continue, items)),
         Err(AppError::PayloadTooLarge)
     ));
     assert_pending(&mut watch).await;
@@ -511,27 +508,25 @@ async fn explicit_sqlite_rollback_does_not_advance_the_watch() {
         .execute_batch("CREATE TABLE writes(value INTEGER)")
         .unwrap();
     let mut watch = publication.open(scope).unwrap().start_after_snapshot();
-    let value = publication
-        .write(&mut connection, |tx, _| {
-            tx.execute("INSERT INTO writes VALUES (1)", [])
-                .map_err(crate::storage::db)?;
-            Ok(WriteDecision::Rollback("abandoned"))
-        })
-        .unwrap();
+    let value = write_session(&mut connection, &mut publication, |tx, _| {
+        tx.execute("INSERT INTO writes VALUES (1)", [])
+            .map_err(crate::storage::db)?;
+        Ok(WriteDecision::Rollback("abandoned"))
+    })
+    .unwrap();
     assert_eq!(value, "abandoned");
     let count: i64 = connection
         .query_row("SELECT count(*) FROM writes", [], |row| row.get(0))
         .unwrap();
     assert_eq!(count, 0);
     assert_pending(&mut watch).await;
-    publication
-        .write(&mut connection, |_, _| {
-            Ok(WriteDecision::Commit {
-                value: (),
-                publication: Commit::Tail(false),
-            })
+    write_session(&mut connection, &mut publication, |_, _| {
+        Ok(WriteDecision::Commit {
+            value: (),
+            publication: Commit::Tail(false),
         })
-        .unwrap();
+    })
+    .unwrap();
     assert_eq!(batch(&mut watch).await.seq, 1);
 }
 
@@ -548,7 +543,7 @@ async fn invalid_publication_rolls_back_the_sql_rows() {
     let mut watch = publication.open(scope).unwrap().start_after_snapshot();
 
     for (requested, expected) in [(0, Err(AppError::Conflict)), (2, Ok(()))] {
-        let result = publication.write(&mut connection, |tx, _| {
+        let result = write_session(&mut connection, &mut publication, |tx, _| {
             let version = tx
                 .query_row(
                     "UPDATE queue_state SET version=?1 RETURNING version",
@@ -650,7 +645,7 @@ fn write_open_tail(
     publication: &mut SessionPublication,
     connection: &mut Connection,
 ) -> std::result::Result<(), AshError> {
-    publication.write(connection, |tx, _| {
+    write_session(connection, publication, |tx, _| {
         let closed = tx
             .query_row("INSERT INTO tail VALUES (0) RETURNING closed", [], |row| {
                 row.get(0)
@@ -714,7 +709,7 @@ async fn interleaved_live_outputs_settle_in_position_order() {
             item: tool.clone(),
         },
     ] {
-        owner.prepare_commit(commit).unwrap().committed();
+        owner.commit(commit);
     }
     owner
         .publish_live(execution_id, LiveUpdate::ToolRunning(tool.id))
@@ -749,19 +744,16 @@ async fn interleaved_live_outputs_settle_in_position_order() {
         }),
     };
     assert!(owner
-        .prepare_commit(settle(vec![ConfirmedOutput::Message(
+        .plan_commit(settle(vec![ConfirmedOutput::Message(
             output_message.clone()
         )]))
         .is_err());
-    owner
-        .prepare_commit(settle(vec![
-            ConfirmedOutput::Reasoning(reason(first.clone())),
-            ConfirmedOutput::Message(output_message.clone()),
-            ConfirmedOutput::Reasoning(reason(second.clone())),
-            ConfirmedOutput::Tool(done_tool.clone()),
-        ]))
-        .unwrap()
-        .committed();
+    owner.commit(settle(vec![
+        ConfirmedOutput::Reasoning(reason(first.clone())),
+        ConfirmedOutput::Message(output_message.clone()),
+        ConfirmedOutput::Reasoning(reason(second.clone())),
+        ConfirmedOutput::Tool(done_tool.clone()),
+    ]));
     let events = batch(&mut watch).await.events;
     assert!(matches!(&events[0], Event::ReasoningEnded(item) if item.item == first));
     assert!(matches!(&events[1], Event::MessageEnded(item) if *item == output_message));
@@ -783,13 +775,10 @@ async fn pending_output_limit_leaves_room_for_error_and_close() {
             preview: "thought".into(),
             elapsed_seconds: 0,
         };
-        owner
-            .prepare_commit(Commit::ReserveReasoning {
-                execution_id,
-                live: live.clone(),
-            })
-            .unwrap()
-            .committed();
+        owner.commit(Commit::ReserveReasoning {
+            execution_id,
+            live: live.clone(),
+        });
         output.push(ConfirmedOutput::Reasoning(ConfirmedReasoning {
             item: live,
             incomplete: true,
@@ -803,31 +792,28 @@ async fn pending_output_limit_leaves_room_for_error_and_close() {
         elapsed_seconds: 0,
     };
     assert!(matches!(
-        owner.prepare_commit(Commit::ReserveReasoning {
+        owner.plan_commit(Commit::ReserveReasoning {
             execution_id,
             live: overflow.clone()
         }),
         Err(AppError::PayloadTooLarge)
     ));
     let mut watch = owner.open(scope).unwrap().start_after_snapshot();
-    owner
-        .prepare_commit(Commit::SettleOutput {
-            execution_id,
-            items: output,
-            next: Box::new(Commit::Execution {
-                id: execution_id,
-                change: ExecutionCommit::Finish(Finish::Failed(ErrorItem {
-                    id: ItemId::new(),
-                    position: overflow.position,
-                    break_before: false,
-                    error: ErrorInfo::ExecutionFailed,
-                })),
-                inputs: vec![],
-                queue: None,
-            }),
-        })
-        .unwrap()
-        .committed();
+    owner.commit(Commit::SettleOutput {
+        execution_id,
+        items: output,
+        next: Box::new(Commit::Execution {
+            id: execution_id,
+            change: ExecutionCommit::Finish(Finish::Failed(ErrorItem {
+                id: ItemId::new(),
+                position: overflow.position,
+                break_before: false,
+                error: ErrorInfo::ExecutionFailed,
+            })),
+            inputs: vec![],
+            queue: None,
+        }),
+    });
     assert!(batch(&mut watch).await.events.len() <= MAX_RECORDS);
 }
 

@@ -82,13 +82,26 @@ impl SessionOwner {
         name: String,
     ) -> Result<()> {
         self.check_streaming(execution)?;
-        let item = self.publication.write(c, |tx, scope| {
+        let item = write_session(c, &mut self.publication, |tx, scope| {
             let position = reserve_output(tx, scope, &active_branch(tx, scope, execution)?, id)?;
             tx.execute("INSERT INTO items(id,session_id,branch_id,kind,visibility,body) VALUES (?1,?2,?3,'tool','private','null')",
                 params![id.to_string(), scope.session_id.to_string(), scope.branch_id.to_string()]).map_err(db)?;
             let name: Arc<str> = name.into();
-            let item = ToolItem { id, position, break_before: false, call_id, preview: name.clone(), name };
-            Ok(WriteDecision::Commit { value: item.clone(), publication: Commit::ReserveTool { execution_id: execution, item } })
+            let item = ToolItem {
+                id,
+                position,
+                break_before: false,
+                call_id,
+                preview: name.clone(),
+                name,
+            };
+            Ok(WriteDecision::Commit {
+                value: item.clone(),
+                publication: Commit::ReserveTool {
+                    execution_id: execution,
+                    item,
+                },
+            })
         })?;
         self.run.tools.push(ToolDraft { item, input: None });
         Ok(())

@@ -4,9 +4,9 @@
 //! only after a confirmed commit.
 
 use super::{
-    bot_management, bots, db, get_project, get_session, id, project, query, session_access,
-    session_controls, session_retirement, set_session_archived_in, startup::commit_staged,
-    LiveControl, Result,
+    bot_management, bots, commit_staged, db, get_project, get_session, id, project, query,
+    session_access, session_controls, session_retirement, set_session_archived_in, LiveControl,
+    Result,
 };
 use crate::{
     session::SessionOwner, session_publication::SessionSummary, Project, Session,
@@ -391,7 +391,7 @@ impl super::Store {
                 }
                 Ok((value, cut, plans))
             })();
-            match super::startup::commit_staged(tx, staged) {
+            match super::commit_staged(tx, staged) {
                 Ok((value, cut, plans)) => {
                     catalog.lock().reconcile(cut);
                     for (id, plan) in plans {

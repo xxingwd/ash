@@ -1,10 +1,8 @@
 //! Delete a settled Bot Web root and its direct managed children. Stop is separate.
 use super::{
-    catalog, collaboration, db,
+    catalog, collaboration, commit_staged, db,
     dispatch::{self, DispatchState},
-    get_session, query, session_access, session_controls,
-    startup::commit_staged,
-    workspaces, Result, Store,
+    get_session, query, session_access, session_controls, workspaces, Result, Store,
 };
 use ash_core::{AppError, AshError, SessionId};
 use rusqlite::{params, OptionalExtension, Transaction};

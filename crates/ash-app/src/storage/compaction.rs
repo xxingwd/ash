@@ -119,7 +119,7 @@ impl SessionOwner {
         }
         let execution = ExecutionId(Uuid::new_v4());
         let item_id = ItemId::new();
-        let prepared = self.publication.write(c, |tx, scope| {
+        let prepared = write_session(c, &mut self.publication, |tx, scope| {
             let current = branch(tx, scope)?;
             let Some((covered, through, plan)) = plan(tx, scope, &current, &model, start)? else {
                 return Ok(WriteDecision::Rollback(None));
@@ -130,8 +130,23 @@ impl SessionOwner {
             tx.execute("INSERT INTO items(id,session_id,branch_id,kind,visibility,body) VALUES (?1,?2,?3,'summary','private','null')",
                 params![item_id.to_string(), scope.session_id.to_string(), scope.branch_id.to_string()]).map_err(db)?;
             let break_before = boundaries::after_close(tx, scope, Some(covered))?;
-            let item = SummaryItem { id: item_id, position, phase: SummaryPhase::Running, break_before };
-            let publication = summary::decorate(tx, scope, Commit::StartSummary { execution_id: execution, item: item.clone() }, self.text_summaries, None, false)?;
+            let item = SummaryItem {
+                id: item_id,
+                position,
+                phase: SummaryPhase::Running,
+                break_before,
+            };
+            let publication = summary::decorate(
+                tx,
+                scope,
+                Commit::StartSummary {
+                    execution_id: execution,
+                    item: item.clone(),
+                },
+                self.text_summaries,
+                None,
+                false,
+            )?;
             let values = plan.prefix.effective_context().into_updates();
             let system = if plan.prefix.baseline().is_some() {
                 ash_core::render_system(&values)
@@ -213,16 +228,40 @@ impl SessionOwner {
             ),
         };
         let elapsed_ms = self.execution_elapsed_ms()?;
-        self.publication.write(c, |tx, scope| {
+        write_session(c, &mut self.publication, |tx, scope| {
             let mut branch = active_branch(tx, scope, execution)?;
-            if branch.head != Some(draft.covered) || branch.history_head != Some(draft.through) { return Err(AppError::Conflict.into()); }
+            if branch.head != Some(draft.covered) || branch.history_head != Some(draft.through) {
+                return Err(AppError::Conflict.into());
+            }
             let item = persist(tx, scope, &mut branch, draft, body, phase)?;
-            append_mark(tx, scope, &branch, execution, "closed", Some(mark), elapsed_ms)?;
+            append_mark(
+                tx,
+                scope,
+                &branch,
+                execution,
+                "closed",
+                Some(mark),
+                elapsed_ms,
+            )?;
             tx.execute("UPDATE sessions SET execution_id=NULL,execution_branch_id=NULL,started_at=NULL,last_result=?2 WHERE id=?1",
                 params![scope.session_id.to_string(), last]).map_err(db)?;
             summary::record_usage(tx, scope, usage)?;
-            let publication = summary::decorate(tx, scope, Commit::EndSummary { execution_id: execution, item }.with_elapsed(elapsed_ms), self.text_summaries, None, false)?;
-            Ok(WriteDecision::Commit { value: (), publication })
+            let publication = summary::decorate(
+                tx,
+                scope,
+                Commit::EndSummary {
+                    execution_id: execution,
+                    item,
+                }
+                .with_elapsed(elapsed_ms),
+                self.text_summaries,
+                None,
+                false,
+            )?;
+            Ok(WriteDecision::Commit {
+                value: (),
+                publication,
+            })
         })?;
         self.run = ExecutionState::default();
         Ok(phase)
@@ -244,9 +283,10 @@ impl SessionOwner {
         if self.run.compaction.is_some() || matches!(self.run.inbox, Inbox::Closed) {
             return Err(AppError::Conflict.into());
         }
-        let draft = self.publication.write(c, |tx, scope| {
+        let draft = write_session(c, &mut self.publication, |tx, scope| {
             let branch = active_branch(tx, scope, execution)?;
-            if branch.head != Some(covered) || branch.history_head != Some(through)
+            if branch.head != Some(covered)
+                || branch.history_head != Some(through)
                 || span(tx, scope, covered)?.owner != scope.branch_id
                 || through > covered.position
             {
@@ -256,9 +296,17 @@ impl SessionOwner {
             let position = reserve_output(tx, scope, &branch, id)?;
             tx.execute("INSERT INTO items(id,session_id,branch_id,kind,visibility,body) VALUES (?1,?2,?3,'summary','private','null')",
                 params![id.to_string(), scope.session_id.to_string(), scope.branch_id.to_string()]).map_err(db)?;
-            let item = SummaryItem { id, position, phase: SummaryPhase::Running, break_before: false };
+            let item = SummaryItem {
+                id,
+                position,
+                phase: SummaryPhase::Running,
+                break_before: false,
+            };
             Ok(WriteDecision::Commit {
-                publication: Commit::StartLiveSummary { execution_id: execution, item: item.clone() },
+                publication: Commit::StartLiveSummary {
+                    execution_id: execution,
+                    item: item.clone(),
+                },
                 value: Draft {
                     item,
                     covered,
@@ -317,7 +365,7 @@ impl SessionOwner {
                 LiveCompletion::Cancelled => (Body::LiveCancelled, SummaryPhase::Cancelled),
             }
         };
-        self.publication.write(c, |tx, scope| {
+        write_session(c, &mut self.publication, |tx, scope| {
             let mut branch = active_branch(tx, scope, execution)?;
             if branch.head != Some(draft.covered) || branch.history_head != Some(draft.through) {
                 return Err(AppError::Conflict.into());

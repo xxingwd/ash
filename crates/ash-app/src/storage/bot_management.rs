@@ -1,7 +1,7 @@
 //! Management of the Bot's own Web root. No external-thread or Turn lookup.
 use super::{
-    catalog, collaboration, db, decode, dispatch, encode, get_project, get_session, id, integer,
-    query, session_access, session_controls, startup::commit_staged, workspaces, Result, Store,
+    catalog, collaboration, commit_staged, db, decode, dispatch, encode, get_project, get_session,
+    id, integer, query, session_access, session_controls, workspaces, Result, Store,
 };
 use crate::{
     bots::BotMutation, session::SessionOwner, session_publication::SessionSummary,

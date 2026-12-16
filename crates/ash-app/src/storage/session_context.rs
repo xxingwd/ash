@@ -167,7 +167,7 @@ impl SessionOwner {
             },
             effect,
         };
-        self.publication.write(c, |tx, scope| {
+        write_session(c, &mut self.publication, |tx, scope| {
             let mut branch = active_branch(tx, scope, execution)?;
             let head = branch.head.ok_or(AppError::Conflict)?;
             let claimed: bool = tx
@@ -287,7 +287,7 @@ impl SessionOwner {
         if matches!(self.run.inbox, Inbox::Reserved(_)) {
             return Err(AppError::Conflict.into());
         }
-        self.publication.write(c, |tx, scope| {
+        write_session(c, &mut self.publication, |tx, scope| {
             let mut branch = active_branch(tx, scope, execution)?;
             let previous_position = branch.head.ok_or(AppError::Conflict)?.position;
             let publication = Commit::Execution {

@@ -293,7 +293,7 @@ impl Store {
                 schedules::prune(&tx, value.id)?;
                 Ok(Some((run, staged)))
             })();
-            match super::startup::commit_staged(tx, staged) {
+            match super::commit_staged(tx, staged) {
                 Ok(Some((run, staged))) => {
                     if let Some(plan) = staged.publication {
                         owner.publication.publish(plan);
@@ -798,7 +798,7 @@ impl Store {
                 schedules::insert_run(&tx, value.id, &run)?;
                 Ok(Some((due, workspace)))
             })();
-            match super::startup::commit_staged(tx, staged) {
+            match super::commit_staged(tx, staged) {
                 Ok(Some((due, workspace))) => {
                     let token = ash_core::CancellationToken::new();
                     tokens.lock().insert(value.id, token.clone());
@@ -876,7 +876,7 @@ impl Store {
                 schedules::prune(&tx, started.id)?;
                 Ok(Some(publication))
             })();
-            match super::startup::commit_staged(tx, staged) {
+            match super::commit_staged(tx, staged) {
                 Ok(Some(Some(staged))) => {
                     if let Some(plan) = staged.publication {
                         owners.get_mut(&started.bot_id).ok_or(AppError::StorageUnavailable)?.publication.publish(plan);

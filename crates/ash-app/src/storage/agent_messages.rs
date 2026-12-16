@@ -1,9 +1,7 @@
 //! Trusted same-root message; the target Item is the immutable receipt.
 use super::{
     collaboration::{self, ChildSource},
-    db, dispatch, get_session, session,
-    startup::commit_staged,
-    Result, Store,
+    commit_staged, db, dispatch, get_session, session, Result, Store,
 };
 use crate::session_publication::BranchScope;
 use ash_core::{AppError, AshError, Input, ItemId};

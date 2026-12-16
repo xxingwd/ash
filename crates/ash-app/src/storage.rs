@@ -17,6 +17,7 @@ mod session_controls;
 mod session_retirement;
 mod startup;
 mod workspaces;
+pub(crate) mod write;
 use crate::{Project, Session};
 use ash_core::{AppError, AshError, BranchId, ProjectId, SessionId};
 use rusqlite::{params, Connection, OptionalExtension, Row};
@@ -28,6 +29,7 @@ use std::{
     thread,
 };
 use tokio::sync::{mpsc, oneshot, RwLock};
+use write::commit_staged;
 pub(crate) type Result<T> = std::result::Result<T, AshError>;
 pub(super) fn db(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> AshError {
     AshError::Storage(error.into())

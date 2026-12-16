@@ -1,6 +1,6 @@
 //! Recover execution state and seed the writer's session registry after database preflight.
 
-use super::{db, id, query, LiveControl, Result, Store};
+use super::{commit_staged, db, id, query, LiveControl, Result, Store};
 use crate::{
     session::SessionOwner,
     session_publication::{BranchScope, CatalogOwner, CatalogPublication},
@@ -239,24 +239,6 @@ fn boot(c: &mut Connection, route: Option<&str>) -> Result<OwnerRegistry> {
         })
     })();
     commit_staged(tx, staged)
-}
-
-pub(super) fn commit_staged<T>(tx: Transaction<'_>, staged: Result<T>) -> Result<T> {
-    if tx.is_autocommit() {
-        return Err(AppError::OutcomeUnknown.into());
-    }
-    let owners = match staged {
-        Ok(owners) => owners,
-        Err(error) => {
-            tx.rollback().map_err(|_| AppError::OutcomeUnknown)?;
-            return Err(error);
-        }
-    };
-    match tx.execute_batch("COMMIT") {
-        Ok(()) => Ok(owners),
-        Err(error) if !tx.is_autocommit() && tx.rollback().is_ok() => Err(db(error)),
-        Err(_) => Err(AppError::OutcomeUnknown.into()),
-    }
 }
 
 #[cfg(test)]

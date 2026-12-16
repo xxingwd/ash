@@ -1,7 +1,7 @@
 //! Durable control facts for the active session owners. The Runtime owns waits
 //! and cancellation; the writer owns membership, grants and publication.
 
-use super::{db, dispatch, id, query, startup::commit_staged, LiveControl, Result, Store};
+use super::{commit_staged, db, dispatch, id, query, LiveControl, Result, Store};
 use crate::session::{SessionOwner, START_INPUTS};
 use ash_core::{AppError, AshError, SessionId};
 use rusqlite::{Connection, OptionalExtension};

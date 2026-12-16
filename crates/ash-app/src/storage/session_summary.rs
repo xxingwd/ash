@@ -1,7 +1,7 @@
 //! Derive session summaries from the selected branch and current execution.
 use super::{
     branch, db, id, integer, result, span, BranchScope, Commit, Connection, MessageText, Result,
-    SessionStatus, SessionSummary, Usage, WriteDecision,
+    SessionStatus, SessionSummary, Usage,
 };
 use crate::{
     preview::PREVIEW_CHARS,
@@ -28,21 +28,6 @@ pub(super) fn decorate(
         commit: Box::new(commit),
         summary,
     })
-}
-
-pub(super) fn stage<T>(
-    c: &Connection,
-    scope: BranchScope,
-    decision: WriteDecision<T>,
-    enabled: bool,
-) -> Result<WriteDecision<T>> {
-    match decision {
-        WriteDecision::Commit { value, publication } => Ok(WriteDecision::Commit {
-            value,
-            publication: decorate(c, scope, publication, enabled, None, false)?,
-        }),
-        rollback => Ok(rollback),
-    }
 }
 
 fn usage(c: &Connection, scope: BranchScope) -> Result<Usage> {

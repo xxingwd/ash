@@ -1,12 +1,13 @@
 //! Selected branch, execution and publication state owned by the serialized Store writer.
 
+use super::write::{write_session, WriteDecision};
 use super::{db, id, integer, natural, optional_id, DispatchState, Result};
 use crate::session_publication::{
     content_bytes, validate_content, AgentFinished, AgentReference, Baseline, BranchScope, Commit,
     ConfirmedMessage, ConfirmedOutput, ConfirmedReasoning, ErrorInfo, ErrorItem, ExecutionCommit,
     ExecutionId, ExecutionResult, Finish, InputClaim, InputSource, LiveMessage, LiveUpdate,
     Message, MessageSource, MessageText, OpeningWatch, Position, Publication, Queue, QueueEntry,
-    Reasoning, RetryState, SessionPublication, SessionStatus, SessionSummary, Text, WriteDecision,
+    Reasoning, RetryState, SessionPublication, SessionStatus, SessionSummary, Text,
     MAX_REASONING_PREVIEW_BYTES, MAX_TEXT_BYTES,
 };
 use crate::{Attachment, MessageContentView};
@@ -438,7 +439,7 @@ impl SessionOwner {
         }
         let summaries = self.text_summaries;
         let current = self.publication.latest_message().cloned();
-        self.publication.write(c, |tx, scope| {
+        write_session(c, &mut self.publication, |tx, scope| {
             let submitted = super::now();
             let Some((selected, wake)) =
                 enqueue_user(tx, scope, item, input, mode, &submitted, summaries)?
@@ -497,14 +498,30 @@ impl SessionOwner {
             return Err(AppError::Conflict.into());
         }
         let current = self.publication.latest_message().cloned();
-        self.publication.write(c, |tx, scope| {
+        write_session(c, &mut self.publication, |tx, scope| {
             let branch = active_branch(tx, scope, execution)?;
             let previous = tx.query_row("SELECT promoted_for FROM queue WHERE session_id=?1 AND branch_id=?2 AND item_id=?3 AND mode='followup'",
                 params![scope.session_id.to_string(), scope.branch_id.to_string(), item.to_string()],
                 |r| optional_id::<Uuid>(r, "promoted_for")).optional().map_err(db)?.ok_or(AppError::Conflict)?;
-            if previous == Some(execution.0) { return Ok(WriteDecision::Rollback(())); }
-            tx.execute("UPDATE queue SET promoted_for=?2 WHERE item_id=?1", params![item.to_string(), execution.0.to_string()]).map_err(db)?;
-            Ok(WriteDecision::Commit { value: (), publication: queue_commit(tx, scope, branch, self.text_summaries, current.as_ref(), false)? })
+            if previous == Some(execution.0) {
+                return Ok(WriteDecision::Rollback(()));
+            }
+            tx.execute(
+                "UPDATE queue SET promoted_for=?2 WHERE item_id=?1",
+                params![item.to_string(), execution.0.to_string()],
+            )
+            .map_err(db)?;
+            Ok(WriteDecision::Commit {
+                value: (),
+                publication: queue_commit(
+                    tx,
+                    scope,
+                    branch,
+                    self.text_summaries,
+                    current.as_ref(),
+                    false,
+                )?,
+            })
         })
     }
 
@@ -623,13 +640,12 @@ impl SessionOwner {
         }
         let execution = ExecutionId(Uuid::new_v4());
         let summaries = self.text_summaries;
-        let (claim, input, prefix) = self.publication.write(c, |tx, scope| {
-            summary::stage(
-                tx,
-                scope,
-                start(tx, scope, execution, item, prepare)?,
-                summaries,
-            )
+        let (claim, input, prefix) = write_session(c, &mut self.publication, |tx, scope| {
+            let (value, commit) = start(tx, scope, execution, item, prepare)?;
+            Ok(WriteDecision::Commit {
+                value,
+                publication: summary::decorate(tx, scope, commit, summaries, None, false)?,
+            })
         })?;
         self.run.started = Some(std::time::Instant::now());
         Ok((execution, claim, input, prefix))
@@ -643,24 +659,35 @@ impl SessionOwner {
         at: Position,
     ) -> Result<()> {
         self.check_streaming(execution)?;
-        self.publication.write(c, |tx, scope| {
+        write_session(c, &mut self.publication, |tx, scope| {
             let branch = active_branch(tx, scope, execution)?;
             let head = branch.head.ok_or(AppError::Conflict)?;
-            if successor(head.position)? != integer(branch.next_position.get())? || span(tx, scope, head)?.owner != scope.branch_id
-                || (head.position != at && !context::precedes_acceptance(tx, scope, at, head, execution)?)
+            if successor(head.position)? != integer(branch.next_position.get())?
+                || span(tx, scope, head)?.owner != scope.branch_id
+                || (head.position != at
+                    && !context::precedes_acceptance(tx, scope, at, head, execution)?)
             {
                 return Err(AppError::Conflict.into());
             }
             let updated = tx.execute("UPDATE sessions SET consumed_through=?2 WHERE id=?1 AND consumed_through IS NULL",
                 params![scope.session_id.to_string(), integer(at.get())?]).map_err(db)?;
-            if updated != 1 { return Err(AppError::Conflict.into()); }
-            let accepted = append_mark(tx, scope, &branch, execution, "input_accepted", None, None)?;
+            if updated != 1 {
+                return Err(AppError::Conflict.into());
+            }
+            let accepted =
+                append_mark(tx, scope, &branch, execution, "input_accepted", None, None)?;
             if head.position != at {
                 model_history::validate_context_replay(tx, scope, accepted, execution, at)?;
             }
-            Ok(WriteDecision::Commit { value: (), publication: Commit::Execution {
-                id: execution, change: ExecutionCommit::Continue, inputs: vec![], queue: None,
-            } })
+            Ok(WriteDecision::Commit {
+                value: (),
+                publication: Commit::Execution {
+                    id: execution,
+                    change: ExecutionCommit::Continue,
+                    inputs: vec![],
+                    queue: None,
+                },
+            })
         })
     }
 
@@ -734,8 +761,8 @@ impl SessionOwner {
         }
         let summaries = self.text_summaries;
         let elapsed_ms = self.execution_elapsed_ms()?;
-        let settled = self.publication.write(c, |tx, scope| {
-            let decision = finish(tx, scope, execution, drafts, outcome, elapsed_ms)?;
+        let settled = write_session(c, &mut self.publication, |tx, scope| {
+            let commit = finish(tx, scope, execution, drafts, outcome, elapsed_ms)?;
             if provider_bound {
                 // Record the private boundary, not the provider's opaque bytes.
                 tx.execute("UPDATE branches SET provider_floor=COALESCE(provider_floor, head_position) WHERE session_id=?1 AND id=?2",
@@ -746,14 +773,22 @@ impl SessionOwner {
                     summary::record_usage(tx, scope, usage)?;
                 }
             }
-            let WriteDecision::Commit { publication, .. } = summary::stage(tx, scope, decision, summaries)? else {
-                return Err(AppError::Conflict.into());
-            };
-            let report = parent.as_ref().map(|(owner, stopping)| {
-                let report = AgentFinished { session_id: scope.session_id, execution_id: execution, result: outcome };
-                owner.stage_report(tx, report, self.run.confirmed_reply.as_deref(), *stopping)
-            }).transpose()?;
-            Ok(WriteDecision::Commit { value: report, publication })
+            let publication = summary::decorate(tx, scope, commit, summaries, None, false)?;
+            let report = parent
+                .as_ref()
+                .map(|(owner, stopping)| {
+                    let report = AgentFinished {
+                        session_id: scope.session_id,
+                        execution_id: execution,
+                        result: outcome,
+                    };
+                    owner.stage_report(tx, report, self.run.confirmed_reply.as_deref(), *stopping)
+                })
+                .transpose()?;
+            Ok(WriteDecision::Commit {
+                value: report,
+                publication,
+            })
         });
         let wake = match (parent, settled) {
             (Some((owner, _)), Ok(Some((plan, wake)))) => {
@@ -784,7 +819,7 @@ impl SessionOwner {
     ) -> Result<Position> {
         self.check_streaming(execution)?;
         let summaries = self.text_summaries;
-        self.publication.write(c, |tx, scope| {
+        write_session(c, &mut self.publication, |tx, scope| {
             let at = reserve_output(tx, scope, &active_branch(tx, scope, execution)?, id)?;
             let item = MessageText {
                 id,
@@ -946,7 +981,7 @@ impl SessionOwner {
         } else {
             ExecutionCommit::Continue
         };
-        let boundary = self.publication.write(c, |tx, scope| {
+        let boundary = write_session(c, &mut self.publication, |tx, scope| {
             let mut branch = active_branch(tx, scope, execution)?;
             summary::record_usage(tx, scope, response.usage_delta)?;
             let items = persist_output(tx, scope, &mut branch, drafts, end)?;
@@ -1021,7 +1056,7 @@ impl SessionOwner {
         if drafts.is_empty() && matches!(change, ExecutionCommit::Continue) {
             return Ok(());
         }
-        self.publication.write(c, |tx, scope| {
+        write_session(c, &mut self.publication, |tx, scope| {
             let mut branch = active_branch(tx, scope, execution)?;
             let items = persist_output(
                 tx,
@@ -1059,12 +1094,18 @@ impl SessionOwner {
         self.check_streaming(execution)?;
         check_reasoning_size(text.len())?;
         let started = std::time::Instant::now();
-        let item = self.publication.write(c, |tx, scope| {
+        let item = write_session(c, &mut self.publication, |tx, scope| {
             let position = reserve_output(tx, scope, &active_branch(tx, scope, execution)?, id)?;
             // Reserve the global identity without storing or positioning a live body.
             tx.execute("INSERT INTO items(id,session_id,branch_id,kind,visibility,body) VALUES (?1,?2,?3,'reasoning','private','null')",
                 params![id.to_string(), scope.session_id.to_string(), scope.branch_id.to_string()]).map_err(db)?;
-            let item = Reasoning { id, position, break_before: false, preview: reasoning_preview(&text), elapsed_seconds: 0 };
+            let item = Reasoning {
+                id,
+                position,
+                break_before: false,
+                preview: reasoning_preview(&text),
+                elapsed_seconds: 0,
+            };
             Ok(WriteDecision::Commit {
                 value: item.clone(),
                 publication: Commit::ReserveReasoning {
@@ -1270,7 +1311,7 @@ impl SessionOwner {
         if !matches!(&self.run.inbox, Inbox::Reserved(ids) if ids == inputs) {
             return Err(AppError::Conflict.into());
         }
-        self.publication.write(c, |tx, scope| {
+        write_session(c, &mut self.publication, |tx, scope| {
             let mut branch = active_branch(tx, scope, execution)?;
             if branch.dispatch.is_paused() {
                 return Err(AshError::Cancelled);
@@ -1327,15 +1368,17 @@ impl SessionOwner {
                 context::validate_accepted(tx, scope, &branch, execution)?;
                 publication = context::with_update(publication, execution, item);
             }
-            summary::stage(
-                tx,
-                scope,
-                WriteDecision::Commit {
-                    value: (),
+            Ok(WriteDecision::Commit {
+                value: (),
+                publication: summary::decorate(
+                    tx,
+                    scope,
                     publication,
-                },
-                self.text_summaries,
-            )
+                    self.text_summaries,
+                    None,
+                    false,
+                )?,
+            })
         })?;
         self.run.inbox = Inbox::Open;
         Ok(())
@@ -1422,7 +1465,7 @@ impl SessionOwner {
             return Err(AppError::Busy.into());
         }
         let current = self.publication.latest_message().cloned();
-        self.publication.write(c, |tx, scope| {
+        write_session(c, &mut self.publication, |tx, scope| {
             let receipt = submitted_input(tx, scope, item, None)?;
             let removed = tx
                 .execute(
@@ -1481,7 +1524,7 @@ impl SessionOwner {
 
     fn pause_unprojectable(&mut self, c: &mut Connection) -> Result<()> {
         let current = self.publication.latest_message().cloned();
-        self.publication.write(c, |tx, scope| {
+        write_session(c, &mut self.publication, |tx, scope| {
             let mut branch = branch(tx, scope)?;
             if !super::dispatch::update(
                 tx,
@@ -2169,7 +2212,7 @@ fn start<T>(
     execution: ExecutionId,
     item: ItemId,
     prepare: impl FnOnce(&Connection, BranchScope, Option<Cut>, &Input) -> Result<T>,
-) -> Result<WriteDecision<(ClaimedInput, Input, T)>> {
+) -> Result<((ClaimedInput, Input, T), Commit)> {
     let mut branch = branch(tx, scope)?;
     if branch.execution.is_some() || !branch.dispatch.is_enabled() {
         return Err(AppError::Busy.into());
@@ -2193,10 +2236,7 @@ fn start<T>(
         inputs: vec![message],
         queue: Some(queue(tx, scope, &branch)?),
     };
-    Ok(WriteDecision::Commit {
-        value: (claim, input, prefix),
-        publication,
-    })
+    Ok(((claim, input, prefix), publication))
 }
 
 fn queued_input(c: &Connection, scope: BranchScope, entry: &QueueEntry) -> Result<Input> {
@@ -2687,7 +2727,7 @@ fn finish(
     drafts: Vec<OutputDraft<'_>>,
     outcome: ExecutionOutcome,
     elapsed_ms: Option<u64>,
-) -> Result<WriteDecision<()>> {
+) -> Result<Commit> {
     let mut branch = active_branch(tx, scope, execution)?;
     let items = persist_output(
         tx,
@@ -2753,10 +2793,7 @@ fn finish(
             queue,
         },
     );
-    Ok(WriteDecision::Commit {
-        value: (),
-        publication: publication.with_elapsed(elapsed_ms),
-    })
+    Ok(publication.with_elapsed(elapsed_ms))
 }
 
 fn text_row(r: &Row<'_>) -> rusqlite::Result<Message> {

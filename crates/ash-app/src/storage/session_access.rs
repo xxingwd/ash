@@ -1,10 +1,9 @@
 //! Durable ingress and admission policy for ordinary, tool-free text exchanges.
 
 use super::{
-    bot_management, bots, collaboration, configured_root, db, encode, get_project, get_session, id,
-    query,
+    bot_management, bots, collaboration, commit_staged, configured_root, db, encode, get_project,
+    get_session, id, query,
     session::{enqueue_user, first_start_input, replay_user, session_copy},
-    startup::commit_staged,
     workspaces, Result, Store,
 };
 use crate::{
@@ -221,8 +220,7 @@ impl Store {
                 }
             })();
             if let Ok((target, None)) = staged {
-                tx.rollback().map_err(|_| AppError::OutcomeUnknown)?;
-                return Ok(target);
+                return super::write::rollback(tx, Ok(target));
             }
             let (target, owner) = commit_staged(tx, staged).inspect_err(|error| {
                 if matches!(error, AshError::App(AppError::OutcomeUnknown)) {
@@ -289,7 +287,7 @@ impl Store {
                 Ok(Some((owner, SessionOwner::catalog_summary(&tx, copied)?)))
             })();
             if matches!(staged, Ok(None)) {
-                return tx.rollback().map_err(|_| AppError::OutcomeUnknown.into());
+                return super::write::rollback(tx, Ok(()));
             }
             let committed = commit_staged(tx, staged).inspect_err(|error| {
                 if matches!(error, AshError::App(AppError::OutcomeUnknown)) {
