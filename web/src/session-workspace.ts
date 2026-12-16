@@ -177,6 +177,15 @@ export function connectWorkspace(
       onCleanup(() => {
         active = false;
       });
+      const snapshot = catalog.ready() ? catalog.snapshot() : undefined;
+      const known =
+        snapshot?.sessions.find((row) => row.id === id) ??
+        snapshot?.bots.find((row) => row.session.id === id)?.session;
+      if (known) {
+        restoringSession = undefined;
+        select({ instance: server, epoch, summary: known });
+        return;
+      }
       void rpc.call<SessionSummary>('session/read', { session_id: id }).then(
         (summary) => {
           if (active && rpc.identity() === epoch && sessionId() === id) {

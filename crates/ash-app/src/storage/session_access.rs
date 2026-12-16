@@ -139,12 +139,12 @@ pub(super) fn insert_root(tx: &Transaction<'_>, session: &Session) -> Result<()>
 impl Store {
     pub(crate) async fn open_catalog(&self) -> Result<crate::session_publication::OpeningCatalog> {
         let control = self.control.clone();
-        self.writer_call(move |_, owners| {
+        self.writer_call(move |c, owners| {
             let flags = control.read();
             if flags.shutdown {
                 return Err(AppError::StorageUnavailable.into());
             }
-            Ok(owners.catalog()?.lock().open()?)
+            super::catalog::open(c, owners, &flags)
         })
         .await
     }
@@ -230,7 +230,7 @@ impl Store {
             if let Some((mut owner, row)) = owner {
                 owner.publication.bind_catalog(catalog.clone());
                 owners.insert(id, owner);
-                catalog.lock().upsert(row);
+                catalog.lock().created(row);
                 if first.is_some() { wake.ready.notify_one(); }
             }
             Ok(target)
@@ -297,7 +297,7 @@ impl Store {
             if let Some((mut owner, row)) = committed {
                 owner.publication.bind_catalog(catalog.clone());
                 owners.insert(destination, owner);
-                catalog.lock().upsert(row);
+                catalog.lock().created(row);
             }
             Ok(())
         })

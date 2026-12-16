@@ -337,7 +337,7 @@ impl Store {
                 }
             })?;
             if let Some((mut child, child_row, publication)) = staged {
-                catalog.lock().upsert_many(publication.summary().into_iter().chain([child_row]));
+                catalog.lock().created(child_row);
                 child.publication.bind_catalog(catalog.clone());
                 owners.insert(request.child, child);
                 owners.get_mut(&parent_id).ok_or(AppError::StorageUnavailable)?.publication.publish(publication);

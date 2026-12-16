@@ -1,7 +1,7 @@
 //! Derive session summaries from the selected branch and current execution.
 use super::{
-    db, id, integer, read_branch, result, span, Branch, BranchScope, Commit, Connection,
-    MessageText, Result, SessionCommit, SessionStatus, SessionSummary, Usage,
+    db, read_branch, result, Branch, BranchScope, Commit, Connection, MessageText, Result,
+    SessionCommit, SessionStatus, SessionSummary, Usage,
 };
 use crate::{
     preview::PREVIEW_CHARS,
@@ -9,7 +9,7 @@ use crate::{
     Session, StepPreview, StepPreviewBody,
 };
 use ash_core::AppError;
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{params, Row};
 use std::sync::Arc;
 
 pub(super) fn decorate(
@@ -51,6 +51,26 @@ pub(super) fn record_usage(c: &Connection, scope: BranchScope, execution: Usage)
     Ok(())
 }
 
+// The selected path can end partway through an ancestor's span. Restrict each
+// preview lookup to the inherited cut, including after its writer has advanced.
+pub(in crate::storage) const FIELDS: &str = "
+    s.*, b.head_span_id, b.head_position, b.history_head, b.next_position, b.queue_version,
+    (SELECT count(*) FROM queue q WHERE q.session_id=s.id AND q.branch_id=b.id) AS queued,
+    (SELECT count(*) FROM sessions child WHERE child.root_id=s.id AND child.parent_id=s.id AND NOT child.archived
+        AND (EXISTS(SELECT 1 FROM flat_agent_creations a WHERE a.child_id=child.id AND a.parent_id=s.id)
+          OR EXISTS(SELECT 1 FROM imported_agent_creations a WHERE a.child_id=child.id AND a.parent_id=s.id))) AS child_count,
+    (WITH RECURSIVE path(span, last) AS (
+         SELECT b.head_span_id, b.head_position WHERE b.head_span_id IS NOT NULL
+         UNION ALL
+         SELECT h.parent_span_id, h.parent_position FROM path JOIN history_spans h ON h.id=path.span
+         WHERE h.session_id=s.id AND h.parent_span_id IS NOT NULL AND h.parent_position<h.first_position
+     )
+     SELECT json_array(i.id, json_extract(i.preview,'$.text')) FROM path JOIN history_spans h ON h.id=path.span AND h.session_id=s.id
+     JOIN items i ON i.session_id=s.id AND i.branch_id=h.owner_branch_id
+       AND i.position BETWEEN h.first_position AND path.last
+     WHERE i.visibility='public' AND i.kind='message' AND json_extract(i.preview,'$.source')='assistant'
+     ORDER BY i.position DESC LIMIT 1) AS reply";
+
 pub(super) fn read(
     c: &Connection,
     scope: BranchScope,
@@ -58,14 +78,9 @@ pub(super) fn read(
     live: Option<&MessageText>,
     stopping: bool,
 ) -> Result<(Arc<SessionSummary>, Branch)> {
-    let mut stmt = c.prepare_cached(
-        "SELECT s.*, b.head_span_id, b.head_position, b.history_head, b.next_position, b.queue_version,
-                (SELECT count(*) FROM queue q WHERE q.session_id=s.id AND q.branch_id=b.id) AS queued,
-                (SELECT count(*) FROM sessions child WHERE child.parent_id=s.id AND NOT child.archived
-                  AND (EXISTS(SELECT 1 FROM flat_agent_creations a WHERE a.child_id=child.id AND a.parent_id=s.id)
-                    OR EXISTS(SELECT 1 FROM imported_agent_creations a WHERE a.child_id=child.id AND a.parent_id=s.id))) AS child_count
-         FROM sessions s JOIN branches b ON b.session_id=s.id WHERE s.id=?1 AND b.id=?2"
-    ).map_err(db)?;
+    let mut stmt = c.prepare_cached(&format!(
+        "SELECT {FIELDS} FROM sessions s JOIN branches b ON b.session_id=s.id WHERE s.id=?1 AND b.id=?2"
+    )).map_err(db)?;
     let mut rows = stmt
         .query(params![
             scope.session_id.to_string(),
@@ -73,6 +88,20 @@ pub(super) fn read(
         ])
         .map_err(db)?;
     let row = rows.next().map_err(db)?.ok_or(AppError::NotFound)?;
+    let session = match loaded {
+        Some(session) => session,
+        None => session(row).map_err(db)?,
+    };
+    from_row(scope, row, session, live, stopping)
+}
+
+pub(in crate::storage) fn from_row(
+    scope: BranchScope,
+    row: &Row<'_>,
+    session: Session,
+    live: Option<&MessageText>,
+    stopping: bool,
+) -> Result<(Arc<SessionSummary>, Branch)> {
     let selected = read_branch(row, scope)?;
     let active_started_at: Option<String> = row.get("started_at").map_err(db)?;
     if active_started_at.is_some() != selected.execution.is_some() {
@@ -86,28 +115,16 @@ pub(super) fn read(
     let current_step = if let Some(live) = live {
         Some(step(live.id, &live.text.text))
     } else {
-        let mut at = selected.head;
-        let mut latest = None;
-        while let Some(cut) = at {
-            let range = span(c, scope, cut)?;
-            latest = c.query_row("SELECT id, json_extract(preview,'$.text') FROM items WHERE session_id=?1 AND branch_id=?2
-                AND position BETWEEN ?3 AND ?4 AND visibility='public' AND kind='message'
-                AND json_extract(preview,'$.source')='assistant' ORDER BY position DESC LIMIT 1",
-                params![scope.session_id.to_string(), range.owner.to_string(), integer(range.first.get())?, integer(cut.position.get())?], |row| {
-                    Ok(step(id(row,"id")?, &row.get::<_, String>(1)?))
-                }).optional().map_err(db)?;
-            if latest.is_some() {
-                break;
-            }
-            at = range.parent;
-        }
-        latest
+        row.get::<_, Option<String>>("reply")
+            .map_err(db)?
+            .map(|value| {
+                decode::<(ash_core::ItemId, String)>(value).map(|(id, text)| step(id, &text))
+            })
+            .transpose()
+            .map_err(db)?
     };
     let summary = SessionSummary {
-        session: match loaded {
-            Some(session) => session,
-            None => session(row).map_err(db)?,
-        },
+        session,
         usage: decode(row.get("usage").map_err(db)?).map_err(db)?,
         queued: usize::try_from(row.get::<_, i64>("queued").map_err(db)?).map_err(db)?,
         child_count: row.get("child_count").map_err(db)?,

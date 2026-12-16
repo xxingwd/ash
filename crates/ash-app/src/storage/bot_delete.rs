@@ -1,6 +1,6 @@
 //! Delete a settled Bot Web root and its direct managed children. Stop is separate.
 use super::{
-    catalog, collaboration, commit_staged, db,
+    collaboration, commit_staged, db,
     dispatch::{self, DispatchState},
     get_session, query, session_access, session_controls, workspaces, Result, Store,
 };
@@ -74,22 +74,17 @@ impl Store {
                 } {
                     return Err(AppError::Busy.into());
                 }
-                let prior = {
-                    let publication = catalog.lock();
-                    publication.check_valid()?;
-                    publication.prior_rows()
-                };
-                retire_bot(&tx, id, &affected)?;
-                catalog::cut(&tx, &prior)
+                catalog.lock().check_valid()?;
+                retire_bot(&tx, id, &affected)
             })();
             match commit_staged(tx, staged) {
-                Ok(cut) => {
+                Ok(()) => {
                     for id in affected {
                         if let Some(mut owner) = owners.remove(&id) {
                             owner.publication.deleted();
                         }
                     }
-                    catalog.lock().reconcile(cut);
+                    catalog.lock().bot_deleted(id);
                     catalog.lock().bots_updated();
                     Ok(())
                 }

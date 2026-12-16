@@ -49,10 +49,10 @@ impl OpeningCatalog {
 }
 
 pub(crate) struct CatalogPublication {
-    projects: Arc<[Project]>,
-    rows: BTreeMap<SessionId, Arc<SessionSummary>>,
-    bots: BTreeMap<SessionId, Arc<SessionSummary>>,
-    hidden: std::collections::BTreeSet<SessionId>,
+    // Keep only routing information while the directory is observed.
+    visible: HashSet<SessionId>,
+    bots: HashSet<SessionId>,
+    pending: BTreeMap<SessionId, Arc<SessionSummary>>,
     detail_dirty: std::collections::BTreeSet<SessionId>,
     members_dirty: std::collections::BTreeSet<SessionId>,
     watches: HashMap<WatchId, Mailbox<CatalogEvent>>,
@@ -60,15 +60,11 @@ pub(crate) struct CatalogPublication {
 }
 
 impl CatalogPublication {
-    pub(crate) fn seeded(
-        projects: Vec<Project>,
-        rows: BTreeMap<SessionId, Arc<SessionSummary>>,
-    ) -> CatalogOwner {
+    pub(crate) fn new() -> CatalogOwner {
         Arc::new(Mutex::new(Self {
-            projects: projects.into(),
-            rows,
-            bots: BTreeMap::new(),
-            hidden: Default::default(),
+            visible: HashSet::new(),
+            bots: HashSet::new(),
+            pending: BTreeMap::new(),
             detail_dirty: Default::default(),
             members_dirty: Default::default(),
             watches: HashMap::new(),
@@ -76,18 +72,19 @@ impl CatalogPublication {
         }))
     }
 
-    pub(crate) fn open(&mut self) -> Result<OpeningCatalog> {
-        if !self.valid {
-            return Err(AppError::StorageUnavailable);
-        }
-        let bytes = self
-            .rows
-            .values()
-            .chain(self.bots.values())
+    pub(crate) fn open(
+        &mut self,
+        projects: Vec<Project>,
+        sessions: Vec<Arc<SessionSummary>>,
+        bots: Vec<Arc<SessionSummary>>,
+    ) -> Result<OpeningCatalog> {
+        self.check_valid()?;
+        let bytes = sessions
+            .iter()
+            .chain(&bots)
             .map(|row| RECORD_BYTES + row.bytes())
             .sum::<usize>()
-            + self
-                .projects
+            + projects
                 .iter()
                 .map(|p| {
                     RECORD_BYTES
@@ -99,12 +96,16 @@ impl CatalogPublication {
             return Err(AppError::PayloadTooLarge);
         }
         let stream = register(&mut self.watches)?;
+        if self.watches.len() == 1 {
+            self.visible = sessions.iter().map(|r| r.session.id).collect();
+            self.bots = bots.iter().map(|r| r.session.id).collect();
+        }
         Ok(OpeningCatalog {
             snapshot: CatalogSnapshot {
                 watch_id: stream.watch_id,
-                projects: self.projects.clone(),
-                sessions: self.rows.values().cloned().collect(),
-                bots: self.bots.values().cloned().collect(),
+                projects: projects.into(),
+                sessions,
+                bots,
             },
             stream,
         })
@@ -130,48 +131,39 @@ impl CatalogPublication {
         )
     }
 
-    pub(crate) fn upsert(&mut self, row: Arc<SessionSummary>) {
-        self.upsert_many([row]);
+    pub(crate) fn created(&mut self, row: Arc<SessionSummary>) {
+        if !self.watches.is_empty()
+            && row
+                .session
+                .parent_id
+                .is_none_or(|id| self.visible.contains(&id))
+        {
+            self.visible.insert(row.session.id);
+            self.upsert(row);
+        }
     }
 
-    pub(crate) fn upsert_many(&mut self, rows: impl IntoIterator<Item = Arc<SessionSummary>>) {
-        if !self.valid {
+    pub(crate) fn upsert(&mut self, row: Arc<SessionSummary>) {
+        let id = row.session.id;
+        if self.visible.contains(&id) || self.bots.contains(&id) {
+            self.pending.insert(id, row);
+        }
+    }
+
+    pub(crate) fn flush(&mut self) {
+        self.watches.retain(|_, m| !m.sender.is_closed());
+        if self.watches.is_empty() {
+            self.visible = HashSet::new();
+            self.bots = HashSet::new();
+            self.pending.clear();
             return;
         }
-        let mut sessions = Vec::new();
-        let mut bots = Vec::new();
-        for row in rows {
-            let id = row.session.id;
-            if let Some(prior) = self.bots.get_mut(&id) {
-                if *prior != row {
-                    *prior = row.clone();
-                    bots.push(row);
-                }
-                continue;
-            }
-            if self.hidden.contains(&id)
-                || row.session.parent_id.is_some_and(|parent| {
-                    !self.rows.get(&parent).is_some_and(|root| {
-                        root.session.parent_id.is_none()
-                            && root.session.project_id == row.session.project_id
-                    })
-                })
-                || self.rows.get(&id) == Some(&row)
-            {
-                continue;
-            }
-            self.rows.insert(id, row.clone());
-            sessions.push(row);
-        }
-        let bytes: usize = sessions
-            .iter()
-            .chain(&bots)
-            .map(|row| RECORD_BYTES + row.bytes())
-            .sum();
-        if sessions.len() + bots.len() > MAX_RECORDS || bytes > MAX_PAYLOAD_BYTES {
-            close_all(&mut self.watches, CloseReason::Overloaded);
+        if self.pending.is_empty() {
             return;
         }
+        let (bots, sessions): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending)
+            .into_values()
+            .partition(|r| self.bots.contains(&r.session.id));
         let mut events = Vec::new();
         if !sessions.is_empty() {
             events.push(CatalogEvent::SessionsUpdated {
@@ -185,27 +177,64 @@ impl CatalogPublication {
                 removed: vec![],
             });
         }
-        if !events.is_empty() {
-            let events: Arc<[CatalogEvent]> = events.into();
-            self.watches
-                .retain(|&id, mailbox| mailbox.send(id, &events));
-        }
+        self.publish(events);
     }
 
-    fn notify_change(&mut self, event: CatalogEvent) {
-        if self.valid {
-            let events = Arc::from([event]);
-            self.watches
-                .retain(|&id, mailbox| mailbox.send(id, &events));
+    pub(crate) fn visibility(
+        &mut self,
+        projects: Option<Vec<Project>>,
+        sessions: Vec<Arc<SessionSummary>>,
+        mut removed: Vec<SessionId>,
+        archives: bool,
+    ) {
+        if self.watches.is_empty() {
+            return;
         }
+        let mut events = Vec::new();
+        if let Some(projects) = projects {
+            events.push(CatalogEvent::ProjectsUpdated(projects.into()));
+        }
+        removed.retain(|id| {
+            self.pending.remove(id);
+            self.visible.remove(id)
+        });
+        for row in &sessions {
+            self.visible.insert(row.session.id);
+            self.pending.remove(&row.session.id);
+        }
+        if !sessions.is_empty() || !removed.is_empty() {
+            events.push(CatalogEvent::SessionsUpdated { sessions, removed });
+        }
+        if archives {
+            events.push(CatalogEvent::ArchivesInvalidated);
+        }
+        self.publish(events);
     }
 
+    pub(crate) fn bot_created(&mut self, row: Arc<SessionSummary>) {
+        if !self.watches.is_empty() {
+            self.bots.insert(row.session.id);
+            self.publish(vec![CatalogEvent::BotSessionsUpdated {
+                sessions: vec![row],
+                removed: vec![],
+            }]);
+        }
+    }
+    pub(crate) fn bot_deleted(&mut self, id: SessionId) {
+        if self.bots.remove(&id) {
+            self.publish(vec![CatalogEvent::BotSessionsUpdated {
+                sessions: vec![],
+                removed: vec![id],
+            }]);
+        }
+    }
     pub(crate) fn bots_updated(&mut self) {
-        self.notify_change(CatalogEvent::BotsUpdated);
+        self.flush();
+        self.publish(vec![CatalogEvent::BotsUpdated]);
     }
 
     pub(crate) fn schedules_updated(&mut self, bot_id: SessionId) {
-        self.notify_change(CatalogEvent::SchedulesUpdated { bot_id });
+        self.publish(vec![CatalogEvent::SchedulesUpdated { bot_id }]);
     }
 
     pub(crate) fn check_valid(&self) -> Result<()> {
@@ -216,59 +245,8 @@ impl CatalogPublication {
         }
     }
 
-    pub(crate) fn prior_rows(&self) -> BTreeMap<SessionId, Arc<SessionSummary>> {
-        self.rows
-            .iter()
-            .chain(&self.bots)
-            .map(|(&id, row)| (id, row.clone()))
-            .collect()
-    }
-
-    pub(crate) fn reconcile(&mut self, cut: crate::storage::catalog::CatalogCut) {
-        if !self.valid {
-            return;
-        }
-        let delta = cut.delta(&self.projects, &self.rows);
-        let mut events = Vec::new();
-        if delta.projects_changed {
-            events.push(CatalogEvent::ProjectsUpdated(cut.projects.clone().into()));
-        }
-        if !delta.sessions.is_empty() || !delta.removed.is_empty() {
-            events.push(CatalogEvent::SessionsUpdated {
-                sessions: delta.sessions,
-                removed: delta.removed,
-            });
-        }
-        if cut.archives_invalidated {
-            events.push(CatalogEvent::ArchivesInvalidated);
-        }
-        let mut bots = cut.bots;
-        let removed = self
-            .bots
-            .keys()
-            .filter(|id| !bots.contains_key(id))
-            .copied()
-            .collect::<Vec<_>>();
-        // Existing live rows are owned by the session publication, not a SQL rebuild.
-        let mut added = Vec::new();
-        for (id, row) in &mut bots {
-            if let Some(prior) = self.bots.get(id) {
-                *row = prior.clone();
-            } else {
-                added.push(row.clone());
-            }
-        }
-        if !added.is_empty() || !removed.is_empty() {
-            events.push(CatalogEvent::BotSessionsUpdated {
-                sessions: added,
-                removed,
-            });
-        }
-        self.bots = bots;
-        self.projects = cut.projects.into();
-        self.rows = cut.rows;
-        self.hidden = cut.hidden;
-        if !events.is_empty() {
+    fn publish(&mut self, events: Vec<CatalogEvent>) {
+        if self.valid && !events.is_empty() {
             let size = events
                 .iter()
                 .map(|event| match event {

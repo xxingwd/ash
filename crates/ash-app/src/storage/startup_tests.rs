@@ -304,3 +304,73 @@ async fn catalog_snapshot_is_independent_of_mailbox_batch_size() {
         store.close().await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn catalog_reads_two_lists_and_delivers_a_concurrent_commit_once() {
+    use crate::session_publication::{CatalogEvent, Delivery};
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    thread_local! {static READS:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};}
+    let (_dir, store, id) = catalog_fixture(65).await;
+    store.initialize_host("fixture/model".into()).await.unwrap();
+    store
+        .call(|c| {
+            c.trace_v2(
+                TraceEventCodes::SQLITE_TRACE_STMT,
+                Some(|e| {
+                    if let TraceEvent::Stmt(_, sql) = e {
+                        if sql.trim_start().starts_with("SELECT") {
+                            READS.set(READS.get() + 1);
+                        }
+                    }
+                }),
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let first = store.open_catalog().await.unwrap();
+    let reads = store
+        .call(|c| {
+            c.trace_v2(TraceEventCodes::empty(), None);
+            Ok(READS.get())
+        })
+        .await
+        .unwrap();
+    assert_eq!(reads, 2);
+    let (second, write) = tokio::join!(
+        store.open_catalog(),
+        store.rename_session(id, "edited".into(), 0, None)
+    );
+    write.unwrap();
+    for opening in [first, second.unwrap(), store.open_catalog().await.unwrap()] {
+        let revision = opening
+            .snapshot()
+            .sessions
+            .iter()
+            .find(|r| r.session.id == id)
+            .unwrap()
+            .session
+            .revision;
+        let mut watch = opening.start_after_snapshot();
+        if revision == 0 {
+            let Some(Delivery::Batch(batch)) =
+                tokio::time::timeout(std::time::Duration::from_secs(1), watch.recv())
+                    .await
+                    .unwrap()
+            else {
+                panic!("missing edit")
+            };
+            assert!(
+                matches!(&batch.events[..],[CatalogEvent::SessionsUpdated{sessions,..}] if sessions.len()==1 && sessions[0].session.revision==1)
+            );
+        } else {
+            assert_eq!(revision, 1);
+        }
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), watch.recv())
+                .await
+                .is_err()
+        );
+    }
+    store.close().await.unwrap();
+}

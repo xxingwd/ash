@@ -11,10 +11,7 @@ use crate::{session_publication::OpeningWatch, Session};
 use ash_core::ItemId;
 use ash_core::{AppError, SessionId};
 use rusqlite::{Connection, OptionalExtension, Transaction};
-use std::{
-    collections::{BTreeMap, HashMap},
-    sync::Arc,
-};
+use std::{collections::HashMap, sync::Arc};
 
 #[derive(Default)]
 pub(super) struct Owners(Option<OwnerRegistry>);
@@ -37,6 +34,7 @@ impl Owners {
         let (Some(catalog), Some(route)) = (&owners.catalog, &owners.route) else {
             return;
         };
+        catalog.lock().flush();
         let (mut detail, roots) = catalog.lock().take_detail_work();
         let flags = control.read();
         for root in roots {
@@ -213,9 +211,7 @@ fn boot(c: &mut Connection, route: Option<&str>) -> Result<OwnerRegistry> {
         }
         let mut sessions = stage_boot(&tx, route.is_some())?;
         let catalog = if route.is_some() {
-            let cut = super::catalog::cut(&tx, &BTreeMap::new())?;
-            let catalog = CatalogPublication::seeded(Vec::new(), BTreeMap::new());
-            catalog.lock().reconcile(cut);
+            let catalog = CatalogPublication::new();
             for owner in sessions.values_mut() {
                 owner.publication.bind_catalog(catalog.clone());
             }

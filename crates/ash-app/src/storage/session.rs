@@ -39,7 +39,7 @@ pub use copy_target::{CopyTarget, MessageDetail, MessageDetailText};
 pub(super) mod session_copy;
 
 #[path = "session_summary.rs"]
-mod summary;
+pub(super) mod summary;
 
 #[path = "session_input.rs"]
 mod input;

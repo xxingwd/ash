@@ -1451,13 +1451,6 @@ fn oversized(events: &[Event]) -> bool {
 }
 
 impl Publication {
-    pub(crate) fn summary(&self) -> Option<Arc<SessionSummary>> {
-        self.events.iter().find_map(|event| match event {
-            Event::SessionUpdated(summary) => Some(summary.clone()),
-            _ => None,
-        })
-    }
-
     fn build(state: State, events: Vec<Event>) -> Result<Self> {
         state.check_size(0)?;
         if oversized(&events) {

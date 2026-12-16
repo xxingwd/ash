@@ -1,8 +1,4 @@
-//! Transactional mutations and projections for the catalog owner.
-//!
-//! The caller owns the writer transaction and must publish the resulting cut
-//! only after a confirmed commit.
-
+//! Read the directory on subscription and stage targeted changes on the writer.
 use super::{
     bot_management, bots, commit_staged, db, get_project, get_session, id, project, query,
     session_access, session_controls, session_retirement, set_session_archived_in, LiveControl,
@@ -14,11 +10,7 @@ use crate::{
 };
 use ash_core::{AppError, AshError, ModelId, ProjectId, SessionId};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    path::Path,
-    sync::Arc,
-};
+use std::{collections::HashMap, path::Path, sync::Arc};
 
 const ARCHIVE_SCAN_LIMIT: usize = 64;
 
@@ -93,68 +85,99 @@ fn archived_page(c: &Connection, after: i64) -> Result<ArchivePage> {
     Ok(ArchivePage { sessions, next })
 }
 
-pub(crate) struct CatalogCut {
-    pub projects: Vec<Project>,
-    pub rows: BTreeMap<SessionId, Arc<SessionSummary>>,
-    pub bots: BTreeMap<SessionId, Arc<SessionSummary>>,
-    /// Known but currently invisible sessions must not be resurrected by a
-    /// later ordinary session publication.
-    pub hidden: BTreeSet<SessionId>,
-    pub archives_invalidated: bool,
+fn projects(c: &Connection) -> Result<Vec<Project>> {
+    query(c,"SELECT * FROM projects WHERE NOT EXISTS(SELECT 1 FROM bot_workspaces WHERE project_id=projects.id) ORDER BY sort_order, id",[],project)
 }
 
-pub(super) fn cut(
+#[derive(Default)]
+struct Rows {
+    sessions: Vec<Arc<SessionSummary>>,
+    bots: Vec<Arc<SessionSummary>>,
+}
+
+enum Range {
+    All,
+    Root(SessionId),
+    Project(ProjectId),
+}
+
+fn rows(
     c: &Connection,
-    prior: &BTreeMap<SessionId, Arc<SessionSummary>>,
-) -> Result<CatalogCut> {
-    let projects = query(
-        c,
-        "SELECT * FROM projects WHERE NOT EXISTS(SELECT 1 FROM bot_workspaces WHERE project_id=projects.id) ORDER BY sort_order, id",
-        [],
-        project,
-    )?;
-    let mut stmt = c
-        .prepare("SELECT * FROM sessions ORDER BY parent_id IS NOT NULL, id")
-        .map_err(db)?;
-    let sessions = stmt.query_map([], super::session).map_err(db)?;
-    let mut rows = BTreeMap::<_, Arc<SessionSummary>>::new();
-    let mut hidden = BTreeSet::new();
-    let mut bot_rows = BTreeMap::new();
-    for session in sessions {
-        let session = session.map_err(db)?;
-        let id = session.id;
-        let bot = bot_management::catalog_member(c, &session)?;
-        let visible = if let Some(parent) = session.parent_id {
-            rows.get(&parent).is_some_and(|row| {
-                row.session.parent_id.is_none() && row.session.project_id == session.project_id
-            }) && super::collaboration::attached_member(c, &session)?
+    owners: &HashMap<SessionId, SessionOwner>,
+    flags: &LiveControl,
+    range: Range,
+) -> Result<Rows> {
+    use super::session::summary;
+    let (filter, value) = match range {
+        Range::All => ("1", None),
+        Range::Root(id) => ("s.root_id=?1", Some(id.to_string())),
+        Range::Project(id) => ("s.project_id=?1", Some(id.to_string())),
+    };
+    // Match root_setup, managed_root and attached_member. A Web bot has
+    // a separate directory entry and never exposes children here.
+    let fields = summary::FIELDS;
+    let mut stmt=c.prepare_cached(&format!("SELECT {fields},
+        bot.session_id IS NOT NULL AS is_bot,
+        imported.child_id IS NOT NULL AS imported
+        FROM sessions s
+        JOIN branches b ON b.session_id=s.id AND b.id=s.selected_branch_id
+        JOIN sessions r ON r.id=s.root_id AND r.project_id=s.project_id
+        JOIN projects p ON p.id=r.project_id
+        LEFT JOIN session_workspaces w ON w.session_id=r.id
+        LEFT JOIN bot_workspaces bw ON bw.project_id=p.id
+        LEFT JOIN bots bot ON bot.session_id=r.id
+        LEFT JOIN imported_agent_creations imported ON imported.child_id=s.id AND imported.parent_id=r.id
+        WHERE {filter} AND NOT s.archived AND NOT r.archived AND r.parent_id IS NULL AND r.root_id=r.id
+          AND ((s.id=r.id AND bw.bot_id=r.id AND bot.session_id=r.id
+                AND NOT EXISTS(SELECT 1 FROM bot_threads WHERE session_id=r.id))
+            OR (bw.project_id IS NULL AND bot.session_id IS NULL AND NOT p.archived AND w.project_id=p.id
+                AND NOT EXISTS(SELECT 1 FROM sessions child WHERE child.root_id=r.id AND child.id<>r.id AND (
+                    child.parent_id IS NOT r.id OR (
+                    NOT EXISTS(SELECT 1 FROM flat_agent_creations a WHERE a.child_id=child.id AND a.parent_id=r.id)
+                    AND NOT EXISTS(SELECT 1 FROM imported_agent_creations a WHERE a.child_id=child.id AND a.parent_id=r.id))))
+                AND (s.id=r.id OR NOT EXISTS(SELECT 1 FROM bots WHERE session_id=s.id))))
+        ORDER BY s.id")).map_err(db)?;
+    let mut query = stmt.query(rusqlite::params_from_iter(value)).map_err(db)?;
+    let mut rows = Rows::default();
+    while let Some(row) = query.next().map_err(db)? {
+        let session = super::session(row).map_err(db)?;
+        if session.parent_id.is_some()
+            && !row.get::<_, bool>("imported").map_err(db)?
+            && session.config
+                != ash_agent::AgentConfig::new(session.config.model.clone(), None, None)
+        {
+            continue;
+        }
+        let live = owners
+            .get(&session.id)
+            .and_then(|owner| owner.publication.latest_message());
+        let stopping = flags.is_stopping(&session);
+        let (summary, _) = summary::from_row(
+            session_access::scope(&session),
+            row,
+            session,
+            live,
+            stopping,
+        )?;
+        if row.get::<_, bool>("is_bot").map_err(db)? {
+            rows.bots.push(summary);
         } else {
-            session_access::allowed(c, &session)?
-        };
-        if !visible {
-            hidden.insert(id);
-            if !bot {
-                continue;
-            }
-        }
-        let row = match prior.get(&id) {
-            Some(row) => row.clone(),
-            None => SessionOwner::catalog_summary(c, session)?,
-        };
-        if bot {
-            bot_rows.insert(id, row.clone());
-        }
-        if visible {
-            rows.insert(id, row);
+            rows.sessions.push(summary);
         }
     }
-    Ok(CatalogCut {
-        projects,
-        rows,
-        bots: bot_rows,
-        hidden,
-        archives_invalidated: false,
-    })
+    Ok(rows)
+}
+
+pub(super) fn open(
+    c: &Connection,
+    owners: &mut super::startup::Owners,
+    flags: &LiveControl,
+) -> Result<crate::session_publication::OpeningCatalog> {
+    let catalog = owners.catalog()?;
+    let projects = projects(c)?;
+    let rows = rows(c, owners.sessions()?, flags, Range::All)?;
+    let opening = catalog.lock().open(projects, rows.sessions, rows.bots)?;
+    Ok(opening)
 }
 
 pub(super) fn register(
@@ -298,39 +321,9 @@ fn stage_archive(
     Ok(Some((id, archived && queued)))
 }
 
-/// Differences are computed from one committed cut; map iteration gives both
-/// changed rows and removed IDs a stable order independent of transaction order.
-pub(crate) struct CatalogDelta {
-    pub projects_changed: bool,
-    pub sessions: Vec<Arc<SessionSummary>>,
-    pub removed: Vec<SessionId>,
-}
-
-impl CatalogCut {
-    pub fn delta(
-        &self,
-        projects: &[Project],
-        rows: &BTreeMap<SessionId, Arc<SessionSummary>>,
-    ) -> CatalogDelta {
-        CatalogDelta {
-            projects_changed: self.projects != projects,
-            sessions: self
-                .rows
-                .iter()
-                .filter(|(id, row)| rows.get(id) != Some(*row))
-                .map(|(_, row)| row.clone())
-                .collect(),
-            removed: rows
-                .keys()
-                .filter(|id| !self.rows.contains_key(id))
-                .copied()
-                .collect(),
-        }
-    }
-}
-
 #[derive(Default)]
 struct Changes {
+    project_visibility: Option<(ProjectId, bool)>,
     projects_changed: bool,
     metadata: Vec<(SessionId, bool)>,
     archives_invalidated: bool,
@@ -339,6 +332,7 @@ struct Changes {
 impl Changes {
     fn archive(metadata: Vec<(SessionId, bool)>) -> Self {
         Self {
+            project_visibility: None,
             projects_changed: false,
             archives_invalidated: !metadata.is_empty(),
             metadata,
@@ -376,26 +370,53 @@ impl super::Store {
                         .is_some_and(|owner| owner.publication.has_running_tasks())
                 };
                 let (value, changed) = work(&tx, &flags, &has_running_tasks)?;
-                let cut = if changed.projects_changed || changed.archives_invalidated {
-                    let prior = catalog.lock().prior_rows();
-                    let mut snapshot = cut(&tx, &prior)?;
-                    snapshot.archives_invalidated = changed.archives_invalidated;
-                    Some(snapshot)
-                } else {
-                    None
-                };
+                let projects = changed
+                    .projects_changed
+                    .then(|| projects(&tx))
+                    .transpose()?;
+                let mut added = Vec::new();
+                let mut removed = Vec::new();
+                if let Some((project, archived)) = changed.project_visibility {
+                    if archived {
+                        removed = query(
+                            &tx,
+                            "SELECT id FROM sessions WHERE project_id=?1 ORDER BY id",
+                            [project.to_string()],
+                            |row| id(row, "id"),
+                        )?;
+                    } else {
+                        added = rows(&tx, owners, &flags, Range::Project(project))?.sessions;
+                    }
+                } else if changed.archives_invalidated {
+                    for &(root, _) in &changed.metadata {
+                        if get_session(&tx, root)?.archived {
+                            removed.extend(query(
+                                &tx,
+                                "SELECT id FROM sessions WHERE root_id=?1 ORDER BY id",
+                                [root.to_string()],
+                                |row| id::<SessionId>(row, "id"),
+                            )?);
+                        } else {
+                            added.extend(rows(&tx, owners, &flags, Range::Root(root))?.sessions);
+                        }
+                    }
+                }
                 let mut plans = Vec::new();
                 for (id, queue_changed) in changed.metadata {
                     let owner = owners.get(&id).ok_or(AppError::StorageUnavailable)?;
                     plans.push((id, owner.stage_catalog_metadata(&tx, queue_changed)?));
                 }
-                Ok((value, cut, plans))
+                Ok((
+                    value,
+                    projects,
+                    added,
+                    removed,
+                    changed.archives_invalidated,
+                    plans,
+                ))
             })();
             match super::commit_staged(tx, staged) {
-                Ok((value, cut, plans)) => {
-                    if let Some(cut) = cut {
-                        catalog.lock().reconcile(cut);
-                    }
+                Ok((value, projects, added, removed, archives, plans)) => {
                     for (id, plan) in plans {
                         owners
                             .get_mut(&id)
@@ -403,6 +424,9 @@ impl super::Store {
                             .publication
                             .publish(plan);
                     }
+                    catalog
+                        .lock()
+                        .visibility(projects, added, removed, archives);
                     Ok(value)
                 }
                 Err(error) => {
@@ -435,12 +459,16 @@ impl super::Store {
                 .optional()
                 .map_err(db)?
                 == Some(true);
+            let before = projects(tx)?;
             let project = register(tx, &directory, name)?;
+            let project_id = project.id;
+            let projects_changed = !before.contains(&project);
             let archives_invalidated = was_removed && has_project_archives(tx, project.id)?;
             Ok((
                 project,
                 Changes {
-                    projects_changed: true,
+                    projects_changed,
+                    project_visibility: was_removed.then_some((project_id, false)),
                     archives_invalidated,
                     ..Changes::default()
                 },
@@ -470,7 +498,10 @@ impl super::Store {
                     if queued { changed.metadata.push((session, true)); }
                 }
             }
-            let project = update(tx, id, name.unwrap_or(previous.name), archived)?;
+            let name=name.unwrap_or(previous.name.clone());
+            changed.projects_changed=previous.name!=name || previous.archived!=archived;
+            changed.project_visibility=(previous.archived!=archived).then_some((id,archived));
+            let project = update(tx, id, name, archived)?;
             if previous.archived && !archived {
                 changed.archives_invalidated = has_project_archives(tx, id)?;
             }
@@ -484,11 +515,12 @@ impl super::Store {
         before: Option<ProjectId>,
     ) -> Result<()> {
         self.mutate_catalog(None, move |tx, _, _| {
+            let prior = projects(tx)?;
             reorder(tx, id, before)?;
             Ok((
                 (),
                 Changes {
-                    projects_changed: true,
+                    projects_changed: prior != projects(tx)?,
                     ..Changes::default()
                 },
             ))
@@ -573,11 +605,7 @@ impl super::Store {
                 return Err(AppError::StorageUnavailable.into());
             }
             let catalog = owners.catalog()?;
-            let prior = {
-                let publication = catalog.lock();
-                publication.check_valid()?;
-                publication.prior_rows()
-            };
+            catalog.lock().check_valid()?;
             let owners = owners.sessions()?;
             let tx = c.transaction().map_err(db)?;
             let mut affected = vec![id];
@@ -612,18 +640,18 @@ impl super::Store {
                 }
                 let archives_invalidated = root.archived;
                 session_retirement::retire_history_tree(&tx, id, &affected)?;
-                let mut cut = cut(&tx, &prior)?;
-                cut.archives_invalidated = archives_invalidated;
-                Ok(cut)
+                Ok(archives_invalidated)
             })();
             match commit_staged(tx, staged) {
-                Ok(cut) => {
+                Ok(archives) => {
+                    catalog
+                        .lock()
+                        .visibility(None, vec![], affected.clone(), archives);
                     for id in affected {
                         if let Some(mut owner) = owners.remove(&id) {
                             owner.publication.deleted();
                         }
                     }
-                    catalog.lock().reconcile(cut);
                     Ok(())
                 }
                 Err(error) => {
@@ -730,6 +758,7 @@ mod tests {
     use super::*;
     use crate::session_publication::{CatalogEvent, Delivery, Event};
     use ash_core::{ModelClient, ModelRequest, ModelStream, ProtocolError};
+    use std::collections::{BTreeMap, BTreeSet};
     use std::time::Duration;
 
     struct Never;

@@ -1,7 +1,7 @@
 //! Management of the Bot's own Web root. No external-thread or Turn lookup.
 use super::{
-    catalog, collaboration, commit_staged, db, decode, dispatch, encode, get_project, get_session,
-    id, integer, query, session_access, session_controls, workspaces, Result, Store,
+    collaboration, commit_staged, db, decode, dispatch, encode, get_project, get_session, id,
+    integer, query, session_access, session_controls, workspaces, Result, Store,
 };
 use crate::{
     bots::BotMutation, session::SessionOwner, session_publication::SessionSummary,
@@ -46,22 +46,6 @@ fn main(c: &Connection, bot: SessionId) -> Result<Option<Bot>> {
 }
 
 /// Only main Web Bot roots with their dedicated workspace enter the Bot catalog.
-pub(super) fn catalog_member(c: &Connection, session: &Session) -> Result<bool> {
-    if session.parent_id.is_some()
-        || session.root_id != session.id
-        || session.archived
-        || main(c, session.id)?.is_none()
-    {
-        return Ok(false);
-    }
-    c.query_row(
-        "SELECT EXISTS(SELECT 1 FROM bot_workspaces WHERE project_id=?1 AND bot_id=?2)",
-        params![session.project_id.to_string(), session.id.to_string()],
-        |r| r.get(0),
-    )
-    .map_err(db)
-}
-
 pub(super) fn owns_project(c: &Connection, project: ProjectId) -> Result<bool> {
     c.query_row(
         "SELECT EXISTS(SELECT 1 FROM bot_workspaces WHERE project_id=?1)",
@@ -228,11 +212,7 @@ impl Store {
                 let owner = owners.get(&id).ok_or(AppError::StorageUnavailable)?;
                 return view(c, owner, session.clone(), bot, flags.is_stopping(&session));
             }
-            let prior = {
-                let guard = catalog.lock();
-                guard.check_valid()?;
-                guard.prior_rows()
-            };
+            catalog.lock().check_valid()?;
             let workspace = WorkspacePath::new(database.workspace_root()?, id);
             let directory = workspace.directory.to_str().ok_or(AppError::Forbidden)?;
             let project = ProjectId::from(uuid::Uuid::from(id));
@@ -253,20 +233,19 @@ impl Store {
                 save_grants(&tx, id, &request.config.allowed_projects)?;
                 if !request.config.enabled { dispatch::set(&tx, id, dispatch::DispatchState::Paused)?; }
                 let owner = SessionOwner::boot_in(&tx, session_access::scope(&session), true)?;
-                let cut = catalog::cut(&tx, &prior)?;
                 let bot = main(&tx, id)?.ok_or(AppError::NotFound)?;
                 let view = view(&tx, &owner, session, bot, false)?;
                 // A failed commit can leave an empty workspace. Retrying adopts
                 // that directory; cleanup must never remove user files.
                 workspace.provision()?;
-                Ok((owner, cut, view))
+                Ok((owner, view))
             })();
-            let (mut owner, cut, view) = commit_staged(tx, staged).inspect_err(|error| {
+            let (mut owner, view) = commit_staged(tx, staged).inspect_err(|error| {
                 if matches!(error, AshError::App(AppError::OutcomeUnknown)) { catalog.lock().invalidate(); }
             })?;
             owner.publication.bind_catalog(catalog.clone());
             owners.insert(id, owner);
-            catalog.lock().reconcile(cut);
+            catalog.lock().bot_created(view.session.clone());
             catalog.lock().bots_updated();
             Ok(view)
         }).await
