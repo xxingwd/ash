@@ -194,7 +194,7 @@ fn scan(c: &Connection, scope: BranchScope, head: Option<Cut>) -> Result<Project
             params![session, current_span.owner.to_string()],
             |row| row.get::<_, bool>(0),
         ).map_err(db)?;
-        if let Some(found) = checkpoint_in_span(c, scope, &current_span, cut)? {
+        if let Some(found) = checkpoint_in_span(c, scope, current_span)? {
             if too_many_ranges {
                 return Err(AppError::PayloadTooLarge.into());
             }
@@ -550,14 +550,14 @@ struct Checkpoint {
 fn checkpoint_in_span(
     c: &Connection,
     scope: BranchScope,
-    current: &Span,
-    cut: Cut,
+    current: Span,
 ) -> Result<Option<Checkpoint>> {
     let Span {
         owner,
         first,
         parent,
-    } = *current;
+        cut,
+    } = current;
     let mut stmt = c.prepare("SELECT position,body FROM items WHERE session_id=?1 AND branch_id=?2 AND position BETWEEN ?3 AND ?4 AND kind='summary' AND visibility='public' AND body LIKE '{\"phase\":\"finished\"%' ORDER BY position DESC LIMIT 1").map_err(db)?;
     let mut rows = stmt
         .query(params![

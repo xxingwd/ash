@@ -1582,3 +1582,27 @@ async fn elapsed_duration_survives_watch_reopen_and_the_next_execution() {
         .unwrap();
     assert_eq!(history.elapsed_before, [(claim.position, elapsed)]);
 }
+
+impl SessionOwner {
+    pub(crate) fn confirmed_user_text(
+        &self,
+        c: &mut Connection,
+        target: BranchScope,
+        position: Position,
+    ) -> Result<Option<Message>> {
+        let page = self.history(
+            c,
+            target,
+            HistoryRead {
+                cut: HistoryCut::Head,
+                direction: HistoryDirection::Recent,
+                limit: HISTORY_PAGE_LIMIT,
+            },
+        )?;
+        assert!(!page.more, "fixture must fit in one page");
+        Ok(page.items.into_iter().find_map(|item| match item {
+            HistoryItem::Message(message) if message.item.position == position => Some(message),
+            _ => None,
+        }))
+    }
+}

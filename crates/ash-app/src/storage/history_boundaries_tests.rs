@@ -186,3 +186,87 @@ async fn history_boundaries_keep_live_claim_and_reloaded_item_identical() {
         vec![(item, true)]
     );
 }
+
+#[test]
+fn page_queries_scale_with_spans_instead_of_items() {
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    use std::cell::Cell;
+    thread_local! { static SELECTS: Cell<usize> = const { Cell::new(0) }; }
+
+    let (mut c, selected, _, _) = fixture_with_hidden_input();
+    for value in 1..=50 {
+        put_item(&c, selected, value, "message", true);
+    }
+    head(&c, selected, span(&c, selected, 1, 50, None), Some(50), 51);
+    let repo = SessionOwner::load(&mut c, selected).unwrap();
+    c.trace_v2(
+        TraceEventCodes::SQLITE_TRACE_STMT,
+        Some(|event| {
+            if let TraceEvent::Stmt(_, sql) = event {
+                if sql.trim_start().starts_with("SELECT") {
+                    SELECTS.set(SELECTS.get() + 1);
+                }
+            }
+        }),
+    );
+    let mut count = |limit| {
+        SELECTS.set(0);
+        assert_eq!(
+            read(&repo, &mut c, selected, HistoryDirection::Recent, limit).len(),
+            limit
+        );
+        SELECTS.get()
+    };
+    let single = count(1);
+    let full = count(50);
+    assert!(full <= single + 1, "one item {single}, full page {full}");
+}
+
+#[test]
+fn pages_use_only_the_latest_close_between_public_items() {
+    let (mut c, scope, _, _) = fixture_with_hidden_input();
+    for value in [1, 4, 7, 9, 10] {
+        put_item(&c, scope, value, "message", true);
+    }
+    put_item(&c, scope, 3, "context", false);
+    for (position, duration) in [(2, Some(20)), (5, Some(50)), (6, None), (8, Some(80))] {
+        c.execute(
+            "INSERT INTO branch_marks(branch_id,position,kind,execution_id,result,elapsed_ms)
+            VALUES (?1,?2,'closed',?3,'done',?4)",
+            params![
+                scope.branch_id.to_string(),
+                position,
+                Uuid::new_v4().to_string(),
+                duration
+            ],
+        )
+        .unwrap();
+    }
+    head(&c, scope, span(&c, scope, 1, 10, None), Some(10), 11);
+    let repo = SessionOwner::load(&mut c, scope).unwrap();
+    for direction in [
+        HistoryDirection::After(at(1)),
+        HistoryDirection::Before(at(10)),
+    ] {
+        let mut page = repo
+            .history(
+                &mut c,
+                scope,
+                HistoryRead {
+                    cut: HistoryCut::Head,
+                    direction,
+                    limit: 3,
+                },
+            )
+            .unwrap();
+        assert!(page.more);
+        assert_eq!(page.elapsed_before, [(at(4), 20), (at(9), 80)]);
+        assert_eq!(
+            page.items
+                .iter_mut()
+                .map(|item| (item.position(), *item.break_before_mut()))
+                .collect::<Vec<_>>(),
+            [(at(4), true), (at(7), true), (at(9), true)]
+        );
+    }
+}

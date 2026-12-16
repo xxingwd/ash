@@ -1,29 +1,78 @@
 //! A presentation boundary is the first public Item after a visible close.
 use super::{
-    db, integer, params, span, BranchId, BranchScope, Connection, Cut, OptionalExtension, Position,
-    Result,
+    db, integer, params, span, BranchId, BranchScope, Connection, Cut, HistoryItem,
+    OptionalExtension, Position, Result, Span,
 };
 
-/// With `before` set, exclude the Item itself. For a pending append, read the
-/// current private head inclusively: it may itself be the closing mark.
-pub(super) fn after_close(
+pub(super) fn after_close(c: &Connection, scope: BranchScope, cut: Option<Cut>) -> Result<bool> {
+    let Some(cut) = cut else { return Ok(false) };
+    Ok(close_before(c, scope, span(c, scope, cut)?, cut.position.get())?.is_some())
+}
+
+/// Items arrive in ascending order within a single visible span. Only the first
+/// predecessor can be outside the page, possibly on an inherited branch.
+pub(super) fn project<'a>(
     c: &Connection,
     scope: BranchScope,
-    cut: Option<Cut>,
-    before: Option<Position>,
-) -> Result<bool> {
-    Ok(close_before(c, scope, cut, before)?.is_some())
+    range: Span,
+    mut items: impl DoubleEndedIterator<Item = &'a mut HistoryItem>,
+    elapsed: &mut Vec<(Position, u64)>,
+) -> Result<()> {
+    let Some(first) = items.next() else {
+        return Ok(());
+    };
+    let start = first.position().get();
+    if let Some(close) = close_before(c, scope, range, start - 1)? {
+        *first.break_before_mut() = true;
+        elapsed.extend(close.elapsed_ms.map(|ms| (first.position(), ms)));
+    }
+    let Some(last) = items.next_back() else {
+        return Ok(());
+    };
+    let mut stmt = c
+        .prepare_cached(
+            "SELECT position, elapsed_ms FROM branch_marks WHERE branch_id=?1 AND kind='closed'
+         AND position > ?2 AND position < ?3 ORDER BY position",
+        )
+        .map_err(db)?;
+    let mut closes = stmt
+        .query_map(
+            params![
+                range.owner.to_string(),
+                integer(start)?,
+                integer(last.position().get())?
+            ],
+            |row| {
+                Ok((
+                    super::natural(row, "position")?,
+                    row.get::<_, Option<i64>>(1)?,
+                ))
+            },
+        )
+        .map_err(db)?;
+    let mut next = closes.next().transpose().map_err(db)?;
+    for item in items.chain(std::iter::once(last)) {
+        let position = item.position();
+        let mut duration = None;
+        while let Some((_, ms)) = next.filter(|(at, _)| *at < position.get()) {
+            *item.break_before_mut() = true;
+            duration = ms.map(u64::try_from).transpose().map_err(db)?;
+            next = closes.next().transpose().map_err(db)?;
+        }
+        elapsed.extend(duration.map(|ms| (position, ms)));
+    }
+    Ok(())
 }
 
 pub(super) struct Close {
     pub elapsed_ms: Option<u64>,
 }
 
-pub(super) fn close_before(
+fn close_before(
     c: &Connection,
     scope: BranchScope,
-    mut cut: Option<Cut>,
-    before: Option<Position>,
+    mut range: Span,
+    mut upper: u64,
 ) -> Result<Option<Close>> {
     let session = scope.session_id.to_string();
     // Separate ordered seeks preserve the bounded (owner, position) lookups.
@@ -39,12 +88,8 @@ pub(super) fn close_before(
                 ORDER BY position DESC LIMIT 1)",
         )
         .map_err(db)?;
-    while let Some(bound) = cut {
-        let range = span(c, scope, bound)?;
+    loop {
         let lower = range.first.get();
-        let upper = before.map_or(bound.position.get(), |before| {
-            bound.position.get().min(before.get() - 1)
-        });
         if lower <= upper {
             let (item, close) = previous
                 .query_row(
@@ -64,7 +109,11 @@ pub(super) fn close_before(
                 return read_close(c, range.owner, close);
             }
         }
-        cut = range.parent;
+        let Some(parent) = range.parent(c, scope)? else {
+            break;
+        };
+        range = parent;
+        upper = range.cut.position.get();
     }
     Ok(None)
 }

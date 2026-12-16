@@ -129,7 +129,7 @@ impl SessionOwner {
             let position = reserve_output(tx, scope, &current, item_id)?;
             tx.execute("INSERT INTO items(id,session_id,branch_id,kind,visibility,body) VALUES (?1,?2,?3,'summary','private','null')",
                 params![item_id.to_string(), scope.session_id.to_string(), scope.branch_id.to_string()]).map_err(db)?;
-            let break_before = boundaries::after_close(tx, scope, Some(covered), None)?;
+            let break_before = boundaries::after_close(tx, scope, Some(covered))?;
             let item = SummaryItem { id: item_id, position, phase: SummaryPhase::Running, break_before };
             let publication = summary::decorate(tx, scope, Commit::StartSummary { execution_id: execution, item: item.clone() }, self.text_summaries, None, false)?;
             let values = plan.prefix.effective_context().into_updates();

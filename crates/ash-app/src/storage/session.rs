@@ -201,17 +201,6 @@ impl HistoryItem {
         }
     }
 
-    fn project_boundary(
-        &mut self,
-        c: &Connection,
-        scope: BranchScope,
-        cut: Cut,
-    ) -> Result<Option<u64>> {
-        let close = boundaries::close_before(c, scope, Some(cut), Some(self.position()))?;
-        *self.break_before_mut() = close.is_some();
-        Ok(close.and_then(|close| close.elapsed_ms))
-    }
-
     fn read_bytes(&self) -> Result<usize> {
         match self {
             Self::Message(message) => {
@@ -1363,37 +1352,6 @@ impl SessionOwner {
         Ok(())
     }
 
-    /// Text-only point read through the selected path, including fixed ancestors.
-    /// An empty or non-public position returns `None`; unsupported public kinds fail.
-    pub fn confirmed_user_text(
-        &self,
-        c: &mut Connection,
-        target: BranchScope,
-        position: Position,
-    ) -> Result<Option<Message>> {
-        self.check_scope(target)?;
-        let tx = c.transaction().map_err(db)?;
-        let selected = branch(&tx, target)?;
-        let value = match selected.head {
-            Some(cut) if selected.history_head >= Some(position) => {
-                match read_item(&tx, target, cut, position)? {
-                    Some(HistoryItem::Message(message)) => Some(message),
-                    Some(
-                        HistoryItem::Error(_)
-                        | HistoryItem::Reasoning(_)
-                        | HistoryItem::Tool(_)
-                        | HistoryItem::Summary(_)
-                        | HistoryItem::Context(_),
-                    )
-                    | None => None,
-                }
-            }
-            _ => None,
-        };
-        tx.commit().map_err(db)?;
-        Ok(value)
-    }
-
     pub(super) fn check_scope(&self, target: BranchScope) -> Result<()> {
         Ok(self.publication.check_scope(target)?)
     }
@@ -2037,7 +1995,10 @@ fn queue_window(
     Ok((entries, next))
 }
 
+/// The visible part of a stored span. A descendant may inherit only a prefix.
+#[derive(Clone, Copy)]
 struct Span {
+    cut: Cut,
     owner: BranchId,
     first: Position,
     parent: Option<Cut>,
@@ -2068,10 +2029,51 @@ fn span(c: &Connection, scope: BranchScope, at: Cut) -> Result<Span> {
         return Err(db("invalid flat span cut"));
     }
     Ok(Span {
+        cut: at,
         owner,
         first,
         parent,
     })
+}
+
+impl Span {
+    fn parent(self, c: &Connection, scope: BranchScope) -> Result<Option<Self>> {
+        self.parent.map(|cut| span(c, scope, cut)).transpose()
+    }
+
+    fn locate(mut self, c: &Connection, scope: BranchScope, at: Position) -> Result<Option<Self>> {
+        while at <= self.cut.position {
+            if at >= self.first {
+                self.cut.position = at;
+                return Ok(Some(self));
+            }
+            let Some(parent) = self.parent(c, scope)? else {
+                break;
+            };
+            self = parent;
+        }
+        Ok(None)
+    }
+
+    fn public_anchor(self, c: &Connection, scope: BranchScope, at: Position) -> Result<Self> {
+        let current = self.locate(c, scope, at)?.ok_or(AppError::Conflict)?;
+        let exists: bool = c
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM items WHERE session_id=?1 AND branch_id=?2
+             AND position=?3 AND visibility='public')",
+                params![
+                    scope.session_id.to_string(),
+                    current.owner.to_string(),
+                    integer(at.get())?
+                ],
+                |row| row.get(0),
+            )
+            .map_err(db)?;
+        if !exists {
+            return Err(AppError::Conflict.into());
+        }
+        Ok(current)
+    }
 }
 
 fn successor(position: Position) -> Result<i64> {
@@ -2112,7 +2114,6 @@ fn append_span(
     let owner = scope.branch_id.to_string();
     let stored = ensure_allocatable(tx, scope, next)?;
     if let Some(head) = head {
-        span(tx, scope, head)?;
         if stored == Some((head.span, Some(head.position))) {
             tx.execute(
                 "UPDATE history_spans SET last_position=?2 WHERE id=?1",
@@ -2121,6 +2122,7 @@ fn append_span(
             .map_err(db)?;
             return Ok(head.span);
         }
+        span(tx, scope, head)?;
     }
     let span_id = Uuid::new_v4();
     tx.execute(
@@ -2251,7 +2253,7 @@ fn position_input(
     let item = entry.id;
     let at = integer(branch.next_position.get())?;
     let next = successor(branch.next_position)?;
-    let break_before = boundaries::after_close(tx, scope, branch.head, None)?;
+    let break_before = boundaries::after_close(tx, scope, branch.head)?;
     let span_id = append_span(tx, scope, branch.head, branch.next_position)?;
     tx.execute(
         "DELETE FROM queue WHERE session_id=?1 AND branch_id=?2 AND item_id=?3",
@@ -2626,7 +2628,7 @@ fn persist_error(
 ) -> Result<ErrorItem> {
     let id = ItemId::new();
     let at = branch.next_position;
-    let break_before = boundaries::after_close(tx, scope, branch.head, None)?;
+    let break_before = boundaries::after_close(tx, scope, branch.head)?;
     let span = append_span(tx, scope, branch.head, at)?;
     let code = error.public().0;
     tx.execute(
@@ -2800,51 +2802,15 @@ fn item_row(r: &Row<'_>) -> rusqlite::Result<HistoryItem> {
     }
 }
 
-fn item_at(
-    tx: &Connection,
-    scope: BranchScope,
-    owner: BranchId,
-    at: Position,
-) -> Result<Option<HistoryItem>> {
-    tx.query_row("SELECT id, position, kind, preview, tool_receipt FROM items WHERE session_id=?1 AND branch_id=?2 AND position=?3
-         AND visibility='public'",
-        params![scope.session_id.to_string(), owner.to_string(), integer(at.get())?], item_row,
-    ).optional().map_err(db)
-}
-
 fn owner_at(
     c: &Connection,
     scope: BranchScope,
-    mut at: Cut,
+    head: Cut,
     position: Position,
 ) -> Result<Option<BranchId>> {
-    while position <= at.position {
-        let span = span(c, scope, at)?;
-        if position >= span.first {
-            return Ok(Some(span.owner));
-        }
-        let Some(parent) = span.parent else { break };
-        at = parent;
-    }
-    Ok(None)
-}
-
-fn read_item(
-    c: &Connection,
-    scope: BranchScope,
-    at: Cut,
-    position: Position,
-) -> Result<Option<HistoryItem>> {
-    match owner_at(c, scope, at, position)? {
-        Some(owner) => {
-            let mut item = item_at(c, scope, owner, position)?;
-            if let Some(item) = &mut item {
-                item.project_boundary(c, scope, at)?;
-            }
-            Ok(item)
-        }
-        None => Ok(None),
-    }
+    Ok(span(c, scope, head)?
+        .locate(c, scope, position)?
+        .map(|s| s.owner))
 }
 
 pub(super) fn attachment(
@@ -2938,31 +2904,33 @@ fn history(
         .ok_or_else(|| db("public flat head has no span"))?;
     // Resolve both positions against the actual selected path (including fixed
     // ancestor cuts), not just the numeric range or the writing branch.
-    let through_cut = history_anchor(tx, scope, head, through)?;
-    let cursor_cut = cursor
-        .map(|at| history_anchor(tx, scope, through_cut, at))
-        .transpose()?;
-    let forward = matches!(read.direction, HistoryDirection::After(_));
-    let lower = if forward {
-        cursor.map_or(1, |at| at.get() + 1)
-    } else {
-        1
-    };
-    let upper = match read.direction {
-        HistoryDirection::Before(at) => at.get() - 1,
-        _ => through.get(),
-    };
-    if lower > upper {
-        return Ok(page);
-    }
-    let range = |at: Cut, span: &Span| -> Result<_> {
-        let first = span.first.get().max(lower);
-        let last = at.position.get().min(upper);
-        if first > last {
-            return Ok(None);
+    let end = span(tx, scope, head)?.public_anchor(tx, scope, through)?;
+    let mut ranges = Vec::new();
+    let (mut current, lower, upper) = match read.direction {
+        HistoryDirection::Recent => (end, 1, through.get()),
+        HistoryDirection::Before(at) => {
+            let cursor = if at == through {
+                end
+            } else {
+                end.public_anchor(tx, scope, at)?
+            };
+            (cursor, 1, at.get() - 1)
         }
-        Ok(Some((span.owner, integer(first)?, integer(last)?)))
+        HistoryDirection::After(at) => {
+            if at == through {
+                return Ok(page);
+            }
+            // Keep the ranges visited on the way to the cursor for forward catch-up.
+            let mut current = end;
+            while at < current.first {
+                ranges.push(current);
+                current = current.parent(tx, scope)?.ok_or(AppError::Conflict)?;
+            }
+            current.public_anchor(tx, scope, at)?;
+            (current, at.get() + 1, through.get())
+        }
     };
+    let forward = matches!(read.direction, HistoryDirection::After(_));
     let order = if forward { "ASC" } else { "DESC" };
     let mut stmt = tx
         .prepare(&format!(
@@ -2972,98 +2940,71 @@ fn history(
         .map_err(db)?;
     let session = scope.session_id.to_string();
     let mut used = 0;
-    let mut read_range = |cut: Cut, (owner, first, last): (BranchId, i64, i64)| -> Result<bool> {
+    let mut read_range = |range: Span| -> Result<bool> {
+        let first = range.first.get().max(lower);
+        let last = range.cut.position.get().min(upper);
+        if first > last {
+            return Ok(false);
+        }
+        let start = page.items.len();
+        let mut more = false;
         let mut rows = stmt
             .query(params![
                 session,
-                owner.to_string(),
-                first,
-                last,
+                range.owner.to_string(),
+                integer(first)?,
+                integer(last)?,
                 (read.limit + 1 - page.items.len()) as i64
             ])
             .map_err(db)?;
         while let Some(row) = rows.next().map_err(db)? {
             if page.items.len() == read.limit {
-                return Ok(true);
+                more = true;
+                break;
             }
-            let mut item = item_row(row).map_err(db)?;
+            let item = item_row(row).map_err(db)?;
             used += item.read_bytes()?;
             if used > BYTES {
                 if page.items.is_empty() {
                     return Err(AppError::PayloadTooLarge.into());
                 }
-                return Ok(true);
-            }
-            if let Some(elapsed_ms) = item.project_boundary(tx, scope, cut)? {
-                page.elapsed_before.push((item.position(), elapsed_ms));
+                more = true;
+                break;
             }
             page.items.push(item);
         }
-        Ok(false)
+        let items = page.items[start..].iter_mut();
+        if forward {
+            boundaries::project(tx, scope, range, items, &mut page.elapsed_before)?;
+        } else {
+            boundaries::project(tx, scope, range, items.rev(), &mut page.elapsed_before)?;
+        }
+        Ok(more)
     };
     if forward {
-        // Only forward catch-up needs to find the oldest relevant range first.
-        let mut at = Some(through_cut);
-        let mut ranges = Vec::new();
-        while let Some(cut) = at.filter(|cut| cut.position.get() >= lower) {
-            let span = span(tx, scope, cut)?;
-            ranges.extend(range(cut, &span)?.map(|range| (cut, range)));
-            at = span.parent;
-        }
-        for (cut, range) in ranges.into_iter().rev() {
-            if read_range(cut, range)? {
+        for range in std::iter::once(current).chain(ranges.into_iter().rev()) {
+            if read_range(range)? {
                 page.more = true;
                 break;
             }
         }
     } else {
-        // Start at the requested upper edge and stop at the first omitted row;
-        // opening recent history never walks the unloaded ancestral prefix.
-        let mut at = Some(cursor_cut.unwrap_or(through_cut));
-        while let Some(cut) = at {
-            let span = span(tx, scope, cut)?;
-            if let Some(range) = range(cut, &span)? {
-                if read_range(cut, range)? {
-                    page.more = true;
-                    break;
-                }
+        // Recent history stops at the first omitted row, without loading older spans.
+        loop {
+            if read_range(current)? {
+                page.more = true;
+                break;
             }
-            at = span.parent;
+            let Some(parent) = current.parent(tx, scope)? else {
+                break;
+            };
+            current = parent;
         }
         page.items.reverse();
-        page.elapsed_before.reverse();
+        page.elapsed_before
+            .sort_unstable_by_key(|(position, _)| *position);
     }
     Ok(page)
-}
-
-fn history_anchor(c: &Connection, scope: BranchScope, mut cut: Cut, at: Position) -> Result<Cut> {
-    while at <= cut.position {
-        let span = span(c, scope, cut)?;
-        if at >= span.first {
-            let exists: bool = c
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM items WHERE session_id=?1 AND branch_id=?2
-                 AND position=?3 AND visibility='public')",
-                    params![
-                        scope.session_id.to_string(),
-                        span.owner.to_string(),
-                        integer(at.get())?
-                    ],
-                    |row| row.get(0),
-                )
-                .map_err(db)?;
-            if exists {
-                return Ok(Cut {
-                    position: at,
-                    ..cut
-                });
-            }
-            break;
-        }
-        let Some(parent) = span.parent else { break };
-        cut = parent;
-    }
-    Err(AppError::Conflict.into())
 }
 
 #[cfg(test)]
