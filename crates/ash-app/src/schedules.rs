@@ -301,6 +301,10 @@ pub(crate) struct ScheduleRuns {
 }
 
 impl ScheduleRuns {
+    pub(crate) fn restart_scan(&mut self) {
+        self.scan = None;
+    }
+
     fn has_capacity(&self) -> bool {
         self.running.len() < MAX_RUNNING_SCRIPTS
     }
@@ -371,7 +375,7 @@ impl ScheduleRuns {
 }
 
 impl Runtime {
-    pub(crate) async fn tick_schedules(&mut self) -> Result<()> {
+    pub(crate) async fn tick_schedules(&mut self) -> Result<Option<tokio::time::Instant>> {
         let now = now_ms();
         // Bound a sweep in time so newly due work cannot keep it from wrapping.
         let through = self
@@ -417,7 +421,17 @@ impl Runtime {
                 ScheduleAction::Script { .. } => {}
             }
         }
-        Ok(())
+        if self.bot_schedules.scan.is_some() {
+            return Ok(Some(tokio::time::Instant::now()));
+        }
+        // A due row rejected at claim time waits for an admission change.
+        // Do not keep waking on a stale or temporarily blocked occurrence.
+        let scripts = self.bot_schedules.bash.is_some() && self.bot_schedules.has_capacity();
+        let next = self.store.next_schedule(through, scripts).await?;
+        Ok(next.map(|at| {
+            tokio::time::Instant::now()
+                + std::time::Duration::from_millis(at.saturating_sub(now_ms()).max(0) as u64)
+        }))
     }
 
     pub(crate) async fn finish_schedule(

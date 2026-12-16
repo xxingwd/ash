@@ -745,7 +745,7 @@ impl Store {
     ) -> Result<Vec<BotSchedule>> {
         self.writer_call(move |c, owners| {
             owners.sessions()?;
-            schedules::due_in(c, through, after, include_scripts, false)
+            schedules::due_in(c, through, after, include_scripts)
         })
         .await
     }

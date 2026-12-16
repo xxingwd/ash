@@ -31,6 +31,7 @@ impl DrainWaits {
 #[derive(Default)]
 pub(crate) struct InputChanges {
     pub ready: tokio::sync::Notify,
+    pub schedules: tokio::sync::Notify,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DispatchState {
@@ -180,6 +181,7 @@ impl Store {
         }
         let settled = flags.stop_settled.entry(root).or_default().settled.clone();
         self.input_changes.ready.notify_one();
+        self.input_changes.schedules.notify_one();
         settled
     }
     pub(crate) async fn stop_root_dispatch(

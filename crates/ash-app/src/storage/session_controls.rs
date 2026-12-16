@@ -183,6 +183,7 @@ impl Store {
                 }
             }
             wake.ready.notify_one();
+            wake.schedules.notify_one();
             Ok(())
         })
         .await

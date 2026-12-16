@@ -268,58 +268,73 @@ mod tests {
         })
         .await
         .unwrap();
-        let schedule = app
-            .create_bot_schedule(
-                bot,
-                ScheduleConfig {
-                    name: "test script".into(),
-                    enabled: true,
-                    interval_seconds: 3600,
-                    action: ScheduleAction::Script {
-                        script: "printf 'fixture output'".into(),
-                        notify: ScheduleNotification::None,
-                        timeout_seconds: Some(5),
+        let mut schedules = Vec::new();
+        // One more than the four available script slots.
+        for n in 0..5 {
+            let schedule = app
+                .create_bot_schedule(
+                    bot,
+                    ScheduleConfig {
+                        name: format!("test script {n}"),
+                        enabled: true,
+                        interval_seconds: 3600,
+                        action: ScheduleAction::Script {
+                            script: "sleep 0.1; printf 'fixture output'".into(),
+                            notify: ScheduleNotification::None,
+                            timeout_seconds: Some(5),
+                        },
                     },
-                },
-            )
-            .await
-            .unwrap();
+                )
+                .await
+                .unwrap();
+            schedules.push(schedule.id);
+        }
         let due = crate::schedules::now_ms() - 10;
-        let schedule_id = schedule.id;
         app.store
             .call(move |c| {
                 c.execute(
-                    "UPDATE bot_schedules SET next_at=?1 WHERE id=?2",
-                    rusqlite::params![due, schedule_id.to_string()],
+                    "UPDATE bot_schedules SET next_at=?1 WHERE bot_id=?2",
+                    rusqlite::params![due, bot.to_string()],
                 )
                 .map_err(crate::storage::db)?;
                 Ok(())
             })
             .await
             .unwrap();
-        let summary = tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                let runs = app
-                    .bot_schedule_runs(bot, schedule_id, None)
-                    .await
-                    .unwrap()
-                    .runs;
-                if let Some(run) = runs.into_iter().find(|run| run.finished_at.is_some()) {
-                    break run;
+        app.store.input_changes.schedules.notify_one();
+        for schedule_id in schedules {
+            let summary = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let runs = app
+                        .bot_schedule_runs(bot, schedule_id, None)
+                        .await
+                        .unwrap()
+                        .runs;
+                    if let Some(run) = runs.into_iter().find(|run| run.finished_at.is_some()) {
+                        break run;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
                 }
-                tokio::time::sleep(Duration::from_millis(25)).await;
-            }
-        })
-        .await
-        .unwrap();
-        let run = app
-            .bot_schedule_run(bot, schedule_id, summary.scheduled_at)
+            })
             .await
             .unwrap();
-        assert_eq!(summary.scheduled_at, due);
-        assert_eq!(summary.data.status, ScheduleRunStatus::Succeeded);
-        assert_eq!(summary.data.delivered, None);
-        assert_eq!(run.stdout, "fixture output");
+            let run = app
+                .bot_schedule_run(bot, schedule_id, summary.scheduled_at)
+                .await
+                .unwrap();
+            assert_eq!(summary.scheduled_at, due);
+            assert_eq!(summary.data.status, ScheduleRunStatus::Succeeded);
+            assert_eq!(summary.data.delivered, None);
+            assert_eq!(run.stdout, "fixture output");
+            assert_eq!(
+                app.bot_schedule_runs(bot, schedule_id, None)
+                    .await
+                    .unwrap()
+                    .runs
+                    .len(),
+                1
+            );
+        }
         app.shutdown().await.unwrap();
     }
 

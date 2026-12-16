@@ -334,6 +334,7 @@ impl Store {
             catalog.lock().mark_members(id);
             if stop { store.track_committed_stop(&mut flags, id, [id]); }
             if resume { store.input_changes.ready.notify_one(); }
+            store.input_changes.schedules.notify_one();
             catalog.lock().bots_updated();
             Ok(view)
         }).await

@@ -93,6 +93,7 @@ async fn timer_dispatches_prompt_to_its_bot_and_does_not_claim_scripts_without_a
         })
         .await
         .unwrap();
+    app.store.input_changes.schedules.notify_one();
 
     tokio::time::timeout(Duration::from_secs(5), model.0.acquire())
         .await
@@ -153,5 +154,100 @@ async fn timer_dispatches_prompt_to_its_bot_and_does_not_claim_scripts_without_a
         })
         .await
         .unwrap();
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_runtime_sleeps_until_the_earliest_enabled_schedule_changes() {
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    thread_local! {static QUERIES:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};}
+    async fn reads(app: &App) -> usize {
+        // Let the Runtime finish its current scan on the writer before sampling.
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+            app.store.call(|_| Ok(())).await.unwrap();
+        }
+        app.store.call(|_| Ok(QUERIES.replace(0))).await.unwrap()
+    }
+    // Keep Tokio from automatically advancing while SQLite runs on its own thread.
+    let clock = tokio::spawn(async {
+        loop {
+            tokio::task::yield_now().await;
+        }
+    });
+    let (app, _) = App::session_fixture(Arc::new(TimerModel(Semaphore::new(0))))
+        .await
+        .unwrap();
+    app.store
+        .call(|c| {
+            c.trace_v2(
+                TraceEventCodes::SQLITE_TRACE_STMT,
+                Some(|event| {
+                    if let TraceEvent::Stmt(_, sql) = event {
+                        if sql.trim_start().starts_with("SELECT") {
+                            QUERIES.set(QUERIES.get() + 1);
+                        }
+                    }
+                }),
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+    tokio::time::advance(Duration::from_secs(1)).await;
+    reads(&app).await;
+    tokio::time::advance(Duration::from_secs(60)).await;
+    assert_eq!(reads(&app).await, 0);
+
+    let bot = SessionId::new();
+    app.create_bot(CreateBot {
+        id: bot,
+        config: BotConfiguration {
+            name: "clock".into(),
+            model: None,
+            profile: BotProfile::builtin().unwrap(),
+            allowed_projects: vec![],
+            enabled: true,
+        },
+    })
+    .await
+    .unwrap();
+    let config = |seconds| ScheduleConfig {
+        name: "clock".into(),
+        enabled: true,
+        interval_seconds: seconds,
+        action: ScheduleAction::Prompt {
+            prompt: "timer prompt".into(),
+        },
+    };
+    let late = app.create_bot_schedule(bot, config(3600)).await.unwrap();
+    let early = app.create_bot_schedule(bot, config(10)).await.unwrap();
+    assert_eq!(
+        app.store.next_schedule(0, false).await.unwrap(),
+        Some(early.next_at)
+    );
+    tokio::time::advance(Duration::from_millis(5)).await;
+    reads(&app).await;
+    tokio::time::advance(Duration::from_secs(11)).await;
+    // The wall clock hasn't reached next_at. Waking must recheck before claim.
+    assert!(reads(&app).await >= 1);
+    app.delete_bot_schedule(bot, early.id, early.revision)
+        .await
+        .unwrap();
+    assert_eq!(
+        app.store.next_schedule(0, false).await.unwrap(),
+        Some(late.next_at)
+    );
+    let mut disabled = late.config;
+    disabled.enabled = false;
+    app.update_bot_schedule(bot, late.id, disabled, late.revision)
+        .await
+        .unwrap();
+    assert_eq!(app.store.next_schedule(0, false).await.unwrap(), None);
+    tokio::time::advance(Duration::from_millis(5)).await;
+    reads(&app).await;
+    tokio::time::advance(Duration::from_secs(7200)).await;
+    assert_eq!(reads(&app).await, 0);
+    clock.abort();
     app.shutdown().await.unwrap();
 }

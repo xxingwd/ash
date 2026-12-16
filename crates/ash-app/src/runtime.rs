@@ -13,7 +13,6 @@ use ash_core::{AppError, AshError, ItemId, SessionId};
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
-    time::Duration,
 };
 use tokio::{
     sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore},
@@ -130,12 +129,15 @@ impl Runtime {
         commands: &mut mpsc::Receiver<Queued>,
         controls: &mut mpsc::Receiver<Queued>,
     ) -> Result<()> {
-        let mut schedule_tick = tokio::time::interval(Duration::from_secs(1));
-        schedule_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut next_schedule = Some(tokio::time::Instant::now());
+        let mut dispatch = true;
         loop {
             if !self.shutting_down {
                 self.track_pending_stops();
-                self.dispatch().await?;
+                if dispatch && !self.at_capacity() {
+                    self.dispatch().await?;
+                    dispatch = false;
+                }
             }
             if self.settle_pending {
                 self.settle_pending = false;
@@ -150,17 +152,23 @@ impl Runtime {
             }
             let changes = self.store.input_changes.clone();
             tokio::select! {
-                _ = changes.ready.notified(), if !self.shutting_down => { self.settle_pending = true; },
+                _ = changes.ready.notified(), if !self.shutting_down => { self.settle_pending = true; dispatch=true; },
                 queued = controls.recv(), if !self.shutting_down => match queued {
                     Some(queued) => self.handle(queued.command).await?,
                     None => self.begin_shutdown(None),
                 },
-                _ = schedule_tick.tick(), if !self.shutting_down => {
-                    self.tick_schedules().await?;
+                _ = changes.schedules.notified(), if !self.shutting_down => {
+                    self.bot_schedules.restart_scan();
+                    next_schedule=Some(tokio::time::Instant::now());
+                },
+                _ = async { if let Some(at)=next_schedule { tokio::time::sleep_until(at).await; } }, if !self.shutting_down && next_schedule.is_some() => {
+                    next_schedule=self.tick_schedules().await?;
                 },
                 completed = self.bot_schedules.join(), if !self.bot_schedules.is_empty() => {
                     if let Some(completed) = completed {
                         self.finish_schedule(completed).await?;
+                        self.bot_schedules.restart_scan();
+                        next_schedule=Some(tokio::time::Instant::now());
                         self.settle_pending = true;
                     }
                 },
@@ -173,6 +181,7 @@ impl Runtime {
                 completed = self.tasks.join_next_with_id(), if !self.tasks.is_empty() => {
                     if let Some(completed) = completed {
                         self.task_completed(completed).await?;
+                        dispatch=true;
                     }
                 },
                 queued = commands.recv(), if !self.shutting_down => match queued {
@@ -305,6 +314,8 @@ impl Runtime {
             completion.settled.cancel();
         }
         self.stopping.remove(&scope);
+        self.store.input_changes.schedules.notify_one();
+        self.store.input_changes.ready.notify_one();
     }
     async fn settle_drains(&self) {
         for (root, mut replies) in self.store.drain_waits.take() {

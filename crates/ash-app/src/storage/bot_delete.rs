@@ -86,6 +86,7 @@ impl Store {
                     }
                     catalog.lock().bot_deleted(id);
                     catalog.lock().bots_updated();
+                    store.input_changes.schedules.notify_one();
                     Ok(())
                 }
                 Err(error) => {

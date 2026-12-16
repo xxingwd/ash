@@ -195,27 +195,50 @@ pub(super) fn run_in(
         .optional().map_err(db)?.ok_or_else(|| AppError::NotFound.into())
 }
 
+const ELIGIBLE: &str = "FROM bot_schedules bs JOIN bots b ON b.session_id=bs.bot_id
+    JOIN sessions s ON s.id=bs.bot_id JOIN projects p ON p.id=s.project_id
+    WHERE b.enabled AND NOT s.archived AND NOT p.archived AND s.dispatch_state<>'paused'
+    AND json_extract(bs.config,'$.enabled')=1 AND (?1 OR json_extract(bs.config,'$.action.kind')='prompt')
+    AND NOT EXISTS(SELECT 1 FROM bot_schedule_runs r WHERE r.schedule_id=bs.id AND r.finished_at IS NULL)
+    AND NOT EXISTS(SELECT 1 FROM bot_threads t WHERE t.session_id=bs.bot_id)";
+
 pub(super) fn due_in(
     c: &Connection,
     through: i64,
     after: Option<(i64, Uuid)>,
     include_scripts: bool,
-    include_threads: bool,
 ) -> Result<Vec<BotSchedule>> {
-    let (after_at, after_id) = after.map_or_else(
+    let (at, id) = after.map_or_else(
         || (i64::MIN, String::new()),
         |(at, id)| (at, id.to_string()),
     );
-    query(c,
-        "SELECT bs.* FROM bot_schedules bs JOIN bots b ON b.session_id=bs.bot_id JOIN sessions s ON s.id=bs.bot_id
-         JOIN projects p ON p.id=s.project_id
-         WHERE bs.next_at<=?1 AND (bs.next_at,bs.id)>(?2,?3)
-         AND b.enabled AND NOT s.archived AND NOT p.archived AND s.dispatch_state<>'paused'
-         AND json_extract(bs.config,'$.enabled')=1 AND (?4 OR json_extract(bs.config,'$.action.kind')='prompt')
-         AND NOT EXISTS(SELECT 1 FROM bot_schedule_runs r WHERE r.schedule_id=bs.id AND r.finished_at IS NULL)
-         AND (?6 OR NOT EXISTS(SELECT 1 FROM bot_threads t WHERE t.session_id=bs.bot_id))
-         ORDER BY bs.next_at,bs.id LIMIT ?5",
-        params![through, after_at, after_id, include_scripts, i64::from(SCAN_LIMIT), include_threads], row)
+    query(
+        c,
+        &format!(
+            "SELECT bs.* {ELIGIBLE} AND bs.next_at<=?2 AND (bs.next_at,bs.id)>(?3,?4)
+        ORDER BY bs.next_at,bs.id LIMIT ?5"
+        ),
+        params![include_scripts, through, at, id, i64::from(SCAN_LIMIT)],
+        row,
+    )
+}
+
+impl Store {
+    pub(crate) async fn next_schedule(
+        &self,
+        through: i64,
+        include_scripts: bool,
+    ) -> Result<Option<i64>> {
+        self.call(move |c| {
+            c.query_row(
+                &format!("SELECT min(bs.next_at) {ELIGIBLE} AND bs.next_at>?2"),
+                params![include_scripts, through],
+                |r| r.get(0),
+            )
+            .map_err(db)
+        })
+        .await
+    }
 }
 
 fn schedule_catalog(
@@ -231,10 +254,14 @@ fn commit_schedule<T>(
     staged: Result<T>,
     catalog: crate::session_publication::CatalogOwner,
     bot: SessionId,
+    changes: &super::dispatch::InputChanges,
 ) -> Result<T> {
     let outcome = super::commit_staged(tx, staged);
     match &outcome {
-        Ok(_) => catalog.lock().schedules_updated(bot),
+        Ok(_) => {
+            catalog.lock().schedules_updated(bot);
+            changes.schedules.notify_one();
+        }
         Err(AshError::App(AppError::OutcomeUnknown)) => catalog.lock().invalidate(),
         Err(_) => {}
     }
@@ -248,6 +275,7 @@ impl Store {
         config: ScheduleConfig,
         permit: Option<tokio::sync::OwnedSemaphorePermit>,
     ) -> Result<BotSchedule> {
+        let changes = self.input_changes.clone();
         self.writer_call(move |c, owners| {
             let _permit = permit;
             let catalog = schedule_catalog(owners)?;
@@ -259,7 +287,7 @@ impl Store {
                 params![value.id.to_string(), bot.to_string(), encode(&value.config)?, value.next_at]).map_err(db)?;
             Ok(value)
             })();
-            commit_schedule(tx, staged, catalog, bot)
+            commit_schedule(tx, staged, catalog, bot,&changes)
         }).await
     }
 
@@ -274,6 +302,7 @@ impl Store {
     ) -> Result<BotSchedule> {
         let control = self.control.clone();
         let tokens = self.schedule_tokens.clone();
+        let changes = self.input_changes.clone();
         self.writer_call(move |c, owners| {
             let _permit = permit;
             let flags = control.read();
@@ -314,7 +343,7 @@ impl Store {
                 fill_recent(&tx, &mut value)?;
                 Ok(value)
             })();
-            let value = commit_schedule(tx, staged, catalog, bot)?;
+            let value = commit_schedule(tx, staged, catalog, bot, &changes)?;
             if let Some(token) = tokens.lock().get(&id) {
                 token.cancel();
             }
@@ -331,6 +360,7 @@ impl Store {
     ) -> Result<()> {
         let control = self.control.clone();
         let tokens = self.schedule_tokens.clone();
+        let changes = self.input_changes.clone();
         self.writer_call(move |c, owners| {
             let flags = control.read();
             if flags.shutdown {
@@ -344,7 +374,7 @@ impl Store {
                     .map_err(db)?;
                 Ok(())
             })();
-            commit_schedule(tx, staged, catalog, bot)?;
+            commit_schedule(tx, staged, catalog, bot, &changes)?;
             if let Some(token) = tokens.lock().get(&id) {
                 token.cancel();
             }
