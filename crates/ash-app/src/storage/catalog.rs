@@ -331,6 +331,7 @@ impl CatalogCut {
 
 #[derive(Default)]
 struct Changes {
+    projects_changed: bool,
     metadata: Vec<(SessionId, bool)>,
     archives_invalidated: bool,
 }
@@ -338,6 +339,7 @@ struct Changes {
 impl Changes {
     fn archive(metadata: Vec<(SessionId, bool)>) -> Self {
         Self {
+            projects_changed: false,
             archives_invalidated: !metadata.is_empty(),
             metadata,
         }
@@ -364,11 +366,7 @@ impl super::Store {
                 return Err(AppError::StorageUnavailable.into());
             }
             let catalog = owners.catalog()?;
-            let prior = {
-                let guard = catalog.lock();
-                guard.check_valid()?;
-                guard.prior_rows()
-            };
+            catalog.lock().check_valid()?;
             let owners = owners.sessions()?;
             let tx = c.transaction().map_err(db)?;
             let staged = (|| {
@@ -378,8 +376,14 @@ impl super::Store {
                         .is_some_and(|owner| owner.publication.has_running_tasks())
                 };
                 let (value, changed) = work(&tx, &flags, &has_running_tasks)?;
-                let mut cut = cut(&tx, &prior)?;
-                cut.archives_invalidated = changed.archives_invalidated;
+                let cut = if changed.projects_changed || changed.archives_invalidated {
+                    let prior = catalog.lock().prior_rows();
+                    let mut snapshot = cut(&tx, &prior)?;
+                    snapshot.archives_invalidated = changed.archives_invalidated;
+                    Some(snapshot)
+                } else {
+                    None
+                };
                 let mut plans = Vec::new();
                 for (id, queue_changed) in changed.metadata {
                     let owner = owners.get(&id).ok_or(AppError::StorageUnavailable)?;
@@ -389,7 +393,9 @@ impl super::Store {
             })();
             match super::commit_staged(tx, staged) {
                 Ok((value, cut, plans)) => {
-                    catalog.lock().reconcile(cut);
+                    if let Some(cut) = cut {
+                        catalog.lock().reconcile(cut);
+                    }
                     for (id, plan) in plans {
                         owners
                             .get_mut(&id)
@@ -434,6 +440,7 @@ impl super::Store {
             Ok((
                 project,
                 Changes {
+                    projects_changed: true,
                     archives_invalidated,
                     ..Changes::default()
                 },
@@ -451,7 +458,7 @@ impl super::Store {
     ) -> Result<Project> {
         self.mutate_catalog(permit, move |tx, flags, has_running_tasks| {
             let previous = get_project(tx, id)?;
-            let mut changed = Changes::default();
+            let mut changed = Changes { projects_changed: true, ..Changes::default() };
             if archived && !previous.archived {
                 changed.archives_invalidated = has_project_archives(tx, id)?;
             }
@@ -478,7 +485,13 @@ impl super::Store {
     ) -> Result<()> {
         self.mutate_catalog(None, move |tx, _, _| {
             reorder(tx, id, before)?;
-            Ok(((), Changes::default()))
+            Ok((
+                (),
+                Changes {
+                    projects_changed: true,
+                    ..Changes::default()
+                },
+            ))
         })
         .await
     }

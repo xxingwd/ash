@@ -3,6 +3,9 @@ use super::*;
 use crate::Project;
 use parking_lot::Mutex;
 
+// Snapshots are delivered once, outside the bounded event mailbox.
+const MAX_CATALOG_BYTES: usize = 32 * 1024 * 1024;
+
 pub(crate) type CatalogOwner = Arc<Mutex<CatalogPublication>>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -77,9 +80,6 @@ impl CatalogPublication {
         if !self.valid {
             return Err(AppError::StorageUnavailable);
         }
-        if self.rows.len() + self.bots.len() + self.projects.len() > MAX_RECORDS {
-            return Err(AppError::PayloadTooLarge);
-        }
         let bytes = self
             .rows
             .values()
@@ -95,7 +95,7 @@ impl CatalogPublication {
                         + p.name.as_ref().map_or(0, String::len)
                 })
                 .sum::<usize>();
-        if bytes > MAX_PAYLOAD_BYTES {
+        if bytes > MAX_CATALOG_BYTES {
             return Err(AppError::PayloadTooLarge);
         }
         let stream = register(&mut self.watches)?;

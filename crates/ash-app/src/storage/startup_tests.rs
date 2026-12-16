@@ -147,3 +147,160 @@ async fn catalog_starts_with_projects_in_stored_order() {
     store.close().await.unwrap();
     worker.join().unwrap();
 }
+
+async fn catalog_fixture(count: usize) -> (tempfile::TempDir, Store, SessionId) {
+    use crate::storage::{configured_root, session_access};
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open_item(dir.path().to_owned()).await.unwrap();
+    let root = SessionId::new();
+    store
+        .call(move |c| {
+            let project = ash_core::ProjectId::new();
+            let tx = c.transaction().map_err(db)?;
+            tx.execute(
+                "INSERT INTO projects(id,directory) VALUES (?1,'/fixture')",
+                [project.to_string()],
+            )
+            .map_err(db)?;
+            let config =
+                ash_agent::AgentConfig::new(ash_core::ModelId::new("fixture/model"), None, None);
+            for i in 0..count {
+                let id = if i == 0 { root } else { SessionId::new() };
+                session_access::insert_root(&tx, &configured_root(id, project, config.clone()))?;
+            }
+            tx.commit().map_err(db)
+        })
+        .await
+        .unwrap();
+    store.close().await.unwrap();
+    let store = Store::open_item(dir.path().to_owned()).await.unwrap();
+    (dir, store, root)
+}
+
+#[tokio::test]
+#[ignore = "isolated SQLite cold-start and catalog benchmark"]
+async fn catalog_scale() {
+    use std::time::Instant;
+    fn rss() -> String {
+        std::fs::read_to_string("/proc/self/status")
+            .unwrap()
+            .lines()
+            .filter(|l| l.starts_with("VmRSS:") || l.starts_with("VmHWM:"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+    let (_dir, store, root) = catalog_fixture(10_000).await;
+    eprintln!("before boot {}", rss());
+    let start = Instant::now();
+    store.initialize_host("fixture/model".into()).await.unwrap();
+    eprintln!("boot {:?} {}", start.elapsed(), rss());
+    let start = Instant::now();
+    let first = store.open_catalog().await;
+    eprintln!(
+        "first {:?} rows {:?} {}",
+        start.elapsed(),
+        first.as_ref().map(|w| w.snapshot().sessions.len()),
+        rss()
+    );
+    let start = Instant::now();
+    let (second, third, write) = tokio::join!(
+        store.open_catalog(),
+        store.open_catalog(),
+        store.rename_session(root, "changed".into(), 0, None)
+    );
+    write.unwrap();
+    eprintln!(
+        "two reconnects + write {:?} {} {}",
+        start.elapsed(),
+        second.is_ok() && third.is_ok(),
+        rss()
+    );
+    drop((first, second, third));
+    let start = Instant::now();
+    store
+        .rename_session(root, "updated".into(), 1, None)
+        .await
+        .unwrap();
+    eprintln!("rename {:?} {}", start.elapsed(), rss());
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn catalog_rename_reads_only_the_target_and_notifies_both_windows() {
+    use crate::session_publication::{CatalogEvent, Delivery};
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    use std::cell::Cell;
+    thread_local! { static READS: Cell<usize> = const { Cell::new(0) }; }
+    for count in [1, 16, 32, 64] {
+        let (_dir, store, root) = catalog_fixture(count).await;
+        store.initialize_host("fixture/model".into()).await.unwrap();
+        let mut windows = Vec::new();
+        for revision in 0..2 {
+            if revision == 1 {
+                for _ in 0..2 {
+                    let view = store.open_catalog().await.unwrap();
+                    assert_eq!(view.snapshot().sessions.len(), count);
+                    windows.push(view.start_after_snapshot());
+                }
+            }
+            store
+                .call(|c| {
+                    READS.set(0);
+                    c.trace_v2(
+                        TraceEventCodes::SQLITE_TRACE_STMT,
+                        Some(|event| {
+                            if let TraceEvent::Stmt(_, sql) = event {
+                                if sql.trim_start().starts_with("SELECT") {
+                                    READS.set(READS.get() + 1);
+                                }
+                            }
+                        }),
+                    );
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            store
+                .rename_session(root, format!("title {revision}"), revision, None)
+                .await
+                .unwrap();
+            let reads = store
+                .call(|c| {
+                    c.trace_v2(TraceEventCodes::empty(), None);
+                    Ok(READS.get())
+                })
+                .await
+                .unwrap();
+            eprintln!(
+                "sessions={count} observers={} rename={reads}",
+                windows.len()
+            );
+            assert!(reads <= 12, "{count} sessions required {reads} queries");
+            for window in &mut windows {
+                let Some(Delivery::Batch(batch)) =
+                    tokio::time::timeout(std::time::Duration::from_secs(1), window.recv())
+                        .await
+                        .unwrap()
+                else {
+                    panic!("missing rename")
+                };
+                assert!(
+                    matches!(&batch.events[..], [CatalogEvent::SessionsUpdated{sessions,removed}] if removed.is_empty() && sessions.len()==1 && sessions[0].session.id==root && sessions[0].session.revision==revision+1)
+                );
+            }
+        }
+        store.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn catalog_snapshot_is_independent_of_mailbox_batch_size() {
+    for count in [63, 64, 65] {
+        let (_dir, store, _) = catalog_fixture(count).await;
+        store.initialize_host("fixture/model".into()).await.unwrap();
+        let view = store.open_catalog().await.unwrap();
+        assert_eq!(view.snapshot().projects.len(), 1);
+        assert_eq!(view.snapshot().sessions.len(), count);
+        store.close().await.unwrap();
+    }
+}
