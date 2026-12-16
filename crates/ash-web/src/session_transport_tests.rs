@@ -15,17 +15,24 @@ fn fifo(capacity: usize) -> (RpcSender, mpsc::Receiver<super::super::Outbound>) 
     )
 }
 
-fn fixture() -> (app::SessionPublication, app::BranchScope, app::ExecutionId) {
-    let scope = app::BranchScope {
+fn scope() -> app::BranchScope {
+    app::BranchScope {
         session_id: SessionId::new(),
         branch_id: BranchId::new(),
-    };
+    }
+}
+
+fn fixture(
+    live_items: Vec<app::LiveMessage>,
+    events: Vec<app::Event>,
+) -> (app::OpeningWatch, impl FnOnce(app::CloseReason)) {
+    let scope = scope();
     let execution = app::ExecutionId(scope.session_id.to_string().parse().unwrap());
-    let app = app::SessionPublication::new(
+    app::OpeningWatch::fixture(
         scope,
         app::Baseline {
             history_head: None,
-            tail_closed: true,
+            tail_closed: live_items.is_empty(),
             execution_id: Some(execution),
             held_input_ids: Default::default(),
             retry: None,
@@ -37,14 +44,14 @@ fn fixture() -> (app::SessionPublication, app::BranchScope, app::ExecutionId) {
                 next: None,
                 entries: vec![],
             }),
-            live_items: vec![],
+            live_items,
             live_reasoning: vec![],
             live_tools: vec![],
             live_summary: None,
         },
+        events,
     )
-    .unwrap();
-    (app, scope, execution)
+    .unwrap()
 }
 
 async fn read(rx: &mut mpsc::Receiver<super::super::Outbound>) -> Value {
@@ -69,27 +76,19 @@ fn message() -> app::MessageText {
 
 #[tokio::test]
 async fn enqueues_snapshot_before_already_queued_utf8_delta() {
-    let (mut app, scope, execution) = fixture();
     let item = message();
-    app.publish_live(
-        execution,
-        app::LiveUpdate::Start(app::LiveMessage {
+    let (opening, close) = fixture(
+        vec![app::LiveMessage {
             item: item.clone(),
             open: true,
-        }),
-    )
-    .unwrap();
-    let opening = app.open(scope).unwrap();
-    let watch_id = opening.snapshot().watch_id;
-    app.publish_live(
-        execution,
-        app::LiveUpdate::Delta {
+        }],
+        vec![app::Event::MessageDelta {
             item_id: item.id,
             from_bytes: 3,
             delta: "完成".into(),
-        },
-    )
-    .unwrap();
+        }],
+    );
+    let watch_id = opening.snapshot().watch_id;
     let (sender, mut rx) = fifo(4);
     let pump = start(&sender, Id::Str("open".into()), opening)
         .unwrap()
@@ -120,7 +119,7 @@ async fn enqueues_snapshot_before_already_queued_utf8_delta() {
             }
         })
     );
-    app.revoke(watch_id, app::CloseReason::Overloaded);
+    close(app::CloseReason::Overloaded);
     assert_eq!(
         read(&mut rx).await,
         json!({"jsonrpc":"2.0","method":"watch.closed",
@@ -131,8 +130,7 @@ async fn enqueues_snapshot_before_already_queued_utf8_delta() {
 
 #[tokio::test]
 async fn full_outbound_fifo_does_not_release_receiver_without_snapshot() {
-    let (mut app, scope, _) = fixture();
-    let opening = app.open(scope).unwrap();
+    let (opening, _close) = fixture(vec![], vec![]);
     let (sender, mut rx) = fifo(1);
     sender.try_emit(&json!({"existing":true})).unwrap();
     assert!(matches!(
@@ -202,7 +200,7 @@ fn manual_summary_boundary_survives_live_settlement_and_history_serialization() 
 
 #[test]
 fn scheduled_source_matches_between_queue_and_claimed_message() {
-    let (_, scope, _) = fixture();
+    let scope = scope();
     let id = scope.session_id.into();
     let entry = app::QueueEntry {
         id: ItemId::new(),
@@ -247,7 +245,7 @@ fn scheduled_source_matches_between_queue_and_claimed_message() {
 
 #[test]
 fn queue_keeps_original_id_and_decimal_order_without_a_position() {
-    let (_, scope, _) = fixture();
+    let scope = scope();
     let item = message();
     let entry = app::QueueEntry {
         source: app::InputSource::User,
@@ -284,26 +282,16 @@ fn queue_keeps_original_id_and_decimal_order_without_a_position() {
 
 #[tokio::test]
 async fn batch_with_unavailable_summary_closes_without_emitting_partial_state() {
-    let (mut app, scope, execution) = fixture();
-    let opening = app.open(scope).unwrap();
+    let (opening, _close) = fixture(
+        vec![],
+        vec![
+            app::Event::ExecutionUpdated(None, Default::default(), None),
+            app::Event::ExecutionFinished(app::ExecutionResult::Done),
+        ],
+    );
     let watch_id = opening.snapshot().watch_id;
     let (sender, mut rx) = fifo(4);
     let pump = start(&sender, Id::Num(1), opening).unwrap().unwrap();
-    // Stage a typed finish in memory. It produces both execution and summary
-    // events; the text transport may not emit only the part it can serialize.
-    let mut db = rusqlite::Connection::open_in_memory().unwrap();
-    app.write(&mut db, |_, _| {
-        Ok(app::WriteDecision::Commit {
-            value: (),
-            publication: app::Commit::Execution {
-                id: execution,
-                change: app::ExecutionCommit::Finish(app::Finish::Done),
-                messages: vec![],
-                queue: None,
-            },
-        })
-    })
-    .unwrap();
     pump.run(&CancellationToken::new()).await.unwrap();
     assert_eq!(read(&mut rx).await["id"], 1);
     assert_eq!(

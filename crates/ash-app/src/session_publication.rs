@@ -662,11 +662,10 @@ fn tool_bytes(item: &ToolItem) -> usize {
     item.name.len() + item.call_id.as_str().len() + item.preview.len()
 }
 
-pub enum LiveUpdate {
+pub(crate) enum LiveUpdate {
     ToolRunning(ItemId),
     Reasoning(Reasoning),
     Start(LiveMessage),
-    Update(LiveMessage),
     Delta {
         item_id: ItemId,
         from_bytes: usize,
@@ -674,17 +673,11 @@ pub enum LiveUpdate {
     },
 }
 
-pub enum MessageCommit {
-    /// Non-streamed assistant output.
-    Add(MessageText),
-    /// Final projection of streamed assistant output, optionally with no live baseline.
-    End { item: MessageText, incomplete: bool },
-    /// The Store proves ownership and queue membership, even beyond the first window.
-    Claim {
-        entry: QueueEntry,
-        position: Position,
-        break_before: bool,
-    },
+/// The Store proves queue membership, even beyond the first window.
+pub(crate) struct InputClaim {
+    pub entry: QueueEntry,
+    pub position: Position,
+    pub break_before: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -727,7 +720,7 @@ pub enum ExecutionResult {
     Failed(ErrorInfo),
 }
 
-pub enum Finish {
+pub(crate) enum Finish {
     Done,
     MaxTokens,
     /// SQLite records the private cancellation fact; it never becomes an Item.
@@ -736,7 +729,7 @@ pub enum Finish {
     CompactionFailed,
 }
 
-pub enum ExecutionCommit {
+pub(crate) enum ExecutionCommit {
     Start,
     Continue,
     Retrying(RetryState),
@@ -744,14 +737,14 @@ pub enum ExecutionCommit {
     Finish(Finish),
 }
 
-pub enum ConfirmedOutput {
+pub(crate) enum ConfirmedOutput {
     Message(Message),
     Reasoning(ConfirmedReasoning),
     Tool(ConfirmedTool),
 }
 
 /// Projected facts for one proposed storage transaction, in public position order.
-pub enum Commit {
+pub(crate) enum Commit {
     /// A metadata-only transition; wrap in WithSummary.
     Metadata,
     WithSummary {
@@ -806,11 +799,12 @@ pub enum Commit {
         commit: Box<Commit>,
         elapsed_ms: u64,
     },
+    #[cfg(test)]
     Tail(bool),
     Execution {
         id: ExecutionId,
         change: ExecutionCommit,
-        messages: Vec<MessageCommit>,
+        inputs: Vec<InputClaim>,
         queue: Option<Arc<Queue>>,
     },
 }
@@ -828,7 +822,7 @@ impl Commit {
 }
 
 /// Result of staging SQL in a writer job. Both paths can return a typed receipt.
-pub enum WriteDecision<T> {
+pub(crate) enum WriteDecision<T> {
     Commit { value: T, publication: Commit },
     Rollback(T),
 }
@@ -975,21 +969,6 @@ impl State {
             LiveUpdate::Start(live) => {
                 self.start_message(live.clone())?;
                 Event::MessageStarted(live)
-            }
-            LiveUpdate::Update(live) => {
-                live.item.text.validate()?;
-                let old = self
-                    .live
-                    .get_mut(&live.item.position)
-                    .ok_or(AppError::Conflict)?;
-                if old.item.id != live.item.id
-                    || old.item.break_before != live.item.break_before
-                    || live.open && (!old.open || live.item.text.truncated)
-                {
-                    return Err(AppError::Conflict);
-                }
-                *old = live.clone();
-                Event::MessageUpdated(live)
             }
             LiveUpdate::Delta {
                 item_id,
@@ -1152,7 +1131,7 @@ impl State {
         commit: Commit,
         events: &mut Vec<Event>,
     ) -> Result<()> {
-        let (id, change, messages, queue) = match commit {
+        let (id, change, inputs, queue) = match commit {
             Commit::WithSummary { .. } => return Err(AppError::Conflict),
             Commit::WithElapsed { commit, elapsed_ms } => {
                 self.commit_items(scope, *commit, events)?;
@@ -1322,22 +1301,23 @@ impl State {
                     Commit::Execution {
                         id: execution_id,
                         change: ExecutionCommit::Finish(finish),
-                        messages: vec![],
+                        inputs: vec![],
                         queue: None,
                     },
                     events,
                 );
             }
             Commit::Queue(queue) => return self.queue(scope, queue, events),
+            #[cfg(test)]
             Commit::Tail(closed) => return self.tail(closed, events),
             Commit::Execution {
                 id,
                 change,
-                messages,
+                inputs,
                 queue,
-            } => (id, change, messages, queue),
+            } => (id, change, inputs, queue),
         };
-        if messages.len() > MAX_RECORDS {
+        if inputs.len() > MAX_RECORDS {
             return Err(AppError::PayloadTooLarge);
         }
         let starting = matches!(change, ExecutionCommit::Start);
@@ -1346,58 +1326,29 @@ impl State {
             return Err(AppError::Conflict);
         }
         let mut ids = HashSet::new();
-        let mut claims = Vec::new();
-        let added = !messages.is_empty();
-        for write in messages {
-            let (item, source, settle) = match write {
-                MessageCommit::Add(item) => {
-                    item.text.validate()?;
-                    (
-                        item.into(),
-                        MessageSource::Assistant { incomplete: false },
-                        false,
-                    )
-                }
-                MessageCommit::End { item, incomplete } => {
-                    if self
-                        .live
-                        .get(&item.position)
-                        .is_some_and(|live| live.item.break_before != item.break_before)
-                    {
-                        return Err(AppError::Conflict);
-                    }
-                    item.text.validate()?;
-                    (item.into(), MessageSource::Assistant { incomplete }, true)
-                }
-                MessageCommit::Claim {
-                    entry,
-                    position,
-                    break_before,
-                } => {
-                    self.queue.validate_claim(&entry, scope.branch_id)?;
-                    claims.push(entry.id);
-                    let item = ConfirmedMessage {
-                        id: entry.id,
-                        position,
-                        content: entry.content,
-                        break_before,
-                    };
-                    (item, entry.source.claimed(entry.submission), false)
-                }
-            };
-            if !ids.insert(item.id)
-                || (matches!(source, MessageSource::Assistant { .. })
-                    && self.queue_contains(item.id))
-            {
+        let mut claims = Vec::with_capacity(inputs.len());
+        let added = !inputs.is_empty();
+        for InputClaim {
+            entry,
+            position,
+            break_before,
+        } in inputs
+        {
+            self.queue.validate_claim(&entry, scope.branch_id)?;
+            if !ids.insert(entry.id) {
                 return Err(AppError::Conflict);
             }
-            self.confirm(item.id, item.position, settle)?;
-            let message = Message { item, source };
-            events.push(if settle {
-                Event::MessageEnded(message)
-            } else {
-                Event::MessageAdded(message)
-            });
+            claims.push(entry.id);
+            self.confirm(entry.id, position, false)?;
+            events.push(Event::MessageAdded(Message {
+                item: ConfirmedMessage {
+                    id: entry.id,
+                    position,
+                    content: entry.content,
+                    break_before,
+                },
+                source: entry.source.claimed(entry.submission),
+            }));
         }
         if !claims.is_empty()
             && queue
@@ -1522,7 +1473,7 @@ impl Publication {
 }
 
 /// The ordered owner of one current branch's baseline and private watch mailboxes.
-pub struct SessionPublication {
+pub(crate) struct SessionPublication {
     scope: BranchScope,
     state: State,
     watches: HashMap<WatchId, Mailbox<Event>>,
@@ -1596,7 +1547,8 @@ impl SessionPublication {
     }
 
     /// The caller has already checked access to the requested session and branch.
-    pub fn open(&mut self, target: BranchScope) -> Result<OpeningWatch> {
+    #[cfg(test)]
+    fn open(&mut self, target: BranchScope) -> Result<OpeningWatch> {
         self.check_valid()?;
         self.check_scope(target)?;
         self.open_current()
@@ -1617,20 +1569,6 @@ impl SessionPublication {
             },
             stream,
         })
-    }
-
-    /// Release a watch without altering execution or reporting an error.
-    pub fn close(&mut self, watch_id: WatchId) {
-        if let Some(mailbox) = self.watches.remove(&watch_id) {
-            mailbox.close.send_replace(Some(Closure::Released));
-        }
-    }
-
-    /// Close one watch, for example if its access has been revoked.
-    pub fn revoke(&mut self, watch_id: WatchId, reason: CloseReason) {
-        if let Some(mailbox) = self.watches.remove(&watch_id) {
-            mailbox.close.send_replace(Some(Closure::Failed(reason)));
-        }
     }
 
     pub(crate) fn retry(&self) -> Option<RetryState> {
@@ -1932,6 +1870,21 @@ pub struct OpeningWatch {
 }
 
 impl OpeningWatch {
+    /// Supply a snapshot and an optional queued batch to a transport test.
+    #[cfg(feature = "session-test-fixture")]
+    pub fn fixture(
+        scope: BranchScope,
+        baseline: Baseline,
+        events: Vec<Event>,
+    ) -> Result<(Self, impl FnOnce(CloseReason))> {
+        let mut publication = SessionPublication::new(scope, baseline)?;
+        let opening = publication.open_current()?;
+        publication.emit(events.into());
+        Ok((opening, move |reason| {
+            close_all(&mut publication.watches, reason)
+        }))
+    }
+
     pub fn snapshot(&self) -> &Snapshot {
         &self.snapshot
     }
@@ -1976,12 +1929,6 @@ pub enum CloseReason {
     StorageUnavailable,
 }
 
-#[derive(Clone, Copy)]
-enum Closure {
-    Released,
-    Failed(CloseReason),
-}
-
 #[derive(Debug, PartialEq, Eq)]
 pub enum Delivery<E = Event> {
     Batch(Batch<E>),
@@ -1993,7 +1940,7 @@ pub enum Delivery<E = Event> {
 
 struct Mailbox<E> {
     sender: mpsc::Sender<Batch<E>>,
-    close: watch::Sender<Option<Closure>>,
+    close: watch::Sender<Option<CloseReason>>,
     seq: u64,
 }
 
@@ -2013,8 +1960,7 @@ impl<E> Mailbox<E> {
                 Err(mpsc::error::TrySendError::Full(_)) => {}
             }
         }
-        self.close
-            .send_replace(Some(Closure::Failed(CloseReason::Overloaded)));
+        self.close.send_replace(Some(CloseReason::Overloaded));
         false
     }
 }
@@ -2045,32 +1991,28 @@ fn register<E>(watches: &mut HashMap<WatchId, Mailbox<E>>) -> Result<Watch<E>> {
 
 fn close_all<E>(watches: &mut HashMap<WatchId, Mailbox<E>>, reason: CloseReason) {
     for (_, mailbox) in watches.drain() {
-        mailbox.close.send_replace(Some(Closure::Failed(reason)));
+        mailbox.close.send_replace(Some(reason));
     }
 }
 
 pub struct Watch<E = Event> {
     watch_id: WatchId,
     receiver: mpsc::Receiver<Batch<E>>,
-    closed: watch::Receiver<Option<Closure>>,
+    closed: watch::Receiver<Option<CloseReason>>,
     done: bool,
 }
 
 impl<E> Watch<E> {
     pub async fn recv(&mut self) -> Option<Delivery<E>> {
         while !self.done {
-            let closure = *self.closed.borrow();
-            if let Some(closure) = closure {
+            if let Some(reason) = *self.closed.borrow() {
                 self.done = true;
                 self.receiver.close();
                 while self.receiver.try_recv().is_ok() {}
-                return match closure {
-                    Closure::Released => None,
-                    Closure::Failed(reason) => Some(Delivery::Closed {
-                        watch_id: self.watch_id,
-                        reason,
-                    }),
-                };
+                return Some(Delivery::Closed {
+                    watch_id: self.watch_id,
+                    reason,
+                });
             }
             tokio::select! {
                 biased;

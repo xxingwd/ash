@@ -199,7 +199,7 @@ impl SessionOwner {
                 Commit::Execution {
                     id: execution,
                     change: ExecutionCommit::Continue,
-                    messages: vec![],
+                    inputs: vec![],
                     queue: None,
                 }
             } else {
@@ -293,7 +293,7 @@ impl SessionOwner {
             let publication = Commit::Execution {
                 id: execution,
                 change: ExecutionCommit::Continue,
-                messages: vec![],
+                inputs: vec![],
                 queue: None,
             };
             let item = insert_updates(

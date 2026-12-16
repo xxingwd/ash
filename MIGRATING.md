@@ -61,6 +61,8 @@ ash-migrate --flat-candidate --data-dir /absolute/fixture-v47 \
 
 不带输出参数时完整预检，不生成文件。导出时两个新文件必须同时指定、不覆盖已有文件。候选和旧库备份来自同一个只读 SQLite 快照（包括已提交的 WAL 记录），分别重新打开并校验；先发布备份，再发布候选。若最终发布候选时文件系统报错，先前发布的备份可能保留，不能把这当成导出成功。报告只含版本、安装范围内的数量或失败阶段。候选是正式 Item 布局 **schema 48**，区别于开发预览 schema 13。命令不改写或安装源库，也不启动任务。
 
+`ash-app` 收窄了 Rust 公开接口。直接使用 `session::SessionOwner`、`ClaimedInput`、`session_publication::SessionPublication` 或提交、发布类型的宿主，改用 `App::send`、`App::history` 和 `App::watch_session`。写入和发布由 App 内部统一处理。快照、事件和历史页仍可公开读取。这项调整不改变 RPC 23 或 schema 48。
+
 Rust 宿主使用 `App::load`（读取 `model.yaml`）或 `App::open`（注入模型集合）。它们持有 `ash.lock`，只打开 `ash.sqlite3`：新目录直接建 schema 48，已有库在任何可写打开或启动恢复前校验版本和完整结构。不接受 v47、未知版本或改名后的预览库，不在仅有预览库的目录再创建空库。默认命令使用同一启动入口。原 `App::load_item` 和 `App::open_item` 调用方去掉 `_item` 后缀。创建和观察会话使用 `app.create_session(...)` 和 `app.watch_session(...)`，原子首发使用 `app.start_session(...)`。旧 Turn 系列入口已删除。旧库的版本检查、解码与升级由 `ash-migrate` 负责。
 
 安装仅在隔离库演练。不要用 `--flat-preview` 处理正式数据库。已在同一候选事务中导入并测试项目、首选项、墓碑、会话与分支基础记录、Bot 管理与定时账本、待处理队列、撤回记录和首发回执。旧 `queued`／`resume` 不赋予新运行资格；首发回执核对旧输入指纹和候选正文及 BLOB 后才写入。隔离 App 已验证重启后重试首发不重新入队，且原样读取定时历史；带错误回执的候选事务回滚。引用明确指向同一会话树中原消息的 Agent 输入可以迁入；不依赖写入顺序，写完后核对原分支、位置或待处理／撤回状态。没有等价表示的引用不能降级或丢弃。

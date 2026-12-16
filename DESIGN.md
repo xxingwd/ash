@@ -4,6 +4,8 @@ The default App uses schema 48 and RPC 23. The [Item session design](docs/flat-s
 
 App owns one Runtime. The SQLite writer serializes Item admission, completion and publication. Each active execution has a cancellation token and a task. The host waits for committed settlement before acknowledging a stop. Profile selection uses the durable AgentConfig and process-local capabilities supplied by the host.
 
+Rust hosts use `App` to submit input, read history and watch a session. Only the writer can stage a commit or publish a change. A claim moves queued input into history, and output settlement confirms a previously reserved item. Each history page follows the selected branch’s inherited cuts. Within each visible span, the reader resolves the first item’s predecessor and scans the intervening close marks once.
+
 ## Historical design for schema 47
 
 The following notes describe the retired Turn implementation and its original constraints.

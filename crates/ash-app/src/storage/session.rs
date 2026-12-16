@@ -4,10 +4,10 @@ use super::{db, id, integer, natural, optional_id, DispatchState, Result};
 use crate::session_publication::{
     content_bytes, validate_content, AgentFinished, AgentReference, Baseline, BranchScope, Commit,
     ConfirmedMessage, ConfirmedOutput, ConfirmedReasoning, ErrorInfo, ErrorItem, ExecutionCommit,
-    ExecutionId, ExecutionResult, Finish, InputSource, LiveMessage, LiveUpdate, Message,
-    MessageCommit, MessageSource, MessageText, OpeningWatch, Position, Publication, Queue,
-    QueueEntry, Reasoning, RetryState, SessionPublication, SessionStatus, SessionSummary, Text,
-    WriteDecision, MAX_REASONING_PREVIEW_BYTES, MAX_TEXT_BYTES,
+    ExecutionId, ExecutionResult, Finish, InputClaim, InputSource, LiveMessage, LiveUpdate,
+    Message, MessageSource, MessageText, OpeningWatch, Position, Publication, Queue, QueueEntry,
+    Reasoning, RetryState, SessionPublication, SessionStatus, SessionSummary, Text, WriteDecision,
+    MAX_REASONING_PREVIEW_BYTES, MAX_TEXT_BYTES,
 };
 use crate::{Attachment, MessageContentView};
 use ash_core::{
@@ -74,7 +74,7 @@ pub(crate) use compaction::{
 const QUEUE_WINDOW: usize = 6;
 
 /// An ordered owner seeded from a durable cut with no live outputs or reservations.
-pub struct SessionOwner {
+pub(crate) struct SessionOwner {
     pub(super) publication: SessionPublication,
     run: ExecutionState,
     text_summaries: bool,
@@ -230,7 +230,7 @@ impl HistoryItem {
 
 /// A public history position, not proof that the model consumed this input.
 #[derive(Debug, PartialEq, Eq)]
-pub struct ClaimedInput {
+pub(crate) struct ClaimedInput {
     pub id: ItemId,
     pub position: Position,
     pub mode: InputMode,
@@ -252,6 +252,7 @@ impl ExecutionOutcome {
 
 impl SessionOwner {
     /// Cold load on the writer. Do not replace a live owner to refresh its queue.
+    #[cfg(test)]
     pub fn load(c: &mut Connection, scope: BranchScope) -> Result<Self> {
         let tx = c.transaction().map_err(db)?;
         let owner = Self::load_in(&tx, scope)?;
@@ -552,6 +553,7 @@ impl SessionOwner {
     /// Call on the writer while holding the Runtime's dispatch/admission proof
     /// (Stop/Drain barriers, project/Bot policy, workspace and model). This method
     /// neither creates nor consumes that proof; it rechecks durable eligibility.
+    #[cfg(test)]
     pub fn start_authorized(
         &mut self,
         c: &mut Connection,
@@ -564,6 +566,7 @@ impl SessionOwner {
 
     /// Return the exact prompt body from the claim transaction. A failed body
     /// read must not leave a durable claim without a Runtime task to own it.
+    #[cfg(test)]
     pub(crate) fn start_authorized_with_input(
         &mut self,
         c: &mut Connection,
@@ -656,7 +659,7 @@ impl SessionOwner {
                 model_history::validate_context_replay(tx, scope, accepted, execution, at)?;
             }
             Ok(WriteDecision::Commit { value: (), publication: Commit::Execution {
-                id: execution, change: ExecutionCommit::Continue, messages: vec![], queue: None,
+                id: execution, change: ExecutionCommit::Continue, inputs: vec![], queue: None,
             } })
         })
     }
@@ -665,6 +668,7 @@ impl SessionOwner {
     /// no execution task can still act on it. Run before admitting new work.
     /// SQLite decides if there is still an execution to interrupt. Lost live
     /// output is not reconstructed; position reservations are not reused.
+    #[cfg(test)]
     pub fn recover(c: &mut Connection, scope: BranchScope) -> Result<Self> {
         let mut session = Self::load(c, scope)?;
         if let Some(execution) = session.publication.execution() {
@@ -675,6 +679,7 @@ impl SessionOwner {
 
     /// Close the exact active execution. Cancellation and failure settle exposed
     /// text as incomplete; successful finish requires all output already settled.
+    #[cfg(test)]
     pub fn finish(
         &mut self,
         c: &mut Connection,
@@ -949,7 +954,7 @@ impl SessionOwner {
             let mut publication = Commit::Execution {
                 id: execution,
                 change,
-                messages: vec![],
+                inputs: vec![],
                 queue: None,
             };
             let through = branch.history_head;
@@ -1033,7 +1038,7 @@ impl SessionOwner {
                     Commit::Execution {
                         id: execution,
                         change,
-                        messages: vec![],
+                        inputs: vec![],
                         queue: None,
                     },
                 ),
@@ -1270,7 +1275,7 @@ impl SessionOwner {
             if branch.dispatch.is_paused() {
                 return Err(AshError::Cancelled);
             }
-            let mut messages = Vec::with_capacity(inputs.len());
+            let mut claims = Vec::with_capacity(inputs.len());
             for &item in inputs {
                 let entry = tx
                     .query_row(
@@ -1286,7 +1291,7 @@ impl SessionOwner {
                 if !matches!(entry.mode, InputMode::Steer | InputMode::Inject) {
                     return Err(AppError::Conflict.into());
                 }
-                messages.push(position_input(tx, scope, &mut branch, entry)?.1);
+                claims.push(position_input(tx, scope, &mut branch, entry)?.1);
             }
             let receipt =
                 append_mark(tx, scope, &branch, execution, "inputs_received", None, None)?;
@@ -1304,7 +1309,7 @@ impl SessionOwner {
             let mut publication = Commit::Execution {
                 id: execution,
                 change: ExecutionCommit::Continue,
-                messages,
+                inputs: claims,
                 queue: Some(queue),
             };
             if let Some(update) = context_update {
@@ -2185,7 +2190,7 @@ fn start<T>(
     let publication = Commit::Execution {
         id: execution,
         change: ExecutionCommit::Start,
-        messages: vec![message],
+        inputs: vec![message],
         queue: Some(queue(tx, scope, &branch)?),
     };
     Ok(WriteDecision::Commit {
@@ -2247,7 +2252,7 @@ fn position_input(
     scope: BranchScope,
     branch: &mut Branch,
     entry: QueueEntry,
-) -> Result<(ClaimedInput, MessageCommit)> {
+) -> Result<(ClaimedInput, InputClaim)> {
     let session = scope.session_id.to_string();
     let owner = scope.branch_id.to_string();
     let item = entry.id;
@@ -2284,7 +2289,7 @@ fn position_input(
             position: at,
             mode: entry.mode,
         },
-        MessageCommit::Claim {
+        InputClaim {
             entry,
             position: at,
             break_before,
@@ -2744,7 +2749,7 @@ fn finish(
         Commit::Execution {
             id: execution,
             change: ExecutionCommit::Finish(finish),
-            messages: vec![],
+            inputs: vec![],
             queue,
         },
     );

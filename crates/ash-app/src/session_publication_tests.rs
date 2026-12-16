@@ -74,12 +74,29 @@ fn message(at: u64, value: &str) -> MessageText {
     }
 }
 
-fn execution(id: ExecutionId, change: ExecutionCommit, messages: Vec<MessageCommit>) -> Commit {
+fn execution(id: ExecutionId, change: ExecutionCommit) -> Commit {
     Commit::Execution {
         id,
         change,
-        messages,
+        inputs: vec![],
         queue: None,
+    }
+}
+
+fn settle(id: ExecutionId, change: ExecutionCommit, items: Vec<MessageText>) -> Commit {
+    let incomplete = matches!(change, ExecutionCommit::Finish(Finish::Failed(_)));
+    Commit::SettleOutput {
+        execution_id: id,
+        items: items
+            .into_iter()
+            .map(|item| {
+                ConfirmedOutput::Message(Message {
+                    item: item.into(),
+                    source: MessageSource::Assistant { incomplete },
+                })
+            })
+            .collect(),
+        next: Box::new(execution(id, change)),
     }
 }
 
@@ -176,7 +193,7 @@ fn claims_must_match_visible_entries_or_validate_beyond_the_window() {
     let claim = |entry| Commit::Execution {
         id: ExecutionId(Uuid::new_v4()),
         change: ExecutionCommit::Start,
-        messages: vec![MessageCommit::Claim {
+        inputs: vec![InputClaim {
             entry,
             position: position(4),
             break_before: true,
@@ -207,7 +224,7 @@ async fn claim_publishes_the_original_id_with_the_new_queue_only_after_commit() 
     let commit = |entry| Commit::Execution {
         id,
         change: ExecutionCommit::Start,
-        messages: vec![MessageCommit::Claim {
+        inputs: vec![InputClaim {
             entry,
             position: position(4),
             break_before: true,
@@ -247,7 +264,8 @@ async fn invalid_later_commit_neither_changes_prefix_nor_emits_a_partial_batch()
     let (mut publication, scope) = fixture(Some(id));
     let first = message(5, "first");
     let pending = message(8, "pending");
-    for item in [&first, &pending] {
+    let last = message(10, "last");
+    for item in [&first, &pending, &last] {
         publication
             .publish_live(
                 id,
@@ -259,51 +277,36 @@ async fn invalid_later_commit_neither_changes_prefix_nor_emits_a_partial_batch()
             .unwrap();
     }
     let mut watch = publication.open(scope).unwrap().start_after_snapshot();
-    let attempt = publication.prepare_commit(execution(
+    let attempt = publication.prepare_commit(settle(
         id,
         ExecutionCommit::Continue,
-        vec![
-            MessageCommit::End {
-                item: first.clone(),
-                incomplete: false,
-            },
-            MessageCommit::Add(message(10, "cannot overtake")),
-        ],
+        vec![first.clone(), last.clone()],
     ));
     assert!(matches!(attempt, Err(AppError::Conflict)));
     drop(attempt);
     assert_pending(&mut watch).await;
     let reopened = publication.open(scope).unwrap();
     assert_eq!(reopened.snapshot().baseline.history_head, Some(position(2)));
-    assert_eq!(reopened.snapshot().baseline.live_items.len(), 2);
-
+    assert_eq!(reopened.snapshot().baseline.live_items.len(), 3);
     publication
-        .prepare_commit(execution(
+        .prepare_commit(settle(
             id,
             ExecutionCommit::Continue,
-            vec![
-                MessageCommit::End {
-                    item: first,
-                    incomplete: false,
-                },
-                MessageCommit::End {
-                    item: pending,
-                    incomplete: false,
-                },
-                MessageCommit::Add(message(10, "settled")),
-            ],
+            vec![first, pending, last],
         ))
         .unwrap()
         .committed();
     assert!(matches!(batch(&mut watch).await.events.as_ref(), [
-        Event::MessageEnded(a), Event::MessageEnded(b), Event::MessageAdded(c)
+        Event::MessageEnded(a), Event::MessageEnded(b), Event::MessageEnded(c)
     ] if [a.item.position, b.item.position, c.item.position] == [position(5), position(8), position(10)]));
     assert!(matches!(
-        publication.prepare_commit(execution(
-            id,
-            ExecutionCommit::Continue,
-            vec![MessageCommit::Add(message(6, "past hole")),]
-        )),
+        publication.prepare_commit(Commit::ReserveMessage {
+            execution_id: id,
+            live: LiveMessage {
+                item: message(6, "past hole"),
+                open: false
+            },
+        }),
         Err(AppError::Conflict)
     ));
 }
@@ -330,13 +333,10 @@ async fn failure_settles_live_message_and_adds_terminal_error_in_one_batch() {
         error: ErrorInfo::ProviderUnavailable,
     };
     publication
-        .prepare_commit(execution(
+        .prepare_commit(settle(
             id,
             ExecutionCommit::Finish(Finish::Failed(error.clone())),
-            vec![MessageCommit::End {
-                item: partial.clone(),
-                incomplete: true,
-            }],
+            vec![partial.clone()],
         ))
         .unwrap()
         .committed();
@@ -364,11 +364,7 @@ async fn cancellation_without_output_consumes_no_public_position() {
         .committed();
     let mut watch = publication.open(scope).unwrap().start_after_snapshot();
     publication
-        .prepare_commit(execution(
-            id,
-            ExecutionCommit::Finish(Finish::Cancelled),
-            vec![],
-        ))
+        .prepare_commit(execution(id, ExecutionCommit::Finish(Finish::Cancelled)))
         .unwrap()
         .committed();
     assert_eq!(
@@ -383,11 +379,7 @@ async fn cancellation_without_output_consumes_no_public_position() {
     assert_eq!(reopened.snapshot().baseline.history_head, Some(position(2)));
     assert_eq!(reopened.snapshot().baseline.execution_id, None);
     assert!(matches!(
-        publication.prepare_commit(execution(
-            id,
-            ExecutionCommit::Continue,
-            vec![MessageCommit::Add(message(9, "stale execution")),]
-        )),
+        publication.prepare_commit(execution(id, ExecutionCommit::Continue)),
         Err(AppError::Conflict)
     ));
 }
@@ -458,9 +450,7 @@ async fn rejects_other_scopes_and_releases_a_watch_without_stopping_execution() 
     ));
     let opening = publication.open(scope).unwrap();
     let watch_id = opening.snapshot().watch_id;
-    let mut watch = opening.start_after_snapshot();
-    publication.close(watch_id);
-    assert_eq!(receive(&mut watch).await, None);
+    drop(opening.start_after_snapshot());
     assert_eq!(
         publication
             .open(scope)
@@ -470,6 +460,25 @@ async fn rejects_other_scopes_and_releases_a_watch_without_stopping_execution() 
             .execution_id,
         Some(execution)
     );
+    assert!(!publication.watches.contains_key(&watch_id));
+}
+
+#[test]
+fn publication_limits_combined_bytes_even_when_each_message_fits() {
+    let (publication, _) = fixture(None);
+    let chunk = "a".repeat(MAX_TEXT_BYTES);
+    let events = (0..=MAX_PAYLOAD_BYTES / MAX_TEXT_BYTES)
+        .map(|i| {
+            Event::MessageEnded(Message {
+                item: message(3 + i as u64, &chunk).into(),
+                source: MessageSource::Assistant { incomplete: false },
+            })
+        })
+        .collect();
+    assert!(matches!(
+        Publication::build(publication.state.clone(), events),
+        Err(AppError::PayloadTooLarge)
+    ));
 }
 
 #[tokio::test]
@@ -477,13 +486,9 @@ async fn oversized_batch_is_rejected_without_advancing_the_head() {
     let id = ExecutionId(Uuid::new_v4());
     let (mut publication, scope) = fixture(Some(id));
     let mut watch = publication.open(scope).unwrap().start_after_snapshot();
-    let chunk = "a".repeat(MAX_TEXT_BYTES);
-    let count = MAX_PAYLOAD_BYTES / MAX_TEXT_BYTES + 1;
-    let messages = (0..count)
-        .map(|i| MessageCommit::Add(message(3 + i as u64, &chunk)))
-        .collect();
+    let items = vec![message(3, "oversized"); MAX_RECORDS + 1];
     assert!(matches!(
-        publication.prepare_commit(execution(id, ExecutionCommit::Continue, messages)),
+        publication.prepare_commit(settle(id, ExecutionCommit::Continue, items)),
         Err(AppError::PayloadTooLarge)
     ));
     assert_pending(&mut watch).await;
@@ -739,7 +744,7 @@ async fn interleaved_live_outputs_settle_in_position_order() {
         next: Box::new(Commit::Execution {
             id: execution_id,
             change: ExecutionCommit::Finish(Finish::Done),
-            messages: vec![],
+            inputs: vec![],
             queue: None,
         }),
     };
@@ -817,7 +822,7 @@ async fn pending_output_limit_leaves_room_for_error_and_close() {
                     break_before: false,
                     error: ErrorInfo::ExecutionFailed,
                 })),
-                messages: vec![],
+                inputs: vec![],
                 queue: None,
             }),
         })
