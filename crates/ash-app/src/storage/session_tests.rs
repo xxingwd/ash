@@ -1714,3 +1714,85 @@ fn expired_promotion_rolls_back_the_whole_reserved_batch() {
         ids
     );
 }
+
+#[test]
+fn member_refresh_shares_root_checks_and_clears_archived_peers() {
+    use crate::storage::{self, members, session_access, LiveControl};
+    use std::collections::BTreeSet;
+    for children in [0, 1, 4, 16] {
+        let mut c = Connection::open_in_memory().unwrap();
+        c.execute_batch("PRAGMA foreign_keys=ON").unwrap();
+        ash_migrate::initialize_flat_preview(&c).unwrap();
+        let project = ash_core::ProjectId::new();
+        let root = SessionId::new();
+        let cfg = ash_agent::AgentConfig::new(ash_core::ModelId::new("fixture/model"), None, None);
+        let tx = c.transaction().unwrap();
+        tx.execute(
+            "INSERT INTO projects(id,directory) VALUES (?1,'/fixture-only')",
+            [project.to_string()],
+        )
+        .unwrap();
+        let mut owners = HashMap::new();
+        for i in 0..=children {
+            let id = if i == 0 { root } else { SessionId::new() };
+            let session = storage::configured_root(id, project, cfg.clone());
+            session_access::insert_root(&tx, &session).unwrap();
+            let scope = session_access::scope(&session);
+            if i > 0 {
+                tx.execute(
+                    "UPDATE sessions SET root_id=?1,parent_id=?1 WHERE id=?2",
+                    params![root.to_string(), id.to_string()],
+                )
+                .unwrap();
+                let item = ItemId::new();
+                enqueue_user(
+                    &tx,
+                    scope,
+                    item,
+                    &Input::user("fixture"),
+                    InputMode::Inject,
+                    &session.created_at,
+                    true,
+                )
+                .unwrap();
+                tx.execute("INSERT INTO imported_agent_creations(child_id,parent_id,input_item_id,child_branch_id,source,request) VALUES (?1,?2,?3,?4,'{}','{}')",params![id.to_string(),root.to_string(),item.to_string(),scope.branch_id.to_string()]).unwrap();
+            }
+            owners.insert(id, SessionOwner::load_text_in(&tx, scope, true).unwrap());
+        }
+        tx.commit().unwrap();
+        let mut refresh = |c: &mut Connection| {
+            let mut dirty = BTreeSet::new();
+            let reads = count_selects(c, |c| {
+                members::refresh(
+                    c,
+                    &mut owners,
+                    root,
+                    "fixture/model",
+                    &LiveControl::default(),
+                    &mut dirty,
+                )
+                .unwrap();
+            });
+            // One membership lookup and one empty-history summary per child.
+            let budget = if children == 0 { 1 } else { 7 + 2 * children };
+            assert!(
+                reads <= budget,
+                "{children} children required {reads} reads"
+            );
+            dirty.len()
+        };
+        let affected = if children == 0 { 0 } else { children + 1 };
+        assert_eq!(refresh(&mut c), affected);
+        assert_eq!(refresh(&mut c), 0);
+        c.execute(
+            "UPDATE sessions SET archived=1 WHERE parent_id IS NOT NULL",
+            [],
+        )
+        .unwrap();
+        assert_eq!(refresh(&mut c), affected);
+        for owner in owners.values_mut() {
+            let view = owner.publication.open_current().unwrap();
+            assert!(view.snapshot().members.is_empty());
+        }
+    }
+}

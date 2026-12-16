@@ -1716,10 +1716,14 @@ impl SessionPublication {
             .retain(|&id, mailbox| mailbox.send(id, &events));
     }
 
-    pub(crate) fn stage_members(&mut self, members: Arc<[Arc<SessionSummary>]>) -> bool {
-        if self.members == members || !self.valid {
+    pub(crate) fn stage_members(&mut self, group: &[Arc<SessionSummary>]) -> bool {
+        let id = self.scope.session_id;
+        let visible = group.iter().any(|row| row.session.id == id);
+        let peers = group.iter().filter(|row| visible && row.session.id != id);
+        if !self.valid || peers.clone().eq(self.members.iter()) {
             return false;
         }
+        let members: Arc<[_]> = peers.cloned().collect();
         self.members = members.clone();
         self.pending.push(Event::MembersUpdated(members));
         true

@@ -1,6 +1,6 @@
 //! Full same-root member summaries, refreshed at a committed writer cut.
-use super::{collaboration, get_session, id, query, session_access, LiveControl, Result};
-use crate::{session::SessionOwner, session_publication::SessionSummary};
+use super::{collaboration, query, session, LiveControl, Result};
+use crate::{session::SessionOwner, session_publication::SessionSummary, Session};
 use ash_core::{AppError, SessionId};
 use rusqlite::Connection;
 use std::{
@@ -16,21 +16,14 @@ pub(super) fn refresh(
     flags: &LiveControl,
     detail: &mut BTreeSet<SessionId>,
 ) -> Result<()> {
-    let ids = query(
+    let sessions = query(
         c,
-        "SELECT id FROM sessions WHERE root_id=?1 ORDER BY created_at,id",
+        "SELECT * FROM sessions WHERE root_id=?1 ORDER BY created_at,id",
         [root.to_string()],
-        |r| id(r, "id"),
+        session,
     )?;
-    if ids.len() <= 1 {
-        if let Some(owner) = owners.get_mut(&root) {
-            if owner.publication.stage_members(Arc::from([])) {
-                detail.insert(root);
-            }
-        }
-        return Ok(());
-    }
-    let rows = read(c, owners, &ids, route, flags).inspect_err(|_| {
+    let ids: Vec<_> = sessions.iter().map(|s| s.id).collect();
+    let rows = read(c, owners, root, sessions, route, flags).inspect_err(|_| {
         for id in &ids {
             if let Some(owner) = owners.get_mut(id) {
                 owner.publication.invalidate();
@@ -39,15 +32,7 @@ pub(super) fn refresh(
     })?;
     for id in ids {
         if let Some(owner) = owners.get_mut(&id) {
-            let members = if rows.iter().any(|row| row.session.id == id) {
-                rows.iter()
-                    .filter(|row| row.session.id != id)
-                    .cloned()
-                    .collect()
-            } else {
-                Arc::from([])
-            };
-            if owner.publication.stage_members(members) {
+            if owner.publication.stage_members(&rows) {
                 detail.insert(id);
             }
         }
@@ -58,27 +43,35 @@ pub(super) fn refresh(
 fn read(
     c: &Connection,
     owners: &HashMap<SessionId, SessionOwner>,
-    ids: &[SessionId],
+    root: SessionId,
+    sessions: Vec<Session>,
     route: &str,
     flags: &LiveControl,
 ) -> Result<Vec<Arc<SessionSummary>>> {
-    let mut rows = Vec::new();
-    for &id in ids {
-        let session = get_session(c, id)?;
-        let visible = if session.parent_id.is_none() {
-            session_access::allows_input(c, &session, route, false)?
-        } else {
-            collaboration::visible_member(c, &session, route)?
-        };
-        if visible {
-            let stopping = flags.is_stopping(&session);
-            rows.push(
-                owners
-                    .get(&id)
-                    .ok_or(AppError::StorageUnavailable)?
-                    .text_summary(c, session, stopping)?,
-            );
+    if sessions.len() <= 1 {
+        return Ok(Vec::new());
+    }
+    let parent = sessions
+        .iter()
+        .find(|s| s.id == root)
+        .ok_or(AppError::NotFound)?;
+    // A readable root without managed children has no peers to publish.
+    if !collaboration::allows_managed_root(c, parent, route, false)? {
+        return Ok(Vec::new());
+    }
+    let project = parent.project_id;
+    let mut rows = Vec::with_capacity(sessions.len());
+    for session in sessions {
+        if session.id != root
+            && (session.project_id != project || !collaboration::attached_member(c, &session)?)
+        {
+            continue;
         }
+        let owner = owners
+            .get(&session.id)
+            .ok_or(AppError::StorageUnavailable)?;
+        let stopping = flags.is_stopping(&session);
+        rows.push(owner.text_summary(c, session, stopping)?);
     }
     Ok(rows)
 }

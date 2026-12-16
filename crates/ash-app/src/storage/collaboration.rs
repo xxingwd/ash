@@ -79,32 +79,26 @@ pub(super) fn managed_root(c: &Connection, root: SessionId) -> Result<bool> {
     .map_err(db)
 }
 
-fn direct_child(c: &Connection, session: &Session) -> Result<bool> {
-    let Some(parent_id) = session.parent_id else {
+fn child_creation(c: &Connection, session: &Session, include_imported: bool) -> Result<bool> {
+    if session.archived
+        || session.parent_id != Some(session.root_id)
+        || session.id == session.root_id
+    {
         return Ok(false);
-    };
-    Ok(!session.archived
-        && session.root_id == parent_id
-        && session.id != parent_id
-        && bots::bot_enabled(c, session.id)?.is_none())
+    }
+    let standard =
+        session.config == ash_agent::AgentConfig::new(session.config.model.clone(), None, None);
+    c.query_row(
+        "SELECT NOT EXISTS(SELECT 1 FROM bots WHERE session_id=?1)
+         AND ((?3 AND EXISTS(SELECT 1 FROM flat_agent_creations WHERE child_id=?1 AND parent_id=?2))
+           OR (?4 AND EXISTS(SELECT 1 FROM imported_agent_creations WHERE child_id=?1 AND parent_id=?2)))",
+        params![session.id.to_string(), session.root_id.to_string(), standard, include_imported],
+        |row| row.get(0),
+    ).map_err(db)
 }
 
 pub(super) fn attached_member(c: &Connection, session: &Session) -> Result<bool> {
-    if !direct_child(c, session)? {
-        return Ok(false);
-    }
-    Ok(live_member(c, session)? || c.query_row(
-        "SELECT EXISTS(SELECT 1 FROM imported_agent_creations WHERE child_id=?1 AND parent_id=?2)",
-        params![session.id.to_string(),session.root_id.to_string()],|r|r.get(0),
-    ).map_err(db)?)
-}
-
-fn live_member(c: &Connection, session: &Session) -> Result<bool> {
-    Ok(session.config == ash_agent::AgentConfig::new(session.config.model.clone(), None, None)
-        && c.query_row(
-            "SELECT EXISTS(SELECT 1 FROM flat_agent_creations WHERE child_id=?1 AND parent_id=?2)",
-            params![session.id.to_string(),session.parent_id.map(|id|id.to_string())], |r|r.get(0),
-        ).map_err(db)?)
+    child_creation(c, session, true)
 }
 
 /// The root's read authorization is distinct from a child's ability to dispatch:
@@ -120,8 +114,7 @@ pub(super) fn visible_member(c: &Connection, session: &Session, route: &str) -> 
 pub(super) fn live_child(c: &Connection, parent: &Session, child: &Session) -> Result<bool> {
     Ok(parent.id == child.root_id
         && parent.project_id == child.project_id
-        && direct_child(c, child)?
-        && live_member(c, child)?)
+        && child_creation(c, child, false)?)
 }
 
 pub(super) fn eligible_child(
