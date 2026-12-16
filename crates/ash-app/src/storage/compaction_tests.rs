@@ -1246,3 +1246,41 @@ fn live_compaction_recovery_discards_unconfirmed_summary_reservation() {
         .unwrap();
     assert!(!present);
 }
+
+#[test]
+fn summary_reads_session_facts_together_and_prefers_live_text() {
+    use super::super::tests::count_selects;
+    use crate::storage::{encode, get_session};
+    let mut f = Fixture::new();
+    let config = ash_agent::AgentConfig::new(ModelId::new("fixture/model"), None, None);
+    f.c.execute("UPDATE sessions SET config=?1", [encode(&config).unwrap()])
+        .unwrap();
+    f.owner.text_summaries = true;
+    let session = get_session(&f.c, f.scope.session_id).unwrap();
+    let empty = count_selects(&mut f.c, |c| {
+        let summary = SessionOwner::catalog_summary(c, session).unwrap();
+        assert_eq!(summary.status, SessionStatus::Idle);
+        assert_eq!(summary.queued, 0);
+        assert!(summary.current_step.is_none());
+    });
+    let (execution, input, _) = f.claim("question");
+    f.accept(execution, input);
+    let reply = f.answer(execution, "confirmed");
+    f.close(execution);
+    let (execution, input, _) = f.claim("again");
+    f.accept(execution, input);
+    let session = get_session(&f.c, f.scope.session_id).unwrap();
+    let stored = f.owner.text_summary(&f.c, session.clone(), false).unwrap();
+    assert_eq!(stored.current_step.as_ref().unwrap().id, reply);
+    let live = ItemId::new();
+    f.owner
+        .start_assistant_text(&mut f.c, execution, live, "draft")
+        .unwrap();
+    let running = count_selects(&mut f.c, |c| {
+        let summary = f.owner.text_summary(c, session, true).unwrap();
+        assert_eq!(summary.status, SessionStatus::Stopping);
+        assert_eq!(summary.current_step.as_ref().unwrap().id, live);
+        assert!(summary.active_started_at.is_some());
+    });
+    assert_eq!((empty, running), (1, 1));
+}

@@ -381,7 +381,7 @@ impl SessionOwner {
             session_id: session.id,
             branch_id: session.selected_branch_id,
         };
-        summary::read(c, scope, session, None, false)
+        summary::read(c, scope, Some(session), None, false)
     }
 
     pub(crate) fn text_summary(
@@ -394,7 +394,13 @@ impl SessionOwner {
             return Err(AppError::StorageUnavailable.into());
         }
         let current = self.publication.latest_message();
-        summary::read(c, self.publication.scope(), session, current, stopping)
+        summary::read(
+            c,
+            self.publication.scope(),
+            Some(session),
+            current,
+            stopping,
+        )
     }
 
     pub(crate) fn open_text_view(
@@ -1637,16 +1643,28 @@ fn cut(span: Option<Uuid>, position: Option<Position>) -> Result<Option<Cut>> {
 }
 
 fn branch(c: &Connection, scope: BranchScope) -> Result<Branch> {
-    let (selected, execution, owner, dispatch, last_result, head, through, history_head, next_position, queue_version) = c.query_row(
+    let mut stmt = c.prepare_cached(
         "SELECT s.selected_branch_id, s.execution_id, s.execution_branch_id, s.dispatch_state,
                 s.last_result, b.head_span_id, b.head_position, b.history_head, b.next_position, b.queue_version
-         FROM sessions s JOIN branches b ON b.session_id=s.id WHERE s.id=?1 AND b.id=?2",
-        params![scope.session_id.to_string(), scope.branch_id.to_string()],
-        |r| Ok((id::<BranchId>(r, "selected_branch_id")?, optional_id::<Uuid>(r, "execution_id")?,
-            optional_id::<BranchId>(r, "execution_branch_id")?, r.get::<_, String>("dispatch_state")?,
-            r.get("last_result")?, optional_id(r, "head_span_id")?, position(r, "head_position")?,
-            position(r, "history_head")?, position(r, "next_position")?, natural(r, "queue_version")?)),
-    ).optional().map_err(db)?.ok_or(AppError::NotFound)?;
+         FROM sessions s JOIN branches b ON b.session_id=s.id WHERE s.id=?1 AND b.id=?2"
+    ).map_err(db)?;
+    let mut rows = stmt
+        .query(params![
+            scope.session_id.to_string(),
+            scope.branch_id.to_string()
+        ])
+        .map_err(db)?;
+    read_branch(rows.next().map_err(db)?.ok_or(AppError::NotFound)?, scope)
+}
+
+fn read_branch(r: &Row<'_>, scope: BranchScope) -> Result<Branch> {
+    let selected = id::<BranchId>(r, "selected_branch_id").map_err(db)?;
+    let execution = optional_id::<Uuid>(r, "execution_id").map_err(db)?;
+    let owner = optional_id::<BranchId>(r, "execution_branch_id").map_err(db)?;
+    let dispatch: String = r.get("dispatch_state").map_err(db)?;
+    let through = position(r, "head_position").map_err(db)?;
+    let history_head = position(r, "history_head").map_err(db)?;
+    let next_position = position(r, "next_position").map_err(db)?;
     if selected != scope.branch_id {
         return Err(AppError::Conflict.into());
     }
@@ -1667,12 +1685,12 @@ fn branch(c: &Connection, scope: BranchScope) -> Result<Branch> {
     }
     Ok(Branch {
         execution,
-        last_result,
+        last_result: r.get("last_result").map_err(db)?,
         dispatch,
-        head: cut(head, through)?,
+        head: cut(optional_id(r, "head_span_id").map_err(db)?, through)?,
         history_head,
         next_position: next_position.ok_or_else(|| db("missing flat next position"))?,
-        queue_version,
+        queue_version: natural(r, "queue_version").map_err(db)?,
     })
 }
 

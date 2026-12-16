@@ -113,26 +113,17 @@ pub(super) fn cut(
         [],
         project,
     )?;
-    let ids: Vec<SessionId> = query(
-        c,
-        "SELECT id FROM sessions ORDER BY parent_id IS NOT NULL, id",
-        [],
-        |r| id(r, "id"),
-    )?;
+    let mut stmt = c
+        .prepare("SELECT * FROM sessions ORDER BY parent_id IS NOT NULL, id")
+        .map_err(db)?;
+    let sessions = stmt.query_map([], super::session).map_err(db)?;
     let mut rows = BTreeMap::<_, Arc<SessionSummary>>::new();
     let mut hidden = BTreeSet::new();
     let mut bot_rows = BTreeMap::new();
-    for id in ids {
-        let session = get_session(c, id)?;
-        if bot_management::catalog_member(c, &session)? {
-            bot_rows.insert(
-                id,
-                match prior.get(&id) {
-                    Some(row) => row.clone(),
-                    None => SessionOwner::catalog_summary(c, session.clone())?,
-                },
-            );
-        }
+    for session in sessions {
+        let session = session.map_err(db)?;
+        let id = session.id;
+        let bot = bot_management::catalog_member(c, &session)?;
         let visible = if let Some(parent) = session.parent_id {
             rows.get(&parent).is_some_and(|row| {
                 row.session.parent_id.is_none() && row.session.project_id == session.project_id
@@ -140,16 +131,21 @@ pub(super) fn cut(
         } else {
             session_access::allowed(c, &session)?
         };
-        if visible {
-            rows.insert(
-                id,
-                match prior.get(&id) {
-                    Some(row) => row.clone(),
-                    None => SessionOwner::catalog_summary(c, session)?,
-                },
-            );
-        } else {
+        if !visible {
             hidden.insert(id);
+            if !bot {
+                continue;
+            }
+        }
+        let row = match prior.get(&id) {
+            Some(row) => row.clone(),
+            None => SessionOwner::catalog_summary(c, session)?,
+        };
+        if bot {
+            bot_rows.insert(id, row.clone());
+        }
+        if visible {
+            rows.insert(id, row);
         }
     }
     Ok(CatalogCut {

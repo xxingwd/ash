@@ -1,11 +1,11 @@
 //! Derive session summaries from the selected branch and current execution.
 use super::{
-    branch, db, id, integer, result, span, BranchScope, Commit, Connection, MessageText, Result,
-    SessionStatus, SessionSummary, Usage,
+    db, id, integer, read_branch, result, span, BranchScope, Commit, Connection, MessageText,
+    Result, SessionStatus, SessionSummary, Usage,
 };
 use crate::{
     preview::PREVIEW_CHARS,
-    storage::{decode, encode, get_session},
+    storage::{decode, encode, session},
     Session, StepPreview, StepPreviewBody,
 };
 use ash_core::AppError;
@@ -23,7 +23,7 @@ pub(super) fn decorate(
     if !enabled {
         return Ok(commit);
     }
-    let summary = read(c, scope, get_session(c, scope.session_id)?, live, stopping)?;
+    let summary = read(c, scope, None, live, stopping)?;
     Ok(Commit::WithSummary {
         commit: Box::new(commit),
         summary,
@@ -55,18 +55,27 @@ pub(super) fn record_usage(c: &Connection, scope: BranchScope, execution: Usage)
 pub(super) fn read(
     c: &Connection,
     scope: BranchScope,
-    session: Session,
+    loaded: Option<Session>,
     live: Option<&MessageText>,
     stopping: bool,
 ) -> Result<Arc<SessionSummary>> {
-    let selected = branch(c, scope)?;
-    let active_started_at: Option<String> = c
-        .query_row(
-            "SELECT started_at FROM sessions WHERE id=?1",
-            [scope.session_id.to_string()],
-            |row| row.get(0),
-        )
+    let mut stmt = c.prepare_cached(
+        "SELECT s.*, b.head_span_id, b.head_position, b.history_head, b.next_position, b.queue_version,
+                (SELECT count(*) FROM queue q WHERE q.session_id=s.id AND q.branch_id=b.id) AS queued,
+                (SELECT count(*) FROM sessions child WHERE child.parent_id=s.id AND NOT child.archived
+                  AND (EXISTS(SELECT 1 FROM flat_agent_creations a WHERE a.child_id=child.id AND a.parent_id=s.id)
+                    OR EXISTS(SELECT 1 FROM imported_agent_creations a WHERE a.child_id=child.id AND a.parent_id=s.id))) AS child_count
+         FROM sessions s JOIN branches b ON b.session_id=s.id WHERE s.id=?1 AND b.id=?2"
+    ).map_err(db)?;
+    let mut rows = stmt
+        .query(params![
+            scope.session_id.to_string(),
+            scope.branch_id.to_string()
+        ])
         .map_err(db)?;
+    let row = rows.next().map_err(db)?.ok_or(AppError::NotFound)?;
+    let selected = read_branch(row, scope)?;
+    let active_started_at: Option<String> = row.get("started_at").map_err(db)?;
     if active_started_at.is_some() != selected.execution.is_some() {
         return Err(AppError::Conflict.into());
     }
@@ -75,13 +84,6 @@ pub(super) fn read(
         (Some(_), true) => SessionStatus::Stopping,
         (Some(_), false) => SessionStatus::Running,
     };
-    let queued = c
-        .query_row(
-            "SELECT count(*) FROM queue WHERE session_id=?1 AND branch_id=?2",
-            params![scope.session_id.to_string(), scope.branch_id.to_string()],
-            |row| row.get::<_, i64>(0),
-        )
-        .map_err(db)?;
     let current_step = if let Some(live) = live {
         Some(step(live.id, &live.text.text))
     } else {
@@ -103,18 +105,13 @@ pub(super) fn read(
         latest
     };
     Ok(Arc::new(SessionSummary {
-        session,
-        usage: usage(c, scope)?,
-        queued: usize::try_from(queued).map_err(db)?,
-        child_count: c
-            .query_row(
-                "SELECT count(*) FROM sessions s WHERE s.parent_id=?1 AND NOT s.archived
-                  AND (EXISTS(SELECT 1 FROM flat_agent_creations a WHERE a.child_id=s.id AND a.parent_id=?1)
-                    OR EXISTS(SELECT 1 FROM imported_agent_creations a WHERE a.child_id=s.id AND a.parent_id=?1))",
-                [scope.session_id.to_string()],
-                |row| row.get(0),
-            )
-            .map_err(db)?,
+        session: match loaded {
+            Some(session) => session,
+            None => session(row).map_err(db)?,
+        },
+        usage: decode(row.get("usage").map_err(db)?).map_err(db)?,
+        queued: usize::try_from(row.get::<_, i64>("queued").map_err(db)?).map_err(db)?,
+        child_count: row.get("child_count").map_err(db)?,
         current_step,
         active_started_at,
         status,
