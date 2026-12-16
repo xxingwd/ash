@@ -1606,3 +1606,111 @@ impl SessionOwner {
         }))
     }
 }
+
+pub(super) fn count_selects(c: &mut Connection, work: impl FnOnce(&mut Connection)) -> usize {
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    use std::cell::Cell;
+    thread_local! { static SELECTS: Cell<usize> = const { Cell::new(0) }; }
+
+    c.trace_v2(
+        TraceEventCodes::SQLITE_TRACE_STMT,
+        Some(|event| {
+            if let TraceEvent::Stmt(_, sql) = event {
+                if sql.trim_start().starts_with("SELECT") {
+                    SELECTS.set(SELECTS.get() + 1);
+                }
+            }
+        }),
+    );
+    SELECTS.set(0);
+    work(c);
+    c.trace_v2(TraceEventCodes::empty(), None);
+    SELECTS.get()
+}
+
+#[test]
+fn inbox_select_count_is_independent_of_batch_size() {
+    let count = |size| {
+        let Fixture {
+            mut c,
+            selected,
+            execution,
+            ..
+        } = Fixture::new();
+        c.execute("UPDATE sessions SET consumed_through=0", [])
+            .unwrap();
+        let ids: Vec<_> = (1..=size)
+            .map(|order| queued(&c, selected, order, "inject", InputMode::Inject, None))
+            .collect();
+        let mut repo = SessionOwner::load(&mut c, selected).unwrap();
+        repo.reserve_inbox(&c, execution).unwrap().unwrap();
+        let selects = count_selects(&mut c, |c| {
+            repo.accept_inbox(c, execution, &ids, None).unwrap()
+        });
+        let snapshot = repo.open(&c, selected).unwrap();
+        let baseline = &snapshot.snapshot().baseline;
+        assert_eq!(baseline.held_input_ids.as_ref(), ids);
+        assert_eq!(baseline.queue.version, 7 + size as u64);
+        assert_eq!(baseline.queue.total, 0);
+        assert_eq!(baseline.history_head, Some(position(size as u64)));
+        selects
+    };
+    let single = count(1);
+    let full = count(QUEUE_WINDOW as i64);
+    assert_eq!(single, full, "one input {single}, full batch {full}");
+}
+
+#[test]
+fn expired_promotion_rolls_back_the_whole_reserved_batch() {
+    let Fixture {
+        mut c,
+        selected,
+        execution,
+        ..
+    } = Fixture::new();
+    c.execute("UPDATE sessions SET consumed_through=0", [])
+        .unwrap();
+    let first = queued(&c, selected, 1, "inject", InputMode::Inject, None);
+    let promoted = queued(
+        &c,
+        selected,
+        2,
+        "followup",
+        InputMode::Followup,
+        Some(execution),
+    );
+    let mut repo = SessionOwner::load(&mut c, selected).unwrap();
+    repo.reserve_inbox(&c, execution).unwrap().unwrap();
+    let ids = [first, promoted];
+    let mut watch = repo.open(&c, selected).unwrap().start_after_snapshot();
+    c.execute("UPDATE queue SET promoted_for=NULL WHERE queue_order=2", [])
+        .unwrap();
+    assert!(matches!(
+        repo.accept_inbox(&mut c, execution, &ids, None),
+        Err(AshError::App(AppError::Conflict))
+    ));
+    pending(&mut watch);
+    assert_eq!(c.query_row("SELECT count(*) FROM queue JOIN items ON queue.item_id=items.id WHERE position IS NULL", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
+
+    c.execute(
+        "UPDATE queue SET promoted_for=?1 WHERE queue_order=2",
+        [execution.0.to_string()],
+    )
+    .unwrap();
+    repo.accept_inbox(&mut c, execution, &ids, None).unwrap();
+    let page = repo
+        .history(
+            &mut c,
+            selected,
+            HistoryRead {
+                cut: HistoryCut::Head,
+                direction: HistoryDirection::Recent,
+                limit: 2,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        page.items.iter().map(HistoryItem::id).collect::<Vec<_>>(),
+        ids
+    );
+}

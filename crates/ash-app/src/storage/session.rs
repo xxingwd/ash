@@ -98,14 +98,14 @@ struct ExecutionState {
 enum Inbox {
     #[default]
     Open,
-    Reserved(Vec<ItemId>),
+    Reserved(Vec<QueueEntry>),
     Closed,
     Stopping,
 }
 
 impl Inbox {
     fn holds(&self, id: ItemId) -> bool {
-        matches!(self, Self::Reserved(ids) if ids.contains(&id))
+        matches!(self, Self::Reserved(entries) if entries.iter().any(|entry| entry.id == id))
     }
 
     fn stopping(&self) -> bool {
@@ -1274,6 +1274,7 @@ impl SessionOwner {
             ])
             .map_err(db)?;
         let mut inputs = Vec::new();
+        let mut reserved = Vec::new();
         let mut size = 0;
         while let Some(row) = rows.next().map_err(db)? {
             let entry = entry(row, Some(execution)).map_err(db)?;
@@ -1289,11 +1290,12 @@ impl SessionOwner {
                 id: entry.id,
                 content: Arc::new(input),
             });
+            reserved.push(entry);
         }
         if inputs.is_empty() {
             return Ok(None);
         }
-        self.run.inbox = Inbox::Reserved(inputs.iter().map(|input| input.id).collect());
+        self.run.inbox = Inbox::Reserved(reserved);
         Ok(Some(ash_agent::engine::InputBatch {
             part_id: PartId::new(),
             inputs,
@@ -1308,7 +1310,14 @@ impl SessionOwner {
         context_update: Option<context::UpdateBatch>,
     ) -> Result<()> {
         self.check_streaming(execution)?;
-        if !matches!(&self.run.inbox, Inbox::Reserved(ids) if ids == inputs) {
+        let Inbox::Reserved(entries) = &self.run.inbox else {
+            return Err(AppError::Conflict.into());
+        };
+        if !entries
+            .iter()
+            .map(|entry| entry.id)
+            .eq(inputs.iter().copied())
+        {
             return Err(AppError::Conflict.into());
         }
         write_session(c, &mut self.publication, |tx, scope| {
@@ -1316,24 +1325,8 @@ impl SessionOwner {
             if branch.dispatch.is_paused() {
                 return Err(AshError::Cancelled);
             }
-            let mut claims = Vec::with_capacity(inputs.len());
-            for &item in inputs {
-                let entry = tx
-                    .query_row(
-                        &format!("{PENDING} AND q.item_id=?3"),
-                        params![
-                            scope.session_id.to_string(),
-                            scope.branch_id.to_string(),
-                            item.to_string()
-                        ],
-                        |r| entry(r, Some(execution)),
-                    )
-                    .map_err(db)?;
-                if !matches!(entry.mode, InputMode::Steer | InputMode::Inject) {
-                    return Err(AppError::Conflict.into());
-                }
-                claims.push(position_input(tx, scope, &mut branch, entry)?.1);
-            }
+            // Keep the reservation available for retry until the transaction commits.
+            let claims = position_inputs(tx, scope, &mut branch, entries.iter().cloned())?;
             let receipt =
                 append_mark(tx, scope, &branch, execution, "inputs_received", None, None)?;
             let at = branch.history_head.ok_or(AppError::Conflict)?;
@@ -2158,14 +2151,24 @@ fn append_span(
     head: Option<Cut>,
     next: Position,
 ) -> Result<Uuid> {
+    append_range(tx, scope, head, next, next)
+}
+
+fn append_range(
+    tx: &Transaction<'_>,
+    scope: BranchScope,
+    head: Option<Cut>,
+    first: Position,
+    last: Position,
+) -> Result<Uuid> {
     let session = scope.session_id.to_string();
     let owner = scope.branch_id.to_string();
-    let stored = ensure_allocatable(tx, scope, next)?;
+    let stored = ensure_allocatable(tx, scope, first)?;
     if let Some(head) = head {
         if stored == Some((head.span, Some(head.position))) {
             tx.execute(
                 "UPDATE history_spans SET last_position=?2 WHERE id=?1",
-                params![head.span.to_string(), integer(next.get())?],
+                params![head.span.to_string(), integer(last.get())?],
             )
             .map_err(db)?;
             return Ok(head.span);
@@ -2175,12 +2178,13 @@ fn append_span(
     let span_id = Uuid::new_v4();
     tx.execute(
         "INSERT INTO history_spans (id,session_id,owner_branch_id,first_position,last_position,parent_span_id,parent_position)
-         VALUES (?1,?2,?3,?4,?4,?5,?6)",
-        params![span_id.to_string(), session, owner, integer(next.get())?, head.map(|cut| cut.span.to_string()),
+         VALUES (?1,?2,?3,?4,?5,?6,?7)",
+        params![span_id.to_string(), session, owner, integer(first.get())?, integer(last.get())?, head.map(|cut| cut.span.to_string()),
             head.map(|cut| integer(cut.position.get())).transpose()?],
     ).map_err(db)?;
     Ok(span_id)
 }
+
 /// A passive input may start only under the selected branch's one-shot Resume.
 /// Candidate discovery, transactional claim and Drain use the same eligibility.
 pub(super) const START_INPUTS: &str = "FROM sessions s
@@ -2229,11 +2233,16 @@ fn start<T>(
         params![session, execution.0.to_string(), owner, super::now()]).map_err(db)?;
     branch.execution = Some(execution);
     branch.dispatch = DispatchState::Queued;
-    let (claim, message) = position_input(tx, scope, &mut branch, entry)?;
+    let claim = ClaimedInput {
+        id: entry.id,
+        position: branch.next_position,
+        mode: entry.mode,
+    };
+    let inputs = position_inputs(tx, scope, &mut branch, std::iter::once(entry))?;
     let publication = Commit::Execution {
         id: execution,
         change: ExecutionCommit::Start,
-        inputs: vec![message],
+        inputs,
         queue: Some(queue(tx, scope, &branch)?),
     };
     Ok(((claim, input, prefix), publication))
@@ -2287,54 +2296,74 @@ fn submitted_input(
     let input = load_input(c, item, content, MAX_INPUT_BYTES)?;
     Ok((input, submission.original_mode))
 }
-fn position_input(
+
+/// A batch occupies contiguous positions. Only its first input can follow a close.
+fn position_inputs(
     tx: &Transaction<'_>,
     scope: BranchScope,
     branch: &mut Branch,
-    entry: QueueEntry,
-) -> Result<(ClaimedInput, InputClaim)> {
+    entries: impl ExactSizeIterator<Item = QueueEntry>,
+) -> Result<Vec<InputClaim>> {
     let session = scope.session_id.to_string();
     let owner = scope.branch_id.to_string();
-    let item = entry.id;
-    let at = integer(branch.next_position.get())?;
-    let next = successor(branch.next_position)?;
+    let first = branch.next_position;
     let break_before = boundaries::after_close(tx, scope, branch.head)?;
-    let span_id = append_span(tx, scope, branch.head, branch.next_position)?;
-    tx.execute(
-        "DELETE FROM queue WHERE session_id=?1 AND branch_id=?2 AND item_id=?3",
-        params![session, owner, item.to_string()],
-    )
-    .map_err(db)?;
-    let (id, at) = tx.query_row(
-        "UPDATE items SET position=?4 WHERE session_id=?1 AND branch_id=?2 AND id=?3 AND position IS NULL
-         RETURNING id, position",
-        params![session, owner, item.to_string(), at],
-        |r| Ok((id(r, "id")?, position(r, "position")?)),
+    let mut claims = Vec::with_capacity(entries.len());
+    let mut dequeue = tx
+        .prepare_cached(
+            "DELETE FROM queue WHERE session_id=?1 AND branch_id=?2 AND item_id=?3
+         AND (?4 IS NULL OR promoted_for=?4)",
+        )
+        .map_err(db)?;
+    let mut assign = tx.prepare_cached(
+        "UPDATE items SET position=?4 WHERE session_id=?1 AND branch_id=?2 AND id=?3 AND position IS NULL"
     ).map_err(db)?;
-    let at = at.ok_or_else(|| db("claimed flat Item has no position"))?;
+    for entry in entries {
+        let id = entry.id.to_string();
+        let position = branch.next_position;
+        let promotion = match (entry.submission.original_mode, entry.mode) {
+            (InputMode::Followup, InputMode::Steer) => {
+                Some(branch.execution.ok_or(AppError::Conflict)?.0.to_string())
+            }
+            _ => None,
+        };
+        if dequeue
+            .execute(params![session, owner, id, promotion])
+            .map_err(db)?
+            != 1
+        {
+            return Err(AppError::Conflict.into());
+        }
+        if assign
+            .execute(params![session, owner, id, integer(position.get())?])
+            .map_err(db)?
+            != 1
+        {
+            return Err(AppError::Conflict.into());
+        }
+        claims.push(InputClaim {
+            entry,
+            position,
+            break_before: position == first && break_before,
+        });
+        branch.next_position = position
+            .checked_add(1)
+            .ok_or_else(|| db("flat position exhausted"))?;
+    }
+    let last = claims.last().ok_or(AppError::Conflict)?.position;
+    let span = append_range(tx, scope, branch.head, first, last)?;
     branch.queue_version = tx.query_row(
-        "UPDATE branches SET head_span_id=?3,head_position=?4,history_head=?4,next_position=?5,queue_version=queue_version+1
+        "UPDATE branches SET head_span_id=?3,head_position=?4,history_head=?4,next_position=?5,queue_version=queue_version+?6
          WHERE session_id=?1 AND id=?2 RETURNING queue_version",
-        params![session, owner, span_id.to_string(), integer(at.get())?, next],
+        params![session, owner, span.to_string(), integer(last.get())?, integer(branch.next_position.get())?, claims.len() as i64],
         |r| natural(r, "queue_version"),
     ).map_err(db)?;
-    branch.advance(Cut {
-        span: span_id,
-        position: at,
-    })?;
-    branch.history_head = Some(at);
-    Ok((
-        ClaimedInput {
-            id,
-            position: at,
-            mode: entry.mode,
-        },
-        InputClaim {
-            entry,
-            position: at,
-            break_before,
-        },
-    ))
+    branch.head = Some(Cut {
+        span,
+        position: last,
+    });
+    branch.history_head = Some(last);
+    Ok(claims)
 }
 
 fn active_branch(c: &Connection, scope: BranchScope, execution: ExecutionId) -> Result<Branch> {

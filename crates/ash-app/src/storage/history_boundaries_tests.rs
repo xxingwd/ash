@@ -189,33 +189,20 @@ async fn history_boundaries_keep_live_claim_and_reloaded_item_identical() {
 
 #[test]
 fn page_queries_scale_with_spans_instead_of_items() {
-    use rusqlite::trace::{TraceEvent, TraceEventCodes};
-    use std::cell::Cell;
-    thread_local! { static SELECTS: Cell<usize> = const { Cell::new(0) }; }
-
+    use super::super::tests::count_selects;
     let (mut c, selected, _, _) = fixture_with_hidden_input();
     for value in 1..=50 {
         put_item(&c, selected, value, "message", true);
     }
     head(&c, selected, span(&c, selected, 1, 50, None), Some(50), 51);
     let repo = SessionOwner::load(&mut c, selected).unwrap();
-    c.trace_v2(
-        TraceEventCodes::SQLITE_TRACE_STMT,
-        Some(|event| {
-            if let TraceEvent::Stmt(_, sql) = event {
-                if sql.trim_start().starts_with("SELECT") {
-                    SELECTS.set(SELECTS.get() + 1);
-                }
-            }
-        }),
-    );
     let mut count = |limit| {
-        SELECTS.set(0);
-        assert_eq!(
-            read(&repo, &mut c, selected, HistoryDirection::Recent, limit).len(),
-            limit
-        );
-        SELECTS.get()
+        count_selects(&mut c, |c| {
+            assert_eq!(
+                read(&repo, c, selected, HistoryDirection::Recent, limit).len(),
+                limit
+            );
+        })
     };
     let single = count(1);
     let full = count(50);
