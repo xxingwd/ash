@@ -272,10 +272,21 @@ it('appends at UTF-8 byte offsets and completes the same Item row', () => {
   expect(row.value()).toMatchObject({ kind: 'live', item: { content: [{ text: '中🙂 好' }] } });
   expect(session.state()?.history_head).toBeNull();
   expect(
-    watch.apply({ watch_id: '1', seq: '2', events: [{ type: 'message.ended', item: reply('中🙂 好') }] }),
+    watch.apply({
+      watch_id: '1',
+      seq: '2',
+      events: [
+        { type: 'message.delta', item_id: 'reply', index: 0, from_bytes: 11, delta: '🙂' },
+        { type: 'message.delta', item_id: 'reply', index: 0, from_bytes: 15, delta: '。' },
+      ],
+    }),
+  ).toBe('applied');
+  expect(row.value().item).toMatchObject({ content: [{ text: '中🙂 好🙂。' }] });
+  expect(
+    watch.apply({ watch_id: '1', seq: '3', events: [{ type: 'message.ended', item: reply('中🙂 好🙂。') }] }),
   ).toBe('applied');
   expect(session.rows()[0]).toBe(row);
-  expect(row.value()).toEqual({ kind: 'committed', item: reply('中🙂 好') });
+  expect(row.value()).toEqual({ kind: 'committed', item: reply('中🙂 好🙂。') });
   expect(session.state()).toMatchObject({ history_head: '4', tail_closed: false });
 });
 

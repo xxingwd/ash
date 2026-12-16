@@ -53,7 +53,7 @@ pub struct WatchId(pub Uuid);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Text {
-    pub text: Arc<str>,
+    pub text: Arc<String>,
     pub truncated: bool,
 }
 
@@ -865,10 +865,11 @@ impl State {
         }
     }
 
-    fn check_size(&self) -> Result<()> {
+    fn check_size(&self, growth: usize) -> Result<()> {
         if self.live.len() + self.reasoning.len() + self.tools.len() > MAX_PENDING_OUTPUTS
             || self.held_input_ids.len() > MAX_RECORDS
             || self.queue.bytes()
+                + growth
                 + self.held_input_ids.len() * RECORD_BYTES
                 + self.retry.map_or(0, |value| value.error.public().1.len())
                 + self
@@ -995,19 +996,19 @@ impl State {
                 from_bytes,
                 delta,
             } => {
-                let position = self.live_position(item_id).ok_or(AppError::Conflict)?;
-                let live = self.live.get_mut(&position).ok_or(AppError::Conflict)?;
-                if !live.open || from_bytes != live.item.text.text.len() || delta.is_empty() {
+                let live = self
+                    .live
+                    .values_mut()
+                    .find(|live| live.item.id == item_id)
+                    .ok_or(AppError::Conflict)?;
+                let text = &mut live.item.text.text;
+                if !live.open || from_bytes != text.len() || delta.is_empty() {
                     return Err(AppError::Conflict);
                 }
-                let len = from_bytes.saturating_add(delta.len());
-                if len > MAX_TEXT_BYTES {
+                if from_bytes.saturating_add(delta.len()) > MAX_TEXT_BYTES {
                     return Err(AppError::PayloadTooLarge);
                 }
-                let mut text = String::with_capacity(len);
-                text.push_str(&live.item.text.text);
-                text.push_str(&delta);
-                live.item.text.text = text.into();
+                Arc::make_mut(text).push_str(&delta);
                 Event::MessageDelta {
                     item_id,
                     from_bytes,
@@ -1509,7 +1510,7 @@ impl Publication {
     }
 
     fn build(state: State, events: Vec<Event>) -> Result<Self> {
-        state.check_size()?;
+        state.check_size(0)?;
         if oversized(&events) {
             return Err(AppError::PayloadTooLarge);
         }
@@ -1563,7 +1564,7 @@ impl SessionPublication {
         for item in seed.live_items {
             state.start_message(item)?;
         }
-        state.check_size()?;
+        state.check_size(0)?;
         Ok(Self {
             scope,
             state,
@@ -1669,10 +1670,18 @@ impl SessionPublication {
         if self.state.execution_id != Some(id) {
             return Err(AppError::Conflict);
         }
-        let mut state = self.state.clone();
         let mut events = Vec::new();
-        state.apply_live(update, &mut events)?;
-        self.publish(Publication::build(state, events)?);
+        if let LiveUpdate::Delta { ref delta, .. } = update {
+            // A delta plus the optional tail event fits the batch budget. Check
+            // retained bytes before mutating the draft shared with snapshots.
+            self.state.check_size(delta.len())?;
+            self.state.apply_live(update, &mut events)?;
+            self.emit(events.into());
+        } else {
+            let mut state = self.state.clone();
+            state.apply_live(update, &mut events)?;
+            self.publish(Publication::build(state, events)?);
+        }
         Ok(())
     }
 
@@ -1758,22 +1767,26 @@ impl SessionPublication {
 
     pub(crate) fn publish(&mut self, publication: Publication) {
         self.state = publication.state;
-        if publication.events.is_empty() {
+        self.emit(publication.events);
+    }
+
+    fn emit(&mut self, events: Arc<[Event]>) {
+        if events.is_empty() {
             return;
         }
         if let Some(catalog) = &self.catalog {
             let mut catalog = catalog.lock();
             catalog.mark_detail(self.scope.session_id);
-            for event in publication.events.iter() {
+            for event in events.iter() {
                 if let Event::SessionUpdated(row) = event {
                     catalog.mark_members(row.session.root_id);
                     catalog.upsert(row.clone());
                 }
             }
-            self.pending.extend(publication.events.iter().cloned());
+            self.pending.extend(events.iter().cloned());
         } else {
             self.watches
-                .retain(|&id, mailbox| mailbox.send(id, &publication.events));
+                .retain(|&id, mailbox| mailbox.send(id, &events));
         }
     }
 

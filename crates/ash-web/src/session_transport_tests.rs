@@ -60,7 +60,7 @@ fn message() -> app::MessageText {
         id: ItemId::new(),
         position: app::Position::new(9_007_199_254_740_993).unwrap(),
         text: app::Text {
-            text: "已".into(),
+            text: std::sync::Arc::new("已".to_owned()),
             truncated: false,
         },
         break_before: true,

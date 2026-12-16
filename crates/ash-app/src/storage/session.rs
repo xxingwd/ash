@@ -777,7 +777,7 @@ impl SessionOwner {
                 id,
                 position: at,
                 text: Text {
-                    text: text.into(),
+                    text: Arc::new(text.to_owned()),
                     truncated: false,
                 },
                 break_before: false,

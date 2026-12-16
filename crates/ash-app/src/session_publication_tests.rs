@@ -7,7 +7,7 @@ fn position(value: u64) -> Position {
 
 fn text(text: &str) -> Text {
     Text {
-        text: text.into(),
+        text: Arc::new(text.to_owned()),
         truncated: false,
     }
 }
@@ -824,4 +824,35 @@ async fn pending_output_limit_leaves_room_for_error_and_close() {
         .unwrap()
         .committed();
     assert!(batch(&mut watch).await.events.len() <= MAX_RECORDS);
+}
+
+#[tokio::test]
+async fn rejected_growth_preserves_the_draft_and_watch_sequence() {
+    let execution = ExecutionId(Uuid::new_v4());
+    let (mut publication, scope) = fixture(Some(execution));
+    let prefix = "a".repeat(MAX_TEXT_BYTES - 1);
+    let item = message(3, &prefix);
+    let id = item.id;
+    publication
+        .publish_live(
+            execution,
+            LiveUpdate::Start(LiveMessage { item, open: true }),
+        )
+        .unwrap();
+    let mut watch = publication.open(scope).unwrap().start_after_snapshot();
+    let append = |delta: &str| LiveUpdate::Delta {
+        item_id: id,
+        from_bytes: prefix.len(),
+        delta: delta.into(),
+    };
+    assert_eq!(
+        publication.publish_live(execution, append("中")),
+        Err(AppError::PayloadTooLarge)
+    );
+    publication.publish_live(execution, append("b")).unwrap();
+    assert_eq!(batch(&mut watch).await.seq, 1);
+    assert_eq!(
+        publication.live_message(id).unwrap().item.text.text.len(),
+        MAX_TEXT_BYTES
+    );
 }

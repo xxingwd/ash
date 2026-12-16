@@ -46,6 +46,7 @@ export function createSessionState(scope: SessionScope) {
   const [coverage, setCoverage] = createSignal<HistoryCoverage>({ ranges: [], closedTails: [] });
   const [state, setState] = createSignal<SessionState>();
   const items = new Map<string, Entry>();
+  const draftBytes = new WeakMap<LiveMessage, number>();
   let active: object | undefined;
   let latest: SessionState | undefined;
   let covered: string | null = null;
@@ -304,11 +305,13 @@ export function createSessionState(scope: SessionScope) {
             )
               return reopen();
             const [slot] = previous.item.content;
-            if (slot.truncated || utf8.encode(slot.text).length !== event.from_bytes) return reopen();
+            const bytes = draftBytes.get(previous.item) ?? utf8.encode(slot.text).length;
+            if (slot.truncated || bytes !== event.from_bytes) return reopen();
             const item: LiveMessage = {
               ...previous.item,
               content: [{ ...slot, text: slot.text + event.delta }],
             };
+            draftBytes.set(item, bytes + utf8.encode(event.delta).length);
             changes.set(item.id, { kind: 'live', item });
             break;
           }
