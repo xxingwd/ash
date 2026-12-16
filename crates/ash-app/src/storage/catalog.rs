@@ -171,7 +171,7 @@ pub(super) fn open(
 ) -> Result<crate::session_publication::OpeningCatalog> {
     let catalog = owners.catalog()?;
     let projects = projects(c)?;
-    let rows = rows(c, owners.sessions()?, flags, Range::All)?;
+    let rows = rows(c, &owners.sessions()?.active, flags, Range::All)?;
     let opening = catalog.lock().open(projects, rows.sessions, rows.bots)?;
     Ok(opening)
 }
@@ -362,6 +362,7 @@ impl super::Store {
             let staged = (|| {
                 let has_running_tasks = |id| {
                     owners
+                        .active
                         .get(&id)
                         .is_some_and(|owner| owner.publication.has_running_tasks())
                 };
@@ -381,7 +382,8 @@ impl super::Store {
                             |row| id(row, "id"),
                         )?;
                     } else {
-                        added = rows(&tx, owners, &flags, Range::Project(project))?.sessions;
+                        added =
+                            rows(&tx, &owners.active, &flags, Range::Project(project))?.sessions;
                     }
                 } else if changed.archives_invalidated {
                     for &(root, _) in &changed.metadata {
@@ -393,14 +395,22 @@ impl super::Store {
                                 |row| id::<SessionId>(row, "id"),
                             )?);
                         } else {
-                            added.extend(rows(&tx, owners, &flags, Range::Root(root))?.sessions);
+                            added.extend(
+                                rows(&tx, &owners.active, &flags, Range::Root(root))?.sessions,
+                            );
                         }
                     }
                 }
                 let mut plans = Vec::new();
+                let mut summaries = Vec::new();
                 for (id, queue_changed) in changed.metadata {
-                    let owner = owners.get(&id).ok_or(AppError::StorageUnavailable)?;
-                    plans.push((id, owner.stage_catalog_metadata(&tx, queue_changed)?));
+                    if let Some(owner) = owners.active.get(&id) {
+                        plans.push((id, owner.stage_catalog_metadata(&tx, queue_changed)?));
+                    } else if !changed.archives_invalidated && changed.project_visibility.is_none()
+                    {
+                        let session = get_session(&tx, id)?;
+                        summaries.push(SessionOwner::catalog_summary(&tx, session)?);
+                    }
                 }
                 Ok((
                     value,
@@ -409,37 +419,41 @@ impl super::Store {
                     removed,
                     changed.archives_invalidated,
                     plans,
+                    summaries,
                 ))
             })();
             match super::commit_staged(tx, staged) {
-                Ok((value, projects, added, removed, archives, plans)) => {
+                Ok((value, projects, added, removed, archives, plans, summaries)) => {
                     if archives || !removed.is_empty() || !added.is_empty() {
                         let mut publication = catalog.lock();
                         for id in removed
                             .iter()
                             .copied()
                             .chain(added.iter().map(|s| s.session.root_id))
-                            .chain(plans.iter().map(|(id, _)| *id))
+                            .chain(plans.iter().map(|(id, ..)| *id))
                         {
                             publication.mark_members(id);
                         }
                     }
                     for (id, plan) in plans {
                         owners
+                            .active
                             .get_mut(&id)
                             .ok_or(AppError::StorageUnavailable)?
                             .publication
                             .publish(plan);
                     }
-                    catalog
-                        .lock()
-                        .visibility(projects, added, removed, archives);
+                    let mut catalog = catalog.lock();
+                    for row in summaries {
+                        catalog.upsert(row);
+                    }
+                    catalog.visibility(projects, added, removed, archives);
                     Ok(value)
                 }
                 Err(error) => {
                     if matches!(error, ash_core::AshError::App(AppError::OutcomeUnknown)) {
                         catalog.lock().invalidate();
-                        for owner in owners.values_mut() {
+                        for owner in owners.active.values_mut() {
                             owner.publication.invalidate();
                         }
                     }
@@ -635,7 +649,7 @@ impl super::Store {
                     if member != id && bots::bot_enabled(&tx, member)?.is_some() {
                         return Err(AppError::Forbidden.into());
                     }
-                    let owner = owners.get(&member).ok_or(AppError::StorageUnavailable)?;
+                    let owner = owners.load(&tx, session_access::scope(&session))?;
                     owner.check_scope(session_access::scope(&session))?;
                     owner.publication.check_valid()?;
                     if active
@@ -664,7 +678,7 @@ impl super::Store {
                 Err(error) => {
                     if matches!(error, AshError::App(AppError::OutcomeUnknown)) {
                         for id in affected {
-                            if let Some(owner) = owners.get_mut(&id) {
+                            if let Some(owner) = owners.active.get_mut(&id) {
                                 owner.publication.invalidate();
                             }
                         }

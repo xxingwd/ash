@@ -145,14 +145,17 @@ enum Access {
 impl Store {
     pub(crate) async fn open_catalog(&self) -> Result<crate::session_publication::OpeningCatalog> {
         let control = self.control.clone();
-        self.writer_call(move |c, owners| {
-            let flags = control.read();
-            if flags.shutdown {
-                return Err(AppError::StorageUnavailable.into());
-            }
-            super::catalog::open(c, owners, &flags)
-        })
-        .await
+        let mut opening = self
+            .writer_call(move |c, owners| {
+                let flags = control.read();
+                if flags.shutdown {
+                    return Err(AppError::StorageUnavailable.into());
+                }
+                super::catalog::open(c, owners, &flags)
+            })
+            .await?;
+        self.release_on_drop(&mut opening.stream);
+        Ok(opening)
     }
 
     pub(crate) async fn create_root(
@@ -185,7 +188,7 @@ impl Store {
                 let requested_model = proposed.config.model.as_str();
                 match get_session(&tx, id) {
                     Ok(existing) => {
-                        let owner = owners.get(&id).ok_or(AppError::StorageUnavailable)?;
+                        let owner=owners.load(&tx,scope(&existing))?;
                         owner.publication.check_valid()?;
                         if let Some((item, input)) = &first {
                             return Ok((start_receipt(&tx, id, project, requested_model, *item, input)?, None));
@@ -197,16 +200,13 @@ impl Store {
                             return Err(AppError::Conflict.into());
                         }
                         let existing = scope(&existing);
-                        // A durable row without its owner (e.g. an uncertain
-                        // close of creation) is not an acknowledged retry.
-                        owner.check_scope(existing)?;
                         Ok((existing, None))
                     }
                     Err(AshError::App(AppError::NotFound)) => {
                         if get_project(&tx, project)?.archived || bot_management::owns_project(&tx, project)? {
                             return Err(AppError::Forbidden.into());
                         }
-                        if owners.contains_key(&id) {
+                        if owners.active.contains_key(&id) {
                             return Err(AppError::StorageUnavailable.into());
                         }
                         insert_root(&tx, &proposed)?;
@@ -235,7 +235,7 @@ impl Store {
             })?;
             if let Some((mut owner, row)) = owner {
                 owner.publication.bind_catalog(catalog.clone());
-                owners.insert(id, owner);
+                owners.active.insert(id, owner);
                 catalog.lock().created(row);
                 if first.is_some() { wake.ready.notify_one(); }
             }
@@ -265,7 +265,7 @@ impl Store {
                 if !allowed(&tx, &source)? {
                     return Err(AppError::Forbidden.into());
                 }
-                let current = owners.get(&source.id).ok_or(AppError::StorageUnavailable)?;
+                let current = owners.load(&tx, scope(&source))?;
                 current.check_scope(scope(&source))?;
                 current.publication.check_valid()?;
                 let Some(target) = session_copy::copy_in(&tx, &source, destination, || {
@@ -274,17 +274,14 @@ impl Store {
                     {
                         return Err(AppError::Busy.into());
                     }
-                    if owners.contains_key(&destination) {
+                    if owners.active.contains_key(&destination) {
                         return Err(AppError::StorageUnavailable.into());
                     }
                     Ok(())
                 })?
                 else {
                     let existing = get_session(&tx, destination)?;
-                    let owner = owners
-                        .get(&destination)
-                        .ok_or(AppError::StorageUnavailable)?;
-                    owner.check_scope(scope(&existing))?;
+                    let owner = owners.load(&tx, scope(&existing))?;
                     owner.publication.check_valid()?;
                     return Ok(None);
                 };
@@ -302,7 +299,7 @@ impl Store {
             })?;
             if let Some((mut owner, row)) = committed {
                 owner.publication.bind_catalog(catalog.clone());
-                owners.insert(destination, owner);
+                owners.active.insert(destination, owner);
                 catalog.lock().created(row);
             }
             Ok(())
@@ -341,14 +338,30 @@ impl Store {
         scope: BranchScope,
         route: Arc<str>,
     ) -> Result<crate::session_publication::OpeningWatch> {
-        self.access_session(
-            scope.session_id,
-            Some(scope.branch_id),
-            route,
-            Access::Watch,
-            |c, owner, session, stopping| owner.open_text_view(c, session, stopping),
-        )
-        .await
+        let mut opening = self
+            .access_session(
+                scope.session_id,
+                Some(scope.branch_id),
+                route,
+                Access::Watch,
+                |c, owner, session, stopping| owner.open_text_view(c, session, stopping),
+            )
+            .await?;
+        self.release_on_drop(&mut opening.stream);
+        Ok(opening)
+    }
+
+    fn release_on_drop<E>(&self, watch: &mut crate::session_publication::Watch<E>) {
+        let sender = self.sender.downgrade();
+        let control = self.control.clone();
+        watch.on_drop(move || {
+            if let Some(sender) = sender.upgrade() {
+                // A full writer queue already guarantees another cleanup pass.
+                let _ = sender.try_send(super::Job::Run(Box::new(move |c, owners| {
+                    owners.flush_detail(c, &control)
+                })));
+            }
+        });
     }
 
     async fn access_session<T: Send + 'static>(
@@ -367,10 +380,6 @@ impl Store {
             if flags.shutdown {
                 return Err(AppError::StorageUnavailable.into());
             }
-            let owner = owners
-                .sessions()?
-                .get_mut(&session)
-                .ok_or(AppError::NotFound)?;
             let session = get_session(c, session)?;
             let selected = scope(&session);
             // Implicit resource scope comes from the current selection, never
@@ -379,21 +388,32 @@ impl Store {
                 branch_id: expected_branch.unwrap_or(selected.branch_id),
                 ..selected
             };
-            owner.check_scope(requested)?;
+            if requested != selected {
+                return Err(AppError::Conflict.into());
+            }
             let allowed = if !matches!(access, Access::Edit) && session.parent_id.is_some() {
                 collaboration::visible_member(c, &session, &route)?
             } else {
                 allows_input(c, &session, &route, false)?
             };
-            if requested != selected || !allowed {
+            if !allowed {
                 return Err(AppError::Forbidden.into());
             }
             let stopping = flags.is_stopping(&session);
+            let owner = owners.sessions()?.load(c, selected)?;
             if matches!(access, Access::Watch) && owner.publication.observed_root().is_none() {
                 let owners = owners.sessions()?;
-                let group =
-                    super::members::read(c, owners, session.root_id, session.project_id, &flags)?;
-                let owner = owners.get_mut(&session.id).ok_or(AppError::NotFound)?;
+                let group = super::members::read(
+                    c,
+                    &owners.active,
+                    session.root_id,
+                    session.project_id,
+                    &flags,
+                )?;
+                let owner = owners
+                    .active
+                    .get_mut(&session.id)
+                    .ok_or(AppError::NotFound)?;
                 owner.publication.observe(session.root_id, &group);
                 return read(c, owner, session, stopping);
             }
@@ -468,10 +488,7 @@ impl Store {
             if flags.is_stopping(&session) {
                 return Err(AppError::Busy.into());
             }
-            let owner = owners
-                .sessions()?
-                .get_mut(&session.id)
-                .ok_or(AppError::StorageUnavailable)?;
+            let owner = owners.sessions()?.load(c, scope(&session))?;
             owner.promote(c, execution, item)
         })
         .await
@@ -493,7 +510,6 @@ impl Store {
             let owners = owners.sessions()?;
             let flags = control.read();
             let current = session_for_branch(c, branch)?;
-            let session = current.id;
             if flags.is_stopping(&current) {
                 return Err(AppError::Busy.into());
             }
@@ -504,7 +520,7 @@ impl Store {
             if branch != target.branch_id {
                 return Err(AppError::Conflict.into());
             }
-            let owner = owners.get_mut(&session).ok_or(AppError::NotFound)?;
+            let owner = owners.load(c, target)?;
             if owner.send(c, target, item, &input, mode)? {
                 wake.ready.notify_one();
             }

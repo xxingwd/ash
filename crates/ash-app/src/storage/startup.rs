@@ -14,12 +14,76 @@ use rusqlite::{Connection, OptionalExtension, Transaction};
 use std::{collections::HashMap, sync::Arc};
 
 #[derive(Default)]
-pub(super) struct Owners(Option<OwnerRegistry>);
+pub(super) struct Owners(Option<Sessions>);
 
-pub(super) struct OwnerRegistry {
-    sessions: HashMap<SessionId, SessionOwner>,
+pub(super) struct Sessions {
+    pub(super) active: HashMap<SessionId, SessionOwner>,
+    recent: HashMap<SessionId, Arc<[crate::session_publication::TaskSummary]>>,
     catalog: Option<CatalogOwner>,
     route: Option<Arc<str>>,
+}
+
+impl Sessions {
+    pub(super) fn load(&mut self, c: &Connection, scope: BranchScope) -> Result<&mut SessionOwner> {
+        let owner = match self.active.entry(scope.session_id) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let mut owner = SessionOwner::load_text_in(c, scope, self.catalog.is_some())?;
+                if let Some(catalog) = &self.catalog {
+                    owner.publication.bind_catalog(catalog.clone());
+                }
+                if let Some(tasks) = self.recent.remove(&scope.session_id) {
+                    owner.publication.restore_tasks(tasks);
+                }
+                entry.insert(owner)
+            }
+        };
+        owner.check_scope(scope)?;
+        Ok(owner)
+    }
+
+    pub(super) fn load_id(&mut self, c: &Connection, id: SessionId) -> Result<&mut SessionOwner> {
+        if self.active.contains_key(&id) {
+            return self
+                .active
+                .get_mut(&id)
+                .ok_or(AppError::StorageUnavailable.into());
+        }
+        let branch_id = c
+            .query_row(
+                "SELECT selected_branch_id FROM sessions WHERE id=?1",
+                [id.to_string()],
+                |row| super::id(row, "selected_branch_id"),
+            )
+            .optional()
+            .map_err(db)?
+            .ok_or(AppError::NotFound)?;
+        self.load(
+            c,
+            BranchScope {
+                session_id: id,
+                branch_id,
+            },
+        )
+    }
+
+    pub(super) fn remove(&mut self, id: &SessionId) -> Option<SessionOwner> {
+        self.recent.remove(id);
+        self.active.remove(id)
+    }
+
+    fn release_idle(&mut self) {
+        self.active.retain(|&id, owner| {
+            if owner.publication.retain_live() {
+                return true;
+            }
+            let tasks = owner.publication.tasks();
+            if !tasks.is_empty() {
+                self.recent.insert(id, tasks);
+            }
+            false
+        });
+    }
 }
 
 impl Owners {
@@ -34,26 +98,23 @@ impl Owners {
         let (Some(catalog), Some(route)) = (&owners.catalog, &owners.route) else {
             return;
         };
-        catalog.lock().flush();
-        let (mut detail, roots) = catalog.lock().take_detail_work();
+        let (mut detail, roots, mut changes) = {
+            let mut catalog = catalog.lock();
+            catalog.flush();
+            let (detail, roots) = catalog.take_detail_work();
+            (detail, roots, std::mem::take(&mut catalog.changes))
+        };
         let flags = control.read();
-        let changes: HashMap<_, _> = detail
-            .iter()
-            .filter_map(|id| {
-                let row = owners.sessions.get(id)?.publication.changed_summary()?;
-                (!roots.contains(&row.session.root_id)).then_some((*id, row))
-            })
-            .collect();
+        changes.retain(|_, row| !roots.contains(&row.session.root_id));
         if !changes.is_empty() {
-            for (&id, owner) in &mut owners.sessions {
+            for (&id, owner) in &mut owners.active {
                 if owner.publication.update_members(&changes) {
                     detail.insert(id);
                 }
             }
         }
         for root in roots {
-            match super::members::refresh(c, &mut owners.sessions, root, route, &flags, &mut detail)
-            {
+            match super::members::refresh(c, &mut owners.active, root, route, &flags, &mut detail) {
                 Ok(()) => {}
                 Err(error) => {
                     tracing::error!(%root, %error, "cannot refresh collaboration members")
@@ -61,17 +122,15 @@ impl Owners {
             }
         }
         for id in detail {
-            if let Some(owner) = owners.sessions.get_mut(&id) {
+            if let Some(owner) = owners.active.get_mut(&id) {
                 owner.publication.flush_detail();
             }
         }
+        owners.release_idle();
     }
 
-    pub(super) fn sessions(&mut self) -> Result<&mut HashMap<SessionId, SessionOwner>> {
-        self.0
-            .as_mut()
-            .map(|o| &mut o.sessions)
-            .ok_or(AppError::StorageUnavailable.into())
+    pub(super) fn sessions(&mut self) -> Result<&mut Sessions> {
+        self.0.as_mut().ok_or(AppError::StorageUnavailable.into())
     }
     pub(super) fn route(&self) -> Option<Arc<str>> {
         self.0.as_ref()?.route.clone()
@@ -117,11 +176,7 @@ impl Store {
         work: impl FnOnce(&mut Connection, &mut SessionOwner) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         self.writer_call(move |c, owners| {
-            let owner = owners
-                .sessions()?
-                .get_mut(&scope.session_id)
-                .ok_or(AppError::NotFound)?;
-            owner.check_scope(scope)?;
+            let owner = owners.sessions()?.load(c, scope)?;
             work(c, owner)
         })
         .await
@@ -171,13 +226,10 @@ impl Store {
     }
 }
 
-fn stage_boot(
-    tx: &Transaction<'_>,
-    text_summaries: bool,
-) -> Result<HashMap<SessionId, SessionOwner>> {
+fn stage_boot(tx: &Transaction<'_>, text_summaries: bool) -> Result<()> {
     let scopes = query(
         tx,
-        "SELECT id, selected_branch_id FROM sessions ORDER BY id",
+        "SELECT id, selected_branch_id FROM sessions WHERE execution_id IS NOT NULL ORDER BY id",
         [],
         |row| {
             Ok(BranchScope {
@@ -206,36 +258,20 @@ fn stage_boot(
         };
         SessionOwner::recover_in(tx, scope, parent)?;
     }
-    scopes
-        .into_iter()
-        .map(|scope| {
-            Ok((
-                scope.session_id,
-                SessionOwner::load_text_in(tx, scope, text_summaries)?,
-            ))
-        })
-        .collect()
+    Ok(())
 }
 
-fn boot(c: &mut Connection, route: Option<&str>) -> Result<OwnerRegistry> {
+fn boot(c: &mut Connection, route: Option<&str>) -> Result<Sessions> {
     let tx = c.transaction().map_err(db)?;
     let staged = (|| {
         if route.is_some() {
             super::schedules::recover_in(&tx)?;
         }
-        let mut sessions = stage_boot(&tx, route.is_some())?;
-        let catalog = if route.is_some() {
-            let catalog = CatalogPublication::new();
-            for owner in sessions.values_mut() {
-                owner.publication.bind_catalog(catalog.clone());
-            }
-            Some(catalog)
-        } else {
-            None
-        };
-        Ok(OwnerRegistry {
-            sessions,
-            catalog,
+        stage_boot(&tx, route.is_some())?;
+        Ok(Sessions {
+            active: HashMap::new(),
+            recent: HashMap::new(),
+            catalog: route.map(|_| CatalogPublication::new()),
             route: route.map(Arc::from),
         })
     })();

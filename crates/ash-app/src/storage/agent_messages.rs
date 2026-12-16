@@ -72,9 +72,7 @@ impl Store {
                     if !matches {
                         return Err(AppError::Conflict.into());
                     }
-                    owners
-                        .get(&target.session_id)
-                        .ok_or(AppError::StorageUnavailable)?
+                    owners.load(&tx,target)?
                         .publication
                         .check_valid()?;
                     return Ok(None);
@@ -97,13 +95,11 @@ impl Store {
                 {
                     return Err(AppError::Busy.into());
                 }
-                let source_owner = owners.get(&sender.id).ok_or(AppError::StorageUnavailable)?;
+                let source_owner=owners.load(&tx,source.scope)?;
                 source_owner.publication.check_valid()?;
                 source_owner.check_scope(source.scope)?;
                 session::require_consumed_source(&tx, source.scope, source.item)?;
-                owners
-                    .get(&receiver.id)
-                    .ok_or(AppError::StorageUnavailable)?
+                owners.load(&tx,target)?
                     .stage_agent_message(
                         &tx,
                         target,
@@ -115,13 +111,13 @@ impl Store {
             })();
             let publication = commit_staged(tx, staged).inspect_err(|error| {
                 if matches!(error, AshError::App(AppError::OutcomeUnknown)) {
-                    if let Some(owner) = owners.get_mut(&target.session_id) {
+                    if let Some(owner) = owners.active.get_mut(&target.session_id) {
                         owner.publication.invalidate();
                     }
                 }
             })?;
             if let Some((publication, should_wake)) = publication {
-                owners
+                owners.active
                     .get_mut(&target.session_id)
                     .ok_or(AppError::StorageUnavailable)?
                     .publication

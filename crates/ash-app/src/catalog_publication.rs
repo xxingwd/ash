@@ -35,7 +35,7 @@ pub struct CatalogSnapshot {
 
 pub struct OpeningCatalog {
     snapshot: CatalogSnapshot,
-    stream: Watch<CatalogEvent>,
+    pub(crate) stream: Watch<CatalogEvent>,
 }
 
 impl OpeningCatalog {
@@ -55,6 +55,7 @@ pub(crate) struct CatalogPublication {
     pending: BTreeMap<SessionId, Arc<SessionSummary>>,
     detail_dirty: std::collections::BTreeSet<SessionId>,
     members_dirty: std::collections::BTreeSet<SessionId>,
+    pub(crate) changes: HashMap<SessionId, Arc<SessionSummary>>,
     watches: HashMap<WatchId, Mailbox<CatalogEvent>>,
     valid: bool,
 }
@@ -67,6 +68,7 @@ impl CatalogPublication {
             pending: BTreeMap::new(),
             detail_dirty: Default::default(),
             members_dirty: Default::default(),
+            changes: HashMap::new(),
             watches: HashMap::new(),
             valid: true,
         }))
@@ -145,6 +147,7 @@ impl CatalogPublication {
 
     pub(crate) fn upsert(&mut self, row: Arc<SessionSummary>) {
         let id = row.session.id;
+        self.changes.insert(id, row.clone());
         if self.visible.contains(&id) || self.bots.contains(&id) {
             self.pending.insert(id, row);
         }

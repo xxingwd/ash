@@ -2,12 +2,12 @@
 //! and cancellation; the writer owns membership, grants and publication.
 
 use super::{commit_staged, db, dispatch, id, query, LiveControl, Result, Store};
-use crate::session::{SessionOwner, START_INPUTS};
+use crate::session::START_INPUTS;
 use ash_core::{AppError, AshError, SessionId};
 use rusqlite::{Connection, OptionalExtension};
 use std::collections::{HashMap, HashSet};
 
-type Owners = HashMap<SessionId, SessionOwner>;
+use super::startup::Sessions as Owners;
 
 fn require_root(c: &Connection, root: SessionId) -> Result<()> {
     let is_root = c
@@ -40,16 +40,13 @@ pub(super) fn members(c: &Connection, roots: &[SessionId]) -> Result<HashMap<Ses
     Ok(members)
 }
 
-pub(super) fn validate_owners(
-    owners: &Owners,
+pub(super) fn load_members(
+    c: &Connection,
+    owners: &mut Owners,
     ids: impl IntoIterator<Item = SessionId>,
 ) -> Result<()> {
     for id in ids {
-        owners
-            .get(&id)
-            .ok_or(AppError::StorageUnavailable)?
-            .publication
-            .check_valid()?;
+        owners.load_id(c, id)?.publication.check_valid()?;
     }
     Ok(())
 }
@@ -63,10 +60,11 @@ pub(super) fn stop_root(
     require_root(&tx, root)?;
     let roots = dispatch::stop_roots(&tx, root)?;
     let ids: HashSet<_> = members(&tx, &roots)?.into_keys().collect();
-    validate_owners(owners, ids.iter().copied())?;
+    load_members(&tx, owners, ids.iter().copied())?;
     let staged = (|| {
         dispatch::disable_stopped_bot(&tx, root)?;
         owners
+            .active
             .iter()
             .filter(|(id, _)| ids.contains(id))
             .map(|(id, owner)| Ok((*id, owner.stage_pause(&tx)?)))
@@ -74,7 +72,7 @@ pub(super) fn stop_root(
     })();
     match commit_staged(tx, staged) {
         Ok(mut plans) => {
-            for (id, owner) in owners.iter_mut().filter(|(id, _)| ids.contains(id)) {
+            for (id, owner) in owners.active.iter_mut().filter(|(id, _)| ids.contains(id)) {
                 if let Some(Some(plan)) = plans.remove(id) {
                     owner.publication.publish(plan);
                 }
@@ -83,7 +81,7 @@ pub(super) fn stop_root(
         }
         Err(error) => {
             if matches!(error, AshError::App(AppError::OutcomeUnknown)) {
-                for (id, owner) in owners.iter_mut() {
+                for (id, owner) in owners.active.iter_mut() {
                     if ids.contains(id) {
                         owner.publication.invalidate();
                     }
@@ -102,7 +100,11 @@ pub(super) fn drain_pending(
     route: Option<&str>,
 ) -> Result<bool> {
     let members = members(c, &[root])?;
-    validate_owners(owners, members.keys().copied())?;
+    for id in members.keys() {
+        if let Some(owner) = owners.active.get(id) {
+            owner.publication.check_valid()?;
+        }
+    }
     if flags.scopes.contains(&root)
         || members
             .iter()
@@ -147,7 +149,7 @@ impl Store {
                 return Err(AppError::Forbidden.into());
             }
             let ids = members(&tx, &[root])?;
-            validate_owners(owners, ids.keys().copied())?;
+            load_members(&tx, owners, ids.keys().copied())?;
             let staged = (|| {
                 let mut plans = Vec::new();
                 for id in std::iter::once(root).chain(ids.keys().copied().filter(|id| *id != root))
@@ -160,7 +162,7 @@ impl Store {
                     {
                         continue;
                     }
-                    if let Some(plan) = owners[&id].stage_resume(&tx)? {
+                    if let Some(plan) = owners.active[&id].stage_resume(&tx)? {
                         plans.push((id, plan));
                     }
                 }
@@ -169,14 +171,14 @@ impl Store {
             let plans = commit_staged(tx, staged).inspect_err(|error| {
                 if matches!(error, AshError::App(AppError::OutcomeUnknown)) {
                     for id in ids.keys() {
-                        if let Some(owner) = owners.get_mut(id) {
+                        if let Some(owner) = owners.active.get_mut(id) {
                             owner.publication.invalidate();
                         }
                     }
                 }
             })?;
             for (id, plan) in plans {
-                if let Some(owner) = owners.get_mut(&id) {
+                if let Some(owner) = owners.active.get_mut(&id) {
                     owner.publication.publish(plan);
                 }
             }
@@ -192,7 +194,11 @@ impl Store {
             require_root(c, root)?;
             let roots = dispatch::stop_roots(c, root)?;
             let members = members(c, &roots)?;
-            validate_owners(sessions, members.keys().copied())?;
+            for id in members.keys() {
+                if let Some(owner) = sessions.active.get(id) {
+                    owner.publication.check_valid()?;
+                }
+            }
             let active = members.values().any(|v| *v);
             Ok((members.into_keys().collect(), active))
         })

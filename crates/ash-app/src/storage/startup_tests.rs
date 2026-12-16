@@ -374,3 +374,37 @@ async fn catalog_reads_two_lists_and_delivers_a_concurrent_commit_once() {
     }
     store.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn only_observed_idle_sessions_stay_loaded_until_the_last_watch_drops() {
+    async fn loaded(store: &Store) -> usize {
+        store
+            .writer_call(|_, owners| Ok(owners.sessions()?.active.len()))
+            .await
+            .unwrap()
+    }
+    let (_dir, store, id) = catalog_fixture(128).await;
+    store.initialize_host("fixture/model".into()).await.unwrap();
+    let catalog = store.open_catalog().await.unwrap();
+    let row = catalog
+        .snapshot()
+        .sessions
+        .iter()
+        .find(|r| r.session.id == id)
+        .unwrap();
+    let scope = crate::storage::session_access::scope(&row.session);
+    assert_eq!(loaded(&store).await, 0);
+    let a = store
+        .watch_session(scope, "fixture/model".into())
+        .await
+        .unwrap();
+    let b = store
+        .watch_session(scope, "fixture/model".into())
+        .await
+        .unwrap();
+    drop(a);
+    assert_eq!(loaded(&store).await, 1);
+    drop(b);
+    assert_eq!(loaded(&store).await, 0);
+    store.close().await.unwrap();
+}

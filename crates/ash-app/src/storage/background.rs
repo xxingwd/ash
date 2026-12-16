@@ -70,6 +70,7 @@ impl Store {
         self.writer_call(move |_, registry| {
             let owner = registry
                 .sessions()?
+                .active
                 .get_mut(&task.session)
                 .ok_or(AppError::NotFound)?;
             owner.publication.finish_task(task.id, phase)?;

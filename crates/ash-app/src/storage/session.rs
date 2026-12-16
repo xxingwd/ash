@@ -261,7 +261,7 @@ impl SessionOwner {
         Ok(owner)
     }
 
-    fn load_in(c: &Connection, scope: BranchScope) -> Result<Self> {
+    pub(super) fn load_in(c: &Connection, scope: BranchScope) -> Result<Self> {
         let branch = branch(c, scope)?;
         let queue = queue(c, scope, &branch)?;
         let tail_closed = match branch.head {
@@ -346,7 +346,7 @@ impl SessionOwner {
     }
 
     pub(super) fn load_text_in(
-        tx: &Transaction<'_>,
+        tx: &Connection,
         scope: BranchScope,
         text_summaries: bool,
     ) -> Result<Self> {

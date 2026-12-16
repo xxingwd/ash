@@ -244,9 +244,7 @@ impl Store {
                 Err(AshError::App(AppError::NotFound)) => return Ok(None),
                 Err(error) => return Err(error),
             };
-            let owner = owners
-                .get_mut(&value.bot_id)
-                .ok_or(AppError::StorageUnavailable)?;
+            let owner = owners.load(c, super::session_access::scope(&session))?;
             let tx = c.transaction().map_err(super::db)?;
             let staged = (|| {
                 let crate::ScheduleAction::Prompt { prompt } = &value.config.action else {
@@ -777,9 +775,7 @@ impl Store {
             let catalog = owners.catalog()?;
             catalog.lock().check_valid()?;
             let owners = owners.sessions()?;
-            let owner = owners
-                .get_mut(&value.bot_id)
-                .ok_or(AppError::StorageUnavailable)?;
+            let owner = owners.load(c, super::session_access::scope(&session))?;
             owner.publication.check_valid()?;
             let tx = c.transaction().map_err(super::db)?;
             let staged = (|| {
@@ -844,7 +840,7 @@ impl Store {
                 };
                 let active: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM bot_schedule_runs WHERE schedule_id=?1 AND scheduled_at=?2 AND finished_at IS NULL)", rusqlite::params![started.id.to_string(), run.summary.scheduled_at], |r| r.get(0)).map_err(super::db)?;
                 if !active { return Ok(None); }
-                owners.get(&current.bot_id).ok_or(AppError::StorageUnavailable)?.publication.check_valid()?;
+                owners.load_id(&tx,current.bot_id)?.publication.check_valid()?;
                 if run.summary.finished_at.is_none() || run.summary.data.status == crate::ScheduleRunStatus::Running { return Err(AppError::Conflict.into()); }
                 let crate::ScheduleAction::Script { notify, .. } = started.config.action else { return Err(AppError::Conflict.into()); };
                 let mut publication = None;
@@ -855,7 +851,7 @@ impl Store {
                         let eligible = !flags.is_stopping(&session) && super::session_access::allows_web_bot(&tx, &session, &route, true)?;
                         let branch = if eligible { schedules::destination(&tx, &flags, current.bot_id)? } else { None };
                         if let Some(branch) = branch {
-                            let owner = owners.get(&current.bot_id).ok_or(AppError::StorageUnavailable)?;
+                            let owner = owners.active.get(&current.bot_id).ok_or(AppError::StorageUnavailable)?;
                             let item = Uuid::new_v5(&current.id, &run.summary.scheduled_at.to_be_bytes()).into();
                             let scope = BranchScope { session_id: current.bot_id, branch_id: branch };
                             let staged = owner.stage_scheduled_input(&tx, scope, item, current.id, run.summary.scheduled_at, &run.stdout, mode)?;
@@ -879,7 +875,7 @@ impl Store {
             match super::commit_staged(tx, staged) {
                 Ok(Some(Some(staged))) => {
                     if let Some(plan) = staged.publication {
-                        owners.get_mut(&started.bot_id).ok_or(AppError::StorageUnavailable)?.publication.publish(plan);
+                        owners.active.get_mut(&started.bot_id).ok_or(AppError::StorageUnavailable)?.publication.publish(plan);
                     }
                     if staged.wake { wake.ready.notify_one(); }
                     catalog.lock().schedules_updated(started.bot_id);
@@ -893,7 +889,7 @@ impl Store {
                 Err(error) => {
                     if matches!(error, AshError::App(AppError::OutcomeUnknown)) {
                         catalog.lock().invalidate();
-                        if let Some(owner) = owners.get_mut(&started.bot_id) { owner.publication.invalidate(); }
+                        if let Some(owner) = owners.active.get_mut(&started.bot_id) { owner.publication.invalidate(); }
                     }
                     Err(error)
                 }

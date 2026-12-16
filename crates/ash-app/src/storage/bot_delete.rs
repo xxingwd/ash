@@ -54,7 +54,7 @@ impl Store {
                 if enabled { return Err(AppError::Busy.into()); }
                 for (&member, &executing) in &members {
                     let current = if member == id { session.clone() } else { get_session(&tx, member)? };
-                    let owner = owners.get(&member).ok_or(AppError::StorageUnavailable)?;
+                    let owner=owners.load(&tx,session_access::scope(&current))?;
                     owner.check_scope(session_access::scope(&current))?;
                     owner.publication.check_valid()?;
                     if executing || flags.is_stopping(&current)
@@ -91,7 +91,7 @@ impl Store {
                 Err(error) => {
                     if matches!(error, AshError::App(AppError::OutcomeUnknown)) {
                         for id in affected {
-                            if let Some(owner) = owners.get_mut(&id) {
+                            if let Some(owner) = owners.active.get_mut(&id) {
                                 owner.publication.invalidate();
                             }
                         }

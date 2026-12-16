@@ -1655,6 +1655,24 @@ impl SessionPublication {
         }
     }
 
+    pub(crate) fn retain_live(&mut self) -> bool {
+        self.watches.retain(|_, w| !w.sender.is_closed());
+        if self.watches.is_empty() {
+            self.observed_root = None;
+            self.members = Arc::from([]);
+        }
+        !self.valid
+            || !self.watches.is_empty()
+            || self.execution().is_some()
+            || self.has_running_tasks()
+    }
+    pub(crate) fn tasks(&self) -> Arc<[TaskSummary]> {
+        self.tasks.clone()
+    }
+    pub(crate) fn restore_tasks(&mut self, tasks: Arc<[TaskSummary]>) {
+        self.tasks = tasks;
+    }
+
     pub(crate) fn has_running_tasks(&self) -> bool {
         self.tasks
             .iter()
@@ -1722,13 +1740,6 @@ impl SessionPublication {
             .filter(|row| row.session.id != self.scope.session_id)
             .cloned()
             .collect();
-    }
-
-    pub(crate) fn changed_summary(&self) -> Option<Arc<SessionSummary>> {
-        self.pending.iter().rev().find_map(|event| match event {
-            Event::SessionUpdated(row) => Some(row.clone()),
-            _ => None,
-        })
     }
 
     pub(crate) fn update_members(
@@ -1802,7 +1813,7 @@ impl Drop for SessionPublication {
 
 pub struct OpeningWatch {
     snapshot: Snapshot,
-    stream: Watch,
+    pub(crate) stream: Watch,
 }
 
 impl OpeningWatch {
@@ -1922,6 +1933,7 @@ fn register<E>(watches: &mut HashMap<WatchId, Mailbox<E>>) -> Result<Watch<E>> {
         receiver,
         closed,
         done: false,
+        on_drop: None,
     })
 }
 
@@ -1936,9 +1948,21 @@ pub struct Watch<E = Event> {
     receiver: mpsc::Receiver<Batch<E>>,
     closed: watch::Receiver<Option<CloseReason>>,
     done: bool,
+    on_drop: Option<Box<dyn FnOnce() + Send + Sync>>,
+}
+impl<E> Drop for Watch<E> {
+    fn drop(&mut self) {
+        self.receiver.close();
+        if let Some(release) = self.on_drop.take() {
+            release();
+        }
+    }
 }
 
 impl<E> Watch<E> {
+    pub(crate) fn on_drop(&mut self, release: impl FnOnce() + Send + Sync + 'static) {
+        self.on_drop = Some(Box::new(release));
+    }
     pub async fn recv(&mut self) -> Option<Delivery<E>> {
         while !self.done {
             if let Some(reason) = *self.closed.borrow() {

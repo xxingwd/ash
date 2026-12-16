@@ -180,7 +180,7 @@ impl Store {
             };
             ids.into_iter().map(|id| {
                 let bot = main(c, id)?.ok_or(AppError::NotFound)?;
-                let owner = owners.get(&id).ok_or(AppError::StorageUnavailable)?;
+                let owner = owners.load_id(c,id)?;
                 let session = get_session(c, id)?;
                 view(c, owner, session.clone(), bot, flags.is_stopping(&session))
             }).collect()
@@ -208,7 +208,7 @@ impl Store {
                 saved.config.profile.clone_from(&request.config.profile);
                 if saved != request { return Err(AppError::Conflict.into()); }
                 let session = get_session(c, id)?;
-                let owner = owners.get(&id).ok_or(AppError::StorageUnavailable)?;
+                let owner = owners.load_id(c,id)?;
                 return view(c, owner, session.clone(), bot, flags.is_stopping(&session));
             }
             catalog.lock().check_valid()?;
@@ -221,7 +221,7 @@ impl Store {
                 let occupied: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1)
                     OR EXISTS(SELECT 1 FROM projects WHERE id=?2 OR directory=?3)",
                     params![id.to_string(), project.to_string(), directory], |r| r.get(0)).map_err(db)?;
-                if occupied || owners.contains_key(&id) { return Err(AppError::Conflict.into()); }
+                if occupied || owners.active.contains_key(&id) { return Err(AppError::Conflict.into()); }
                 tx.execute("INSERT INTO projects(id,directory,name,sort_order) VALUES(?1,?2,?3,(SELECT coalesce(max(sort_order),-1)+1 FROM projects))", params![project.to_string(), directory, &request.config.name]).map_err(db)?;
                 let mut session = super::configured_root(id, project, bot_agent_config(&route)?);
                 session.title = Some(request.config.name.clone());
@@ -243,7 +243,7 @@ impl Store {
                 if matches!(error, AshError::App(AppError::OutcomeUnknown)) { catalog.lock().invalidate(); }
             })?;
             owner.publication.bind_catalog(catalog.clone());
-            owners.insert(id, owner);
+            owners.active.insert(id, owner);
             catalog.lock().bot_created(view.session.clone());
             catalog.lock().bots_updated();
             Ok(view)
@@ -274,7 +274,7 @@ impl Store {
                 return Err(AppError::Forbidden.into());
             }
             let members = session_controls::members(&tx, &[id])?;
-            session_controls::validate_owners(owners, members.keys().copied())?;
+            session_controls::load_members(&tx,owners, members.keys().copied())?;
             let staged = (|| {
                 let (enabled, resume, stop) = match mutation {
                     BotMutation::Enable(enabled) => {
@@ -295,12 +295,12 @@ impl Store {
                         (config.enabled, !bot.enabled && config.enabled, bot.enabled && !config.enabled)
                     }
                 };
-                let owner = &owners[&id];
+                let owner = &owners.active[&id];
                 let mut plans = vec![(id, owner.stage_bot_management(&tx, enabled, resume)?)];
                 for (&child, &active) in &members {
                     if child == id { continue; }
                     let child_session = get_session(&tx, child)?;
-                    let child_owner = &owners[&child];
+                    let child_owner = &owners.active[&child];
                     let plan = if !enabled {
                         child_owner.stage_pause(&tx)?
                     } else if !collaboration::workspace_permitted(&tx, &session, workspaces::project_in(&tx, child)?)? {
@@ -323,12 +323,12 @@ impl Store {
                 if matches!(error, AshError::App(AppError::OutcomeUnknown)) {
                     catalog.lock().invalidate();
                     for id in members.keys() {
-                        if let Some(owner) = owners.get_mut(id) { owner.publication.invalidate(); }
+                        if let Some(owner) = owners.active.get_mut(id) { owner.publication.invalidate(); }
                     }
                 }
             })?;
             for (owner, plan) in plans {
-                owners.get_mut(&owner).ok_or(AppError::StorageUnavailable)?.publication.publish(plan);
+                owners.active.get_mut(&owner).ok_or(AppError::StorageUnavailable)?.publication.publish(plan);
             }
             // Runtime's existing root scope cancels and settles all descendants.
             catalog.lock().mark_members(id);

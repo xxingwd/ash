@@ -246,7 +246,8 @@ impl Store {
                     params![source.id.to_string(), parent.to_string()], |row| row.get(0),
                 ).map_err(db)?;
                 if managed && parent == source.root_id && parent != source.id {
-                    let [Some(owner), Some(parent_owner)] = owners.get_disjoint_mut([&source.id, &parent]) else {
+                    owners.load_id(c,parent)?;
+                    let [Some(owner), Some(parent_owner)] = owners.active.get_disjoint_mut([&source.id, &parent]) else {
                         return Err(AppError::StorageUnavailable.into());
                     };
                     owner.check_scope(scope)?;
@@ -257,7 +258,7 @@ impl Store {
                     return Ok(outcome);
                 }
             }
-            let owner = owners.get_mut(&source.id).ok_or(AppError::NotFound)?;
+            let owner = owners.active.get_mut(&source.id).ok_or(AppError::NotFound)?;
             owner.check_scope(scope)?;
             owner.finish_reported(c, execution, outcome, usage, provider_bound, None)?;
             Ok(outcome)
@@ -291,13 +292,14 @@ impl Store {
             let tx = c.transaction().map_err(db)?;
             let staged = (|| {
                 let parent = get_session(&tx, parent_id)?;
-                let parent_owner = owners.get(&parent_id).ok_or(AppError::StorageUnavailable)?;
+                owners.load(&tx,session_access::scope(&parent))?;
+                let parent_owner=&owners.active[&parent_id];
                 parent_owner.publication.check_valid()?;
                 if let Some(receipt) = replay_creation(&tx, &request, &spec)? {
-                    owners.get(&request.child).ok_or(AppError::StorageUnavailable)?.publication.check_valid()?;
+                    owners.load(&tx,receipt.scope)?.publication.check_valid()?;
                     return Ok((receipt, None));
                 }
-                if owners.contains_key(&request.child) { return Err(AppError::Conflict.into()); }
+                if tx.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1)", [request.child.to_string()],|r|r.get::<_,bool>(0)).map_err(db)? { return Err(AppError::Conflict.into()); }
                 super::ensure_session_id_available(&tx, request.child)?;
                 parent_owner.check_scope(request.source.scope)?;
                 if !allows_managed_root(&tx, &parent, &route, true)? {
@@ -337,7 +339,7 @@ impl Store {
             })();
             let (receipt, staged) = commit_staged(tx, staged).inspect_err(|error| {
                 if matches!(error, AshError::App(AppError::OutcomeUnknown)) {
-                    if let Some(owner) = owners.get_mut(&parent_id) { owner.publication.invalidate(); }
+                    if let Some(owner) = owners.active.get_mut(&parent_id) { owner.publication.invalidate(); }
                     catalog.lock().invalidate();
                 }
             })?;
@@ -345,8 +347,8 @@ impl Store {
                 catalog.lock().mark_members(parent_id);
                 catalog.lock().created(child_row);
                 child.publication.bind_catalog(catalog.clone());
-                owners.insert(request.child, child);
-                owners.get_mut(&parent_id).ok_or(AppError::StorageUnavailable)?.publication.publish(publication);
+                owners.active.insert(request.child, child);
+                owners.active.get_mut(&parent_id).ok_or(AppError::StorageUnavailable)?.publication.publish(publication);
                 wake.ready.notify_one();
             }
             Ok(receipt)
