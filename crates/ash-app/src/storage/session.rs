@@ -1335,52 +1335,12 @@ impl SessionOwner {
         Ok(())
     }
 
-    /// Reserve one input at the Runtime's input boundary. Queue membership and
-    /// eligibility are not established until claim commits.
-    pub fn reserve(&mut self, execution: ExecutionId, item: ItemId) -> Result<()> {
-        self.check_execution(execution)?;
-        if self.stopping || !self.reserved.is_empty() || self.publication.input_capacity() == 0 {
-            return Err(AppError::Busy.into());
-        }
-        self.reserved.push(item);
-        Ok(())
-    }
-
-    pub fn release_reservation(&mut self, execution: ExecutionId, item: ItemId) {
-        if self.publication.execution() == Some(execution) && self.reserved.contains(&item) {
-            self.reserved.clear();
-        }
-    }
-
     /// Volatile stop barrier for this exact execution; not a terminal mark.
     pub fn stop_claims(&mut self, execution: ExecutionId) -> Result<()> {
         self.check_execution(execution)?;
         self.stopping = true;
         self.reserved.clear();
         Ok(())
-    }
-
-    /// Admit an existing, reserved input into the exact active execution.
-    pub fn claim(
-        &mut self,
-        c: &mut Connection,
-        target: BranchScope,
-        execution: ExecutionId,
-        item: ItemId,
-    ) -> Result<ClaimedInput> {
-        self.check_scope(target)?;
-        self.check_execution(execution)?;
-        if self.stopping {
-            return Err(AppError::Busy.into());
-        }
-        if self.reserved.as_slice() != [item] {
-            return Err(AppError::Conflict.into());
-        }
-        let value = self
-            .publication
-            .write(c, |tx, scope| claim(tx, scope, execution, item))?;
-        self.reserved.clear();
-        Ok(value)
     }
 
     /// Text-only point read through the selected path, including fixed ancestors.
@@ -2162,42 +2122,6 @@ fn append_span(
     ).map_err(db)?;
     Ok(span_id)
 }
-
-fn claim(
-    tx: &Transaction<'_>,
-    scope: BranchScope,
-    execution: ExecutionId,
-    item: ItemId,
-) -> Result<WriteDecision<ClaimedInput>> {
-    let branch = active_branch(tx, scope, execution)?;
-    if branch.dispatch.is_paused() {
-        return Err(AppError::Busy.into());
-    }
-    let session = scope.session_id.to_string();
-    let owner = scope.branch_id.to_string();
-    let entry = tx
-        .query_row(
-            &format!("{PENDING} AND q.item_id=?3"),
-            params![session, owner, item.to_string()],
-            |r| entry(r, branch.execution),
-        )
-        .optional()
-        .map_err(db)?
-        .ok_or(AppError::NotFound)?;
-    if entry.mode == InputMode::Followup {
-        return Err(AppError::Conflict.into());
-    }
-    let (value, publication) = claim_entry(
-        tx,
-        scope,
-        branch,
-        execution,
-        entry,
-        ExecutionCommit::Continue,
-    )?;
-    Ok(WriteDecision::Commit { value, publication })
-}
-
 /// A passive input may start only under the selected branch's one-shot Resume.
 /// Candidate discovery, transactional claim and Drain use the same eligibility.
 pub(super) const START_INPUTS: &str = "FROM sessions s
@@ -2246,8 +2170,13 @@ fn start<T>(
         params![session, execution.0.to_string(), owner, super::now()]).map_err(db)?;
     branch.execution = Some(execution);
     branch.dispatch = DispatchState::Queued;
-    let (claim, publication) =
-        claim_entry(tx, scope, branch, execution, entry, ExecutionCommit::Start)?;
+    let (claim, message) = position_input(tx, scope, &mut branch, entry)?;
+    let publication = Commit::Execution {
+        id: execution,
+        change: ExecutionCommit::Start,
+        messages: vec![message],
+        queue: Some(queue(tx, scope, &branch)?),
+    };
     Ok(WriteDecision::Commit {
         value: (claim, input, prefix),
         publication,
@@ -2302,28 +2231,6 @@ fn submitted_input(
     let input = load_input(c, item, content, MAX_INPUT_BYTES)?;
     Ok((input, submission.original_mode))
 }
-
-fn claim_entry(
-    tx: &Transaction<'_>,
-    scope: BranchScope,
-    mut branch: Branch,
-    execution: ExecutionId,
-    entry: QueueEntry,
-    change: ExecutionCommit,
-) -> Result<(ClaimedInput, Commit)> {
-    let (claim, message) = position_input(tx, scope, &mut branch, entry)?;
-    let queue = queue(tx, scope, &branch)?;
-    Ok((
-        claim,
-        Commit::Execution {
-            id: execution,
-            change,
-            messages: vec![message],
-            queue: Some(queue),
-        },
-    ))
-}
-
 fn position_input(
     tx: &Transaction<'_>,
     scope: BranchScope,

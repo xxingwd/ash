@@ -164,6 +164,8 @@ async fn claims_same_item_on_the_store_writer_and_reseeds_from_durable_history()
         hidden,
         execution,
     } = Fixture::new();
+    c.execute("UPDATE sessions SET consumed_through=0", [])
+        .unwrap();
     let item = queued(
         &c,
         selected,
@@ -202,7 +204,7 @@ async fn claims_same_item_on_the_store_writer_and_reseeds_from_durable_history()
         InputMode::Steer
     );
     let mut before = before.start_after_snapshot();
-    let (repo, receipt, after, stored) = store
+    let (repo, after, stored) = store
         .call(move |c| {
             assert!(matches!(
                 repo.open(c, hidden),
@@ -212,12 +214,14 @@ async fn claims_same_item_on_the_store_writer_and_reseeds_from_durable_history()
                 SessionOwner::load(c, hidden),
                 Err(AshError::App(AppError::Conflict))
             ));
-            repo.reserve(execution, hidden_item)?;
+            let reserved = repo.reserve_inbox(c, execution)?.unwrap();
+            assert_eq!(reserved.inputs.len(), 1);
+            assert_eq!(reserved.inputs[0].id, item);
             assert!(matches!(
-                repo.claim(c, selected, execution, hidden_item),
-                Err(AshError::App(AppError::NotFound))
+                repo.accept_inbox(c, execution, &[hidden_item], None),
+                Err(AshError::App(AppError::Conflict))
             ));
-            repo.release_reservation(execution, hidden_item);
+            assert!(c.query_row("SELECT consumed_through = 0 FROM sessions", [], |r| r.get::<_, bool>(0)).map_err(db)?);
             let body_before: String = c
                 .query_row(
                     "SELECT body FROM items WHERE id=?1",
@@ -225,13 +229,12 @@ async fn claims_same_item_on_the_store_writer_and_reseeds_from_durable_history()
                     |r| r.get(0),
                 )
                 .map_err(db)?;
-            repo.reserve(execution, item)?;
-            let receipt = repo.claim(c, selected, execution, item)?;
+            repo.accept_inbox(c, execution, &[item], None)?;
             let after = repo.open(c, selected)?;
             let stored = repo
-                .confirmed_user_text(c, selected, receipt.position)?
+                .confirmed_user_text(c, selected, position(1))?
                 .unwrap();
-            // No body rewrite, hidden queue consumption or model consumption proof.
+            // Only the selected input moves from the queue into history.
             let saved = c
                 .query_row("SELECT id, body FROM items WHERE position=1", [], |r| {
                     Ok((id::<ItemId>(r, "id")?, r.get::<_, String>(1)?))
@@ -248,22 +251,14 @@ async fn claims_same_item_on_the_store_writer_and_reseeds_from_durable_history()
                 .map_err(db)?;
             assert_eq!(remaining, hidden_item);
             assert!(c
-                .query_row("SELECT consumed_through IS NULL FROM sessions", [], |r| {
+                .query_row("SELECT consumed_through = 1 FROM sessions", [], |r| {
                     r.get::<_, bool>(0)
                 })
                 .map_err(db)?);
-            Ok((repo, receipt, after, stored))
+            Ok((repo, after, stored))
         })
         .await
         .unwrap();
-    assert_eq!(
-        receipt,
-        ClaimedInput {
-            id: item,
-            position: position(1),
-            mode: InputMode::Steer
-        }
-    );
     assert_eq!(after.snapshot().baseline.history_head, Some(position(1)));
     assert!(!after.snapshot().baseline.tail_closed);
     assert_eq!(after.snapshot().baseline.queue.version, 8);
@@ -283,14 +278,11 @@ async fn claims_same_item_on_the_store_writer_and_reseeds_from_durable_history()
             drop(repo);
             let mut fresh = SessionOwner::load(c, selected)?;
             assert_eq!(
-                fresh.confirmed_user_text(c, selected, receipt.position)?,
+                fresh.confirmed_user_text(c, selected, position(1))?,
                 Some(stored)
             );
             let opening = fresh.open(c, selected)?;
-            assert_eq!(
-                opening.snapshot().baseline.history_head,
-                Some(receipt.position)
-            );
+            assert_eq!(opening.snapshot().baseline.history_head, Some(position(1)));
             assert_eq!(opening.snapshot().baseline.queue.version, 8);
             assert!(!opening.snapshot().baseline.tail_closed);
             Ok(())
@@ -314,18 +306,24 @@ async fn stale_execution_stop_pause_and_ineligible_promotion_do_not_consume() {
     let mut repo = SessionOwner::load(&mut c, selected).unwrap();
     let mut watch = repo.open(&c, selected).unwrap().start_after_snapshot();
     assert!(matches!(
-        repo.reserve(wrong, item),
+        repo.reserve_inbox(&c, wrong),
         Err(AshError::App(AppError::Conflict))
     ));
-    repo.reserve(execution, item).unwrap();
     assert!(matches!(
-        repo.claim(&mut c, selected, execution, item),
+        repo.reserve_inbox(&c, execution),
         Err(AshError::App(AppError::Conflict))
     ));
+    c.execute(
+        "UPDATE queue SET promoted_for=?1",
+        [execution.0.to_string()],
+    )
+    .unwrap();
+    let batch = repo.reserve_inbox(&c, execution).unwrap().unwrap();
+    assert_eq!(batch.inputs[0].id, item);
     c.execute("UPDATE sessions SET execution_id=?1", [wrong.0.to_string()])
         .unwrap();
     assert!(matches!(
-        repo.claim(&mut c, selected, execution, item),
+        repo.accept_inbox(&mut c, execution, &[item], None),
         Err(AshError::App(AppError::Conflict))
     ));
     c.execute(
@@ -334,14 +332,14 @@ async fn stale_execution_stop_pause_and_ineligible_promotion_do_not_consume() {
     )
     .unwrap();
     assert!(matches!(
-        repo.claim(&mut c, selected, execution, item),
-        Err(AshError::App(AppError::Busy))
+        repo.accept_inbox(&mut c, execution, &[item], None),
+        Err(AshError::Cancelled)
     ));
     repo.stop_claims(execution).unwrap();
     c.execute("UPDATE sessions SET dispatch_state='idle'", [])
         .unwrap();
     assert!(matches!(
-        repo.claim(&mut c, selected, execution, item),
+        repo.accept_inbox(&mut c, execution, &[item], None),
         Err(AshError::App(AppError::Busy))
     ));
     pending(&mut watch);
@@ -370,6 +368,8 @@ fn appends_a_suffix_without_widening_the_inherited_cut_or_reusing_detached_posit
         hidden,
         execution,
     } = Fixture::new();
+    c.execute("UPDATE sessions SET consumed_through=0", [])
+        .unwrap();
     let parent = Uuid::new_v4();
     let detached = Uuid::new_v4();
     for (scope, span, first, last) in [(hidden, parent, 2, 9), (selected, detached, 12, 12)] {
@@ -420,15 +420,10 @@ fn appends_a_suffix_without_widening_the_inherited_cut_or_reusing_detached_posit
             .baseline
             .tail_closed
     );
-    for (item, at) in [(a, 14), (b, 15)] {
-        repo.reserve(execution, item).unwrap();
-        assert_eq!(
-            repo.claim(&mut c, selected, execution, item)
-                .unwrap()
-                .position,
-            position(at)
-        );
-    }
+    let batch = repo.reserve_inbox(&c, execution).unwrap().unwrap();
+    let ids: Vec<_> = batch.inputs.iter().map(|input| input.id).collect();
+    assert_eq!(ids, [a, b]);
+    repo.accept_inbox(&mut c, execution, &ids, None).unwrap();
     drop(repo);
     let repo = SessionOwner::load(&mut c, selected).unwrap();
     for (at, expected) in [
@@ -488,7 +483,7 @@ fn appends_a_suffix_without_widening_the_inherited_cut_or_reusing_detached_posit
         [selected.branch_id.to_string()], |r| Ok((r.get::<_, i64>(0)?,r.get::<_, i64>(1)?,
             r.get::<_, String>(2)?,r.get::<_, i64>(3)?,r.get::<_, i64>(4)?,r.get::<_, i64>(5)?)),
     ).unwrap();
-    assert_eq!(suffix, (14, 15, parent.to_string(), 3, 16, 15));
+    assert_eq!(suffix, (14, 16, parent.to_string(), 3, 17, 15));
     assert_eq!(
         c.query_row("SELECT count(*) FROM history_spans", [], |r| r
             .get::<_, i64>(0))
@@ -505,6 +500,8 @@ fn claims_outside_the_first_queue_window_without_reordering_remaining_inputs() {
         execution,
         ..
     } = Fixture::new();
+    c.execute("UPDATE sessions SET consumed_through=0", [])
+        .unwrap();
     for order in 1..=QUEUE_WINDOW as i64 {
         queued(&c, selected, order, "followup", InputMode::Followup, None);
     }
@@ -526,11 +523,9 @@ fn claims_outside_the_first_queue_window_without_reordering_remaining_inputs() {
         .clone();
     assert_eq!(before.total, QUEUE_WINDOW + 1);
     assert_eq!(before.next, Some(QueueOrder(QUEUE_WINDOW as u64)));
-    repo.reserve(execution, next).unwrap();
-    assert_eq!(
-        repo.claim(&mut c, selected, execution, next).unwrap().id,
-        next
-    );
+    let batch = repo.reserve_inbox(&c, execution).unwrap().unwrap();
+    assert_eq!(batch.inputs[0].id, next);
+    repo.accept_inbox(&mut c, execution, &[next], None).unwrap();
     let after = repo
         .open(&c, selected)
         .unwrap()

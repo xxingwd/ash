@@ -141,7 +141,7 @@ async fn history_boundaries_keep_live_claim_and_reloaded_item_identical() {
     head(&c, selected, span(&c, writer, 1, 2, None), Some(1), 4);
     let execution = ExecutionId(Uuid::new_v4());
     c.execute(
-        "UPDATE sessions SET execution_id=?1,execution_branch_id=?2 WHERE id=?3",
+        "UPDATE sessions SET consumed_through=1,execution_id=?1,execution_branch_id=?2 WHERE id=?3",
         params![
             execution.0.to_string(),
             selected.branch_id.to_string(),
@@ -155,9 +155,9 @@ async fn history_boundaries_keep_live_claim_and_reloaded_item_identical() {
         .unwrap();
     // Open after enqueue so the only expected batch is the claim.
     let mut watch = repo.open(&c, selected).unwrap().start_after_snapshot();
-    repo.reserve(execution, item).unwrap();
-    let claimed = repo.claim(&mut c, selected, execution, item).unwrap();
-    assert_eq!(claimed.position, at(4));
+    let reserved = repo.reserve_inbox(&c, execution).unwrap().unwrap();
+    assert_eq!(reserved.inputs[0].id, item);
+    repo.accept_inbox(&mut c, execution, &[item], None).unwrap();
     let Some(Delivery::Batch(batch)) =
         tokio::time::timeout(std::time::Duration::from_secs(2), watch.recv())
             .await
@@ -173,6 +173,7 @@ async fn history_boundaries_keep_live_claim_and_reloaded_item_identical() {
             _ => None,
         })
         .unwrap();
+    assert_eq!(event.item.position, at(4));
     assert!(event.item.break_before);
     let reloaded = SessionOwner::load(&mut c, selected).unwrap();
     let saved = reloaded
