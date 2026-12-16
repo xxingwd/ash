@@ -1,6 +1,6 @@
 # Ash architecture
 
-The default App uses schema 48 and RPC 22. The [Item session design](docs/flat-session-design.md) describes the current storage and execution model. See [PROTOCOL.md](PROTOCOL.md) for the wire contract, [MIGRATING.md](MIGRATING.md) for offline upgrades and [the cleanup record](docs/flat-session-cleanup.md) for removed APIs.
+The default App uses schema 48 and RPC 23. The [Item session design](docs/flat-session-design.md) describes the current storage and execution model. See [PROTOCOL.md](PROTOCOL.md) for the wire contract, [MIGRATING.md](MIGRATING.md) for offline upgrades and [the cleanup record](docs/flat-session-cleanup.md) for removed APIs.
 
 App owns one Runtime. The SQLite writer serializes Item admission, completion and publication. Each active execution has a cancellation token and a task. The host waits for committed settlement before acknowledging a stop. Profile selection uses the durable AgentConfig and process-local capabilities supplied by the host.
 

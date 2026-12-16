@@ -112,10 +112,10 @@ export class RpcClient {
       protocol_version: number;
       host_resources?: boolean;
     }>('initialize', {
-      protocol_version: 22,
+      protocol_version: 23,
     });
     if (generation !== this.generation) throw new RpcError('连接已替换');
-    if (initialized.protocol_version !== 22 || !initialized.instance_id) {
+    if (initialized.protocol_version !== 23 || !initialized.instance_id) {
       this.disconnect();
       throw new RpcError('服务协议不匹配，请刷新页面', 'Conflict');
     }

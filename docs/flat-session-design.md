@@ -560,7 +560,7 @@ type WatchClosed = { watch_id: Id; reason: 'Overloaded' | 'NotFound' | 'Forbidde
 
 发送回执与推送不保证谁先到。前端只从 `session` 安装队列／正文，不凭回执插行。同一 `input_item_id` 及原分支、模式、来源和请求内容（含回复引用）完全相同才返回原结果；不同内容或目标是 `Conflict`；结果不明返回 `OutcomeUnknown`，保留原请求身份核对，不换 ID 重发。来源由可信入口赋予，客户端不能假冒协作、Bot 定时任务或其他宿主来源。
 
-**版本与旧接口。** JSON-RPC `initialize` 严格核对新版本；当前实现是 [RPC 22](../crates/ash-web/src/rpc.rs#L30)，提案不先占用版本号。替换旧 `subscription/subscribe`／`unsubscribe` 及会话失效事件（`items_changed`、`queue_changed`、`turn_changed`、`timeline_changed` 等），删除 `session/itemOverviews`、`session/timeline`、`session/groupItems`、`session/collaboration` 和旧 Turn Debug 三个 RPC（`session/debugTurns`、`session/debugItems`、`session/debugItemDetail`）。首版当前分支正文诊断复用普通读取；隐藏分支与游离内容由离线验证，不能用扁平 Item 反造 Turn 调试数据。`session/queue` 只留按需翻页，不是收队列变化的入口。项目导航的变更随 `catalog`。项目配置、资源读取和不含渠道的 [Bot 管理／定时任务接口](bots.md#bot-定时任务)各走自己的入口，不开第三种订阅。Goal 和外部渠道入口不注册到新版。
+**版本与旧接口。** JSON-RPC `initialize` 严格核对新版本；当前实现是 [RPC 23](../crates/ash-web/src/rpc.rs#L28)，握手拒绝旧版客户端。替换旧 `subscription/subscribe`／`unsubscribe` 及会话失效事件（`items_changed`、`queue_changed`、`turn_changed`、`timeline_changed` 等），删除 `session/itemOverviews`、`session/timeline`、`session/groupItems`、`session/collaboration` 和旧 Turn Debug 三个 RPC（`session/debugTurns`、`session/debugItems`、`session/debugItemDetail`）。首版当前分支正文诊断复用普通读取；隐藏分支与游离内容由离线验证，不能用扁平 Item 反造 Turn 调试数据。`session/queue` 只留按需翻页，不是收队列变化的入口。项目导航的变更随 `catalog`。项目配置、资源读取和不含渠道的 [Bot 管理／定时任务接口](bots.md#bot-定时任务)各走自己的入口，不开第三种订阅。Goal 和外部渠道入口不注册到新版。
 
 标准参数错误仍用 JSON-RPC 错误，业务错误用 `error.data.kind`。读超限返回 `PayloadTooLarge`／`ItemTooLarge`，不得装成空结果；订阅出站背压溢出明确关闭该 watch。授权撤回与会话删除也关闭相应 watch；仅从目录移出不能当作删除。保留现有帧上限和有界队列，不增加重放日志、通用 ACK 或 JSON Patch。
 

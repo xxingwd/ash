@@ -102,7 +102,7 @@ await test(
           requests.push(request);
           switch (request.method) {
             case 'initialize':
-              return respond({ instance_id: connection === 4 ? 'different' : 'same', protocol_version: 22 });
+              return respond({ instance_id: connection === 4 ? 'different' : 'same', protocol_version: 23 });
             case 'watch/open': {
               assert.deepEqual(request.params, { kind: 'session', ...scope });
               const result = {
@@ -357,7 +357,7 @@ await test(
           const respond = (result) => socket.send(JSON.stringify(envelope({ id, result })));
           switch (method) {
             case 'initialize':
-              return respond({ instance_id: 'tools', protocol_version: 22 });
+              return respond({ instance_id: 'tools', protocol_version: 23 });
             case 'watch/open':
               return respond({
                 watch_id: '1',
@@ -527,7 +527,7 @@ await test(
           if (method === 'session/itemDetail') reads.push(method);
           const result =
             method === 'initialize'
-              ? { instance_id: 'large', protocol_version: 22 }
+              ? { instance_id: 'large', protocol_version: 23 }
               : { watch_id: '1', seq: '0', state: { ...state, tail_closed: false }, live_items: [] };
           socket.send(JSON.stringify({ jsonrpc: '2.0', id, result }));
         });
@@ -630,7 +630,7 @@ await test('a million-character reply defers offscreen layout and stays selectab
         const respond = (result) => socket.send(JSON.stringify({ jsonrpc: '2.0', id, result }));
         switch (method) {
           case 'initialize':
-            return respond({ instance_id: 'large', protocol_version: 22 });
+            return respond({ instance_id: 'large', protocol_version: 23 });
           case 'watch/open':
             return respond({
               watch_id: '1',
@@ -749,7 +749,7 @@ await test('cold history reads a truncated reply and can copy earlier replies an
         const respond = (result) => socket.send(JSON.stringify({ id, jsonrpc: '2.0', result }));
         switch (method) {
           case 'initialize':
-            return respond({ protocol_version: 22, instance_id: 'fixture' });
+            return respond({ protocol_version: 23, instance_id: 'fixture' });
           case 'watch/open':
             return respond({
               watch_id: '1',
@@ -855,7 +855,7 @@ await test('confirmed file, Diff and URL actions use the inspector only with hos
         const reply = (result) => socket.send(JSON.stringify(envelope({ id, result })));
         switch (method) {
           case 'initialize':
-            return reply({ instance_id: 'actions', protocol_version: 22, host_resources: active });
+            return reply({ instance_id: 'actions', protocol_version: 23, host_resources: active });
           case 'watch/open':
             return reply({ watch_id: '1', seq: '0', live_items: [], state: { ...state, history_head: '6' } });
           case 'session/history':

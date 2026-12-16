@@ -25,7 +25,7 @@ use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 use yawc::{Frame, HttpWebSocket, IncomingUpgrade, OpCode, Options};
 
-const PROTOCOL_VERSION: u64 = 22;
+const PROTOCOL_VERSION: u64 = 23;
 const MAX_BATCH_CALLS: usize = 32;
 const MAX_IN_FLIGHT_REQUESTS: usize = 16;
 const MAX_OUTBOUND_FRAME: usize = 32 * 1024 * 1024;

@@ -305,7 +305,7 @@ async fn embedded_operator_serves_the_same_authenticated_ui_and_catalog() {
         .headers_mut()
         .insert(header::AUTHORIZATION, credentials.parse().unwrap());
     let (mut socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
-    let init = rpc_page(&mut socket, "initialize", json!({"protocol_version":22})).await;
+    let init = rpc_page(&mut socket, "initialize", json!({"protocol_version":23})).await;
     assert_eq!(init["host_resources"], true);
     let catalog = rpc_page(&mut socket, "watch/open", json!({"kind":"catalog"})).await;
     assert_eq!(catalog["projects"][0]["id"], json!(project));
@@ -351,7 +351,7 @@ async fn terminal_rpc_requires_an_authenticated_host() {
         let init = rpc_page(
             &mut socket,
             "initialize",
-            serde_json::json!({"protocol_version":22}),
+            serde_json::json!({"protocol_version":23}),
         )
         .await;
         let project = serde_json::json!({"project_id":project.id});
@@ -1137,8 +1137,8 @@ async fn rpc_only_compresses_large_replies_when_negotiated() {
             assert!(value.contains("client_no_context_takeover"));
         }
         // Tungstenite only accepts plain frames. A small reply must still decode.
-        let init = rpc_page(&mut socket, "initialize", object!({"protocol_version":22})).await;
-        assert_eq!(init["protocol_version"], 22);
+        let init = rpc_page(&mut socket, "initialize", object!({"protocol_version":23})).await;
+        assert_eq!(init["protocol_version"], 23);
         // The echoed request ID puts this reply over the compression threshold.
         send_rpc(&mut socket, &"x".repeat(2048), "model/list", object!({})).await;
         let MaybeTlsStream::Plain(stream) = socket.get_ref() else {
@@ -1217,7 +1217,7 @@ async fn jsonrpc_parse_errors_batches_and_notifications_obey_standard_envelopes(
         &mut socket,
         "init",
         "initialize",
-        object!({ "protocol_version":22}),
+        object!({ "protocol_version":23}),
     )
     .await;
     response(&mut socket, "init").await;
@@ -1417,12 +1417,12 @@ async fn websocket_initializes_with_a_same_host_https_origin() {
         &mut socket,
         "init",
         "initialize",
-        object!({"protocol_version": 22}),
+        object!({"protocol_version": 23}),
     )
     .await;
     assert_eq!(
         response(&mut socket, "init").await["result"]["protocol_version"],
-        22
+        23
     );
     socket.close(None).await.unwrap();
     server.abort();
@@ -1523,11 +1523,11 @@ async fn profile_catalog_lists_builtin_definitions_and_does_not_accept_writes() 
 }
 
 #[tokio::test]
-async fn protocol_twenty_two_rejects_mismatched_versions_and_retired_methods() {
+async fn protocol_twenty_three_rejects_mismatched_versions_and_retired_methods() {
     let directory = tempfile::tempdir().unwrap();
     let (app, project) = item_fixture(directory.path()).await;
     let (mut socket, server) = rpc_server(app.clone()).await;
-    for version in [0, 20, 21, 23] {
+    for version in [0, 20, 21, 22, 24] {
         send_rpc(
             &mut socket,
             "old",
@@ -1541,12 +1541,12 @@ async fn protocol_twenty_two_rejects_mismatched_versions_and_retired_methods() {
         &mut socket,
         "new",
         "initialize",
-        object!({"protocol_version":22}),
+        object!({"protocol_version":23}),
     )
     .await;
     assert_eq!(
         response(&mut socket, "new").await["result"]["protocol_version"],
-        22
+        23
     );
     let external = ash_core::SessionId::new();
     send_rpc(
@@ -1598,7 +1598,7 @@ async fn session_start_returns_stable_receipt_and_rejects_changed_input() {
         &mut socket,
         "init",
         "initialize",
-        object!({"protocol_version":22}),
+        object!({"protocol_version":23}),
     )
     .await;
     assert!(response(&mut socket, "init").await.get("error").is_none());
@@ -1646,7 +1646,7 @@ async fn history_distinguishes_an_empty_snapshot_from_the_current_head() {
         &mut socket,
         "init",
         "initialize",
-        object!({"protocol_version":22}),
+        object!({"protocol_version":23}),
     )
     .await;
     assert!(response(&mut socket, "init").await.get("error").is_none());

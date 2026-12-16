@@ -1,4 +1,4 @@
-const protocolVersion = 22;
+const protocolVersion = 23;
 
 export async function rpcCall(base, method, params = {}) {
   const socket = new WebSocket(base.replace(/^http/, 'ws') + '/rpc');

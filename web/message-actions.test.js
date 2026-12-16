@@ -76,7 +76,7 @@ await test('standard session keeps completed copy actions and selected text duri
         const reply = (result) => socket.send(JSON.stringify({ jsonrpc: '2.0', id: call.id, result }));
         switch (call.method) {
           case 'initialize':
-            return reply({ instance_id: 'fixture', protocol_version: 22 });
+            return reply({ instance_id: 'fixture', protocol_version: 23 });
           case 'model/list':
             return reply({
               current: session.model,

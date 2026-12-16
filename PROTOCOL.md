@@ -1,4 +1,4 @@
-# Ash Web 协议 v22
+# Ash Web 协议 v23
 
 客户端与服务端同步升级。请求解码与响应投影见 [RPC](crates/ash-web/src/rpc.rs) 和 [会话处理器](crates/ash-web/src/session_transport.rs)。Web 使用 [Item 类型](web/src/session-wire.ts) 和 [生成的共享类型](web/src/protocol.ts)。历史数据库的升级范围见[迁移指南](MIGRATING.md)。
 
@@ -11,7 +11,7 @@
 连接后发送初始化请求。版本不匹配返回 `-32602`，未知方法返回 `-32601`。业务请求使用具名参数和独立的请求 ID。请求 ID 只关联回执，重试身份由业务参数决定。
 
 ```json
-{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocol_version":22}}
+{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocol_version":23}}
 ```
 
 记录返回的 `instance_id` 和 `protocol_version`。只有明确获得 `host_resources` 权限的连接才能使用宿主资源。会话 ID、分支 ID、输入 Item ID 和执行 ID 各自标识不同对象。序号、位置、版本及队列顺序使用十进制字符串，避免损失整数精度。

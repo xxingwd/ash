@@ -3,7 +3,7 @@
 Ash 是 Rust 编写的 coding agent：支持 Anthropic Messages、OpenAI Chat Completions 和
 Responses 的流式模型接口，文件/shell 工具、持久会话、直属子 Agent 协作，以及内嵌 Web 界面。
 
-Ash 使用 SQLite、单 Runtime 和 WebSocket JSON-RPC 22。Session 管理配置和分支，Branch 共享有序的 Item 前缀。执行期间按需装配 Agent。目前提供 Web 与非交互 CLI。
+Ash 使用 SQLite、单 Runtime 和 WebSocket JSON-RPC 23。Session 管理配置和分支，Branch 共享有序的 Item 前缀。执行期间按需装配 Agent。目前提供 Web 与非交互 CLI。
 
 新库直接创建 schema 48。旧库须停服后显式离线预检、备份并迁移，支持范围见 [MIGRATING.md](MIGRATING.md)。
 

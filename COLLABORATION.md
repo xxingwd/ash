@@ -59,4 +59,4 @@ cargo run -p ash-app --example collaboration --locked
 
 接收会话的队列和历史包含协作输入。`agent` 标明消息来源，`agent_finished` 携带子会话、执行身份与结果。完成、取消、中断和失败分别呈现。右侧概览只显示协作成员树。打开成员时切换到目标会话自己的观察和历史。
 
-浏览器使用 [RPC 22](PROTOCOL.md) 读取这些事实。前端不能代表任意宿主构造协作来源。旧数据库需按[迁移指南](MIGRATING.md) 离线处理。
+浏览器使用 [RPC 23](PROTOCOL.md) 读取这些事实。前端不能代表任意宿主构造协作来源。旧数据库需按[迁移指南](MIGRATING.md) 离线处理。
