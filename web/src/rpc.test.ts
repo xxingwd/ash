@@ -334,3 +334,77 @@ it('stops after three overloaded replacements without a valid batch', async () =
   session.dispose();
   client.disconnect();
 });
+
+async function overloadedHistory() {
+  const client = new RpcClient();
+  const socket = await connect(client);
+  vi.useFakeTimers();
+  const session = bindSession(client, { session_id: 's', branch_id: 'b' });
+  const opening = session.open();
+  socket.respond({
+    watch_id: 'w',
+    seq: '0',
+    live_items: [],
+    state: { session: { id: 's', selected_branch_id: 'b' }, history_head: '9', tail_closed: true },
+  });
+  await vi.advanceTimersByTimeAsync(0);
+  const overload = () => {
+    const request = socket.sent.at(-1)!;
+    expect(request).toMatchObject({ method: 'session/history', params: { through: '9' } });
+    socket.receive({
+      jsonrpc: '2.0',
+      id: request.id,
+      error: { code: -32000, message: 'busy', data: { kind: 'Overloaded' } },
+    });
+  };
+  return { client, socket, session, opening, overload };
+}
+
+it('keeps the watch and fixed history cut during overload', async () => {
+  const { client, socket, session, opening, overload } = await overloadedHistory();
+  overload();
+  await vi.advanceTimersByTimeAsync(250);
+  expect(socket.sent.map((call) => call.method)).toEqual([
+    'initialize',
+    'watch/open',
+    'session/history',
+    'session/history',
+  ]);
+  expect(socket.sent.at(-1)!.params).toEqual(socket.sent.at(-2)!.params);
+  socket.respond({ items: [{ id: 'm', position: '9', kind: 'message' }], through: '9', more: false });
+  await opening;
+  expect(session.rows().map((row) => row.id)).toEqual(['m']);
+  expect(session.ready()).toBe(true);
+  session.dispose();
+  socket.respond(null);
+  client.disconnect();
+});
+
+it('reports persistent history overload and releases the watch', async () => {
+  const { client, socket, session, opening, overload } = await overloadedHistory();
+  const failed = expect(opening).rejects.toMatchObject({ kind: 'Overloaded' });
+  for (const delay of [250, 500, 1000]) {
+    overload();
+    await vi.advanceTimersByTimeAsync(delay);
+  }
+  overload();
+  await failed;
+  expect(session.fault()?.kind).toBe('Overloaded');
+  expect(session.ready()).toBe(false);
+  expect(socket.sent.at(-1)!.method).toBe('watch/close');
+  socket.respond(null);
+  session.dispose();
+  client.disconnect();
+});
+
+it('drops a pending history retry when the session is disposed', async () => {
+  const { client, socket, session, opening, overload } = await overloadedHistory();
+  overload();
+  await vi.advanceTimersByTimeAsync(0);
+  session.dispose();
+  socket.respond(null);
+  await vi.advanceTimersByTimeAsync(5000);
+  await opening;
+  expect(socket.sent.filter((call) => call.method === 'session/history')).toHaveLength(1);
+  client.disconnect();
+});

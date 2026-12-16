@@ -741,6 +741,7 @@ await test('cold history reads a truncated reply and can copy earlier replies an
     const full = 'short preview with the remainder of the response';
     const detail = Promise.withResolvers();
     let reads = 0;
+    let historyReads = 0;
     let connection;
     await page.routeWebSocket('**/rpc', (socket) => {
       connection = socket;
@@ -758,6 +759,11 @@ await test('cold history reads a truncated reply and can copy earlier replies an
               live_items: [],
             });
           case 'session/history':
+            assert.deepEqual(params, { ...scope, through: '6' });
+            if (++historyReads === 1) {
+              const error = { code: -32000, message: 'busy', data: { kind: 'Overloaded' } };
+              return socket.send(JSON.stringify({ id, jsonrpc: '2.0', error }));
+            }
             return respond({ items, more: false, through: '6' });
           case 'session/itemDetail':
             assert.deepEqual(params, { ...scope, item_id: 'reply' });
@@ -775,6 +781,7 @@ await test('cold history reads a truncated reply and can copy earlier replies an
     });
     await page.goto('https://flat.test/');
     await page.evaluate(() => window.fixture.connect());
+    assert.equal(historyReads, 2);
     const childRow = page.locator('[data-item="child-report"]');
     await childRow.getByRole('link', { name: 'Child fixture' }).waitFor();
     const excerpt = childRow.getByRole('button', { name: 'First line…' });

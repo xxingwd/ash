@@ -14,6 +14,8 @@ import type {
   ToolDetail,
 } from './session-wire';
 
+const retryDelays = [250, 500, 1000];
+
 type ItemDetail = MessageDetail | ReasoningDetail | ToolDetail | SummaryDetail;
 type Watch = ReturnType<ReturnType<typeof createSessionState>['installSnapshot']>;
 type Connection = {
@@ -49,6 +51,8 @@ export function bindSession(rpc: RpcClient, target: SessionScope, options: { his
     });
   }
   function close(lease: Connection, error: RpcError) {
+    if (lease.watch) closeWatch(lease.identity, lease.watch.id);
+    lease.watch = undefined;
     lease.closed = error;
     setOpened(undefined);
     if (error.kind === 'NotFound' || error.kind === 'Forbidden') retire(true);
@@ -58,24 +62,21 @@ export function bindSession(rpc: RpcClient, target: SessionScope, options: { his
   function recover(lease: Connection, error: RpcError) {
     if (lease.watch) closeWatch(lease.identity, lease.watch.id);
     lease.watch = undefined;
-    if (attempts >= 3) return close(lease, error);
+    if (attempts >= retryDelays.length) return close(lease, error);
     lease.closed = error;
     setOpened(undefined);
-    retry = setTimeout(
-      () => {
-        retry = undefined;
-        if (!current(lease)) return;
-        const next: Connection = { identity: lease.identity, details: new Map() };
-        connection = next;
-        void open().catch((issue: unknown) => {
-          if (!current(next) || next.closed) return;
-          const failure = issue instanceof RpcError ? issue : new RpcError(String(issue));
-          if (failure.kind === 'Overloaded') recover(next, failure);
-          else close(next, failure);
-        });
-      },
-      250 * 2 ** attempts++,
-    );
+    retry = setTimeout(() => {
+      retry = undefined;
+      if (!current(lease)) return;
+      const next: Connection = { identity: lease.identity, details: new Map() };
+      connection = next;
+      void open().catch((issue: unknown) => {
+        if (!current(next) || next.closed) return;
+        const failure = issue instanceof RpcError ? issue : new RpcError(String(issue));
+        if (failure.kind === 'Overloaded') recover(next, failure);
+        else close(next, failure);
+      });
+    }, retryDelays[attempts++]);
   }
 
   const unlisten = rpc.listenNotifications((method, params) => {
@@ -106,11 +107,22 @@ export function bindSession(rpc: RpcClient, target: SessionScope, options: { his
         } else closeWatch(lease.identity, snapshot.watch_id);
       });
     }
+    let failures = 0;
     while (options.history !== false && current(lease) && !lease.closed && lease.watch) {
       const reader = lease.watch.reader;
       const request = reader.historyRequest();
       if (!request) return;
-      const page = await rpc.call<SessionHistory>('session/history', request);
+      let page: SessionHistory;
+      try {
+        page = await rpc.call<SessionHistory>('session/history', request);
+      } catch (error) {
+        if (!current(lease) || lease.closed) return;
+        const delay = retryDelays[failures++];
+        if (!(error instanceof RpcError) || error.kind !== 'Overloaded' || delay === undefined) throw error;
+        await new Promise((resolve) => setTimeout(resolve, delay));
+        continue;
+      }
+      failures = 0;
       if (current(lease) && !lease.closed) reader.installHistory(request, page);
     }
   }
@@ -155,7 +167,9 @@ export function bindSession(rpc: RpcClient, target: SessionScope, options: { his
     if (lease.closed) throw lease.closed;
     return (lease.opening ??= synchronize(lease)
       .catch((error: unknown) => {
-        if (current(lease) && !lease.closed) throw error;
+        if (!current(lease) || lease.closed) return;
+        if (lease.watch) close(lease, error instanceof RpcError ? error : new RpcError(String(error)));
+        throw error;
       })
       .finally(() => {
         lease.opening = undefined;
