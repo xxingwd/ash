@@ -1,11 +1,14 @@
 //! Resolve SQLite writes on the serialized Store worker.
 use super::{db, Result};
-use crate::session_publication::{BranchScope, Commit, SessionPublication};
+use crate::session_publication::{BranchScope, SessionCommit, SessionPublication};
 use ash_core::{AppError, AshError};
 use rusqlite::{Connection, Transaction};
 
 pub(crate) enum WriteDecision<T> {
-    Commit { value: T, publication: Commit },
+    Commit {
+        value: T,
+        publication: SessionCommit,
+    },
     Rollback(T),
 }
 

@@ -7,7 +7,7 @@ use crate::session_publication::{
     ConfirmedMessage, ConfirmedOutput, ConfirmedReasoning, ErrorInfo, ErrorItem, ExecutionCommit,
     ExecutionId, ExecutionResult, Finish, InputClaim, InputSource, LiveMessage, LiveUpdate,
     Message, MessageSource, MessageText, OpeningWatch, Position, Publication, Queue, QueueEntry,
-    Reasoning, RetryState, SessionPublication, SessionStatus, SessionSummary, Text,
+    Reasoning, RetryState, SessionCommit, SessionPublication, SessionStatus, SessionSummary, Text,
     MAX_REASONING_PREVIEW_BYTES, MAX_TEXT_BYTES,
 };
 use crate::{Attachment, MessageContentView};
@@ -689,10 +689,9 @@ impl SessionOwner {
                 value: (),
                 publication: Commit::Execution {
                     id: execution,
-                    change: ExecutionCommit::Continue,
-                    inputs: vec![],
-                    queue: None,
-                },
+                    change: ExecutionCommit::Context(None),
+                }
+                .into(),
             })
         })
     }
@@ -898,7 +897,7 @@ impl SessionOwner {
         expected_bytes: usize,
     ) -> Result<()> {
         self.check_text_version(id, expected_bytes)?;
-        self.settle_output(c, execution, true)
+        self.settle_output(c, execution)
     }
 
     #[cfg(test)]
@@ -982,24 +981,13 @@ impl SessionOwner {
             .iter()
             .filter(|draft| draft.visible_model_atom())
             .count();
-        let change = if self.publication.retry().is_some() {
-            ExecutionCommit::Recovered
-        } else {
-            ExecutionCommit::Continue
-        };
         let boundary = write_session(c, &mut self.publication, |tx, scope| {
             let mut branch = active_branch(tx, scope, execution)?;
             summary::record_usage(tx, scope, response.usage_delta)?;
             let items = persist_output(tx, scope, &mut branch, drafts, end)?;
             let head = provider::write(tx, scope, &branch, execution, &response, public_atoms)?;
-            let mut publication = Commit::Execution {
-                id: execution,
-                change,
-                inputs: vec![],
-                queue: None,
-            };
             let through = branch.history_head;
-            if let Some(update) = update {
+            let context = if let Some(update) = update {
                 branch.advance(head)?;
                 let item = context::insert_updates(
                     tx,
@@ -1012,11 +1000,17 @@ impl SessionOwner {
                     update,
                 )?;
                 context::validate_accepted(tx, scope, &branch, execution)?;
-                publication = context::with_update(publication, execution, item);
-            }
+                item
+            } else {
+                None
+            };
             Ok(WriteDecision::Commit {
                 value: (head, through),
-                publication: with_output(execution, items, publication),
+                publication: Commit::Execution {
+                    id: execution,
+                    change: ExecutionCommit::Response { items, context },
+                }
+                .into(),
             })
         })?;
         if response.ends_response {
@@ -1031,12 +1025,8 @@ impl SessionOwner {
         &mut self,
         c: &mut Connection,
         execution: ExecutionId,
-        incomplete: bool,
     ) -> Result<()> {
-        if !incomplete {
-            return Err(AppError::Conflict.into());
-        }
-        self.settle_incomplete(c, execution, ExecutionCommit::Continue)
+        self.settle_incomplete(c, execution, None)
     }
 
     pub(crate) fn retry_attempt(
@@ -1048,18 +1038,18 @@ impl SessionOwner {
         if !self.run.tools.is_empty() {
             return Err(AppError::Conflict.into());
         }
-        self.settle_incomplete(c, execution, ExecutionCommit::Retrying(retry))
+        self.settle_incomplete(c, execution, Some(retry))
     }
 
     fn settle_incomplete(
         &mut self,
         c: &mut Connection,
         execution: ExecutionId,
-        change: ExecutionCommit,
+        retry: Option<RetryState>,
     ) -> Result<()> {
         self.check_streaming(execution)?;
         let drafts = output_drafts(&self.publication, &self.run.reasoning, &self.run.tools);
-        if drafts.is_empty() && matches!(change, ExecutionCommit::Continue) {
+        if drafts.is_empty() && retry.is_none() {
             return Ok(());
         }
         write_session(c, &mut self.publication, |tx, scope| {
@@ -1073,16 +1063,11 @@ impl SessionOwner {
             )?;
             Ok(WriteDecision::Commit {
                 value: (),
-                publication: with_output(
-                    execution,
-                    items,
-                    Commit::Execution {
-                        id: execution,
-                        change,
-                        inputs: vec![],
-                        queue: None,
-                    },
-                ),
+                publication: Commit::Execution {
+                    id: execution,
+                    change: ExecutionCommit::Incomplete { items, retry },
+                }
+                .into(),
             })
         })?;
         self.run.reasoning.clear();
@@ -1117,7 +1102,8 @@ impl SessionOwner {
                 publication: Commit::ReserveReasoning {
                     execution_id: execution,
                     live: item,
-                },
+                }
+                .into(),
             })
         })?;
         self.run.reasoning.insert(
@@ -1346,13 +1332,7 @@ impl SessionOwner {
                 return Err(AppError::Conflict.into());
             }
             let queue = queue(tx, scope, &branch)?;
-            let mut publication = Commit::Execution {
-                id: execution,
-                change: ExecutionCommit::Continue,
-                inputs: claims,
-                queue: Some(queue),
-            };
-            if let Some(update) = context_update {
+            let context = if let Some(update) = context_update {
                 branch.advance(receipt)?;
                 let item = context::insert_updates(
                     tx,
@@ -1365,14 +1345,23 @@ impl SessionOwner {
                     update,
                 )?;
                 context::validate_accepted(tx, scope, &branch, execution)?;
-                publication = context::with_update(publication, execution, item);
-            }
+                item
+            } else {
+                None
+            };
             Ok(WriteDecision::Commit {
                 value: (),
                 publication: summary::decorate(
                     tx,
                     scope,
-                    publication,
+                    Commit::Execution {
+                        id: execution,
+                        change: ExecutionCommit::Inbox {
+                            inputs: claims,
+                            queue,
+                            context,
+                        },
+                    },
                     self.text_summaries,
                     None,
                     false,
@@ -2259,9 +2248,10 @@ fn start<T>(
     let inputs = position_inputs(tx, scope, &mut branch, std::iter::once(entry))?;
     let publication = Commit::Execution {
         id: execution,
-        change: ExecutionCommit::Start,
-        inputs,
-        queue: Some(queue(tx, scope, &branch)?),
+        change: ExecutionCommit::Start {
+            inputs,
+            queue: queue(tx, scope, &branch)?,
+        },
     };
     Ok(((claim, input, prefix), publication))
 }
@@ -2637,18 +2627,6 @@ fn persist_output(
         .collect()
 }
 
-fn with_output(execution_id: ExecutionId, items: Vec<ConfirmedOutput>, next: Commit) -> Commit {
-    if items.is_empty() {
-        next
-    } else {
-        Commit::SettleOutput {
-            execution_id,
-            items,
-            next: Box::new(next),
-        }
-    }
-}
-
 #[cfg(test)]
 fn test_response() -> ProviderResponse {
     ProviderResponse {
@@ -2830,17 +2808,15 @@ fn finish(
     } else {
         None
     };
-    let publication = with_output(
-        execution,
-        items,
-        Commit::Execution {
-            id: execution,
-            change: ExecutionCommit::Finish(finish),
-            inputs: vec![],
+    Ok(Commit::Execution {
+        id: execution,
+        change: ExecutionCommit::Finish {
+            items,
             queue,
+            finish,
+            elapsed_ms,
         },
-    );
-    Ok(publication.with_elapsed(elapsed_ms))
+    })
 }
 
 fn text_row(r: &Row<'_>) -> rusqlite::Result<Message> {

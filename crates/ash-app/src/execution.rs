@@ -724,7 +724,7 @@ impl Host {
     }
 
     async fn settle_output(&mut self) -> Result<()> {
-        self.edit(move |c, repo, execution| repo.settle_output(c, execution, true))
+        self.edit(move |c, repo, execution| repo.settle_output(c, execution))
             .await?;
         self.output.clear();
         Ok(())

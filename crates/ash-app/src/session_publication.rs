@@ -727,11 +727,30 @@ pub(crate) enum Finish {
 }
 
 pub(crate) enum ExecutionCommit {
-    Start,
-    Continue,
-    Retrying(RetryState),
-    Recovered,
-    Finish(Finish),
+    Start {
+        inputs: Vec<InputClaim>,
+        queue: Arc<Queue>,
+    },
+    Inbox {
+        inputs: Vec<InputClaim>,
+        queue: Arc<Queue>,
+        context: Option<ContextItem>,
+    },
+    Context(Option<ContextItem>),
+    Response {
+        items: Vec<ConfirmedOutput>,
+        context: Option<ContextItem>,
+    },
+    Incomplete {
+        items: Vec<ConfirmedOutput>,
+        retry: Option<RetryState>,
+    },
+    Finish {
+        items: Vec<ConfirmedOutput>,
+        queue: Option<Arc<Queue>>,
+        finish: Finish,
+        elapsed_ms: Option<u64>,
+    },
 }
 
 pub(crate) enum ConfirmedOutput {
@@ -742,12 +761,7 @@ pub(crate) enum ConfirmedOutput {
 
 /// Projected facts for one proposed storage transaction, in public position order.
 pub(crate) enum Commit {
-    /// A metadata-only transition; wrap in WithSummary.
     Metadata,
-    WithSummary {
-        commit: Box<Commit>,
-        summary: Arc<SessionSummary>,
-    },
     /// Publish the draft only after its position reservation commits.
     ReserveMessage {
         execution_id: ExecutionId,
@@ -757,29 +771,16 @@ pub(crate) enum Commit {
         execution_id: ExecutionId,
         live: Reasoning,
     },
-    SettleOutput {
-        execution_id: ExecutionId,
-        items: Vec<ConfirmedOutput>,
-        next: Box<Commit>,
-    },
     ReserveTool {
         execution_id: ExecutionId,
         item: ToolItem,
-    },
-    AddContext {
-        execution_id: ExecutionId,
-        item: ContextItem,
-    },
-    WithContext {
-        commit: Box<Commit>,
-        execution_id: ExecutionId,
-        item: ContextItem,
     },
     StartSummary {
         execution_id: ExecutionId,
         item: SummaryItem,
     },
     EndSummary {
+        elapsed_ms: Option<u64>,
         execution_id: ExecutionId,
         item: SummaryItem,
     },
@@ -792,28 +793,24 @@ pub(crate) enum Commit {
         item: SummaryItem,
     },
     Queue(Arc<Queue>),
-    WithElapsed {
-        commit: Box<Commit>,
-        elapsed_ms: u64,
-    },
     #[cfg(test)]
     Tail(bool),
     Execution {
         id: ExecutionId,
         change: ExecutionCommit,
-        inputs: Vec<InputClaim>,
-        queue: Option<Arc<Queue>>,
     },
 }
 
-impl Commit {
-    pub(crate) fn with_elapsed(self, elapsed_ms: Option<u64>) -> Self {
-        match elapsed_ms {
-            Some(elapsed_ms) => Self::WithElapsed {
-                commit: Box::new(self),
-                elapsed_ms,
-            },
-            None => self,
+pub(crate) struct SessionCommit {
+    pub change: Commit,
+    pub summary: Option<Arc<SessionSummary>>,
+}
+
+impl From<Commit> for SessionCommit {
+    fn from(change: Commit) -> Self {
+        Self {
+            change,
+            summary: None,
         }
     }
 }
@@ -1085,14 +1082,13 @@ impl State {
     fn commit(
         &mut self,
         scope: BranchScope,
-        commit: Commit,
+        commit: SessionCommit,
         events: &mut Vec<Event>,
     ) -> Result<()> {
-        let (commit, summary) = match commit {
-            Commit::WithSummary { commit, summary } => (*commit, summary),
-            commit => return self.commit_items(scope, commit, events),
+        self.commit_items(scope, commit.change, events)?;
+        let Some(summary) = commit.summary else {
+            return Ok(());
         };
-        self.commit_items(scope, commit, events)?;
         if summary.bytes() > CLOSURE_RESERVE_BYTES - 5 * RECORD_BYTES {
             return Err(AppError::PayloadTooLarge);
         }
@@ -1122,22 +1118,13 @@ impl State {
         commit: Commit,
         events: &mut Vec<Event>,
     ) -> Result<()> {
-        let (id, change, inputs, queue) = match commit {
-            Commit::WithSummary { .. } => return Err(AppError::Conflict),
-            Commit::WithElapsed { commit, elapsed_ms } => {
-                self.commit_items(scope, *commit, events)?;
-                if !self.tail_closed || self.execution_id.is_some() {
-                    return Err(AppError::Conflict);
-                }
-                events.push(Event::ExecutionElapsed(elapsed_ms));
-                return Ok(());
-            }
-            Commit::Metadata => return Ok(()),
+        match commit {
+            Commit::Metadata => Ok(()),
             Commit::ReserveMessage { execution_id, live } => {
                 if self.execution_id != Some(execution_id) {
                     return Err(AppError::Conflict);
                 }
-                return self.apply_live(LiveUpdate::Start(live), events);
+                self.apply_live(LiveUpdate::Start(live), events)
             }
             Commit::ReserveReasoning { execution_id, live } => {
                 if self.execution_id != Some(execution_id)
@@ -1154,7 +1141,7 @@ impl State {
                 }
                 self.reasoning.insert(live.position, live.clone());
                 events.push(Event::ReasoningStarted(live));
-                return self.tail(false, events);
+                self.tail(false, events)
             }
             Commit::ReserveTool { execution_id, item } => {
                 if self.execution_id != Some(execution_id)
@@ -1178,82 +1165,7 @@ impl State {
                 };
                 self.tools.push(tool.clone());
                 events.push(Event::ToolStarted(tool));
-                return self.tail(false, events);
-            }
-            Commit::SettleOutput {
-                execution_id,
-                items,
-                next,
-            } => {
-                if self.execution_id != Some(execution_id) || items.is_empty() {
-                    return Err(AppError::Conflict);
-                }
-                if items.len() > MAX_RECORDS {
-                    return Err(AppError::PayloadTooLarge);
-                }
-                for item in items {
-                    match item {
-                        ConfirmedOutput::Message(message) => {
-                            let live = self
-                                .live
-                                .get(&message.item.position)
-                                .ok_or(AppError::Conflict)?;
-                            if ConfirmedMessage::from(live.item.clone()) != message.item
-                                || !matches!(message.source, MessageSource::Assistant { .. })
-                            {
-                                return Err(AppError::Conflict);
-                            }
-                            self.confirm(message.item.id, message.item.position, true)?;
-                            events.push(Event::MessageEnded(message));
-                        }
-                        ConfirmedOutput::Reasoning(item) => {
-                            let live = self
-                                .reasoning
-                                .get(&item.item.position)
-                                .ok_or(AppError::Conflict)?;
-                            if (live.id, live.position, &live.preview)
-                                != (item.item.id, item.item.position, &item.item.preview)
-                            {
-                                return Err(AppError::Conflict);
-                            }
-                            self.reasoning.remove(&item.item.position);
-                            self.confirm(item.item.id, item.item.position, false)?;
-                            events.push(Event::ReasoningEnded(item));
-                        }
-                        ConfirmedOutput::Tool(tool) => {
-                            let live = self.tools.first().ok_or(AppError::Conflict)?;
-                            if live.item != tool.item
-                                || (tool.phase == ToolEndPhase::Finished
-                                    && live.phase != ActiveToolPhase::Running)
-                            {
-                                return Err(AppError::Conflict);
-                            }
-                            self.tools.remove(0);
-                            self.confirm(tool.item.id, tool.item.position, false)?;
-                            events.push(Event::ToolEnded(tool));
-                        }
-                    }
-                }
-                return self.commit_items(scope, *next, events);
-            }
-            Commit::WithContext {
-                commit,
-                execution_id,
-                item,
-            } => {
-                self.commit_items(scope, *commit, events)?;
-                return self.commit_items(scope, Commit::AddContext { execution_id, item }, events);
-            }
-            Commit::AddContext { execution_id, item } => {
-                if self.execution_id != Some(execution_id)
-                    || self.queue_contains(item.id)
-                    || self.live_position(item.id).is_some()
-                {
-                    return Err(AppError::Conflict);
-                }
-                self.confirm(item.id, item.position, false)?;
-                events.push(Event::ContextAdded(item));
-                return self.tail(false, events);
+                self.tail(false, events)
             }
             Commit::StartSummary { execution_id, item } => {
                 if self.execution_id.is_some() {
@@ -1265,20 +1177,24 @@ impl State {
                     Arc::default(),
                     None,
                 ));
-                return self.start_summary(item, events);
+                self.start_summary(item, events)
             }
             Commit::StartLiveSummary { execution_id, item } => {
                 if self.execution_id != Some(execution_id) || self.queue_contains(item.id) {
                     return Err(AppError::Conflict);
                 }
-                return self.start_summary(item, events);
+                self.start_summary(item, events)
             }
             Commit::EndLiveSummary { execution_id, item } => {
                 self.settle_summary(execution_id, &item)?;
                 events.push(Event::SummaryEnded(item));
-                return Ok(());
+                Ok(())
             }
-            Commit::EndSummary { execution_id, item } => {
+            Commit::EndSummary {
+                execution_id,
+                item,
+                elapsed_ms,
+            } => {
                 self.settle_summary(execution_id, &item)?;
                 let finish = match item.phase {
                     SummaryPhase::Finished => Finish::Done,
@@ -1287,38 +1203,177 @@ impl State {
                     SummaryPhase::Running => return Err(AppError::Conflict),
                 };
                 events.push(Event::SummaryEnded(item));
-                return self.commit_items(
-                    scope,
-                    Commit::Execution {
-                        id: execution_id,
-                        change: ExecutionCommit::Finish(finish),
-                        inputs: vec![],
-                        queue: None,
-                    },
-                    events,
-                );
+                self.finish(finish, elapsed_ms, events)
             }
-            Commit::Queue(queue) => return self.queue(scope, queue, events),
+            Commit::Queue(queue) => self.queue(scope, queue, events),
             #[cfg(test)]
-            Commit::Tail(closed) => return self.tail(closed, events),
-            Commit::Execution {
-                id,
-                change,
+            Commit::Tail(closed) => self.tail(closed, events),
+            Commit::Execution { id, change } => self.execution(scope, id, change, events),
+        }
+    }
+
+    fn execution(
+        &mut self,
+        scope: BranchScope,
+        id: ExecutionId,
+        change: ExecutionCommit,
+        events: &mut Vec<Event>,
+    ) -> Result<()> {
+        let starting = matches!(change, ExecutionCommit::Start { .. });
+        if self.execution_id != (!starting).then_some(id) {
+            return Err(AppError::Conflict);
+        }
+        match change {
+            ExecutionCommit::Start { inputs, queue } => {
+                self.execution_id = Some(id);
+                self.claim(scope, inputs, queue, events)
+            }
+            ExecutionCommit::Inbox {
                 inputs,
                 queue,
-            } => (id, change, inputs, queue),
-        };
+                context,
+            } => {
+                self.claim(scope, inputs, queue, events)?;
+                self.add_context(context, events)
+            }
+            ExecutionCommit::Context(item) => self.add_context(item, events),
+            ExecutionCommit::Response { items, context } => {
+                self.settle_output(items, events)?;
+                if self.retry.take().is_some() {
+                    events.push(Event::ExecutionUpdated(
+                        Some(id),
+                        self.held_input_ids.clone(),
+                        None,
+                    ));
+                }
+                self.add_context(context, events)
+            }
+            ExecutionCommit::Incomplete { items, retry } => {
+                self.settle_output(items, events)?;
+                let Some(next) = retry else { return Ok(()) };
+                let expected_attempt = self
+                    .retry
+                    .map_or(Some(2), |retry| retry.attempt.checked_add(1));
+                if Some(next.attempt) != expected_attempt
+                    || next.attempt > next.max_attempts
+                    || self
+                        .retry
+                        .is_some_and(|retry| retry.max_attempts != next.max_attempts)
+                {
+                    return Err(AppError::Conflict);
+                }
+                self.retry = Some(next);
+                events.push(Event::ExecutionUpdated(
+                    Some(id),
+                    self.held_input_ids.clone(),
+                    self.retry,
+                ));
+
+                Ok(())
+            }
+            ExecutionCommit::Finish {
+                items,
+                queue,
+                finish,
+                elapsed_ms,
+            } => {
+                self.settle_output(items, events)?;
+                if let Finish::Failed(error) = &finish {
+                    if self.queue_contains(error.id)
+                        || queue
+                            .as_ref()
+                            .is_some_and(|q| q.entries.iter().any(|e| e.id == error.id))
+                    {
+                        return Err(AppError::Conflict);
+                    }
+                }
+                if let Some(queue) = queue {
+                    self.queue(scope, queue, events)?;
+                }
+                self.finish(finish, elapsed_ms, events)
+            }
+        }
+    }
+
+    fn settle_output(
+        &mut self,
+        items: Vec<ConfirmedOutput>,
+        events: &mut Vec<Event>,
+    ) -> Result<()> {
+        if items.len() > MAX_RECORDS {
+            return Err(AppError::PayloadTooLarge);
+        }
+        for item in items {
+            match item {
+                ConfirmedOutput::Message(message) => {
+                    let live = self
+                        .live
+                        .get(&message.item.position)
+                        .ok_or(AppError::Conflict)?;
+                    if ConfirmedMessage::from(live.item.clone()) != message.item
+                        || !matches!(message.source, MessageSource::Assistant { .. })
+                    {
+                        return Err(AppError::Conflict);
+                    }
+                    self.confirm(message.item.id, message.item.position, true)?;
+                    events.push(Event::MessageEnded(message));
+                }
+                ConfirmedOutput::Reasoning(item) => {
+                    let live = self
+                        .reasoning
+                        .get(&item.item.position)
+                        .ok_or(AppError::Conflict)?;
+                    if (live.id, live.position, &live.preview)
+                        != (item.item.id, item.item.position, &item.item.preview)
+                    {
+                        return Err(AppError::Conflict);
+                    }
+                    self.reasoning.remove(&item.item.position);
+                    self.confirm(item.item.id, item.item.position, false)?;
+                    events.push(Event::ReasoningEnded(item));
+                }
+                ConfirmedOutput::Tool(tool) => {
+                    let live = self.tools.first().ok_or(AppError::Conflict)?;
+                    if live.item != tool.item
+                        || (tool.phase == ToolEndPhase::Finished
+                            && live.phase != ActiveToolPhase::Running)
+                    {
+                        return Err(AppError::Conflict);
+                    }
+                    self.tools.remove(0);
+                    self.confirm(tool.item.id, tool.item.position, false)?;
+                    events.push(Event::ToolEnded(tool));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn add_context(&mut self, item: Option<ContextItem>, events: &mut Vec<Event>) -> Result<()> {
+        let Some(item) = item else { return Ok(()) };
+        if self.queue_contains(item.id) || self.live_position(item.id).is_some() {
+            return Err(AppError::Conflict);
+        }
+        self.confirm(item.id, item.position, false)?;
+        events.push(Event::ContextAdded(item));
+        self.tail(false, events)
+    }
+
+    fn claim(
+        &mut self,
+        scope: BranchScope,
+        inputs: Vec<InputClaim>,
+        queue: Arc<Queue>,
+        events: &mut Vec<Event>,
+    ) -> Result<()> {
         if inputs.len() > MAX_RECORDS {
             return Err(AppError::PayloadTooLarge);
         }
-        let starting = matches!(change, ExecutionCommit::Start);
-        let expected = if starting { None } else { Some(id) };
-        if self.execution_id != expected {
+        if self.queue.total.checked_sub(inputs.len()) != Some(queue.total) {
             return Err(AppError::Conflict);
         }
         let mut ids = HashSet::new();
         let mut claims = Vec::with_capacity(inputs.len());
-        let added = !inputs.is_empty();
         for InputClaim {
             entry,
             position,
@@ -1341,95 +1396,47 @@ impl State {
                 source: entry.source.claimed(entry.submission),
             }));
         }
-        if !claims.is_empty()
-            && queue
-                .as_ref()
-                .is_none_or(|queue| self.queue.total.checked_sub(claims.len()) != Some(queue.total))
-        {
+        if queue.entries.iter().any(|entry| ids.contains(&entry.id)) {
             return Err(AppError::Conflict);
         }
-        if let ExecutionCommit::Finish(Finish::Failed(error)) = &change {
-            if !ids.insert(error.id) || self.queue_contains(error.id) {
-                return Err(AppError::Conflict);
+        self.queue(scope, queue, events)?;
+        let mut held = self.held_input_ids.to_vec();
+        held.extend(claims);
+        self.held_input_ids = held.into();
+        events.push(Event::ExecutionUpdated(
+            self.execution_id,
+            self.held_input_ids.clone(),
+            self.retry,
+        ));
+        self.tail(false, events)
+    }
+
+    fn finish(
+        &mut self,
+        finish: Finish,
+        elapsed_ms: Option<u64>,
+        events: &mut Vec<Event>,
+    ) -> Result<()> {
+        let result = match finish {
+            Finish::Done => ExecutionResult::Done,
+            Finish::MaxTokens => ExecutionResult::MaxTokens,
+            Finish::Cancelled => ExecutionResult::Cancelled,
+            Finish::CompactionFailed => ExecutionResult::Failed(ErrorInfo::ExecutionFailed),
+            Finish::Failed(error) => {
+                self.confirm(error.id, error.position, false)?;
+                let info = error.error;
+                events.push(Event::ErrorAdded(error));
+                ExecutionResult::Failed(info)
             }
-        }
-        if let Some(queue) = queue {
-            if queue.entries.iter().any(|entry| ids.contains(&entry.id)) {
-                return Err(AppError::Conflict);
-            }
-            self.queue(scope, queue, events)?;
-        }
-        match change {
-            ExecutionCommit::Start | ExecutionCommit::Continue => {
-                self.execution_id = Some(id);
-                if starting || !claims.is_empty() {
-                    let mut held = self.held_input_ids.to_vec();
-                    held.extend(claims);
-                    self.held_input_ids = held.into();
-                    events.push(Event::ExecutionUpdated(
-                        Some(id),
-                        self.held_input_ids.clone(),
-                        self.retry,
-                    ));
-                }
-            }
-            ExecutionCommit::Retrying(next) => {
-                let expected_attempt = self
-                    .retry
-                    .map_or(Some(2), |retry| retry.attempt.checked_add(1));
-                if !claims.is_empty()
-                    || Some(next.attempt) != expected_attempt
-                    || next.attempt > next.max_attempts
-                    || self
-                        .retry
-                        .is_some_and(|retry| retry.max_attempts != next.max_attempts)
-                {
-                    return Err(AppError::Conflict);
-                }
-                self.retry = Some(next);
-                events.push(Event::ExecutionUpdated(
-                    Some(id),
-                    self.held_input_ids.clone(),
-                    self.retry,
-                ));
-            }
-            ExecutionCommit::Recovered => {
-                if !claims.is_empty() {
-                    return Err(AppError::Conflict);
-                }
-                if self.retry.take().is_some() {
-                    events.push(Event::ExecutionUpdated(
-                        Some(id),
-                        self.held_input_ids.clone(),
-                        None,
-                    ));
-                }
-            }
-            ExecutionCommit::Finish(finish) => {
-                let result = match finish {
-                    Finish::Done => ExecutionResult::Done,
-                    Finish::MaxTokens => ExecutionResult::MaxTokens,
-                    Finish::Cancelled => ExecutionResult::Cancelled,
-                    Finish::CompactionFailed => ExecutionResult::Failed(ErrorInfo::ExecutionFailed),
-                    Finish::Failed(error) => {
-                        self.confirm(error.id, error.position, false)?;
-                        let info = error.error;
-                        events.push(Event::ErrorAdded(error));
-                        ExecutionResult::Failed(info)
-                    }
-                };
-                self.execution_id = None;
-                self.last_result = Some(result);
-                self.held_input_ids = Arc::default();
-                self.retry = None;
-                events.push(Event::ExecutionUpdated(None, Arc::default(), None));
-                events.push(Event::ExecutionFinished(result));
-                return self.tail(true, events);
-            }
-        }
-        if added {
-            self.tail(false, events)?;
-        }
+        };
+        self.execution_id = None;
+        self.last_result = Some(result);
+        self.held_input_ids = Arc::default();
+        self.retry = None;
+        events.push(Event::ExecutionUpdated(None, Arc::default(), None));
+        events.push(Event::ExecutionFinished(result));
+        self.tail(true, events)?;
+        events.extend(elapsed_ms.map(Event::ExecutionElapsed));
         Ok(())
     }
 }
@@ -1562,10 +1569,6 @@ impl SessionPublication {
         })
     }
 
-    pub(crate) fn retry(&self) -> Option<RetryState> {
-        self.state.retry
-    }
-
     pub(crate) fn latest_message(&self) -> Option<&MessageText> {
         self.state.live.last_key_value().map(|(_, live)| &live.item)
     }
@@ -1614,10 +1617,10 @@ impl SessionPublication {
         Ok(())
     }
 
-    pub(crate) fn plan_commit(&self, commit: Commit) -> Result<Publication> {
+    pub(crate) fn plan_commit(&self, commit: impl Into<SessionCommit>) -> Result<Publication> {
         let mut state = self.state.clone();
         let mut events = Vec::new();
-        state.commit(self.scope, commit, &mut events)?;
+        state.commit(self.scope, commit.into(), &mut events)?;
         Publication::build(state, events)
     }
 

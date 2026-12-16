@@ -147,7 +147,7 @@ pub(super) fn queue_commit(
     summaries: bool,
     current: Option<&MessageText>,
     stopping: bool,
-) -> Result<Commit> {
+) -> Result<SessionCommit> {
     branch.queue_version = tx.query_row(
         "UPDATE branches SET queue_version=queue_version+1 WHERE session_id=?1 AND id=?2 RETURNING queue_version",
         params![scope.session_id.to_string(), scope.branch_id.to_string()], |r| natural(r, "queue_version"),

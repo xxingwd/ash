@@ -100,7 +100,8 @@ impl SessionOwner {
                 publication: Commit::ReserveTool {
                     execution_id: execution,
                     item,
-                },
+                }
+                .into(),
             })
         })?;
         self.run.tools.push(ToolDraft { item, input: None });

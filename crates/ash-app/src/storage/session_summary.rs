@@ -1,7 +1,7 @@
 //! Derive session summaries from the selected branch and current execution.
 use super::{
     db, id, integer, read_branch, result, span, BranchScope, Commit, Connection, MessageText,
-    Result, SessionStatus, SessionSummary, Usage,
+    Result, SessionCommit, SessionStatus, SessionSummary, Usage,
 };
 use crate::{
     preview::PREVIEW_CHARS,
@@ -19,13 +19,12 @@ pub(super) fn decorate(
     enabled: bool,
     live: Option<&MessageText>,
     stopping: bool,
-) -> Result<Commit> {
-    if !enabled {
-        return Ok(commit);
-    }
-    let summary = read(c, scope, None, live, stopping)?;
-    Ok(Commit::WithSummary {
-        commit: Box::new(commit),
+) -> Result<SessionCommit> {
+    let summary = enabled
+        .then(|| read(c, scope, None, live, stopping))
+        .transpose()?;
+    Ok(SessionCommit {
+        change: commit,
         summary,
     })
 }

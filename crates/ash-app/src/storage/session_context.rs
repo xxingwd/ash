@@ -194,24 +194,20 @@ impl SessionOwner {
             }
             let (item, span) = insert(tx, scope, &branch, id, &body)?;
             let position = item.position;
-            let publication = if private {
+            let context = if private {
                 set_private_head(tx, scope, span, position)?;
-                Commit::Execution {
-                    id: execution,
-                    change: ExecutionCommit::Continue,
-                    inputs: vec![],
-                    queue: None,
-                }
+                None
             } else {
                 set_history_head(tx, scope, &mut branch, span, position)?;
-                Commit::AddContext {
-                    execution_id: execution,
-                    item,
-                }
+                Some(item)
             };
             Ok(WriteDecision::Commit {
                 value: (),
-                publication,
+                publication: Commit::Execution {
+                    id: execution,
+                    change: ExecutionCommit::Context(context),
+                }
+                .into(),
             })
         })
     }
@@ -290,12 +286,6 @@ impl SessionOwner {
         write_session(c, &mut self.publication, |tx, scope| {
             let mut branch = active_branch(tx, scope, execution)?;
             let previous_position = branch.head.ok_or(AppError::Conflict)?.position;
-            let publication = Commit::Execution {
-                id: execution,
-                change: ExecutionCommit::Continue,
-                inputs: vec![],
-                queue: None,
-            };
             let item = insert_updates(
                 tx,
                 scope,
@@ -307,7 +297,11 @@ impl SessionOwner {
             validate_accepted(tx, scope, &branch, execution)?;
             Ok(WriteDecision::Commit {
                 value: (),
-                publication: with_update(publication, execution, item),
+                publication: Commit::Execution {
+                    id: execution,
+                    change: ExecutionCommit::Context(item),
+                }
+                .into(),
             })
         })
     }
@@ -334,21 +328,6 @@ pub(super) fn validate_accepted(
         execution,
         consumed,
     )
-}
-
-pub(super) fn with_update(
-    commit: Commit,
-    execution_id: ExecutionId,
-    item: Option<ContextItem>,
-) -> Commit {
-    match item {
-        Some(item) => Commit::WithContext {
-            commit: Box::new(commit),
-            execution_id,
-            item,
-        },
-        None => commit,
-    }
 }
 
 fn insert(

@@ -252,8 +252,8 @@ impl SessionOwner {
                 Commit::EndSummary {
                     execution_id: execution,
                     item,
-                }
-                .with_elapsed(elapsed_ms),
+                    elapsed_ms,
+                },
                 self.text_summaries,
                 None,
                 false,
@@ -306,7 +306,8 @@ impl SessionOwner {
                 publication: Commit::StartLiveSummary {
                     execution_id: execution,
                     item: item.clone(),
-                },
+                }
+                .into(),
                 value: Draft {
                     item,
                     covered,
@@ -376,7 +377,8 @@ impl SessionOwner {
                 publication: Commit::EndLiveSummary {
                     execution_id: execution,
                     item,
-                },
+                }
+                .into(),
             })
         })?;
         self.run.compaction = None;
