@@ -75,17 +75,41 @@ const QUEUE_WINDOW: usize = 6;
 
 /// An ordered owner seeded from a durable cut with no live outputs or reservations.
 pub struct SessionOwner {
-    execution_started: Option<std::time::Instant>,
-    confirmed_reply: Option<String>,
     pub(super) publication: SessionPublication,
-    reserved: Vec<ItemId>,
-    inbox_closed: bool,
+    run: ExecutionState,
+    text_summaries: bool,
+}
+
+// Only the publication owns the execution ID. These local resources are
+// discarded together after a successful close, including on cancellation.
+#[derive(Default)]
+struct ExecutionState {
+    started: Option<std::time::Instant>,
+    confirmed_reply: Option<String>,
+    inbox: Inbox,
     cancellation: CancellationToken,
     reasoning: HashMap<ItemId, ReasoningDraft>,
     tools: Vec<tool::ToolDraft>,
     compaction: Option<compaction::Draft>,
-    stopping: bool,
-    text_summaries: bool,
+}
+
+#[derive(Default)]
+enum Inbox {
+    #[default]
+    Open,
+    Reserved(Vec<ItemId>),
+    Closed,
+    Stopping,
+}
+
+impl Inbox {
+    fn holds(&self, id: ItemId) -> bool {
+        matches!(self, Self::Reserved(ids) if ids.contains(&id))
+    }
+
+    fn stopping(&self) -> bool {
+        matches!(self, Self::Stopping)
+    }
 }
 
 /// A continuation of one selected branch's queue, not a history cut.
@@ -277,16 +301,8 @@ impl SessionOwner {
             },
         )?;
         Ok(Self {
-            execution_started: None,
-            confirmed_reply: None,
             publication,
-            reserved: Vec::new(),
-            inbox_closed: false,
-            cancellation: CancellationToken::new(),
-            reasoning: HashMap::new(),
-            tools: vec![],
-            compaction: None,
-            stopping: false,
+            run: ExecutionState::default(),
             text_summaries: false,
         })
     }
@@ -426,7 +442,7 @@ impl SessionOwner {
             .publication
             .current_messages()
             .any(|live| live.item.id == item)
-            || self.reasoning.contains_key(&item)
+            || self.run.reasoning.contains_key(&item)
         {
             return Err(AppError::Conflict.into());
         }
@@ -484,7 +500,10 @@ impl SessionOwner {
         item: ItemId,
     ) -> Result<()> {
         self.check_streaming(execution)?;
-        if self.compaction.is_some() || self.inbox_closed || self.reserved.contains(&item) {
+        if self.run.compaction.is_some()
+            || matches!(self.run.inbox, Inbox::Closed)
+            || self.run.inbox.holds(item)
+        {
             return Err(AppError::Conflict.into());
         }
         let current = self.publication.latest_message().cloned();
@@ -607,7 +626,7 @@ impl SessionOwner {
         prepare: impl FnOnce(&Connection, BranchScope, Option<Cut>, &Input) -> Result<T>,
     ) -> Result<(ExecutionId, ClaimedInput, Input, T)> {
         self.check_scope(target)?;
-        if self.publication.execution().is_some() || self.stopping {
+        if self.publication.execution().is_some() {
             return Err(AppError::Busy.into());
         }
         let execution = ExecutionId(Uuid::new_v4());
@@ -620,7 +639,7 @@ impl SessionOwner {
                 summaries,
             )
         })?;
-        self.execution_started = Some(std::time::Instant::now());
+        self.run.started = Some(std::time::Instant::now());
         Ok((execution, claim, input, prefix))
     }
 
@@ -711,11 +730,11 @@ impl SessionOwner {
             };
             self.finish_live_compaction(c, execution, completion)?;
         }
-        let drafts = output_drafts(&self.publication, &self.reasoning, &self.tools);
+        let drafts = output_drafts(&self.publication, &self.run.reasoning, &self.run.tools);
         if matches!(
             outcome,
             ExecutionOutcome::Done | ExecutionOutcome::MaxTokens
-        ) && (self.stopping || !drafts.is_empty())
+        ) && (self.run.inbox.stopping() || !drafts.is_empty())
         {
             return Err(AppError::Busy.into());
         }
@@ -738,7 +757,7 @@ impl SessionOwner {
             };
             let report = parent.as_ref().map(|(owner, stopping)| {
                 let report = AgentFinished { session_id: scope.session_id, execution_id: execution, result: outcome };
-                owner.stage_report(tx, report, self.confirmed_reply.as_deref(), *stopping)
+                owner.stage_report(tx, report, self.run.confirmed_reply.as_deref(), *stopping)
             }).transpose()?;
             Ok(WriteDecision::Commit { value: report, publication })
         });
@@ -757,7 +776,7 @@ impl SessionOwner {
             }
             _ => false,
         };
-        self.retire_execution();
+        self.run = ExecutionState::default();
         Ok(wake)
     }
 
@@ -902,21 +921,22 @@ impl SessionOwner {
         update: Option<context::UpdateBatch>,
     ) -> Result<(Cut, Option<Position>)> {
         self.check_streaming(execution)?;
-        let ids = self.tools.iter().map(tool::ToolDraft::id);
+        let ids = self.run.tools.iter().map(tool::ToolDraft::id);
         let exact_batch = match end {
             OutputEnd::Confirmed(results) => ids.eq(results.iter().map(|(id, _)| *id)),
             OutputEnd::Rejected(rejected) => ids.eq(rejected.iter().map(|(id, _)| *id)),
             OutputEnd::Incomplete(_) => false,
         };
-        if !exact_batch || (!response.ends_response && (!response.reset || !self.tools.is_empty()))
+        if !exact_batch
+            || (!response.ends_response && (!response.reset || !self.run.tools.is_empty()))
         {
             return Err(AppError::Conflict.into());
         }
-        let drafts = output_drafts(&self.publication, &self.reasoning, &self.tools);
+        let drafts = output_drafts(&self.publication, &self.run.reasoning, &self.run.tools);
         if !response.ends_response && !drafts.is_empty() {
             return Err(AppError::Conflict.into());
         }
-        let reply = if response.ends_response && self.tools.is_empty() {
+        let reply = if response.ends_response && self.run.tools.is_empty() {
             self.publication
                 .latest_message()
                 .map(|item| agent_input::report_excerpt(&item.text.text))
@@ -965,10 +985,10 @@ impl SessionOwner {
             })
         })?;
         if response.ends_response {
-            self.confirmed_reply = reply;
+            self.run.confirmed_reply = reply;
         }
-        self.reasoning.clear();
-        self.tools.clear();
+        self.run.reasoning.clear();
+        self.run.tools.clear();
         Ok(boundary)
     }
 
@@ -990,7 +1010,7 @@ impl SessionOwner {
         execution: ExecutionId,
         retry: RetryState,
     ) -> Result<()> {
-        if !self.tools.is_empty() {
+        if !self.run.tools.is_empty() {
             return Err(AppError::Conflict.into());
         }
         self.settle_incomplete(c, execution, ExecutionCommit::Retrying(retry))
@@ -1003,7 +1023,7 @@ impl SessionOwner {
         change: ExecutionCommit,
     ) -> Result<()> {
         self.check_streaming(execution)?;
-        let drafts = output_drafts(&self.publication, &self.reasoning, &self.tools);
+        let drafts = output_drafts(&self.publication, &self.run.reasoning, &self.run.tools);
         if drafts.is_empty() && matches!(change, ExecutionCommit::Continue) {
             return Ok(());
         }
@@ -1030,8 +1050,8 @@ impl SessionOwner {
                 ),
             })
         })?;
-        self.reasoning.clear();
-        self.tools.clear();
+        self.run.reasoning.clear();
+        self.run.tools.clear();
         Ok(())
     }
 
@@ -1059,7 +1079,7 @@ impl SessionOwner {
                 },
             })
         })?;
-        self.reasoning.insert(
+        self.run.reasoning.insert(
             id,
             ReasoningDraft {
                 item,
@@ -1079,6 +1099,7 @@ impl SessionOwner {
     ) -> Result<()> {
         self.check_streaming(execution)?;
         let draft = self
+            .run
             .reasoning
             .get_mut(&id)
             .filter(|draft| draft.finished_elapsed.is_none())
@@ -1121,7 +1142,7 @@ impl SessionOwner {
         self.publication.check_valid()?;
         let selected = branch(c, scope)?;
         if selected.execution.is_some() && selected.execution == self.publication.execution() {
-            if let Some(draft) = self.reasoning.get(&item) {
+            if let Some(draft) = self.run.reasoning.get(&item) {
                 return Ok(Some(ItemDetail::Reasoning(ReasoningDetail {
                     text: draft.text.clone(),
                     elapsed_seconds: draft
@@ -1200,7 +1221,7 @@ impl SessionOwner {
     ) -> Result<Option<ash_agent::engine::InputBatch>> {
         self.check_streaming(execution)?;
         self.publication.check_valid()?;
-        if self.inbox_closed || !self.reserved.is_empty() {
+        if !matches!(self.run.inbox, Inbox::Open) {
             return Err(AppError::Conflict.into());
         }
         let capacity = self.publication.input_capacity().min(QUEUE_WINDOW);
@@ -1237,7 +1258,7 @@ impl SessionOwner {
         if inputs.is_empty() {
             return Ok(None);
         }
-        self.reserved.extend(inputs.iter().map(|input| input.id));
+        self.run.inbox = Inbox::Reserved(inputs.iter().map(|input| input.id).collect());
         Ok(Some(ash_agent::engine::InputBatch {
             part_id: PartId::new(),
             inputs,
@@ -1252,7 +1273,7 @@ impl SessionOwner {
         context_update: Option<context::UpdateBatch>,
     ) -> Result<()> {
         self.check_streaming(execution)?;
-        if self.inbox_closed || inputs.is_empty() || self.reserved != inputs {
+        if !matches!(&self.run.inbox, Inbox::Reserved(ids) if ids == inputs) {
             return Err(AppError::Conflict.into());
         }
         self.publication.write(c, |tx, scope| {
@@ -1322,24 +1343,23 @@ impl SessionOwner {
                 self.text_summaries,
             )
         })?;
-        self.reserved.clear();
+        self.run.inbox = Inbox::Open;
         Ok(())
     }
 
     pub(crate) fn close_inbox(&mut self, execution: ExecutionId) -> Result<()> {
         self.check_streaming(execution)?;
-        if !self.reserved.is_empty() {
+        if matches!(self.run.inbox, Inbox::Reserved(_)) {
             return Err(AppError::Conflict.into());
         }
-        self.inbox_closed = true;
+        self.run.inbox = Inbox::Closed;
         Ok(())
     }
 
     /// Volatile stop barrier for this exact execution; not a terminal mark.
     pub fn stop_claims(&mut self, execution: ExecutionId) -> Result<()> {
         self.check_execution(execution)?;
-        self.stopping = true;
-        self.reserved.clear();
+        self.run.inbox = Inbox::Stopping;
         Ok(())
     }
 
@@ -1380,32 +1400,21 @@ impl SessionOwner {
 
     fn check_streaming(&self, execution: ExecutionId) -> Result<()> {
         self.check_execution(execution)?;
-        if self.stopping {
+        if self.run.inbox.stopping() {
             return Err(AppError::Busy.into());
         }
         Ok(())
     }
 
     pub(crate) fn cancellation(&self) -> CancellationToken {
-        self.cancellation.clone()
+        self.run.cancellation.clone()
     }
 
     fn execution_elapsed_ms(&self) -> Result<Option<u64>> {
-        self.execution_started
+        self.run
+            .started
             .map(|start| u64::try_from(start.elapsed().as_millis()).map_err(db))
             .transpose()
-    }
-
-    fn retire_execution(&mut self) {
-        self.reasoning.clear();
-        self.tools.clear();
-        self.compaction = None;
-        self.stopping = false;
-        self.reserved.clear();
-        self.execution_started = None;
-        self.confirmed_reply = None;
-        self.inbox_closed = false;
-        self.cancellation = CancellationToken::new();
     }
 
     pub(crate) fn cancel_execution(
@@ -1416,7 +1425,7 @@ impl SessionOwner {
         self.publication.check_valid()?;
         if self.publication.execution() == Some(execution) {
             self.stop_claims(execution)?;
-            self.cancellation.cancel();
+            self.run.cancellation.cancel();
             return Ok(());
         }
         let finished: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM branch_marks WHERE branch_id=?1 AND execution_id=?2 AND kind='closed')",
@@ -1446,7 +1455,7 @@ impl SessionOwner {
         item: ItemId,
         stopping: bool,
     ) -> Result<(Input, InputMode)> {
-        if self.reserved.contains(&item) {
+        if self.run.inbox.holds(item) {
             return Err(AppError::Busy.into());
         }
         let current = self.publication.latest_message().cloned();

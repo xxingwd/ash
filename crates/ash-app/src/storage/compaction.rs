@@ -114,7 +114,7 @@ impl SessionOwner {
         start: Start,
     ) -> Result<Option<ManualCompact>> {
         self.check_scope(scope)?;
-        if self.publication.execution().is_some() || self.stopping {
+        if self.publication.execution().is_some() {
             return Err(AppError::Busy.into());
         }
         let execution = ExecutionId(Uuid::new_v4());
@@ -155,8 +155,8 @@ impl SessionOwner {
         let Some((draft, plan)) = prepared else {
             return Ok(None);
         };
-        self.compaction = Some(draft);
-        self.execution_started = Some(std::time::Instant::now());
+        self.run.compaction = Some(draft);
+        self.run.started = Some(std::time::Instant::now());
         Ok(Some(ManualCompact {
             execution,
             cancellation: self.cancellation(),
@@ -175,13 +175,16 @@ impl SessionOwner {
     ) -> Result<SummaryPhase> {
         self.check_execution(execution)?;
         let draft = self
+            .run
             .compaction
             .as_ref()
             .filter(|draft| !draft.live)
             .ok_or(AppError::Conflict)?;
         let (body, phase, last, mark) = match completion {
             Completion::Finished(text)
-                if !text.trim().is_empty() && text.len() <= MAX_SUMMARY_BYTES && !self.stopping =>
+                if !text.trim().is_empty()
+                    && text.len() <= MAX_SUMMARY_BYTES
+                    && !self.run.inbox.stopping() =>
             {
                 (
                     Body::Finished {
@@ -221,7 +224,7 @@ impl SessionOwner {
             let publication = summary::decorate(tx, scope, Commit::EndSummary { execution_id: execution, item }.with_elapsed(elapsed_ms), self.text_summaries, None, false)?;
             Ok(WriteDecision::Commit { value: (), publication })
         })?;
-        self.retire_execution();
+        self.run = ExecutionState::default();
         Ok(phase)
     }
 
@@ -238,7 +241,7 @@ impl SessionOwner {
         self.check_streaming(execution)?;
         // Inbox admission may reserve inputs before requesting compaction.
         // Their receipt is still pending and must survive this writer cut.
-        if self.compaction.is_some() || self.inbox_closed {
+        if self.run.compaction.is_some() || matches!(self.run.inbox, Inbox::Closed) {
             return Err(AppError::Conflict.into());
         }
         let draft = self.publication.write(c, |tx, scope| {
@@ -266,7 +269,7 @@ impl SessionOwner {
                 },
             })
         })?;
-        self.compaction = Some(draft);
+        self.run.compaction = Some(draft);
         Ok(())
     }
 
@@ -278,11 +281,12 @@ impl SessionOwner {
     ) -> Result<SummaryPhase> {
         self.check_execution(execution)?;
         let draft = self
+            .run
             .compaction
             .as_ref()
             .filter(|draft| draft.live)
             .ok_or(AppError::Conflict)?;
-        let (body, phase) = if self.stopping || self.cancellation.is_cancelled() {
+        let (body, phase) = if self.run.inbox.stopping() || self.run.cancellation.is_cancelled() {
             (Body::LiveCancelled, SummaryPhase::Cancelled)
         } else {
             match completion {
@@ -327,16 +331,19 @@ impl SessionOwner {
                 },
             })
         })?;
-        self.compaction = None;
+        self.run.compaction = None;
         Ok(phase)
     }
 
     pub(super) fn has_live_compaction(&self) -> bool {
-        self.compaction.as_ref().is_some_and(|draft| draft.live)
+        self.run.compaction.as_ref().is_some_and(|draft| draft.live)
     }
 
     pub(super) fn live_compaction(&self, id: ItemId) -> bool {
-        self.compaction.as_ref().is_some_and(|d| d.item.id == id)
+        self.run
+            .compaction
+            .as_ref()
+            .is_some_and(|d| d.item.id == id)
     }
 }
 

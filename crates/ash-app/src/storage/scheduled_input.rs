@@ -60,7 +60,8 @@ impl SessionOwner {
                 ScheduledInputResult::Replay(item),
             ));
         }
-        let pending = selected.prepare_input(item, source, &input, mode, self.stopping)?;
+        let pending =
+            selected.prepare_input(item, source, &input, mode, self.run.inbox.stopping())?;
         let coalesced: bool = tx
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM queue q JOIN items i ON i.id=q.item_id

@@ -89,8 +89,13 @@ impl SessionOwner {
         self.check_scope(target)?;
         let selected = self.current_branch(tx)?;
         let source = source(sender, source_item);
-        let pending =
-            selected.prepare_input(item, source, input, InputMode::Steer, self.stopping)?;
+        let pending = selected.prepare_input(
+            item,
+            source,
+            input,
+            InputMode::Steer,
+            self.run.inbox.stopping(),
+        )?;
         let payload = validate_agent_input(input)?;
         selected.validate_input_prefix(tx, target, source, payload)?;
         self.stage_input(tx, selected, pending, false)
@@ -104,7 +109,7 @@ impl SessionOwner {
         stopping: bool,
     ) -> Result<(Publication, bool)> {
         let selected = self.current_branch(tx)?;
-        let stopping = stopping || self.stopping;
+        let stopping = stopping || self.run.inbox.stopping();
         let input = report.input(reply);
         let pending = report.pending(&selected, &input, stopping)?;
         self.stage_input(tx, selected, pending, stopping)

@@ -90,7 +90,7 @@ impl SessionOwner {
             let item = ToolItem { id, position, break_before: false, call_id, preview: name.clone(), name };
             Ok(WriteDecision::Commit { value: item.clone(), publication: Commit::ReserveTool { execution_id: execution, item } })
         })?;
-        self.tools.push(ToolDraft { item, input: None });
+        self.run.tools.push(ToolDraft { item, input: None });
         Ok(())
     }
 
@@ -102,6 +102,7 @@ impl SessionOwner {
     ) -> Result<()> {
         self.check_streaming(execution)?;
         let tool = self
+            .run
             .tools
             .iter_mut()
             .find(|tool| tool.item.id == id && tool.input.is_none())
@@ -141,7 +142,8 @@ impl SessionOwner {
     }
 
     pub(super) fn live_tool_detail(&self, id: ItemId) -> Option<ToolDetail> {
-        self.tools
+        self.run
+            .tools
             .iter()
             .find(|tool| tool.item.id == id)
             .map(|tool| ToolDetail {

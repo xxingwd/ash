@@ -284,7 +284,7 @@ impl SessionOwner {
         update: UpdateBatch,
     ) -> Result<()> {
         self.check_streaming(execution)?;
-        if !self.reserved.is_empty() {
+        if matches!(self.run.inbox, Inbox::Reserved(_)) {
             return Err(AppError::Conflict.into());
         }
         self.publication.write(c, |tx, scope| {

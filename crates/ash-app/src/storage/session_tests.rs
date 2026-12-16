@@ -1544,7 +1544,7 @@ async fn elapsed_duration_survives_watch_reopen_and_the_next_execution() {
     let (execution, claim) = repo.start_authorized(&mut c, scope, input).unwrap();
     repo.accept_engine_input(&mut c, execution, claim.position)
         .unwrap();
-    repo.execution_started = Some(std::time::Instant::now() - Duration::from_secs(3));
+    repo.run.started = Some(std::time::Instant::now() - Duration::from_secs(3));
     let mut watch = repo.open(&c, scope).unwrap().start_after_snapshot();
     repo.finish(&mut c, execution, ExecutionOutcome::Cancelled)
         .unwrap();
