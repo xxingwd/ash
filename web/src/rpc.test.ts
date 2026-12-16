@@ -335,7 +335,7 @@ it('stops after three overloaded replacements without a valid batch', async () =
   client.disconnect();
 });
 
-async function overloadedHistory() {
+async function openingWithHistory() {
   const client = new RpcClient();
   const socket = await connect(client);
   vi.useFakeTimers();
@@ -361,7 +361,7 @@ async function overloadedHistory() {
 }
 
 it('keeps the watch and fixed history cut during overload', async () => {
-  const { client, socket, session, opening, overload } = await overloadedHistory();
+  const { client, socket, session, opening, overload } = await openingWithHistory();
   overload();
   await vi.advanceTimersByTimeAsync(250);
   expect(socket.sent.map((call) => call.method)).toEqual([
@@ -381,7 +381,7 @@ it('keeps the watch and fixed history cut during overload', async () => {
 });
 
 it('reports persistent history overload and releases the watch', async () => {
-  const { client, socket, session, opening, overload } = await overloadedHistory();
+  const { client, socket, session, opening, overload } = await openingWithHistory();
   const failed = expect(opening).rejects.toMatchObject({ kind: 'Overloaded' });
   for (const delay of [250, 500, 1000]) {
     overload();
@@ -398,7 +398,7 @@ it('reports persistent history overload and releases the watch', async () => {
 });
 
 it('drops a pending history retry when the session is disposed', async () => {
-  const { client, socket, session, opening, overload } = await overloadedHistory();
+  const { client, socket, session, opening, overload } = await openingWithHistory();
   overload();
   await vi.advanceTimersByTimeAsync(0);
   session.dispose();
@@ -406,5 +406,55 @@ it('drops a pending history retry when the session is disposed', async () => {
   await vi.advanceTimersByTimeAsync(5000);
   await opening;
   expect(socket.sent.filter((call) => call.method === 'session/history')).toHaveLength(1);
+  client.disconnect();
+});
+
+it('shares an older page read and retries the same boundary once after failure', async () => {
+  const { client, socket, session, opening } = await openingWithHistory();
+  socket.respond({ items: [{ id: 'last', position: '9', kind: 'message' }], through: '9', more: true });
+  await opening;
+  const place = vi.fn((apply: () => void) => apply());
+  const first = session.loadOlder(place);
+  expect(session.loadOlder(place)).toBe(first);
+  const request = socket.sent.at(-1)!;
+  expect(request.params).toMatchObject({ before: '9', through: '9' });
+  socket.receive({ jsonrpc: '2.0', id: request.id, error: { code: -32603, message: 'failed' } });
+  await expect(first).rejects.toThrow('failed');
+  expect(place).not.toHaveBeenCalled();
+  const retry = session.loadOlder(place);
+  expect(socket.sent.at(-1)!.params).toEqual(request.params);
+  socket.respond({ items: [{ id: 'first', position: '1', kind: 'message' }], through: '9', more: false });
+  await retry;
+  expect(place).toHaveBeenCalledOnce();
+  expect(session.rows().map((row) => row.id)).toEqual(['first', 'last']);
+  expect(session.canLoadOlder()).toBe(false);
+  session.dispose();
+  socket.respond(null);
+  client.disconnect();
+});
+
+it('ignores a delayed history retry after a sequence gap replaces the watch', async () => {
+  const { client, socket, session, opening, overload } = await openingWithHistory();
+  overload();
+  await vi.advanceTimersByTimeAsync(0);
+  socket.receive({ jsonrpc: '2.0', method: 'watch.events', params: { watch_id: 'w', seq: '2', events: [] } });
+  socket.respond(null);
+  await vi.advanceTimersByTimeAsync(250);
+  await opening;
+  expect(socket.sent.at(-1)!.method).toBe('watch/open');
+  socket.respond({
+    watch_id: 'replacement',
+    seq: '0',
+    live_items: [],
+    state: { session: { id: 's', selected_branch_id: 'b' }, history_head: '12', tail_closed: true },
+  });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(socket.sent.at(-1)!.params).toMatchObject({ through: '12' });
+  socket.respond({ items: [{ id: 'new', position: '12', kind: 'message' }], through: '12', more: false });
+  await vi.advanceTimersByTimeAsync(5000);
+  expect(socket.sent.filter((call) => call.method === 'session/history')).toHaveLength(2);
+  expect(session.rows().map((row) => row.id)).toEqual(['new']);
+  session.dispose();
+  socket.respond(null);
   client.disconnect();
 });
