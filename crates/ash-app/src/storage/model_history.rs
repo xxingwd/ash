@@ -183,21 +183,22 @@ fn scan(c: &Connection, scope: BranchScope, head: Option<Cut>) -> Result<Project
         .map_err(db)?;
     let mut ranges = Vec::new();
     let mut unknown_effect = false;
-    let mut range_count = 0;
-    let mut too_many_ranges = false;
+    let mut checked_owners = HashSet::new();
     let mut at = head;
     let mut checkpoint = None;
     while let Some(cut) = at {
         let current_span = span(c, scope, cut)?;
-        unknown_effect |= c.query_row(
-            "SELECT EXISTS(SELECT 1 FROM items WHERE session_id=?1 AND branch_id=?2 AND position IS NULL AND kind='tool' AND visibility='private')",
-            params![session, current_span.owner.to_string()],
-            |row| row.get::<_, bool>(0),
-        ).map_err(db)?;
+        if !unknown_effect && checked_owners.insert(current_span.owner) {
+            unknown_effect = c
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM items WHERE session_id=?1 AND branch_id=?2
+                 AND position IS NULL AND kind='tool' AND visibility='private')",
+                    params![session, current_span.owner.to_string()],
+                    |row| row.get::<_, bool>(0),
+                )
+                .map_err(db)?;
+        }
         if let Some(found) = checkpoint_in_span(c, scope, current_span)? {
-            if too_many_ranges {
-                return Err(AppError::PayloadTooLarge.into());
-            }
             if let Some(next) = found
                 .close
                 .position
@@ -212,16 +213,13 @@ fn scan(c: &Connection, scope: BranchScope, head: Option<Cut>) -> Result<Project
             checkpoint = Some(found);
             break;
         }
-        range_count += 1;
-        if range_count <= MAX_ROWS {
-            ranges.push((current_span.owner, current_span.first, cut));
-        } else {
-            too_many_ranges = true;
+        // Each complete span contributes at least one row. An older checkpoint
+        // cannot shrink the suffix already collected.
+        if ranges.len() == MAX_ROWS {
+            return Err(AppError::PayloadTooLarge.into());
         }
+        ranges.push((current_span.owner, current_span.first, cut));
         at = current_span.parent;
-    }
-    if checkpoint.is_none() && too_many_ranges {
-        return Err(AppError::PayloadTooLarge.into());
     }
     let mut projection = Projection::from_checkpoint(checkpoint, unknown_effect)?;
     let mut compact_mark = None;
@@ -558,7 +556,7 @@ fn checkpoint_in_span(
         parent,
         cut,
     } = current;
-    let mut stmt = c.prepare("SELECT position,body FROM items WHERE session_id=?1 AND branch_id=?2 AND position BETWEEN ?3 AND ?4 AND kind='summary' AND visibility='public' AND body LIKE '{\"phase\":\"finished\"%' ORDER BY position DESC LIMIT 1").map_err(db)?;
+    let mut stmt = c.prepare_cached("SELECT position,body FROM items WHERE session_id=?1 AND branch_id=?2 AND position BETWEEN ?3 AND ?4 AND kind='summary' AND visibility='public' AND body LIKE '{\"phase\":\"finished\"%' ORDER BY position DESC LIMIT 1").map_err(db)?;
     let mut rows = stmt
         .query(params![
             scope.session_id.to_string(),
