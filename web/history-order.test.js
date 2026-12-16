@@ -57,11 +57,11 @@ await test('live Items stay ordered while fixed-cut history is held and reconnec
     const errors = [];
     const requests = [];
     const sockets = [];
+    let watches = 0;
     const historyRequested = Promise.withResolvers();
     page.on('pageerror', (error) => errors.push(error.message));
     const envelope = (fields) => ({ jsonrpc: '2.0', ...fields });
     await page.routeWebSocket('**/rpc', (socket) => {
-      const connection = sockets.length + 1;
       sockets.push(socket);
       socket.onMessage((raw) => {
         const call = JSON.parse(raw);
@@ -73,12 +73,16 @@ await test('live Items stay ordered while fixed-cut history is held and reconnec
           case 'watch/open':
             assert.deepEqual(call.params, { kind: 'session', ...scope });
             return reply({
-              watch_id: String(connection),
+              watch_id: String(++watches),
               seq: '0',
               live_items: [],
-              state: state(connection === 1 ? null : '24'),
+              state: state(watches === 1 ? null : watches === 2 ? '24' : '27'),
             });
           case 'session/history':
+            if (watches === 3) {
+              assert.deepEqual(call.params, { ...scope, after: '26', through: '27' });
+              return reply({ items: [message(27)], through: '27', more: false });
+            }
             assert.deepEqual(call.params, { ...scope, after: '22', through: '24' });
             return historyRequested.resolve(() =>
               reply({ items: items.slice(22, 24), through: '24', more: false }),
@@ -172,6 +176,20 @@ await test('live Items stay ordered while fixed-cut history is held and reconnec
 
     const reads = requests.filter(({ method }) => method === 'session/history');
     assert.equal(reads.length, 1, 'Reconnect requests the missing fixed-cut range once');
+    sockets.at(-1).send(
+      JSON.stringify(
+        envelope({
+          method: 'watch.closed',
+          params: { watch_id: '2', reason: 'Overloaded' },
+        }),
+      ),
+    );
+    await page.locator('[data-item="item-27"]').waitFor();
+    assert.equal(sockets.length, 2);
+    assert.equal(watches, 3);
+    assert.deepEqual(await order(), [...expected(26), 'item-27']);
+    assert.equal(await sameNode(first, 'item-1'), true);
+    assert.equal(await sameNode(liveTail, 'item-26'), true);
     assert.deepEqual(errors, []);
   } finally {
     await browser.close();

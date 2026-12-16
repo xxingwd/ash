@@ -372,10 +372,10 @@ export function createSessionState(scope: SessionScope) {
             return reopen();
         }
       }
-      seq = incoming;
-      if (!needsHistory()) covered = next.history_head;
       const closedTail = tailChanged && next.tail_closed ? position(next.history_head) : undefined;
       if (elapsed !== undefined && closedTail === undefined) return reopen();
+      seq = incoming;
+      if (!needsHistory()) covered = next.history_head;
       const oldFrontier = frontier;
       for (const value of changes.values()) {
         if (value && position(value.item.position) > frontier) frontier = position(value.item.position);

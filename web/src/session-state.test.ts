@@ -970,3 +970,21 @@ it('projects the same stored duration after live completion, cold open, and hist
     expect(processLabels(group)).toEqual(['1 次工具调用', '耗时 3s']);
   }
 });
+
+it('fills through an item from a rejected batch when reopening', () => {
+  const session = createSessionState(scope);
+  const watch = session.installSnapshot(snapshot());
+  expect(
+    watch.apply({
+      watch_id: '1',
+      seq: '1',
+      events: [
+        { type: 'message.ended', item: reply('missing') },
+        { type: 'execution.elapsed', elapsed_ms: 200 },
+      ],
+    }),
+  ).toBe('reopen');
+  expect(session.rows()).toHaveLength(0);
+  const next = session.installSnapshot(snapshot({ history_head: '4' }, '2'));
+  expect(next.historyRequest()).toEqual({ ...scope, through: '4' });
+});

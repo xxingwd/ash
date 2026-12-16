@@ -25,9 +25,8 @@ type Connection = {
   closed?: RpcError;
 };
 
-/** RPC binding for one exact session/branch. Call open after each
- * initialized connection. The socket owner decides when to reconnect; this
- * binding never retries a write or opens a second server watch on that socket. */
+/** The socket owner reconnects the transport. Each session can replace its
+ * own failed watch on a healthy socket without replaying writes. */
 export function bindSession(rpc: RpcClient, target: SessionScope, options: { history?: boolean } = {}) {
   const scope = { ...target };
   const session = createSessionState(scope);
@@ -35,6 +34,9 @@ export function bindSession(rpc: RpcClient, target: SessionScope, options: { his
   const [fault, setFault] = createSignal<RpcError>();
   const [retired, retire] = createSignal(false);
   let connection: Connection | undefined;
+  let watchEpoch = 0;
+  let retry: ReturnType<typeof setTimeout> | undefined;
+  let attempts = 0;
   let instance: string | undefined;
   const current = (lease: Connection) => connection === lease && rpc.identity() === lease.identity;
   const visible = () =>
@@ -53,16 +55,43 @@ export function bindSession(rpc: RpcClient, target: SessionScope, options: { his
     setFault(error);
   }
 
+  function recover(lease: Connection, error: RpcError) {
+    if (lease.watch) closeWatch(lease.identity, lease.watch.id);
+    lease.watch = undefined;
+    if (attempts >= 3) return close(lease, error);
+    lease.closed = error;
+    setOpened(undefined);
+    retry = setTimeout(
+      () => {
+        retry = undefined;
+        if (!current(lease)) return;
+        const next: Connection = { identity: lease.identity, details: new Map() };
+        connection = next;
+        void open().catch((issue: unknown) => {
+          if (!current(next) || next.closed) return;
+          const failure = issue instanceof RpcError ? issue : new RpcError(String(issue));
+          if (failure.kind === 'Overloaded') recover(next, failure);
+          else close(next, failure);
+        });
+      },
+      250 * 2 ** attempts++,
+    );
+  }
+
   const unlisten = rpc.listenNotifications((method, params) => {
     const lease = connection;
     if (!lease?.watch || lease.closed || !current(lease)) return;
     if (method === 'watch.events') {
-      if (lease.watch.reader.apply(params as SessionBatch) === 'reopen')
-        close(lease, new RpcError('会话事件不连续，请重新连接', 'Conflict'));
+      const result = lease.watch.reader.apply(params as SessionBatch);
+      if (result === 'reopen') recover(lease, new RpcError('会话事件不连续，请重新连接', 'Conflict'));
+      if (result === 'applied') attempts = 0;
     } else if (method === 'watch.closed') {
       const frame = params as SessionClosed;
-      if (frame.watch_id === lease.watch.id)
-        close(lease, new RpcError('会话观察已关闭：' + frame.reason, frame.reason));
+      if (frame.watch_id !== lease.watch.id) return;
+      lease.watch = undefined;
+      const error = new RpcError('会话观察已关闭：' + frame.reason, frame.reason);
+      if (frame.reason === 'Overloaded') recover(lease, error);
+      else close(lease, error);
     }
   });
 
@@ -73,7 +102,7 @@ export function bindSession(rpc: RpcClient, target: SessionScope, options: { his
         // even if it is inside the same JSON-RPC envelope as the open reply.
         if (current(lease)) {
           lease.watch = { id: snapshot.watch_id, reader: session.installSnapshot(snapshot) };
-          setOpened(lease.identity);
+          setOpened(++watchEpoch);
         } else closeWatch(lease.identity, snapshot.watch_id);
       });
     }
@@ -84,7 +113,6 @@ export function bindSession(rpc: RpcClient, target: SessionScope, options: { his
       const page = await rpc.call<SessionHistory>('session/history', request);
       if (current(lease) && !lease.closed) reader.installHistory(request, page);
     }
-    if (lease.closed) throw lease.closed;
   }
 
   function loadOlder(place: (apply: () => void) => void) {
@@ -118,19 +146,25 @@ export function bindSession(rpc: RpcClient, target: SessionScope, options: { his
     }
     instance = rpc.instanceId;
     if (connection?.identity !== identity) {
+      clearTimeout(retry);
+      attempts = 0;
       connection = { identity, details: new Map() };
       setFault(undefined);
     }
     const lease = connection;
     if (lease.closed) throw lease.closed;
-    return (lease.opening ??= synchronize(lease).finally(() => {
-      lease.opening = undefined;
-    }));
+    return (lease.opening ??= synchronize(lease)
+      .catch((error: unknown) => {
+        if (current(lease) && !lease.closed) throw error;
+      })
+      .finally(() => {
+        lease.opening = undefined;
+      }));
   }
 
   const detailEpoch = () => {
-    const identity = opened();
-    return visible() && rpc.identity() === identity ? identity : undefined;
+    const epoch = opened();
+    return visible() && connection && current(connection) ? epoch : undefined;
   };
   async function readDetail<K extends ItemDetail['kind']>(
     kind: K,
@@ -274,6 +308,7 @@ export function bindSession(rpc: RpcClient, target: SessionScope, options: { his
     coverage: session.coverage,
     copyAssistant,
     dispose() {
+      clearTimeout(retry);
       unlisten();
       const lease = connection;
       connection = undefined;

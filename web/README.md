@@ -49,7 +49,9 @@ reports appear in the receiving session's queue and Item history.
 [The client](src/session-client.ts) reads confirmed history through the observed
 `history_head` and applies live events in sequence. Keep the fixed upper bound when
 paging backwards. On reconnect, restore the session from the new snapshot and fetch
-the missing interval. Avoid replaying writes. Discard late results from a previous watch.
+the missing interval. A sequence gap or overloaded session watch reopens only that
+watch on a healthy connection, with up to three retries before a further valid batch.
+Access errors and unavailable storage stop recovery. Avoid replaying writes. Discard late results from a previous watch.
 
 [Process groups](src/process-groups.ts) combine adjacent non-body Items.
 While running, the process opens and follows its tail. Scrolling up or selecting text

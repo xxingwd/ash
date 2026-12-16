@@ -259,3 +259,78 @@ it('discards a late item detail after the session watch is disposed', async () =
   socket.respond(null);
   client.disconnect();
 });
+
+it('reopens a gapped watch on the same socket and ignores details from its predecessor', async () => {
+  const { client, socket, session, row } = await openReply();
+  vi.useFakeTimers();
+  const epoch = session.message.epoch()!;
+  const pending = session.message.read(row, epoch, true);
+  const request = socket.sent.at(-1)!;
+  socket.receive({ jsonrpc: '2.0', method: 'watch.events', params: { watch_id: 'w', seq: '2', events: [] } });
+  expect(session.ready()).toBe(false);
+  expect(socket.sent.at(-1)).toMatchObject({ method: 'watch/close', params: { watch_id: 'w' } });
+  socket.respond(null);
+  await vi.advanceTimersByTimeAsync(250);
+  expect(socket.sent.at(-1)).toMatchObject({
+    method: 'watch/open',
+    params: { kind: 'session', session_id: 's', branch_id: 'b' },
+  });
+  socket.respond({
+    watch_id: 'next',
+    seq: '0',
+    live_items: [],
+    state: { session: { id: 's', selected_branch_id: 'b' }, history_head: null, tail_closed: true },
+  });
+  expect(session.ready()).toBe(true);
+  expect(session.message.epoch()).not.toBe(epoch);
+  socket.receive({
+    jsonrpc: '2.0',
+    id: request.id,
+    result: { kind: 'message', item_id: row.id, texts: [{ index: 0, text: 'stale' }] },
+  });
+  await expect(pending).resolves.toBeUndefined();
+  expect(Socket.instances).toHaveLength(1);
+  session.dispose();
+  socket.respond(null);
+  client.disconnect();
+});
+
+it.each(['NotFound', 'Forbidden', 'StorageUnavailable'])(
+  'does not reopen a watch closed for %s',
+  async (reason) => {
+    const { client, socket, session } = await openReply();
+    vi.useFakeTimers();
+    socket.receive({ jsonrpc: '2.0', method: 'watch.closed', params: { watch_id: 'w', reason } });
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(session.fault()?.kind).toBe(reason);
+    expect(socket.sent.filter((request) => request.method === 'watch/open')).toHaveLength(1);
+    session.dispose();
+    client.disconnect();
+  },
+);
+
+it('stops after three overloaded replacements without a valid batch', async () => {
+  const { client, socket, session } = await openReply();
+  vi.useFakeTimers();
+  for (const delay of [250, 500, 1000]) {
+    socket.receive({
+      jsonrpc: '2.0',
+      method: 'watch.closed',
+      params: { watch_id: 'w', reason: 'Overloaded' },
+    });
+    await vi.advanceTimersByTimeAsync(delay);
+    socket.respond({
+      watch_id: 'w',
+      seq: '0',
+      live_items: [],
+      state: { session: { id: 's', selected_branch_id: 'b' }, history_head: null, tail_closed: true },
+    });
+    await vi.advanceTimersByTimeAsync(0);
+  }
+  socket.receive({ jsonrpc: '2.0', method: 'watch.closed', params: { watch_id: 'w', reason: 'Overloaded' } });
+  await vi.advanceTimersByTimeAsync(5000);
+  expect(socket.sent.filter((request) => request.method === 'watch/open')).toHaveLength(4);
+  expect(session.fault()?.kind).toBe('Overloaded');
+  session.dispose();
+  client.disconnect();
+});
