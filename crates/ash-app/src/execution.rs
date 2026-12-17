@@ -1252,7 +1252,7 @@ async fn workspace_source(
                 .query_row(
                     "SELECT p.directory FROM sessions s
              JOIN session_workspaces sw ON sw.session_id=s.id JOIN projects p ON p.id=sw.project_id
-             WHERE s.id=?1 AND s.selected_branch_id=?2 AND s.parent_id IS NULL AND p.archived=0",
+             WHERE s.id=?1 AND s.selected_branch_id=?2 AND p.archived=0",
                     [scope.session_id.to_string(), scope.branch_id.to_string()],
                     |row| row.get::<_, String>(0),
                 )

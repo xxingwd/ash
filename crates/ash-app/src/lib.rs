@@ -1,3 +1,5 @@
+#[cfg(target_os = "linux")]
+mod agent_terminal;
 mod app;
 mod bots;
 

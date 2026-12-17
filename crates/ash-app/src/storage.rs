@@ -177,6 +177,8 @@ impl Database {
 #[derive(Clone)]
 pub(crate) struct Store {
     sender: mpsc::Sender<Job>,
+    #[cfg(target_os = "linux")]
+    pub(crate) agent_terminals: crate::agent_terminal::AgentTerminalSessions,
     pub(crate) input_changes: Arc<dispatch::InputChanges>,
     pub(crate) drain_waits: Arc<dispatch::DrainWaits>,
     pub(crate) schedule_tokens:
@@ -249,6 +251,8 @@ impl Store {
     fn from_worker(sender: mpsc::Sender<Job>, database: Database) -> Self {
         Self {
             sender,
+            #[cfg(target_os = "linux")]
+            agent_terminals: Default::default(),
             input_changes: Default::default(),
             drain_waits: Default::default(),
 
@@ -550,4 +554,45 @@ fn set_session_archived_in(
     .map_err(db)?
     .ok_or(AppError::Conflict)?;
     Ok(revision)
+}
+
+#[cfg(target_os = "linux")]
+impl Store {
+    pub(crate) async fn reserve_agent_terminal(
+        &self,
+        context: ash_core::ToolContext,
+        log_root: PathBuf,
+        launch_shell: Arc<Path>,
+    ) -> std::result::Result<crate::agent_terminal::Registration, ash_core::ToolError> {
+        let store = self.clone();
+        self.writer_call(move |c, owners| {
+            let flags = store.control.read();
+            let session = get_session(c, context.session_id)?;
+            if flags.shutdown || flags.is_stopping(&session) || context.cancellation.is_cancelled()
+            {
+                return Err(ash_core::AshError::Cancelled);
+            }
+            let owner = owners
+                .sessions()?
+                .active
+                .get(&session.id)
+                .ok_or(AppError::Forbidden)?;
+            if owner
+                .publication
+                .execution()
+                .map(|e| ash_core::TurnId::from(e.0))
+                != Some(context.turn_id)
+            {
+                return Err(AppError::Forbidden.into());
+            }
+            Ok(store
+                .agent_terminals
+                .reserve(session.id, session.root_id, &log_root, launch_shell))
+        })
+        .await
+        .map_err(|error| match error {
+            ash_core::AshError::Cancelled => ash_core::ToolError::Cancelled,
+            other => ash_core::ToolError::Execution(other.to_string()),
+        })?
+    }
 }

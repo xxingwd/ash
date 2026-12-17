@@ -111,6 +111,10 @@ impl Runtime {
             }
         }
 
+        #[cfg(target_os = "linux")]
+        if !crate::agent_terminal::wait_cleanup(self.store.agent_terminals.cancel_all()).await {
+            tracing::warn!("private terminal cleanup is still in progress during shutdown");
+        }
         self.resources.close().await;
         let _model_save = self.store.model_save.lock().await;
         let closed = self.store.close().await;
@@ -274,6 +278,8 @@ impl Runtime {
     }
 
     fn track_stop(&mut self, id: SessionId) {
+        #[cfg(target_os = "linux")]
+        self.store.agent_terminals.cancel_scope(id);
         self.bot_schedules.cancel_bot(id);
         self.background.cancel_scope(id);
         self.stopping.insert(id);
@@ -297,6 +303,12 @@ impl Runtime {
                 continue;
             }
 
+            #[cfg(target_os = "linux")]
+            if !crate::agent_terminal::wait_cleanup(self.store.agent_terminals.cancel_scope(scope))
+                .await
+            {
+                tracing::warn!(%scope,"private terminal cleanup is still in progress during stop");
+            }
             let completion = self.clear_stop(scope);
             self.complete_stop(scope, completion);
         }
@@ -360,6 +372,8 @@ impl Runtime {
         if reply.is_some() {
             self.shutdown_reply = reply;
         }
+        #[cfg(target_os = "linux")]
+        self.store.agent_terminals.cancel_all();
         self.bot_schedules.cancel_all();
         self.background.cancel_all();
         for (_, _, cancellation) in self.execution_scopes() {

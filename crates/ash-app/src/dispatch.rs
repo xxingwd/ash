@@ -160,13 +160,16 @@ impl Runtime {
         } = dispatch;
         let route = session.config.model.to_string();
         let bot = self.store.is_bot_root(session.root_id).await?;
-        let ordinary = !bot && session.parent_id.is_none();
+        let ordinary = session.parent_id.is_none() && !bot;
         let tool = if ordinary {
             self.model.tool.clone()
         } else {
             None
         };
-        let workspace_context = if ordinary {
+        let workspace_context = if ordinary
+            || (session.parent_id.is_some()
+                && matches!(self.model.workspace_context, WorkspaceContext::Configured))
+        {
             self.model.workspace_context
         } else {
             WorkspaceContext::Disabled
@@ -184,20 +187,30 @@ impl Runtime {
         } else {
             None
         };
-        let configured_sources =
-            if matches!(workspace_context, WorkspaceContext::Configured) && !bot {
-                let directory = self.store.workspace(session.id).await?.directory;
-                let prompt =
-                    tokio::task::spawn_blocking(move || ash_agent::PromptContext::load(&directory))
-                        .await
-                        .map_err(|error| AshError::Config(error.into()))??;
-                Some(
-                    self.resources
-                        .item_sources(session.config.profile.as_ref(), prompt),
-                )
-            } else {
-                None
-            };
+        let configured_sources = if matches!(workspace_context, WorkspaceContext::Configured) {
+            let directory = self.store.workspace(session.id).await?.directory;
+            let builtins = self.resources.has_builtin_extensions();
+            let (prompt, tools) = tokio::task::spawn_blocking(move || -> Result<_> {
+                let prompt = ash_agent::PromptContext::load(&directory)?;
+                let tools = if builtins {
+                    ash_tools::tools(directory)?
+                } else {
+                    Vec::new()
+                };
+                Ok((prompt, tools))
+            })
+            .await
+            .map_err(|error| AshError::Config(error.into()))??;
+            Some(self.resources.item_sources(
+                session.config.profile.as_ref(),
+                prompt,
+                tools,
+                #[cfg(target_os = "linux")]
+                &self.store,
+            ))
+        } else {
+            None
+        };
         let workspace_context =
             if configured_sources.is_some() && !self.resources.has_builtin_extensions() {
                 WorkspaceContext::Disabled
@@ -235,7 +248,7 @@ impl Runtime {
         let request = ExecutionRequest {
             root_id: session.root_id,
             route,
-            config: if bot {
+            config: if bot && session.parent_id.is_none() {
                 ash_agent::AgentConfig::new(session.config.model, None, None)
             } else {
                 session.config

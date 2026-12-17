@@ -113,18 +113,35 @@ impl Resources {
         &self,
         profile: Option<&Profile>,
         prompt: ash_agent::PromptContext,
+        mut tools: Vec<Arc<dyn Tool>>,
+        #[cfg(target_os = "linux")] store: &crate::storage::Store,
     ) -> crate::execution::ConfiguredSources {
         use crate::extensions::Revalidate;
         let mut extensions: Vec<Arc<dyn Extension>> = Vec::new();
         if let Some(builtins) = &self.builtins {
+            #[cfg(target_os = "linux")]
+            if profile.and_then(Profile::tools).is_none_or(|names| {
+                names
+                    .iter()
+                    .any(|name| crate::agent_terminal::NAMES.contains(&name.as_str()))
+            }) {
+                extensions.push(Arc::new(
+                    crate::agent_terminal::AgentTerminalExtension::new(
+                        store.clone(),
+                        prompt.working_directory().to_path_buf(),
+                        &self.config.data_dir,
+                    ),
+                ));
+            }
             extensions.push(Arc::new(Revalidate(builtins.skills.with_profile(profile))));
             extensions.push(Arc::new(Revalidate(builtins.mcp.with_profile(profile))));
         }
         extensions.extend(self.extensions.iter().cloned());
+        tools.extend(self.tools.iter().cloned());
         crate::execution::ConfiguredSources {
             prompt,
             extensions,
-            tools: self.tools.clone(),
+            tools,
         }
     }
 

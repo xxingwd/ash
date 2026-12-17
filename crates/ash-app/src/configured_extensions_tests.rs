@@ -163,7 +163,24 @@ async fn fixture(home: &Path) {
         panic!("expected five model requests");
     };
     assert!(system(first).contains(SKILL), "skill was not advertised");
-    assert!(has_tool(first, "skill"));
+    for name in [
+        "read",
+        "glob",
+        "grep",
+        "edit",
+        "write",
+        "bash",
+        "webfetch",
+        "skill",
+        "spawn_agent",
+        "send_message",
+    ] {
+        assert!(has_tool(first, name), "missing {name}");
+    }
+    #[cfg(target_os = "linux")]
+    for name in ["terminal_exec", "terminal_list", "terminal_close"] {
+        assert!(has_tool(first, name), "missing {name}");
+    }
     assert!(has_tool(first, "mcp_search") && has_tool(first, "mcp_call"));
     assert!(tool_result(after_skill, "skill-call").contains(SKILL_RESULT));
     assert!(tool_result(after_search, "search-call").contains(MCP_TOOL));

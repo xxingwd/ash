@@ -205,7 +205,9 @@ pub(super) fn update(
     }
     if archived {
         let active: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sessions WHERE project_id=?1 AND execution_id IS NOT NULL)",
+            "SELECT EXISTS(SELECT 1 FROM sessions WHERE project_id=?1 AND execution_id IS NOT NULL)
+             OR EXISTS(SELECT 1 FROM session_workspaces w JOIN sessions s ON s.id=w.session_id
+                       WHERE w.project_id=?1 AND s.execution_id IS NOT NULL)",
             [id.to_string()],
             |row| row.get(0),
         ).map_err(db)?;
@@ -348,6 +350,8 @@ impl super::Store {
             + Send
             + 'static,
     ) -> Result<T> {
+        #[cfg(target_os = "linux")]
+        let terminals = self.agent_terminals.clone();
         let control = self.control.clone();
         self.writer_call(move |c, owners| {
             let _permit = permit;
@@ -359,6 +363,8 @@ impl super::Store {
             catalog.lock().check_valid()?;
             let owners = owners.sessions()?;
             let tx = c.transaction().map_err(db)?;
+            #[cfg(target_os = "linux")]
+            let mut external = Vec::new();
             let staged = (|| {
                 let has_running_tasks = |id| {
                     owners
@@ -375,6 +381,13 @@ impl super::Store {
                 let mut removed = Vec::new();
                 if let Some((project, archived)) = changed.project_visibility {
                     if archived {
+                        #[cfg(target_os = "linux")]
+                        {
+                            external = query(&tx,
+                                "SELECT w.session_id FROM session_workspaces w JOIN sessions s ON s.id=w.session_id
+                                 WHERE w.project_id=?1 AND s.project_id<>?1",
+                                [project.to_string()], |row| id(row, "session_id"))?;
+                        }
                         removed = query(
                             &tx,
                             "SELECT id FROM sessions WHERE project_id=?1 ORDER BY id",
@@ -424,6 +437,10 @@ impl super::Store {
             })();
             match super::commit_staged(tx, staged) {
                 Ok((value, projects, added, removed, archives, plans, summaries)) => {
+                    #[cfg(target_os = "linux")]
+                    if !removed.is_empty() || !external.is_empty() {
+                        terminals.cancel_owners(&removed.iter().copied().chain(external).collect());
+                    }
                     if archives || !removed.is_empty() || !added.is_empty() {
                         let mut publication = catalog.lock();
                         for id in removed
@@ -619,76 +636,88 @@ impl super::Store {
     }
 
     pub(crate) async fn delete_session(&self, id: SessionId, expected: u64) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        let terminals = self.agent_terminals.clone();
         let control = self.control.clone();
-        self.writer_call(move |c, owners| {
-            let flags = control.read();
-            if flags.shutdown {
-                return Err(AppError::StorageUnavailable.into());
-            }
-            let catalog = owners.catalog()?;
-            catalog.lock().check_valid()?;
-            let owners = owners.sessions()?;
-            let tx = c.transaction().map_err(db)?;
-            let mut affected = vec![id];
-            let staged = (|| {
-                let root = get_session(&tx, id)?;
-                if !archive_eligible(&tx, root.clone())? {
-                    return Err(AppError::Forbidden.into());
+        let _cleanup = self
+            .writer_call(move |c, owners| {
+                let flags = control.read();
+                if flags.shutdown {
+                    return Err(AppError::StorageUnavailable.into());
                 }
-                if root.revision != expected {
-                    return Err(AppError::Conflict.into());
-                }
-                let members = session_controls::members(&tx, &[id])?;
-                affected.extend(members.keys().copied().filter(|member| *member != id));
-                for (&member, &active) in &members {
-                    let session = if member == id {
-                        root.clone()
-                    } else {
-                        get_session(&tx, member)?
-                    };
-                    if member != id && bots::bot_enabled(&tx, member)?.is_some() {
+                let catalog = owners.catalog()?;
+                catalog.lock().check_valid()?;
+                let owners = owners.sessions()?;
+                let tx = c.transaction().map_err(db)?;
+                let mut affected = vec![id];
+                let staged = (|| {
+                    let root = get_session(&tx, id)?;
+                    if !archive_eligible(&tx, root.clone())? {
                         return Err(AppError::Forbidden.into());
                     }
-                    let owner = owners.load(&tx, session_access::scope(&session))?;
-                    owner.check_scope(session_access::scope(&session))?;
-                    owner.publication.check_valid()?;
-                    if active
-                        || flags.is_stopping(&session)
-                        || owner.publication.has_running_tasks()
-                    {
-                        return Err(AppError::Busy.into());
+                    if root.revision != expected {
+                        return Err(AppError::Conflict.into());
                     }
-                }
-                let archives_invalidated = root.archived;
-                session_retirement::retire_history_tree(&tx, id, &affected)?;
-                Ok(archives_invalidated)
-            })();
-            match commit_staged(tx, staged) {
-                Ok(archives) => {
-                    catalog
-                        .lock()
-                        .visibility(None, vec![], affected.clone(), archives);
-                    for id in affected {
-                        if let Some(mut owner) = owners.remove(&id) {
-                            owner.publication.deleted();
+                    let members = session_controls::members(&tx, &[id])?;
+                    affected.extend(members.keys().copied().filter(|member| *member != id));
+                    for (&member, &active) in &members {
+                        let session = if member == id {
+                            root.clone()
+                        } else {
+                            get_session(&tx, member)?
+                        };
+                        if member != id && bots::bot_enabled(&tx, member)?.is_some() {
+                            return Err(AppError::Forbidden.into());
+                        }
+                        let owner = owners.load(&tx, session_access::scope(&session))?;
+                        owner.check_scope(session_access::scope(&session))?;
+                        owner.publication.check_valid()?;
+                        if active
+                            || flags.is_stopping(&session)
+                            || owner.publication.has_running_tasks()
+                        {
+                            return Err(AppError::Busy.into());
                         }
                     }
-                    Ok(())
-                }
-                Err(error) => {
-                    if matches!(error, AshError::App(AppError::OutcomeUnknown)) {
+                    let archives_invalidated = root.archived;
+                    session_retirement::retire_history_tree(&tx, id, &affected)?;
+                    Ok(archives_invalidated)
+                })();
+                match commit_staged(tx, staged) {
+                    Ok(archives) => {
+                        catalog
+                            .lock()
+                            .visibility(None, vec![], affected.clone(), archives);
                         for id in affected {
-                            if let Some(owner) = owners.active.get_mut(&id) {
-                                owner.publication.invalidate();
+                            if let Some(mut owner) = owners.remove(&id) {
+                                owner.publication.deleted();
                             }
                         }
-                        catalog.lock().invalidate();
+                        #[cfg(target_os = "linux")]
+                        let cleanup = terminals.cancel_scope(id);
+                        #[cfg(not(target_os = "linux"))]
+                        let cleanup = ();
+                        Ok(cleanup)
                     }
-                    Err(error)
+                    Err(error) => {
+                        if matches!(error, AshError::App(AppError::OutcomeUnknown)) {
+                            for id in affected {
+                                if let Some(owner) = owners.active.get_mut(&id) {
+                                    owner.publication.invalidate();
+                                }
+                            }
+                            catalog.lock().invalidate();
+                        }
+                        Err(error)
+                    }
                 }
-            }
-        })
-        .await
+            })
+            .await?;
+        #[cfg(target_os = "linux")]
+        if !crate::agent_terminal::wait_cleanup(_cleanup).await {
+            tracing::warn!(%id,"private terminal cleanup is still in progress after deletion");
+        }
+        Ok(())
     }
 
     pub(crate) async fn rename_session(

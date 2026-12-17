@@ -433,6 +433,11 @@ fn validate_record(record: &ContextRecord, baseline: bool) -> Result<()> {
         | ContextUpdate::McpCatalog { .. }
         | ContextUpdate::Environment { .. } => Ok(()),
         ContextUpdate::Section { source, key, .. }
+            if source == "agent_terminal" && key == "launch_shell" =>
+        {
+            Ok(())
+        }
+        ContextUpdate::Section { source, key, .. }
             if key == "guidance"
                 && (source == "skills"
                     || baseline

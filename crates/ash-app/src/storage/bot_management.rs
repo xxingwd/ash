@@ -275,6 +275,8 @@ impl Store {
             }
             let members = session_controls::members(&tx, &[id])?;
             session_controls::load_members(&tx,owners, members.keys().copied())?;
+            #[cfg(target_os = "linux")]
+            let mut revoked = Vec::new();
             let staged = (|| {
                 let (enabled, resume, stop) = match mutation {
                     BotMutation::Enable(enabled) => {
@@ -305,6 +307,8 @@ impl Store {
                         child_owner.stage_pause(&tx)?
                     } else if !collaboration::workspace_permitted(&tx, &session, workspaces::project_in(&tx, child)?)? {
                         if active || child_owner.publication.has_running_tasks() { return Err(AppError::Busy.into()); }
+                        #[cfg(target_os = "linux")]
+                        revoked.push(child);
                         child_owner.stage_pause(&tx)?
                     } else if resume && collaboration::eligible_member(&tx, &child_session, &route)? {
                         if flags.is_stopping(&child_session) { return Err(AppError::Busy.into()); }
@@ -327,6 +331,8 @@ impl Store {
                     }
                 }
             })?;
+            #[cfg(target_os = "linux")]
+            for child in revoked { store.agent_terminals.cancel_scope(child); }
             for (owner, plan) in plans {
                 owners.active.get_mut(&owner).ok_or(AppError::StorageUnavailable)?.publication.publish(plan);
             }

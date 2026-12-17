@@ -79,6 +79,8 @@ impl Store {
             })();
             match commit_staged(tx, staged) {
                 Ok(()) => {
+#[cfg(target_os="linux")]
+store.agent_terminals.cancel_scope(id);
                     for id in affected {
                         if let Some(mut owner) = owners.remove(&id) {
                             owner.publication.deleted();
