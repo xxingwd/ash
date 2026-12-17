@@ -1515,6 +1515,21 @@ async fn catalog_wire_scale() {
         start.elapsed()
     );
     let value: Value = serde_json::from_str(&frame.text).unwrap();
+    let start = std::time::Instant::now();
+    let encoded = serde_json::to_vec(&value).unwrap();
+    eprintln!(
+        "catalog JSON encoding {:?}, {} bytes",
+        start.elapsed(),
+        encoded.len()
+    );
+    let mut fields = std::collections::BTreeMap::<_, usize>::new();
+    for row in value["result"]["sessions"].as_array().unwrap() {
+        for (name, field) in row.as_object().unwrap() {
+            *fields.entry(name).or_default() +=
+                name.len() + 4 + serde_json::to_vec(field).unwrap().len();
+        }
+    }
+    eprintln!("catalog field bytes {fields:?}");
     assert_eq!(
         value["result"]["sessions"].as_array().unwrap().len(),
         10_000

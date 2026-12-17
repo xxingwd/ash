@@ -1428,6 +1428,8 @@ pub(super) async fn handle(
             Open::Catalog => {
                 let opening = app.open_catalog().await.map_err(business)?;
                 let snapshot = opening.snapshot();
+                #[cfg(test)]
+                let started = std::time::Instant::now();
                 let result = value(CatalogSnapshot {
                     head: WatchHead::new(snapshot.watch_id, 0),
                     projects: &snapshot.projects,
@@ -1442,6 +1444,10 @@ pub(super) async fn handle(
                         .map(|row| row.as_ref().into())
                         .collect(),
                 })?;
+                #[cfg(test)]
+                if snapshot.sessions.len() >= 10_000 {
+                    eprintln!("catalog RPC value {:?}", started.elapsed());
+                }
                 Ok((result, Some(Opening::Catalog(opening))))
             }
             Open::Session {

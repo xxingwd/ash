@@ -116,6 +116,8 @@ fn rows(
     // Match root_setup, managed_root and attached_member. A Web bot has
     // a separate directory entry and never exposes children here.
     let fields = summary::FIELDS;
+    #[cfg(test)]
+    let started = std::time::Instant::now();
     let mut stmt=c.prepare_cached(&format!("SELECT {fields},
         bot.session_id IS NOT NULL AS is_bot,
         imported.child_id IS NOT NULL AS imported
@@ -139,7 +141,11 @@ fn rows(
         ORDER BY s.id")).map_err(db)?;
     let mut query = stmt.query(rusqlite::params_from_iter(value)).map_err(db)?;
     let mut rows = Rows::default();
+    #[cfg(test)]
+    let mut assembly = std::time::Duration::ZERO;
     while let Some(row) = query.next().map_err(db)? {
+        #[cfg(test)]
+        let row_started = std::time::Instant::now();
         let session = super::session(row).map_err(db)?;
         if !super::collaboration::member_config(&session, row.get("imported").map_err(db)?) {
             continue;
@@ -160,6 +166,18 @@ fn rows(
         } else {
             rows.sessions.push(summary);
         }
+        #[cfg(test)]
+        {
+            assembly += row_started.elapsed();
+        }
+    }
+    #[cfg(test)]
+    if rows.sessions.len() >= 10_000 {
+        eprintln!(
+            "catalog SQL {:?}, assembly {:?}",
+            started.elapsed() - assembly,
+            assembly
+        );
     }
     Ok(rows)
 }
