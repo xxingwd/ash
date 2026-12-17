@@ -313,7 +313,7 @@ async fn catalog_snapshot_is_independent_of_mailbox_batch_size() {
 }
 
 #[tokio::test]
-async fn catalog_reads_two_lists_and_delivers_a_concurrent_commit_once() {
+async fn catalog_shares_two_queries_across_adjacent_opens_and_stops_at_a_write() {
     use crate::session_publication::{CatalogEvent, Delivery};
     use rusqlite::trace::{TraceEvent, TraceEventCodes};
     thread_local! {static READS:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};}
@@ -335,7 +335,7 @@ async fn catalog_reads_two_lists_and_delivers_a_concurrent_commit_once() {
         })
         .await
         .unwrap();
-    let first = store.open_catalog().await.unwrap();
+    let initial = store.open_catalog().await.unwrap();
     let reads = store
         .call(|c| {
             c.trace_v2(TraceEventCodes::empty(), None);
@@ -344,12 +344,26 @@ async fn catalog_reads_two_lists_and_delivers_a_concurrent_commit_once() {
         .await
         .unwrap();
     assert_eq!(reads, 2);
-    let (second, write) = tokio::join!(
+    drop(initial);
+    // Hold the writer until both opens, the edit and a third open are queued.
+    let (resume, paused) = std::sync::mpsc::channel();
+    let (barrier, first, second, write, third, ()) = tokio::join!(biased;
+        store.call(move |_| paused.recv().map_err(db)),
         store.open_catalog(),
-        store.rename_session(id, "edited".into(), 0, None)
+        store.open_catalog(),
+        store.rename_session(id, "edited".into(), 0, None),
+        store.open_catalog(),
+        async { resume.send(()).unwrap() },
     );
+    barrier.unwrap();
     write.unwrap();
-    for opening in [first, second.unwrap(), store.open_catalog().await.unwrap()] {
+    let (first, second, third) = (first.unwrap(), second.unwrap(), third.unwrap());
+    assert_ne!(first.snapshot().watch_id, second.snapshot().watch_id);
+    assert!(Arc::ptr_eq(
+        &first.snapshot().sessions[0],
+        &second.snapshot().sessions[0]
+    ));
+    for (opening, expected) in [(first, 0), (second, 0), (third, 1)] {
         let revision = opening
             .snapshot()
             .sessions
@@ -358,6 +372,7 @@ async fn catalog_reads_two_lists_and_delivers_a_concurrent_commit_once() {
             .unwrap()
             .session
             .revision;
+        assert_eq!(revision, expected);
         let mut watch = opening.start_after_snapshot();
         if revision == 0 {
             let Some(Delivery::Batch(batch)) =
@@ -370,8 +385,6 @@ async fn catalog_reads_two_lists_and_delivers_a_concurrent_commit_once() {
             assert!(
                 matches!(&batch.events[..],[CatalogEvent::SessionsUpdated{sessions,..}] if sessions.len()==1 && sessions[0].session.revision==1)
             );
-        } else {
-            assert_eq!(revision, 1);
         }
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(20), watch.recv())

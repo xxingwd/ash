@@ -194,16 +194,15 @@ impl super::startup::Sessions {
 
 impl Store {
     pub(crate) async fn open_catalog(&self) -> Result<crate::session_publication::OpeningCatalog> {
-        let control = self.control.clone();
-        let mut opening = self
-            .writer_call(move |c, owners| {
-                let flags = control.read();
-                if flags.shutdown {
-                    return Err(AppError::StorageUnavailable.into());
-                }
-                super::catalog::open(c, owners, &flags)
+        let (reply, result) = tokio::sync::oneshot::channel();
+        self.sender
+            .send(super::Job::OpenCatalog {
+                control: self.control.clone(),
+                reply,
             })
-            .await?;
+            .await
+            .map_err(|_| AppError::StorageUnavailable)?;
+        let mut opening = result.await.map_err(|_| AppError::StorageUnavailable)??;
         self.release_on_drop(&mut opening.stream);
         Ok(opening)
     }

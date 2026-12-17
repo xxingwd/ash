@@ -26,6 +26,7 @@ pub enum CatalogEvent {
     },
 }
 
+#[derive(Clone)]
 pub struct CatalogSnapshot {
     pub watch_id: WatchId,
     pub projects: Arc<[Project]>,
@@ -97,11 +98,7 @@ impl CatalogPublication {
         if bytes > MAX_CATALOG_BYTES {
             return Err(AppError::PayloadTooLarge);
         }
-        let stream = register(&mut self.watches)?;
-        if self.watches.len() == 1 {
-            self.visible = sessions.iter().map(|r| r.session.id).collect();
-            self.bots = bots.iter().map(|r| r.session.id).collect();
-        }
+        let stream = self.subscribe(&sessions, &bots)?;
         Ok(OpeningCatalog {
             snapshot: CatalogSnapshot {
                 watch_id: stream.watch_id,
@@ -111,6 +108,31 @@ impl CatalogPublication {
             },
             stream,
         })
+    }
+
+    pub(crate) fn reopen(&mut self, snapshot: &CatalogSnapshot) -> Result<OpeningCatalog> {
+        self.check_valid()?;
+        let stream = self.subscribe(&snapshot.sessions, &snapshot.bots)?;
+        Ok(OpeningCatalog {
+            snapshot: CatalogSnapshot {
+                watch_id: stream.watch_id,
+                ..snapshot.clone()
+            },
+            stream,
+        })
+    }
+
+    fn subscribe(
+        &mut self,
+        sessions: &[Arc<SessionSummary>],
+        bots: &[Arc<SessionSummary>],
+    ) -> Result<Watch<CatalogEvent>> {
+        let stream = register(&mut self.watches)?;
+        if self.watches.len() == 1 {
+            self.visible = sessions.iter().map(|r| r.session.id).collect();
+            self.bots = bots.iter().map(|r| r.session.id).collect();
+        }
+        Ok(stream)
     }
 
     pub(crate) fn mark_detail(&mut self, id: SessionId) {

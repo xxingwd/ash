@@ -19,7 +19,7 @@ mod session_retirement;
 mod startup;
 mod workspaces;
 pub(crate) mod write;
-use crate::{Project, Session};
+use crate::{session_publication::OpeningCatalog, Project, Session};
 use ash_core::{AppError, AshError, BranchId, ProjectId, SessionId};
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::{de::DeserializeOwned, Serialize};
@@ -110,6 +110,10 @@ fn session(row: &Row<'_>) -> rusqlite::Result<Session> {
 type Work = Box<dyn FnOnce(&mut Connection, &mut startup::Owners) + Send>;
 enum Job {
     Run(Work),
+    OpenCatalog {
+        control: Arc<parking_lot::RwLock<LiveControl>>,
+        reply: oneshot::Sender<Result<OpeningCatalog>>,
+    },
     Close(oneshot::Sender<()>),
 }
 fn run_jobs(
@@ -117,8 +121,35 @@ fn run_jobs(
     mut receiver: mpsc::Receiver<Job>,
 ) -> Option<oneshot::Sender<()>> {
     let mut owners = startup::Owners::default();
+    let mut next = None;
     loop {
-        match receiver.blocking_recv() {
+        match next.take().or_else(|| receiver.blocking_recv()) {
+            Some(Job::OpenCatalog { control, reply }) => {
+                let flags = control.read();
+                if flags.shutdown {
+                    let _ = reply.send(Err(AppError::StorageUnavailable.into()));
+                    continue;
+                }
+                let opening = catalog::open(connection, &mut owners, &flags);
+                // Only adjacent opens share this cut. Never look past a write or
+                // wait for another request while holding the stop barrier.
+                if let Ok(first) = &opening {
+                    for _ in 0..receiver.len() {
+                        let Ok(job) = receiver.try_recv() else { break };
+                        let Job::OpenCatalog { reply, .. } = job else {
+                            next = Some(job);
+                            break;
+                        };
+                        let result = owners.catalog().and_then(|catalog| {
+                            catalog.lock().reopen(first.snapshot()).map_err(Into::into)
+                        });
+                        let _ = reply.send(result);
+                    }
+                }
+                drop(flags);
+                owners.flush_detail(connection, &control);
+                let _ = reply.send(opening);
+            }
             Some(Job::Run(work)) => {
                 work(connection, &mut owners);
                 if !connection.is_autocommit() {
