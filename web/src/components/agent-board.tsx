@@ -2,7 +2,7 @@ import { preserveListMoves } from '../list-moves';
 import { TextField } from '@kobalte/core/text-field';
 import { Button } from '@kobalte/core/button';
 import { createMemo, createSignal, For, Show, type Accessor } from 'solid-js';
-import { boardCardStatus, filterAgents, type BoardFilters as Filters } from '../board';
+import { boardCardStatus, filterAgents, type BoardFilters as Filters, type BoardSession } from '../board';
 import { boardFilters, boardStatus, boardStatuses, saveBoardFilters } from '../pane-state';
 import { projectName, visibleSessionIds } from '../store';
 import type { SessionWorkspace } from '../session-workspace';
@@ -73,32 +73,31 @@ function AgentBoard(props: {
     /* Reading position is optional when browser storage is unavailable. */
   }
   const projects = createMemo(() => workspace.projects().filter((project) => !project.archived));
-  const ids = createMemo(() => {
+  const rows = createMemo(() => {
     const active = new Set(projects().map((project) => project.id));
     const state = filters();
     const projectId = state.projectId && active.has(state.projectId) ? state.projectId : null;
     if (!state.showChildren && state.status === 'all' && !state.query.trim())
       return workspace
         .directory()
-        .roots.filter((row) => (projectId ? row.project_id === projectId : active.has(row.project_id)))
-        .map((row) => row.id);
+        .roots.filter((row) => (projectId ? row.project_id === projectId : active.has(row.project_id)));
     return filterAgents(
-      workspace.sessions().filter((row) => active.has(row.project_id)),
+      workspace.boardSessions().filter((row) => active.has(row.project_id)),
       { ...state, projectId },
     );
   });
   const pending = () => !workspace.ready();
-  const loading = createDelayedLoading(() => pending() && !workspace.alert() && !ids().length);
-  const ticking = createMemo(() => ids().some((id) => !!workspace.lookup(id)?.active_started_at));
+  const loading = createDelayedLoading(() => pending() && !workspace.alert() && !rows().length);
+  const ticking = createMemo(() => rows().some((row) => !!row.active_started_at));
   const now = createClock(ticking);
   return (
     <section class="board-list" aria-label="看板">
       <header class="board-header">
         <SidebarToggle side="left" />
         <h1>看板</h1>
-        <Show when={ids().length || !pending()}>
-          <span class="board-count" aria-label={`${ids().length} 个 Agent`}>
-            {ids().length}
+        <Show when={rows().length || !pending()}>
+          <span class="board-count" aria-label={`${rows().length} 个 Agent`}>
+            {rows().length}
           </span>
         </Show>
         <Show when={pending() && workspace.alert()}>
@@ -121,7 +120,7 @@ function AgentBoard(props: {
         }}
         position={position}
       >
-        <Show when={!ids().length}>
+        <Show when={!rows().length}>
           <Show
             when={!pending()}
             fallback={
@@ -136,7 +135,7 @@ function AgentBoard(props: {
           </Show>
         </Show>
         <BoardGroups
-          ids={ids()}
+          rows={rows()}
           now={now}
           workspace={workspace}
           filters={filters}
@@ -153,7 +152,7 @@ function AgentBoard(props: {
 
 function BoardGroups(props: {
   preview: (path: string) => void;
-  ids: string[];
+  rows: readonly Pick<BoardSession, 'id' | 'project_id' | 'status'>[];
   now: Accessor<number>;
   workspace: SessionWorkspace;
   filters: Accessor<Filters>;
@@ -165,16 +164,18 @@ function BoardGroups(props: {
   const range = createSessionLimit();
   const selected = props.workspace.sessionId;
   const children = () => props.workspace.directory().children;
-  const recent = () => visibleSessionIds(props.ids, range.limit(), selected() ?? null);
-  const running = (ids: readonly string[]) =>
-    ids.filter((id) => props.workspace.lookup(id)?.status !== 'idle').length;
+  const ids = createMemo(() => props.rows.map((row) => row.id));
+  const recent = () => visibleSessionIds(ids(), range.limit(), selected() ?? null);
   const byProject = createMemo(() => {
-    const groups = new Map<string, string[]>();
-    for (const id of props.ids) {
-      const project = props.workspace.lookup(id)!.project_id;
-      const group = groups.get(project);
-      if (group) group.push(id);
-      else groups.set(project, [id]);
+    const groups = new Map<string, { ids: string[]; running: number }>();
+    for (const row of props.rows) {
+      let group = groups.get(row.project_id);
+      if (!group) {
+        group = { ids: [], running: 0 };
+        groups.set(row.project_id, group);
+      }
+      group.ids.push(row.id);
+      if (row.status !== 'idle') group.running++;
     }
     return groups;
   });
@@ -211,19 +212,19 @@ function BoardGroups(props: {
   };
   return (
     <div ref={preserveListMoves}>
-      <Show when={props.ids.length}>
+      <Show when={ids().length}>
         <SessionGroup
           preference="ash.board.recent.collapsed"
           title="最近"
           icon={<Icon name="message" />}
           onCollapse={range.reset}
-          running={running(props.ids)}
-          unread={props.ids.filter(props.unread).length}
+          running={props.rows.filter((row) => row.status !== 'idle').length}
+          unread={ids().filter(props.unread).length}
         >
           <div ref={preserveListMoves} class="agent-cards" data-board-recent>
             <For each={recent()}>{card}</For>
           </div>
-          <Show when={recent().length < props.ids.length}>
+          <Show when={recent().length < ids().length}>
             <Button class="more-sessions" onClick={range.more}>
               更多会话
             </Button>
@@ -234,7 +235,7 @@ function BoardGroups(props: {
         {(id) => {
           const range = createSessionLimit();
           const project = () => props.projects().find((row) => row.id === id)!;
-          const ids = () => byProject().get(id) ?? [];
+          const ids = () => byProject().get(id)?.ids ?? [];
           const visible = () => visibleSessionIds(ids(), range.limit(), selected() ?? null);
           return (
             <SessionGroup
@@ -259,7 +260,7 @@ function BoardGroups(props: {
                   <Icon name="plus" />
                 </IconButton>
               }
-              running={running(ids())}
+              running={byProject().get(id)?.running ?? 0}
               unread={ids().filter(props.unread).length}
             >
               <div ref={preserveListMoves} class="agent-cards" data-board-project={id}>

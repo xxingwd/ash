@@ -297,3 +297,67 @@ it('updates summaries without reordering until membership or ordering changes', 
     }
   });
 });
+
+it('invalidates only the changed row and the views that use its changed fields', async () => {
+  const rpc = new Connection();
+  const catalog = bindCatalog(rpc);
+  const opening = catalog.open();
+  rpc.requests[0].reply(seed());
+  await opening;
+  createRoot((dispose) => {
+    try {
+      const seen: (SessionSummary | undefined)[] = [];
+      const other = vi.fn();
+      const labels = vi.fn();
+      const board = vi.fn();
+      createComputed(() => seen.push(catalog.session(first.id)));
+      createComputed(() => other(catalog.session(second.id)));
+      createComputed(() => labels(catalog.sessionLabels()));
+      createComputed(() => board(catalog.boardSessions()));
+      let seq = 0;
+      const send = (row?: SessionSummary) =>
+        rpc.catalog({
+          watch_id: 'catalog',
+          seq: String(++seq),
+          events: [
+            {
+              type: 'sessions.updated',
+              removed: row ? [] : [first.id],
+              sessions: row ? [structuredClone(row)] : [],
+            },
+          ],
+        });
+      const used = { ...first, usage: { ...first.usage, input_tokens: 7 } };
+      send(used);
+      expect(seen).toEqual([first, used]);
+      expect(board).toHaveBeenCalledTimes(1);
+      expect(labels).toHaveBeenCalledTimes(1);
+      send({ ...used, current_step: null });
+      expect(board).toHaveBeenCalledTimes(2);
+      expect(labels).toHaveBeenCalledTimes(1);
+      send({ ...used, title: 'Edited' });
+      expect(board).toHaveBeenCalledTimes(3);
+      expect(labels).toHaveBeenCalledTimes(2);
+      send();
+      expect(seen.at(-1)).toBeUndefined();
+      send(first);
+      expect(seen.at(-1)).toEqual(first);
+      expect(other).toHaveBeenCalledTimes(1);
+      rpc.instanceId = 'other';
+      rpc.epoch++;
+      expect(catalog.sessionLabels()).toEqual([]);
+      expect(catalog.boardSessions()).toEqual([]);
+      const next = { ...first, title: 'From another instance' };
+      void catalog.open();
+      seq = 0;
+      rpc.requests[1].reply({ ...seed(), sessions: [next] });
+      expect(seen.at(-1)).toEqual(next);
+      expect(other).toHaveBeenLastCalledWith(undefined);
+      send({ ...next, name: 'Reconnected' });
+      expect(seen.at(-1)?.name).toBe('Reconnected');
+    } finally {
+      dispose();
+      catalog.dispose();
+    }
+  });
+});

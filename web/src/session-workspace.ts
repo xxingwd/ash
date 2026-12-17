@@ -250,10 +250,7 @@ export function connectWorkspace(
   const project = () => {
     const session = selected()?.summary;
     const id = projectDraftId() ?? session?.project_id;
-    return (
-      catalog.snapshot()?.projects.find((row) => row.id === id) ??
-      (session && lookupBotProject?.(session.root_id))
-    );
+    return projects().find((row) => row.id === id) ?? (session && lookupBotProject?.(session.root_id));
   };
   const resourceDirectory = createMemo(() => {
     if (!rpc.hostResources() || rpc.instanceId !== instance()) return;
@@ -267,9 +264,7 @@ export function connectWorkspace(
   );
   function lastProjectPath() {
     const id = readPreference('ash.last-project');
-    return id && catalog.snapshot()?.projects.some((row) => row.id === id && !row.archived)
-      ? projectPath(id)
-      : '/';
+    return id && projects().some((row) => row.id === id && !row.archived) ? projectPath(id) : '/';
   }
   function lastSessionPath() {
     const id = readLastSession();
@@ -284,7 +279,7 @@ export function connectWorkspace(
     } else if (catalog.ready()) {
       const summary = selected()?.summary;
       const id = current.kind === 'project' ? current.projectId : summary?.project_id;
-      if (!id || !catalog.snapshot()?.projects.some((row) => row.id === id && !row.archived)) return;
+      if (!id || !projects().some((row) => row.id === id && !row.archived)) return;
       if (current.kind === 'project') {
         writePreference('ash.last-project', id);
         writePreference('ash.last-session', null);
@@ -440,7 +435,8 @@ export function connectWorkspace(
     openMode,
     bindPane,
     projects,
-    sessions,
+    sessionLabels: catalog.sessionLabels,
+    boardSessions: catalog.boardSessions,
     lookup: catalog.session,
     directory: createMemo(catalog.directory),
     unread: unread.has,

@@ -1,5 +1,5 @@
-import { batch, createSignal } from 'solid-js';
-import { catalogSessionOrder } from './board';
+import { batch, createSignal, getListener, type Signal } from 'solid-js';
+import { catalogSessionOrder, type BoardSession } from './board';
 import { RpcClient, RpcError } from './rpc-client';
 import type { CatalogBatch, CatalogSnapshot, SessionClosed, SessionSummary } from './session-wire';
 
@@ -48,34 +48,52 @@ export function bindCatalog(
 ) {
   const byId = new Map<string, SessionSummary>();
   type Header = Omit<CatalogSnapshot, 'sessions'>;
-  const [record, setRecord] = createSignal<{ instance: string; snapshot: Header }>();
-  const snapshot = () => {
-    const identity = rpc.identity();
-    const value = record();
-    return identity === undefined || value?.instance === rpc.instanceId ? value?.snapshot : undefined;
-  };
-  // The owner changes on reconnect. Never expose the prior server's ordering
-  // while the replacement catalog is opening.
-  const [directoryOwner, publishDirectory] = createSignal<string | undefined>(undefined, { equals: false });
+  const [record, setRecord] = createSignal<Header>();
+  const snapshot = () => (available() ? record() : undefined);
+  // Keep one index. Only observed rows need their own invalidation signal.
+  const observed = new Map<string, Signal<void>>();
+  const [owner, setOwner] = createSignal<string | undefined>(undefined, { equals: false });
+  const [order, publishDirectory] = createSignal<void>(undefined, { equals: false });
+  const [labels, publishLabels] = createSignal<void>(undefined, { equals: false });
+  const [activity, publishActivity] = createSignal<void>(undefined, { equals: false });
+  function available() {
+    const instance = owner();
+    return rpc.identity() === undefined || instance === rpc.instanceId;
+  }
+  function session(id: string) {
+    if (!available()) return;
+    const row = byId.get(id);
+    if (!row) labels();
+    else if (getListener()) {
+      let signal = observed.get(id);
+      if (!signal) {
+        signal = createSignal<void>(undefined, { equals: false });
+        observed.set(id, signal);
+      }
+      signal[0]();
+    }
+    return row;
+  }
   let all: readonly SessionSummary[] | undefined;
-  const sessions = () => (snapshot() ? (all ??= [...byId.values()]) : []);
+  const rows = () => (all ??= [...byId.values()]);
+  const sessions = () => (snapshot() ? rows() : []);
   function install({ sessions: incoming, ...next }: CatalogSnapshot) {
     const prior = snapshot();
-    const rows = prior ? reconcile(sessions(), incoming, (row) => row.id) : incoming;
+    const installed = prior ? reconcile(rows(), incoming, (row) => row.id) : incoming;
     byId.clear();
-    for (const row of rows) byId.set(row.id, row);
-    all = rows;
-    setRecord({
-      instance: rpc.instanceId,
-      snapshot: prior
+    for (const row of installed) byId.set(row.id, row);
+    all = installed;
+    setRecord(
+      prior
         ? {
             ...next,
             projects: reconcile(prior.projects, next.projects, (row) => row.id),
             bots: reconcile(prior.bots, next.bots, (row) => row.session.id),
           }
         : next,
-    });
-    publishDirectory(rpc.instanceId);
+    );
+    observed.clear();
+    setOwner(rpc.instanceId);
   }
   const [botVersion, bumpBots] = createSignal(0);
   const [scheduleVersions, setScheduleVersions] = createSignal<ReadonlyMap<string, string>>(new Map());
@@ -153,25 +171,28 @@ export function bindCatalog(
         projects: reconcile(current.projects, projects, (row) => row.id),
         bots: bots ? reconcile(current.bots, [...bots.values()], (row) => row.session.id) : current.bots,
       };
-      setRecord({ instance: rpc.instanceId, snapshot: next });
-      let sort = false;
+      setRecord(next);
       for (const [id, old] of previous) {
         const row = byId.get(id);
         if (old === row) continue;
         all = undefined;
+        observed.get(id)?.[1]();
+        if (!row) observed.delete(id);
+        const membership = !old || !row || old.project_id !== row.project_id || old.archived !== row.archived;
+        if (membership || old.title !== row.title || old.name !== row.name) publishLabels();
         if (
-          !old ||
-          !row ||
+          membership ||
           old.parent_id !== row.parent_id ||
-          old.project_id !== row.project_id ||
-          old.archived !== row.archived ||
           old.updated_at !== row.updated_at ||
-          old.status !== row.status
+          old.status !== row.status ||
+          old.active_started_at !== row.active_started_at
         )
-          sort = true;
-        if (old && row) changed?.(old, row);
+          publishDirectory();
+        if (old && row) {
+          if (!sameRecord(old.current_step, row.current_step)) publishActivity();
+          changed?.(old, row);
+        }
       }
-      if (sort) publishDirectory(rpc.instanceId);
       if (archivesChanged) bumpArchives((n) => n + 1);
       if (botsChanged) bumpBots((n) => n + 1);
       if (scheduleIds.size)
@@ -215,17 +236,29 @@ export function bindCatalog(
   return {
     snapshot,
     sessions,
-    // Only fields affecting membership or order invalidate the sidebar lists.
+    session,
+    sessionLabels: (): readonly Pick<
+      SessionSummary,
+      'id' | 'project_id' | 'archived' | 'name' | 'title'
+    >[] => {
+      labels();
+      return available() ? rows() : [];
+    },
+    boardSessions: (): readonly BoardSession[] => {
+      order();
+      labels();
+      activity();
+      return available() ? rows() : [];
+    },
     directory: () => {
-      const owner = directoryOwner();
-      const rows = rpc.identity() === undefined || owner === rpc.instanceId ? [...byId.values()] : [];
-      const roots = rows.filter((row) => !row.archived && !row.parent_id).sort(catalogSessionOrder);
+      order();
+      const list = available() ? rows() : [];
+      const roots = list.filter((row) => !row.archived && !row.parent_id).sort(catalogSessionOrder);
       return {
-        roots: roots as readonly Pick<SessionSummary, 'id' | 'project_id' | 'status'>[],
-        children: catalogChildren(rows),
+        roots: roots as readonly Pick<SessionSummary, 'id' | 'project_id' | 'status' | 'active_started_at'>[],
+        children: catalogChildren(list),
       };
     },
-    session: (id: string) => snapshot() && byId.get(id),
     open,
     ready,
     failure,

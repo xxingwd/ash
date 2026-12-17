@@ -161,7 +161,7 @@ export function App() {
         .map((row) => [row.id, row.name || row.directory]),
     );
     const rows = search
-      ? workspace.sessions().filter((row) => !row.archived && names.has(row.project_id))
+      ? workspace.sessionLabels().filter((row) => !row.archived && names.has(row.project_id))
       : workspace
           .directory()
           .roots.filter((row) => names.has(row.project_id))

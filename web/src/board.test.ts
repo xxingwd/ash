@@ -85,6 +85,8 @@ describe('board card status', () => {
 });
 
 describe('board agents', () => {
+  const filteredIds = (...args: Parameters<typeof filterAgents>) =>
+    filterAgents(...args).map((row) => row.id);
   it('shows ordinary children only when the board filter is enabled', () => {
     const root = session('root');
     const child = session('child', {
@@ -93,8 +95,8 @@ describe('board agents', () => {
       created_at: '2026-10-16T00:00:01.000000000Z',
     });
     const filters = { projectId: null, query: '', status: 'all' as const, showChildren: false };
-    expect(filterAgents([root, child], filters)).toEqual(['root']);
-    expect(new Set(filterAgents([root, child], { ...filters, showChildren: true }))).toEqual(
+    expect(filteredIds([root, child], filters)).toEqual(['root']);
+    expect(new Set(filteredIds([root, child], { ...filters, showChildren: true }))).toEqual(
       new Set(['root', 'child']),
     );
   });
@@ -113,9 +115,9 @@ describe('board agents', () => {
           },
         },
       });
-      expect(filterAgents([waiting], { projectId: null, query, status: 'all', showChildren: false })).toEqual(
-        ['waiting'],
-      );
+      expect(filteredIds([waiting], { projectId: null, query, status: 'all', showChildren: false })).toEqual([
+        'waiting',
+      ]);
     },
   );
   it('finds attention during an explicit synchronous agent wait', () => {
@@ -132,7 +134,7 @@ describe('board agents', () => {
       },
     });
     expect(
-      filterAgents([waiting], { projectId: null, query: '', status: 'attention', showChildren: false }),
+      filteredIds([waiting], { projectId: null, query: '', status: 'attention', showChildren: false }),
     ).toEqual(['waiting']);
   });
   it('clears attention when the sync request completes or the execution ends', () => {
@@ -173,7 +175,7 @@ describe('board agents', () => {
       name: 'match',
     });
     expect(
-      filterAgents([root, sibling, archived, child, matchingRoot], {
+      filteredIds([root, sibling, archived, child, matchingRoot], {
         projectId: null,
         query: 'MATCH',
         status: 'all',
@@ -190,8 +192,8 @@ describe('board agents', () => {
       current_step: { id: 'text', body: { kind: 'text', text: '找到了登录' } },
     });
     const filters = { projectId: null, query: '登录', status: 'all' as const, showChildren: true };
-    expect(filterAgents([worker, rootB, rootA], filters)).toEqual(['c']);
+    expect(filteredIds([worker, rootB, rootA], filters)).toEqual(['c']);
     worker.status = 'running';
-    expect(filterAgents([rootA, worker, rootB], { ...filters, query: '' })).toEqual(['c', 'a', 'b']);
+    expect(filteredIds([rootA, worker, rootB], { ...filters, query: '' })).toEqual(['c', 'a', 'b']);
   });
 });

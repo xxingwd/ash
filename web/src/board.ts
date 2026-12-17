@@ -57,7 +57,21 @@ export function boardCardStatus(session: SessionSummary): BoardCardStatus {
   return { kind, ...cardStatuses[kind] };
 }
 
-function searchableText(session: SessionSummary) {
+export type BoardSession = Pick<
+  SessionSummary,
+  | 'id'
+  | 'project_id'
+  | 'parent_id'
+  | 'archived'
+  | 'name'
+  | 'title'
+  | 'status'
+  | 'active_started_at'
+  | 'current_step'
+  | 'updated_at'
+>;
+
+function searchableText(session: BoardSession) {
   const body = session.current_step?.body;
   const step =
     body?.kind === 'tool'
@@ -70,7 +84,7 @@ function searchableText(session: SessionSummary) {
   return [session.title, session.name, step].filter(Boolean).join('\n').toLowerCase();
 }
 
-function matches(session: SessionSummary, filters: BoardFilters, query: string) {
+function matches(session: BoardSession, filters: BoardFilters, query: string) {
   return (
     (session.parent_id === null || filters.showChildren) &&
     (!filters.projectId || session.project_id === filters.projectId) &&
@@ -79,11 +93,9 @@ function matches(session: SessionSummary, filters: BoardFilters, query: string) 
   );
 }
 
-/** Stable IDs preserve cards while priority or activity changes. */
-export function filterAgents(sessions: readonly SessionSummary[], filters: BoardFilters): string[] {
+export function filterAgents(sessions: readonly BoardSession[], filters: BoardFilters) {
   const query = filters.query.trim().toLowerCase();
   return sessions
     .filter((session) => !session.archived && matches(session, filters, query))
-    .sort(catalogSessionOrder)
-    .map((session) => session.id);
+    .sort(catalogSessionOrder);
 }
