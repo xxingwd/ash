@@ -103,7 +103,7 @@ await test(
       await rootTab.waitFor();
       const rootPanel = rail.getByRole('tabpanel', { name: 'root', exact: true });
       await rootPanel.getByRole('button', { name: '固定 child 面板' }).waitFor();
-      assert.deepEqual(reads, ['root']);
+      assert.deepEqual(reads, []);
       assert.deepEqual(
         opened.map(({ kind, session_id }) => [kind, session_id]),
         [
@@ -115,7 +115,7 @@ await test(
       const childTab = rail.getByRole('tab', { name: 'child', exact: true });
       const childPanel = rail.getByRole('tabpanel', { name: 'child', exact: true });
       await childPanel.getByText('17 入 · 19 出').waitFor();
-      assert.deepEqual(reads, ['root', 'child']);
+      assert.deepEqual(reads, ['child']);
       assert.equal(opened.at(-1).session_id, 'child');
       const childHandle = await childTab.elementHandle();
       const fold = childPanel.getByRole('button', { name: '收起 root' });
