@@ -108,7 +108,12 @@ export function createDraft(key: string) {
       }
     }
     const { request } = pending;
-    const saved = { ...draft, model: request.kind === 'start' ? request.model : draft.model, pending };
+    const saved = {
+      ...draft,
+      edit: undefined,
+      model: request.kind === 'start' ? request.model : draft.model,
+      pending,
+    };
     setSending(true);
     setSendError('');
     try {
@@ -126,8 +131,13 @@ export function createDraft(key: string) {
       )
         return started;
     } catch (error) {
-      if (error instanceof RpcError && error.kind !== 'OutcomeUnknown')
-        await save({ ...saved, pending: undefined }, true);
+      if (error instanceof RpcError && error.kind !== 'OutcomeUnknown') {
+        const edit =
+          request.kind === 'fork'
+            ? { anchor_item_id: request.anchor_item_id, expected_head: request.expected_head }
+            : undefined;
+        await save({ ...saved, pending: undefined, edit }, true);
+      }
       setSendError(error instanceof Error ? error.message : String(error));
     } finally {
       setSending(false);
@@ -153,6 +163,27 @@ export function createDraft(key: string) {
       top: 0,
       following: true,
       anchor: undefined as { item: string; offset: number } | undefined,
+    },
+  };
+}
+
+// Keep one in-memory draft per session. A replaced branch can still finish
+// recording its submission result under its original IndexedDB key.
+export function draftCache() {
+  const drafts = new Map<string, { key: string; draft: ReturnType<typeof createDraft> }>();
+  return {
+    open(key: string, session?: string) {
+      const slot = session ?? key;
+      const current = drafts.get(slot);
+      if (current?.key === key) return current.draft;
+      const draft = createDraft(key);
+      drafts.set(slot, { key, draft });
+      return draft;
+    },
+    async remove(session: string) {
+      const current = drafts.get(session);
+      drafts.delete(session);
+      return current?.draft.retire();
     },
   };
 }

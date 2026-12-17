@@ -1,6 +1,6 @@
 import { batch, createSignal } from 'solid-js';
 import { RpcClient, RpcError } from './rpc-client';
-import type { CatalogBatch, CatalogSnapshot, SessionClosed } from './session-wire';
+import type { CatalogBatch, CatalogSnapshot, SessionClosed, SessionSummary } from './session-wire';
 
 /** Compare one bounded DTO, including nested previews/usage, independent of JSON key order. */
 function sameRecord(a: unknown, b: unknown): boolean {
@@ -43,7 +43,11 @@ export function catalogChildren<T extends { id: string; parent_id: string | null
 }
 
 /** One owner per app, independent of the current conversation route. */
-export function bindCatalog(rpc: RpcClient) {
+export function bindCatalog(
+  rpc: RpcClient,
+  changed?: (previous: SessionSummary, next: SessionSummary) => void,
+) {
+  const byId = new Map<string, SessionSummary>();
   const [record, setRecord] = createSignal<{ instance: string; snapshot: CatalogSnapshot }>();
   const snapshot = () => {
     const identity = rpc.identity();
@@ -52,13 +56,16 @@ export function bindCatalog(rpc: RpcClient) {
   };
   function install(next: CatalogSnapshot) {
     const prior = snapshot();
+    const sessions = prior ? reconcile(prior.sessions, next.sessions, (row) => row.id) : next.sessions;
+    byId.clear();
+    for (const row of sessions) byId.set(row.id, row);
     setRecord({
       instance: rpc.instanceId,
       snapshot: prior
         ? {
             ...next,
+            sessions,
             projects: reconcile(prior.projects, next.projects, (row) => row.id),
-            sessions: reconcile(prior.sessions, next.sessions, (row) => row.id),
             bots: reconcile(prior.bots, next.bots, (row) => row.session.id),
           }
         : next,
@@ -96,7 +103,7 @@ export function bindCatalog(rpc: RpcClient) {
       return;
     }
     let projects = current.projects;
-    let sessions: Map<string, CatalogSnapshot['sessions'][number]> | undefined;
+    const previous = new Map<string, SessionSummary | undefined>();
     let bots: Map<string, CatalogSnapshot['bots'][number]> | undefined;
     const scheduleIds = new Set<string>();
     let botsChanged = false;
@@ -121,20 +128,31 @@ export function bindCatalog(rpc: RpcClient) {
           projects = event.projects;
           break;
         case 'sessions.updated':
-          sessions ??= new Map(current.sessions.map((row) => [row.id, row]));
-          for (const id of event.removed) sessions.delete(id);
-          for (const row of event.sessions) sessions.set(row.id, row);
+          for (const id of event.removed) {
+            if (!previous.has(id)) previous.set(id, byId.get(id));
+            byId.delete(id);
+          }
+          for (const row of event.sessions) {
+            if (!previous.has(row.id)) previous.set(row.id, byId.get(row.id));
+            const old = previous.get(row.id);
+            byId.set(row.id, old && sameRecord(old, row) ? old : row);
+          }
           break;
       }
     }
     batch(() => {
-      install({
+      const next = {
         ...current,
         seq: frame.seq,
-        projects,
-        sessions: sessions ? [...sessions.values()] : current.sessions,
-        bots: bots ? [...bots.values()] : current.bots,
-      });
+        projects: reconcile(current.projects, projects, (row) => row.id),
+        sessions: previous.size ? [...byId.values()] : current.sessions,
+        bots: bots ? reconcile(current.bots, [...bots.values()], (row) => row.session.id) : current.bots,
+      };
+      setRecord({ instance: rpc.instanceId, snapshot: next });
+      for (const [id, old] of previous) {
+        const row = byId.get(id);
+        if (old && row && old !== row) changed?.(old, row);
+      }
       if (archivesChanged) bumpArchives((n) => n + 1);
       if (botsChanged) bumpBots((n) => n + 1);
       if (scheduleIds.size)
@@ -177,6 +195,7 @@ export function bindCatalog(rpc: RpcClient) {
   }
   return {
     snapshot,
+    session: (id: string) => snapshot() && byId.get(id),
     open,
     ready,
     failure,

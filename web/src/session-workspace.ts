@@ -1,6 +1,6 @@
 import { createEffect, createMemo, createSignal, on, onCleanup, onMount } from 'solid-js';
 import type { Command } from './components/command-palette';
-import { createDraft } from './session-draft';
+import { draftCache } from './session-draft';
 import { forgetDeletedSessionRecovery } from './recovery';
 import { bindCatalog } from './session-catalog';
 import { bindSession } from './session-client';
@@ -22,8 +22,11 @@ export function connectWorkspace(
   navigate: (path: string, replace?: boolean) => void,
 ) {
   const rpc = new RpcClient();
-  const catalog = bindCatalog(rpc);
-  const drafts = new Map<string, ReturnType<typeof createDraft>>();
+  const catalog = bindCatalog(rpc, (before, session) => {
+    const message = sessionCompletion(before, session);
+    if (message) void showCompletion(session, message);
+  });
+  const drafts = draftCache();
   const [instance, setInstance] = createSignal('');
   const [connecting, setConnecting] = createSignal(false);
   const [connectionError, setConnectionError] = createSignal('');
@@ -154,19 +157,6 @@ export function connectWorkspace(
   });
   onCleanup(bindNotificationSession(sessionId));
   createEffect(
-    on(
-      () => (catalog.ready() ? catalog.snapshot() : undefined),
-      (next, previous) => {
-        if (!next || previous?.watch_id !== next.watch_id || previous.sessions === next.sessions) return;
-        const before = new Map(previous.sessions.map((session) => [session.id, session]));
-        for (const session of next.sessions) {
-          const message = sessionCompletion(before.get(session.id), session);
-          if (message) void showCompletion(session, message);
-        }
-      },
-    ),
-  );
-  createEffect(
     on([sessionId, () => rpc.identity()], ([id, epoch]) => {
       setRouteError('');
       if (id !== restoringSession) restoringSession = undefined;
@@ -179,8 +169,7 @@ export function connectWorkspace(
       });
       const snapshot = catalog.ready() ? catalog.snapshot() : undefined;
       const known =
-        snapshot?.sessions.find((row) => row.id === id) ??
-        snapshot?.bots.find((row) => row.session.id === id)?.session;
+        (snapshot && catalog.session(id)) ?? snapshot?.bots.find((row) => row.session.id === id)?.session;
       if (known) {
         restoringSession = undefined;
         select({ instance: server, epoch, summary: known });
@@ -213,7 +202,7 @@ export function connectWorkspace(
   createEffect(() => {
     const point = selection();
     if (!point || !catalog.ready() || point.epoch !== rpc.identity()) return;
-    const row = catalog.snapshot()?.sessions.find((row) => row.id === point.summary.id);
+    const row = catalog.session(point.summary.id);
     if (row && row.selected_branch_id !== point.summary.selected_branch_id)
       select({ ...point, summary: row });
   });
@@ -344,9 +333,7 @@ export function connectWorkspace(
       setDetailSource(source);
       onCleanup(() => setDetailSource((current) => (current === source ? undefined : current)));
     }
-    const slot = draftKey()!;
-    const draft = drafts.get(slot) ?? createDraft(slot);
-    drafts.set(slot, draft);
+    const draft = drafts.open(draftKey()!, session?.id);
     createEffect(() => {
       const epoch = rpc.identity();
       if (!binding || epoch === undefined || selected()?.epoch !== epoch) return;
@@ -413,12 +400,7 @@ export function connectWorkspace(
   }
   async function forgetDeletedSessions(ids: readonly string[]) {
     const forgotten = new Set(ids);
-    const pending: Promise<void>[] = [];
-    for (const [key, draft] of drafts) {
-      if (!ids.some((id) => key.startsWith(`branch:${id}:`))) continue;
-      pending.push(draft.retire());
-      drafts.delete(key);
-    }
+    const pending = ids.map((id) => drafts.remove(id));
     const last = readLastSession();
     if (last && forgotten.has(last)) writePreference('ash.last-session', null);
     const lastBoard = parseRoute(readPreference('ash.last-board') ?? '');

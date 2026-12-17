@@ -12,8 +12,8 @@ import {
 } from '../session-draft';
 import type { bindSession } from '../session-client';
 import type { SessionSummary, InputWithdrawal } from '../session-wire';
-import { copySession } from '../session-actions';
-import type { Input, Models, Project } from '../protocol';
+import { copySession, editHistory } from '../session-actions';
+import type { Models, Project } from '../protocol';
 import {
   assignScroll,
   bindTailPause,
@@ -269,43 +269,14 @@ export function Conversation(props: Props) {
     canRestoreInput(input()) &&
     !state()?.queue.total &&
     !!state()?.tail_closed;
-  async function editHistory(anchor_item_id: string, regenerate = false) {
-    const current = state();
-    if (!current?.history_head || !canEditHistory()) return;
-    const { id: session_id, selected_branch_id: branch_id } = current.session;
+  async function historyAction<T>(method: string, run: (current: () => boolean) => Promise<T>) {
     const epoch = rpc.identity();
-    const draftBefore = input();
-    setControl('session/input');
+    const current = () => alive && epoch === rpc.identity() && writable();
+    setControl(method);
     setControlError('');
     try {
-      const original = await rpc.call<Input>('session/input', { session_id, branch_id, anchor_item_id });
-      if (!alive || epoch !== rpc.identity() || input() !== draftBefore || readingFiles() || sending())
-        return;
-      if (current.history_head !== state()?.history_head) throw new Error('会话已更新，请重新选择消息。');
-      const next = restoreInput(draftBefore, { input: original, mode: 'followup' });
-      if (!(await save({ ...next, edit: { anchor_item_id, expected_head: current.history_head } })) || !alive)
-        return;
-      if (regenerate) await draft.submit(rpc, { session: session_id, branch: branch_id }, writable);
-      else {
-        setControl(undefined);
-        inputField?.focus();
-      }
-    } catch (error) {
-      setControlError(error instanceof Error ? error.message : String(error));
-    } finally {
-      setControl(undefined);
-    }
-  }
-  async function copyHistory(item: string) {
-    const current = state();
-    if (!current || historyBusy()) return;
-    const epoch = rpc.identity();
-    const matches = () => alive && epoch === rpc.identity();
-    setControl('session/copy');
-    setControlError('');
-    try {
-      const id = await copySession(rpc, current.session.id, matches, item);
-      if (id && matches()) props.onStart(id);
+      const result = await run(current);
+      if (current()) return result;
     } catch (error) {
       setControlError(error instanceof Error ? error.message : String(error));
     } finally {
@@ -313,8 +284,21 @@ export function Conversation(props: Props) {
     }
   }
   const historyActions = {
-    edit: editHistory,
-    copy: copyHistory,
+    async edit(item: string, regenerate = false) {
+      if (!canEditHistory()) return;
+      const restored = await historyAction('session/input', (current) =>
+        editHistory(rpc, draft, state, current, item, regenerate),
+      );
+      if (restored) inputField?.focus();
+    },
+    async copy(item: string) {
+      const session = state()?.session;
+      if (!session || historyBusy()) return;
+      const id = await historyAction('session/copy', (current) =>
+        copySession(rpc, session.id, current, item),
+      );
+      if (id) props.onStart(id);
+    },
     get canEdit() {
       return canEditHistory();
     },

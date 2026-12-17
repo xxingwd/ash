@@ -1,4 +1,8 @@
 import { v4 as newId } from 'uuid';
+import type { Input } from './protocol';
+import type { RpcClient } from './rpc-client';
+import type { SessionState } from './session-wire';
+import { restoreInput, type createDraft } from './session-draft';
 import { readRecovery, writeRecovery } from './recovery';
 
 export type SessionMutationRpc = {
@@ -35,4 +39,26 @@ export function setSessionArchived(
   expected_revision: string,
 ) {
   return rpc.call('session/setArchived', { session_id, archived, expected_revision });
+}
+
+export async function editHistory(
+  rpc: RpcClient,
+  draft: ReturnType<typeof createDraft>,
+  state: () => SessionState | undefined,
+  current: () => boolean,
+  anchor_item_id: string,
+  regenerate: boolean,
+) {
+  const before = state();
+  if (!before?.history_head) return false;
+  const { id: session_id, selected_branch_id: branch_id } = before.session;
+  const input = draft.input();
+  const original = await rpc.call<Input>('session/input', { session_id, branch_id, anchor_item_id });
+  if (!current() || draft.input() !== input) return false;
+  if (state()?.history_head !== before.history_head) throw new Error('会话已更新，请重新选择消息。');
+  const restored = restoreInput(input, { input: original, mode: 'followup' });
+  const edit = { anchor_item_id, expected_head: before.history_head };
+  if (!(await draft.save({ ...restored, edit })) || !current()) return false;
+  if (regenerate) await draft.submit(rpc, { session: session_id, branch: branch_id }, current);
+  return !regenerate;
 }

@@ -225,3 +225,33 @@ it('catalog removal leaves the detail watch intact and reconnect fences scope an
   catalog.dispose();
   detail.dispose();
 });
+
+it('indexes the final session per batch and reports changes only for existing rows', async () => {
+  const rpc = new Connection();
+  const changed = vi.fn();
+  const catalog = bindCatalog(rpc, changed);
+  const opening = catalog.open();
+  rpc.requests[0].reply(seed());
+  await opening;
+  const old = catalog.session(first.id);
+  const edited = { ...first, selected_branch_id: 'edited' };
+  rpc.catalog({
+    watch_id: 'catalog',
+    seq: '1',
+    events: [
+      { type: 'sessions.updated', removed: [second.id], sessions: [{ ...first, name: 'transient' }] },
+      { type: 'sessions.updated', removed: [], sessions: [edited, session('new', alpha.id)] },
+    ],
+  });
+  expect(changed.mock.calls).toEqual([[old, edited]]);
+  expect(catalog.session(first.id)).toBe(catalog.snapshot()?.sessions[0]);
+  expect(catalog.session(second.id)).toBeUndefined();
+  rpc.catalog({
+    watch_id: 'catalog',
+    seq: '2',
+    events: [{ type: 'sessions.updated', removed: [], sessions: [structuredClone(edited)] }],
+  });
+  expect(catalog.session(first.id)).toBe(edited);
+  expect(changed).toHaveBeenCalledTimes(1);
+  catalog.dispose();
+});
