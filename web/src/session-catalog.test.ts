@@ -104,12 +104,13 @@ it('replaces project order and membership atomically with session upserts and re
   rpc.requests[0].reply(seed());
   await opening;
   const prior = catalog.snapshot()!;
+  const priorRows = catalog.sessions();
   createRoot((dispose) => {
     try {
       const observations: unknown[] = [];
       createComputed(() => {
         const current = catalog.snapshot()!;
-        observations.push([current.projects.map(({ id }) => id), current.sessions.map(({ id }) => id)]);
+        observations.push([current.projects.map(({ id }) => id), catalog.sessions().map(({ id }) => id)]);
       });
       rpc.catalog({
         watch_id: 'catalog',
@@ -129,7 +130,8 @@ it('replaces project order and membership atomically with session upserts and re
       const current = catalog.snapshot()!;
       expect(current.projects[0]).toBe(prior.projects[1]);
       expect(current.projects[1]).toBe(prior.projects[0]);
-      expect(current.sessions[0]).toBe(prior.sessions[1]);
+      const currentRows = catalog.sessions();
+      expect(currentRows[0]).toBe(priorRows[1]);
       rpc.catalog({
         watch_id: 'catalog',
         seq: '2',
@@ -142,8 +144,8 @@ it('replaces project order and membership atomically with session upserts and re
         ],
       });
       expect(catalog.snapshot()?.projects).toBe(current.projects);
-      expect(catalog.snapshot()?.sessions[0]).not.toBe(current.sessions[0]);
-      expect(catalog.snapshot()?.sessions[0].usage.input_tokens).toBe(5);
+      expect(catalog.sessions()[0]).not.toBe(currentRows[0]);
+      expect(catalog.sessions()[0].usage.input_tokens).toBe(5);
     } finally {
       dispose();
       catalog.dispose();
@@ -190,6 +192,7 @@ it('catalog removal leaves the detail watch intact and reconnect fences scope an
   expect(detail.ready()).toBe(true);
   expect(detail.state()).toBe(priorDetail);
   const prior = catalog.snapshot()!;
+  const priorRows = catalog.sessions();
   rpc.notify('watch.events', {
     watch_id: 'detail',
     seq: '1',
@@ -216,7 +219,7 @@ it('catalog removal leaves the detail watch intact and reconnect fences scope an
   await reopened;
   const fresh = catalog.snapshot()!;
   expect(fresh.projects[0]).toBe(prior.projects[0]);
-  expect(fresh.sessions).toBe(prior.sessions);
+  expect(catalog.sessions()).toBe(priorRows);
   rpc.requests[2].reply(seed());
   await stale;
   rpc.catalog({ watch_id: 'catalog', seq: '2', events: [{ type: 'projects.updated', projects: [] }] });
@@ -244,7 +247,7 @@ it('indexes the final session per batch and reports changes only for existing ro
     ],
   });
   expect(changed.mock.calls).toEqual([[old, edited]]);
-  expect(catalog.session(first.id)).toBe(catalog.snapshot()?.sessions[0]);
+  expect(catalog.session(first.id)).toBe(catalog.sessions()[0]);
   expect(catalog.session(second.id)).toBeUndefined();
   rpc.catalog({
     watch_id: 'catalog',
@@ -254,4 +257,43 @@ it('indexes the final session per batch and reports changes only for existing ro
   expect(catalog.session(first.id)).toBe(edited);
   expect(changed).toHaveBeenCalledTimes(1);
   catalog.dispose();
+});
+
+it('updates summaries without reordering until membership or ordering changes', async () => {
+  const rpc = new Connection();
+  const catalog = bindCatalog(rpc);
+  const opening = catalog.open();
+  rpc.requests[0].reply(seed());
+  await opening;
+  createRoot((dispose) => {
+    try {
+      const seen: string[][] = [];
+      createComputed(() => seen.push(catalog.directory().roots.map((row) => row.id)));
+      const update = (seq: string, row: SessionSummary) =>
+        rpc.catalog({
+          watch_id: 'catalog',
+          seq,
+          events: [{ type: 'sessions.updated', removed: [], sessions: [row] }],
+        });
+      const renamed = { ...second, title: 'Edited' };
+      update('1', renamed);
+      expect(catalog.session(second.id)?.title).toBe('Edited');
+      expect(seen).toEqual([['first', 'second']]);
+      update('2', { ...renamed, status: 'running' });
+      expect(seen.at(-1)).toEqual(['second', 'first']);
+      update('3', { ...renamed, parent_id: first.id });
+      expect(catalog.directory().children.get(first.id)).toEqual([second.id]);
+      expect(seen.at(-1)).toEqual(['first']);
+      update('4', { ...renamed, archived: true });
+      expect(catalog.directory().children.size).toBe(0);
+      rpc.instanceId = 'other';
+      rpc.epoch++;
+      expect(catalog.session(first.id)).toBeUndefined();
+      expect(catalog.sessions()).toEqual([]);
+      expect(catalog.directory().roots).toEqual([]);
+    } finally {
+      dispose();
+      catalog.dispose();
+    }
+  });
 });

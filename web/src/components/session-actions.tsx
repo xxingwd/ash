@@ -54,8 +54,7 @@ export function createSessionActions(workspace: SessionWorkspace, path: () => st
     const current = workspace.detail();
     return workspace.detailReady() && current?.session.id === id ? current : undefined;
   };
-  const row = (id: string) =>
-    detail(id)?.session ?? workspace.sessions().find((session) => session.id === id);
+  const row = (id: string) => detail(id)?.session ?? workspace.lookup(id);
   createEffect(() => {
     const pending = acks();
     if (!pending.size || !workspace.ready()) return;

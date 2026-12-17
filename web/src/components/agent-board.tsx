@@ -2,7 +2,6 @@ import { preserveListMoves } from '../list-moves';
 import { TextField } from '@kobalte/core/text-field';
 import { Button } from '@kobalte/core/button';
 import { createMemo, createSignal, For, Show, type Accessor } from 'solid-js';
-import { catalogChildren } from '../session-catalog';
 import { boardCardStatus, filterAgents, type BoardFilters as Filters } from '../board';
 import { boardFilters, boardStatus, boardStatuses, saveBoardFilters } from '../pane-state';
 import { projectName, visibleSessionIds } from '../store';
@@ -74,18 +73,23 @@ function AgentBoard(props: {
     /* Reading position is optional when browser storage is unavailable. */
   }
   const projects = createMemo(() => workspace.projects().filter((project) => !project.archived));
-  const sessions = createMemo(() => new Map(workspace.sessions().map((row) => [row.id, row])));
   const ids = createMemo(() => {
     const active = new Set(projects().map((project) => project.id));
     const state = filters();
+    const projectId = state.projectId && active.has(state.projectId) ? state.projectId : null;
+    if (!state.showChildren && state.status === 'all' && !state.query.trim())
+      return workspace
+        .directory()
+        .roots.filter((row) => (projectId ? row.project_id === projectId : active.has(row.project_id)))
+        .map((row) => row.id);
     return filterAgents(
-      workspace.sessions().filter((session) => active.has(session.project_id)),
-      state.projectId && !active.has(state.projectId) ? { ...state, projectId: null } : state,
+      workspace.sessions().filter((row) => active.has(row.project_id)),
+      { ...state, projectId },
     );
   });
   const pending = () => !workspace.ready();
   const loading = createDelayedLoading(() => pending() && !workspace.alert() && !ids().length);
-  const ticking = createMemo(() => ids().some((id) => !!sessions().get(id)?.active_started_at));
+  const ticking = createMemo(() => ids().some((id) => !!workspace.lookup(id)?.active_started_at));
   const now = createClock(ticking);
   return (
     <section class="board-list" aria-label="看板">
@@ -137,7 +141,6 @@ function AgentBoard(props: {
           workspace={workspace}
           filters={filters}
           projects={projects}
-          sessions={sessions}
           sessionMenu={props.sessionMenu}
           projectMenu={props.projectMenu}
           unread={props.unread}
@@ -155,21 +158,20 @@ function BoardGroups(props: {
   workspace: SessionWorkspace;
   filters: Accessor<Filters>;
   projects: () => readonly Project[];
-  sessions: Accessor<ReadonlyMap<string, SessionSummary>>;
   sessionMenu: (id: string) => readonly RowMenuAction[];
   projectMenu: (project: Project) => readonly RowMenuAction[];
   unread: (id: string) => boolean;
 }) {
   const range = createSessionLimit();
   const selected = props.workspace.sessionId;
-  const children = createMemo(() => catalogChildren(props.workspace.sessions()));
+  const children = () => props.workspace.directory().children;
   const recent = () => visibleSessionIds(props.ids, range.limit(), selected() ?? null);
   const running = (ids: readonly string[]) =>
-    ids.filter((id) => props.sessions().get(id)?.status !== 'idle').length;
+    ids.filter((id) => props.workspace.lookup(id)?.status !== 'idle').length;
   const byProject = createMemo(() => {
     const groups = new Map<string, string[]>();
     for (const id of props.ids) {
-      const project = props.sessions().get(id)!.project_id;
+      const project = props.workspace.lookup(id)!.project_id;
       const group = groups.get(project);
       if (group) group.push(id);
       else groups.set(project, [id]);
@@ -191,7 +193,7 @@ function BoardGroups(props: {
   const card = (id: string) => {
     const content = (
       <AgentCard
-        row={() => props.sessions().get(id)}
+        row={() => props.workspace.lookup(id)}
         now={props.now}
         selected={selected() === id}
         unread={props.unread(id)}
@@ -199,7 +201,7 @@ function BoardGroups(props: {
         open={() => props.preview(boardPath(id))}
       />
     );
-    return props.sessions().get(id)?.parent_id === null ? (
+    return props.workspace.lookup(id)?.parent_id === null ? (
       <RowMenu label="会话操作" actions={props.sessionMenu(id)}>
         {content}
       </RowMenu>

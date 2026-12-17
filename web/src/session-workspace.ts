@@ -2,6 +2,7 @@ import { createEffect, createMemo, createSignal, on, onCleanup, onMount } from '
 import type { Command } from './components/command-palette';
 import { draftCache } from './session-draft';
 import { forgetDeletedSessionRecovery } from './recovery';
+import { createUnread } from './session-unread';
 import { bindCatalog } from './session-catalog';
 import { bindSession } from './session-client';
 import { memberTree, type MemberTreeData } from './members';
@@ -23,6 +24,7 @@ export function connectWorkspace(
 ) {
   const rpc = new RpcClient();
   const catalog = bindCatalog(rpc, (before, session) => {
+    unread.observe(before, session);
     const message = sessionCompletion(before, session);
     if (message) void showCompletion(session, message);
   });
@@ -154,6 +156,17 @@ export function connectWorkspace(
       : current.kind === 'board'
         ? current.previewId
         : undefined;
+  });
+  const detailReady = () => detailSource()?.session === sessionId() && !!detailSource()?.ready();
+  const botFacts = createMemo(() => catalog.snapshot()?.bots ?? []);
+  const projects = createMemo(() => catalog.snapshot()?.projects ?? []);
+  const unread = createUnread({
+    rpc,
+    ready: catalog.ready,
+    sessionId,
+    detailReady,
+    botFacts,
+    lookup: catalog.session,
   });
   onCleanup(bindNotificationSession(sessionId));
   createEffect(
@@ -411,8 +424,7 @@ export function connectWorkspace(
     await Promise.all(pending);
     await forgetDeletedSessionRecovery(ids);
   }
-  const projects = () => catalog.snapshot()?.projects ?? [];
-  const sessions = () => catalog.snapshot()?.sessions ?? [];
+  const sessions = catalog.sessions;
   return {
     rpc,
     connect,
@@ -429,6 +441,9 @@ export function connectWorkspace(
     bindPane,
     projects,
     sessions,
+    lookup: catalog.session,
+    directory: createMemo(catalog.directory),
+    unread: unread.has,
     models,
     refreshModels,
     setBotProjectLookup: (lookup: (id: string) => Project | undefined) => {
@@ -437,10 +452,10 @@ export function connectWorkspace(
     ready: catalog.ready,
     archiveVersion: catalog.archiveVersion,
     botVersion: catalog.botVersion,
-    botFacts: () => catalog.snapshot()?.bots ?? [],
+    botFacts,
     scheduleVersion: catalog.scheduleVersion,
     detail,
-    detailReady: () => detailSource()?.session === sessionId() && !!detailSource()?.ready(),
+    detailReady,
     commands: () => sessionCommands()?.() ?? [],
     resumeQueue: () => sessionCommands()?.().find(({ id }) => id === 'queue-resume'),
     registerCommands,

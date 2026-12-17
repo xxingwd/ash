@@ -760,6 +760,13 @@ npm --prefix web run test:motion
 npm --prefix web run test:image-preview
 ```
 
+Run `node web/test-fixtures/catalog-benchmark.js` to measure updates to one visible
+session in a 10,000-session Chromium fixture. Each case warms up with 10 events
+and reports the median, p95 and total milliseconds for 100 events. Timing covers
+the synchronous WebSocket handler, including JSON parsing and reactive updates.
+It excludes network delay, server work and subsequent browser paint. The fixture
+also checks focus, row identity and searching for an updated title.
+
 The Item suite covers navigation, history pagination, queue revisions, composer identity,
 Markdown streaming, workspace permissions and IndexedDB conflicts. The motion and image
 suites check focus, selection and retained nodes across different motion preferences.

@@ -4,7 +4,6 @@ import { createEffect, createMemo, onMount, onCleanup, Show } from 'solid-js';
 import { closeContextMenu } from './components/context-menu';
 import { createSessionActions } from './components/session-actions';
 import { createProjectMenu } from './components/project-menu';
-import { createUnread } from './session-unread';
 import { Sidebar } from './components/sidebar';
 import { SessionLayout } from './components/session-layout';
 import { BoardLayout } from './components/agent-board';
@@ -19,7 +18,7 @@ import { installWorkspaceShortcuts } from './workspace-shortcuts';
 import { bindTerminalProject, newTerminal, toggleTerminal } from './terminal-state';
 import { shortcutLabel } from './shortcuts';
 import { boardPath, boardProjectPath, botsPath, projectPath, sessionPath } from './navigation';
-import { openProjectDialog, openSettings } from './overlays';
+import { commandPaletteOpen, openProjectDialog, openSettings } from './overlays';
 import { toggleSide } from './layout';
 import type { Project } from './protocol';
 
@@ -47,9 +46,7 @@ export function App() {
   workspace.setBotProjectLookup((id) => botManagement.find(id)?.workspace);
   const selectedId = createMemo(() => {
     const id = workspace.sessionId();
-    return (
-      id && (workspace.session()?.root_id ?? workspace.sessions().find((row) => row.id === id)?.root_id ?? id)
-    );
+    return id && (workspace.session()?.root_id ?? workspace.lookup(id)?.root_id ?? id);
   });
   const botMode = () => workspace.route().kind === 'bots' || !!botManagement.find(selectedId());
   const terminalProject = () =>
@@ -62,10 +59,11 @@ export function App() {
   const openSession = (id: string) => workspace.open(workspace.board() ? boardPath(id) : sessionPath(id));
   const sessionActions = createSessionActions(workspace, () => location.pathname);
   const projectMenu = createProjectMenu(workspace);
-  const unread = createUnread(workspace);
+  const unread = workspace.unread;
   const directory = {
     projects: workspace.projects,
-    sessions: workspace.sessions,
+    catalog: workspace.directory,
+    lookup: workspace.lookup,
     ready: workspace.ready,
     selected: () => ({ id: workspace.sessionId(), rootId: selectedId() }),
     openProject,
@@ -77,6 +75,7 @@ export function App() {
     orderBusy: workspace.orderBusy,
   };
   const commands = createMemo(() => {
+    if (!commandPaletteOpen()) return [];
     const project = workspace.project();
     const names = new Map(
       workspace

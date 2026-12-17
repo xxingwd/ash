@@ -1,4 +1,5 @@
 import { batch, createSignal } from 'solid-js';
+import { catalogSessionOrder } from './board';
 import { RpcClient, RpcError } from './rpc-client';
 import type { CatalogBatch, CatalogSnapshot, SessionClosed, SessionSummary } from './session-wire';
 
@@ -28,9 +29,7 @@ function reconcile<T>(previous: readonly T[], next: readonly T[], key: (row: T) 
 }
 
 /** Parent and child membership come from the same committed catalog cut. */
-export function catalogChildren<T extends { id: string; parent_id: string | null; archived: boolean }>(
-  sessions: readonly T[],
-): ReadonlyMap<string, readonly string[]> {
+function catalogChildren(sessions: readonly SessionSummary[]): ReadonlyMap<string, readonly string[]> {
   const children = new Map<string, string[]>();
   for (const { id, parent_id: parent, archived } of sessions) {
     if (parent === null || archived) continue;
@@ -48,28 +47,35 @@ export function bindCatalog(
   changed?: (previous: SessionSummary, next: SessionSummary) => void,
 ) {
   const byId = new Map<string, SessionSummary>();
-  const [record, setRecord] = createSignal<{ instance: string; snapshot: CatalogSnapshot }>();
+  type Header = Omit<CatalogSnapshot, 'sessions'>;
+  const [record, setRecord] = createSignal<{ instance: string; snapshot: Header }>();
   const snapshot = () => {
     const identity = rpc.identity();
     const value = record();
     return identity === undefined || value?.instance === rpc.instanceId ? value?.snapshot : undefined;
   };
-  function install(next: CatalogSnapshot) {
+  // The owner changes on reconnect. Never expose the prior server's ordering
+  // while the replacement catalog is opening.
+  const [directoryOwner, publishDirectory] = createSignal<string | undefined>(undefined, { equals: false });
+  let all: readonly SessionSummary[] | undefined;
+  const sessions = () => (snapshot() ? (all ??= [...byId.values()]) : []);
+  function install({ sessions: incoming, ...next }: CatalogSnapshot) {
     const prior = snapshot();
-    const sessions = prior ? reconcile(prior.sessions, next.sessions, (row) => row.id) : next.sessions;
+    const rows = prior ? reconcile(sessions(), incoming, (row) => row.id) : incoming;
     byId.clear();
-    for (const row of sessions) byId.set(row.id, row);
+    for (const row of rows) byId.set(row.id, row);
+    all = rows;
     setRecord({
       instance: rpc.instanceId,
       snapshot: prior
         ? {
             ...next,
-            sessions,
             projects: reconcile(prior.projects, next.projects, (row) => row.id),
             bots: reconcile(prior.bots, next.bots, (row) => row.session.id),
           }
         : next,
     });
+    publishDirectory(rpc.instanceId);
   }
   const [botVersion, bumpBots] = createSignal(0);
   const [scheduleVersions, setScheduleVersions] = createSignal<ReadonlyMap<string, string>>(new Map());
@@ -145,14 +151,27 @@ export function bindCatalog(
         ...current,
         seq: frame.seq,
         projects: reconcile(current.projects, projects, (row) => row.id),
-        sessions: previous.size ? [...byId.values()] : current.sessions,
         bots: bots ? reconcile(current.bots, [...bots.values()], (row) => row.session.id) : current.bots,
       };
       setRecord({ instance: rpc.instanceId, snapshot: next });
+      let sort = false;
       for (const [id, old] of previous) {
         const row = byId.get(id);
-        if (old && row && old !== row) changed?.(old, row);
+        if (old === row) continue;
+        all = undefined;
+        if (
+          !old ||
+          !row ||
+          old.parent_id !== row.parent_id ||
+          old.project_id !== row.project_id ||
+          old.archived !== row.archived ||
+          old.updated_at !== row.updated_at ||
+          old.status !== row.status
+        )
+          sort = true;
+        if (old && row) changed?.(old, row);
       }
+      if (sort) publishDirectory(rpc.instanceId);
       if (archivesChanged) bumpArchives((n) => n + 1);
       if (botsChanged) bumpBots((n) => n + 1);
       if (scheduleIds.size)
@@ -195,6 +214,17 @@ export function bindCatalog(
   }
   return {
     snapshot,
+    sessions,
+    // Only fields affecting membership or order invalidate the sidebar lists.
+    directory: () => {
+      const owner = directoryOwner();
+      const rows = rpc.identity() === undefined || owner === rpc.instanceId ? [...byId.values()] : [];
+      const roots = rows.filter((row) => !row.archived && !row.parent_id).sort(catalogSessionOrder);
+      return {
+        roots: roots as readonly Pick<SessionSummary, 'id' | 'project_id' | 'status'>[],
+        children: catalogChildren(rows),
+      };
+    },
     session: (id: string) => snapshot() && byId.get(id),
     open,
     ready,

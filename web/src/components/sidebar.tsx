@@ -28,8 +28,6 @@ import {
 } from '@thisbeyond/solid-dnd';
 import { projectName, visibleSessionIds } from '../store';
 import { boardPath, botsPath } from '../navigation';
-import { catalogSessionOrder } from '../board';
-import { catalogChildren } from '../session-catalog';
 import { createDelayedLoading } from '../delayed-loading';
 import type { Project } from '../protocol';
 import { SessionCounts, SessionGroup } from './session-group';
@@ -47,17 +45,16 @@ import { PanelLeftClose } from 'lucide-solid';
 type SidebarSession = {
   id: string;
   project_id: string;
-  parent_id: string | null;
   title: string | null;
   name: string;
-  archived: boolean;
-  updated_at: string;
   status: 'idle' | 'running' | 'stopping';
 };
 
+type ProjectSession = Pick<SidebarSession, 'id' | 'project_id' | 'status'>;
 export type SidebarDirectory = {
   projects: Accessor<readonly Project[]>;
-  sessions: Accessor<readonly SidebarSession[]>;
+  catalog: Accessor<{ roots: readonly ProjectSession[]; children: ReadonlyMap<string, readonly string[]> }>;
+  lookup: (id: string) => SidebarSession | undefined;
   ready: Accessor<boolean>;
   selected: Accessor<{ id?: string; rootId?: string } | undefined>;
   openProject: (project: Project) => void;
@@ -80,7 +77,7 @@ export function Sidebar(props: {
   directoryActions?: JSX.Element;
 }) {
   const directory = props.directory;
-  const children = createMemo(() => catalogChildren(directory.sessions()));
+  const children = () => directory.catalog().children;
   const modes = [
     { id: 'session', path: '/', label: '项目' },
     { id: 'board', path: boardPath(), label: '看板' },
@@ -229,12 +226,10 @@ function RecentSessions(props: { directory: SidebarDirectory; childrenByParent: 
   );
   const sessionIds = createMemo(() =>
     props.directory
-      .sessions()
-      .filter((row) => !row.archived && !row.parent_id && projects().has(row.project_id))
-      .toSorted(catalogSessionOrder)
-      .map(({ id }) => id),
+      .catalog()
+      .roots.filter((row) => projects().has(row.project_id))
+      .map((row) => row.id),
   );
-  const sessions = createMemo(() => new Map(props.directory.sessions().map((row) => [row.id, row])));
   const visible = createMemo(() =>
     visibleSessionIds(sessionIds(), range.limit(), props.directory.selected()?.rootId ?? null, list),
   );
@@ -257,11 +252,10 @@ function RecentSessions(props: { directory: SidebarDirectory; childrenByParent: 
             {(id) => (
               <DirectorySessionRow
                 id={id}
-                row={() => sessions().get(id)!}
-                project={projects().get(sessions().get(id)!.project_id)!}
+                row={() => props.directory.lookup(id)!}
+                project={projects().get(props.directory.lookup(id)!.project_id)!}
                 source={props.directory}
                 childrenIds={props.childrenByParent().get(id)}
-                bySession={sessions}
               />
             )}
           </For>
@@ -360,18 +354,15 @@ function ProjectList(props: {
   const loading = createDelayedLoading(() => !ready());
   const rows = createMemo(() => directory.projects().filter((project) => !project.archived));
   const groupedSessions = createMemo(() => {
-    const grouped = new Map<string, SidebarSession[]>();
-    for (const session of directory.sessions()) {
-      if (session.archived || session.parent_id) continue;
+    const grouped = new Map<string, ProjectSession[]>();
+    for (const session of directory.catalog().roots) {
       const group = grouped.get(session.project_id);
       if (group) group.push(session);
       else grouped.set(session.project_id, [session]);
     }
-    for (const group of grouped.values()) group.sort(catalogSessionOrder);
     return grouped;
   });
   const byDirectory = createMemo(() => new Map(rows().map((row) => [row.directory, row])));
-  const bySession = createMemo(() => new Map(directory.sessions().map((row) => [row.id, row])));
   const reorder = directory.reorderProject;
   const orderBusy = () => !ready() || !!directory.orderBusy?.();
   let cancelled = false;
@@ -479,7 +470,6 @@ function ProjectList(props: {
               directory={directory}
               project={() => byDirectory().get(directory)!}
               source={props.directory}
-              bySession={bySession}
               childrenByParent={props.childrenByParent}
               reorder={!!reorder}
               orderBusy={orderBusy}
@@ -506,13 +496,12 @@ function ProjectGroup(props: {
   directory: string;
   project: Accessor<Project>;
   source: SidebarDirectory;
-  bySession: Accessor<ReadonlyMap<string, SidebarSession>>;
   childrenByParent: SidebarChildren;
   reorder: boolean;
   orderBusy: Accessor<boolean>;
   rangeVersion: number;
   before?: string | null;
-  groupedSessions: Accessor<ReadonlyMap<string, readonly { id: string; title: string | null }[]>>;
+  groupedSessions: Accessor<ReadonlyMap<string, readonly ProjectSession[]>>;
 }) {
   const project = props.project;
   const source = props.source;
@@ -590,7 +579,7 @@ function ProjectGroup(props: {
         <span class="project-name">{name()}</span>
         <SessionCounts
           unread={sessions().filter(({ id }) => source.unread(id)).length}
-          running={sessions().filter(({ id }) => props.bySession().get(id)?.status !== 'idle').length}
+          running={sessions().filter((row) => row.status !== 'idle').length}
         />
       </Collapsible.Trigger>
       <IconButton
@@ -635,11 +624,10 @@ function ProjectGroup(props: {
           {(id) => (
             <DirectorySessionRow
               id={id}
-              row={() => props.bySession().get(id)!}
+              row={() => props.source.lookup(id)!}
               project={project()}
               source={source}
               childrenIds={props.childrenByParent().get(id)}
-              bySession={props.bySession}
               batch={{
                 projectId: project().id,
                 ids: sessions()
@@ -666,7 +654,6 @@ function DirectorySessionRow(props: {
   source: SidebarDirectory;
   row: Accessor<SidebarSession>;
   childrenIds?: readonly string[];
-  bySession: Accessor<ReadonlyMap<string, SidebarSession>>;
   batch?: { projectId: string; ids: readonly string[]; projectFocus?: HTMLElement };
 }) {
   const label = () => sessionLabel(props.row());
@@ -713,7 +700,7 @@ function DirectorySessionRow(props: {
         <div id={childListId} class={styles.memberList} ref={preserveListMoves}>
           <For each={props.childrenIds}>
             {(id) => {
-              const row = () => props.bySession().get(id)!;
+              const row = () => props.source.lookup(id)!;
               return (
                 <SessionRowButton
                   id={id}
