@@ -401,3 +401,28 @@ fn session_copy_replays_exact_destination_before_new_copy_admission() {
         Err(AshError::App(AppError::NotFound))
     ));
 }
+
+#[test]
+fn session_copy_reads_items_without_per_item_selects() {
+    use super::super::tests::count_selects;
+    let mut fixture = Fixture::new();
+    let source = fixture.source;
+    let count = |db: &mut Connection| {
+        count_selects(db, |db| {
+            let tx = db.transaction().unwrap();
+            let session = get_session(&tx, source).unwrap();
+            copy_in(&tx, &session, SessionId::new(), None, || Ok(()))
+                .unwrap()
+                .unwrap();
+            tx.rollback().unwrap();
+        })
+    };
+    let before = count(&mut fixture.db);
+    let tx = fixture.db.transaction().unwrap();
+    for order in 100..132 {
+        input(&tx, source, fixture.selected, ItemId::new(), order, false);
+    }
+    tx.commit().unwrap();
+    let after = count(&mut fixture.db);
+    assert_eq!(before, after);
+}

@@ -271,41 +271,31 @@ fn copy_items(
     destination: &str,
     range: Option<&SpanRow>,
 ) -> Result<()> {
-    let originals: Vec<ItemId> = if let Some(range) = range {
-        query(
-            tx,
-            "SELECT id FROM items WHERE branch_id=?1 AND position BETWEEN ?2 AND ?3",
-            params![range.owner.to_string(), range.first, range.last],
-            |row| id(row, "id"),
-        )?
+    // Source and destination have disjoint session and branch IDs. Stream
+    // source rows, keeping just one decoded body alive while writing the copy.
+    let mut read = tx.prepare_cached(if range.is_some() {
+        "SELECT * FROM items WHERE session_id=?1 AND branch_id=?2 AND position BETWEEN ?3 AND ?4"
     } else {
-        query(
-            tx,
-            "SELECT id FROM items WHERE session_id=?1 ORDER BY id",
-            [source],
-            |row| id(row, "id"),
-        )?
-    };
-    let mut read = tx.prepare_cached(
-        "SELECT branch_id,position,kind,visibility,body,preview,tool_attachments,withdrawn_at,summary_elapsed_seconds FROM items WHERE id=?1 AND session_id=?2",
-    ).map_err(db)?;
-    for original in originals {
-        let key = original.to_string();
-        let mut item = read
-            .query_row(params![key, source], |r| {
-                Ok(ItemRow {
-                    branch: id(r, "branch_id")?,
-                    at: r.get("position")?,
-                    kind: r.get("kind")?,
-                    visibility: r.get("visibility")?,
-                    body: r.get("body")?,
-                    preview: r.get("preview")?,
-                    tool_attachments: r.get("tool_attachments")?,
-                    withdrawn_at: r.get("withdrawn_at")?,
-                    summary_elapsed_seconds: r.get("summary_elapsed_seconds")?,
-                })
-            })
-            .map_err(db)?;
+        "SELECT * FROM items WHERE session_id=?1 ORDER BY id"
+    }).map_err(db)?;
+    let mut rows = match range {
+        Some(s) => read.query(params![source, s.owner.to_string(), s.first, s.last]),
+        None => read.query([source]),
+    }
+    .map_err(db)?;
+    while let Some(row) = rows.next().map_err(db)? {
+        let original = id(row, "id").map_err(db)?;
+        let mut item = ItemRow {
+            branch: id(row, "branch_id").map_err(db)?,
+            at: row.get("position").map_err(db)?,
+            kind: row.get("kind").map_err(db)?,
+            visibility: row.get("visibility").map_err(db)?,
+            body: row.get("body").map_err(db)?,
+            preview: row.get("preview").map_err(db)?,
+            tool_attachments: row.get("tool_attachments").map_err(db)?,
+            withdrawn_at: row.get("withdrawn_at").map_err(db)?,
+            summary_elapsed_seconds: row.get("summary_elapsed_seconds").map_err(db)?,
+        };
         remap_item(ids, &mut item)?;
         let item_id = ids.item(original).to_string();
         tx.execute(
@@ -329,13 +319,17 @@ fn copy_items(
         tx.execute(
             "INSERT INTO item_images(item_id,content_index,data)
             SELECT ?2,content_index,data FROM item_images WHERE item_id=?1",
-            params![key, item_id],
+            params![original.to_string(), item_id],
         )
         .map_err(db)?;
         if let Some(at) = item.at {
             tx.execute(
-                "UPDATE items SET position=?2,tool_receipt=(SELECT tool_receipt FROM items WHERE id=?3) WHERE id=?1",
-                params![item_id, at, key],
+                "UPDATE items SET position=?2,tool_receipt=?3 WHERE id=?1",
+                params![
+                    item_id,
+                    at,
+                    row.get::<_, Option<String>>("tool_receipt").map_err(db)?
+                ],
             )
             .map_err(db)?;
         }
@@ -400,6 +394,135 @@ fn copy_queue(tx: &Transaction<'_>, ids: &Ids, source: &str, destination: &str) 
     Ok(())
 }
 
+// Either session may have moved to a new branch since the original request.
+fn matches_copy(
+    tx: &Transaction<'_>,
+    source: SessionId,
+    destination: SessionId,
+    fork: Option<BranchId>,
+) -> Result<bool> {
+    let mut exists = tx
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM branches WHERE session_id=?1 AND id=?2)")
+        .map_err(db)?;
+    let mut contains = |branch: BranchId| {
+        exists
+            .query_row(params![destination.to_string(), branch.to_string()], |r| {
+                r.get::<_, bool>(0)
+            })
+            .map_err(db)
+    };
+    if let Some(branch) = fork {
+        return contains(branch);
+    }
+    let mut stmt = tx
+        .prepare_cached("SELECT id FROM branches WHERE session_id=?1")
+        .map_err(db)?;
+    let mut rows = stmt.query([source.to_string()]).map_err(db)?;
+    while let Some(row) = rows.next().map_err(db)? {
+        let branch = id::<BranchId>(row, "id").map_err(db)?;
+        if contains(copy_id(destination, "branch", branch).into())? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn reply_rows(
+    tx: &Transaction<'_>,
+    original: &Session,
+    item: ItemId,
+) -> Result<(Vec<BranchRow>, Vec<SpanRow>)> {
+    let scope = super::super::session_access::scope(original);
+    let prefix = super::fork::reply(tx, scope, item)?;
+    let mut at = prefix.head;
+    let mut spans = Vec::new();
+    while let Some(cut) = at {
+        let segment = super::span(tx, scope, cut)?;
+        spans.push(SpanRow {
+            id: cut.span,
+            owner: segment.owner,
+            first: super::integer(segment.first.get())?,
+            last: super::integer(cut.position.get())?,
+            parent: segment.parent,
+        });
+        at = segment.parent;
+    }
+    spans.reverse();
+    let end = prefix.head.ok_or(AppError::Conflict)?;
+    Ok((
+        vec![BranchRow {
+            id: scope.branch_id,
+            head: Some(end),
+            history: prefix
+                .history
+                .map(|p| super::integer(p.get()))
+                .transpose()?,
+            next_position: super::successor(end.position)?,
+            next_queue: 1,
+            provider_floor: Some(super::integer(end.position.get())?),
+        }],
+        spans,
+    ))
+}
+
+fn write_history(
+    tx: &Transaction<'_>,
+    ids: &Ids,
+    source: &str,
+    branches: &[BranchRow],
+    spans: &[SpanRow],
+    partial: bool,
+) -> Result<()> {
+    let destination_key = ids.destination.to_string();
+    for b in branches {
+        tx.execute(
+            "INSERT INTO branches(id,session_id,next_position,next_queue,provider_floor) VALUES (?1,?2,?3,?4,?5)",
+            params![
+                ids.branch(b.id)?.to_string(),
+                destination_key,
+                b.next_position,
+                b.next_queue,
+                b.provider_floor
+            ],
+        )
+        .map_err(db)?;
+    }
+    if partial {
+        let mut marks = tx
+            .prepare_cached(
+                "SELECT * FROM branch_marks WHERE branch_id=?1 AND position BETWEEN ?2 AND ?3",
+            )
+            .map_err(db)?;
+        for range in spans {
+            copy_items(tx, ids, source, &destination_key, Some(range))?;
+            copy_marks(
+                tx,
+                ids,
+                marks
+                    .query(params![range.owner.to_string(), range.first, range.last])
+                    .map_err(db)?,
+            )?;
+        }
+    } else {
+        copy_items(tx, ids, source, &destination_key, None)?;
+        copy_marks_and_queue(tx, ids, source, &destination_key)?;
+    }
+    for s in spans {
+        let (parent, parent_position) = mapped_cut(ids, s.parent)?;
+        tx.execute("INSERT INTO history_spans(id,session_id,owner_branch_id,first_position,last_position,parent_span_id,parent_position)
+            VALUES (?1,?2,?3,?4,?5,?6,?7)", params![ids.span(s.id)?.to_string(), destination_key, ids.branch(s.owner)?.to_string(), s.first, s.last, parent, parent_position]).map_err(db)?;
+    }
+    for b in branches {
+        let (span, at) = mapped_cut(ids, b.head)?;
+        tx.execute(
+            "UPDATE branches SET head_span_id=?2,head_position=?3,history_head=?4 WHERE id=?1",
+            params![ids.branch(b.id)?.to_string(), span, at, b.history],
+        )
+        .map_err(db)?;
+    }
+    Ok(())
+}
+
 /// The writer owns the transaction and stages the new owner/catalog before
 /// commit. `None` is an exact destination replay, not another copy or grant.
 pub(in crate::storage) fn copy_in(
@@ -420,37 +543,11 @@ pub(in crate::storage) fn copy_in(
     let fork_id = anchor.map(|item| BranchId::from(copy_id(destination, "fork", item)));
     match get_session(tx, destination) {
         Ok(found) => {
-            // A retry may arrive after either session has been edited.
-            let has_branch = |branch: BranchId| {
-                tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM branches WHERE session_id=?1 AND id=?2)",
-                    params![destination.to_string(), branch.to_string()],
-                    |r| r.get::<_, bool>(0),
-                )
-                .map_err(db)
-            };
-            let matches = if let Some(branch) = fork_id {
-                has_branch(branch)?
-            } else {
-                let mut stmt = tx
-                    .prepare_cached("SELECT id FROM branches WHERE session_id=?1")
-                    .map_err(db)?;
-                let mut rows = stmt.query([source.to_string()]).map_err(db)?;
-                let mut found = false;
-                while let Some(row) = rows.next().map_err(db)? {
-                    let branch = id::<BranchId>(row, "id").map_err(db)?;
-                    if has_branch(copy_id(destination, "branch", branch).into())? {
-                        found = true;
-                        break;
-                    }
-                }
-                found
-            };
-            return if matches
-                && found.origin == origin
+            return if found.origin == origin
                 && found.project_id == original.project_id
                 && found.parent_id.is_none()
                 && found.root_id == destination
+                && matches_copy(tx, source, destination, fork_id)?
             {
                 Ok(None)
             } else {
@@ -473,40 +570,9 @@ pub(in crate::storage) fn copy_in(
     if active {
         return Err(AppError::Busy.into());
     }
-    let (branches, spans) = if let Some(item) = anchor {
-        let scope = super::super::session_access::scope(original);
-        let prefix = super::fork::reply(tx, scope, item)?;
-        let mut at = prefix.head;
-        let mut spans = Vec::new();
-        while let Some(cut) = at {
-            let segment = super::span(tx, scope, cut)?;
-            spans.push(SpanRow {
-                id: cut.span,
-                owner: segment.owner,
-                first: super::integer(segment.first.get())?,
-                last: super::integer(cut.position.get())?,
-                parent: segment.parent,
-            });
-            at = segment.parent;
-        }
-        spans.reverse();
-        let end = prefix.head.ok_or(AppError::Conflict)?;
-        (
-            vec![BranchRow {
-                id: scope.branch_id,
-                head: Some(end),
-                history: prefix
-                    .history
-                    .map(|p| super::integer(p.get()))
-                    .transpose()?,
-                next_position: super::successor(end.position)?,
-                next_queue: 1,
-                provider_floor: Some(super::integer(end.position.get())?),
-            }],
-            spans,
-        )
-    } else {
-        (branch_rows(tx, &source_key)?, span_rows(tx, &source_key)?)
+    let (branches, spans) = match anchor {
+        Some(item) => reply_rows(tx, original, item)?,
+        None => (branch_rows(tx, &source_key)?, span_rows(tx, &source_key)?),
     };
 
     let ids = Ids {
@@ -539,52 +605,7 @@ pub(in crate::storage) fn copy_in(
         SELECT ?2,project_id,?2,?3,name,title,config,?4,?5,?5,coalesce(?6,usage),'paused',CASE WHEN ?6 IS NULL THEN last_result END FROM sessions WHERE id=?1",
         params![source_key, destination_key, selected.to_string(), encode(&origin)?, now(),anchor.map(|_|encode(&ash_core::Usage::default())).transpose()?]).map_err(db)?;
     workspaces::bind_in(tx, destination, workspaces::project_in(tx, source)?)?;
-    for b in &branches {
-        tx.execute(
-            "INSERT INTO branches(id,session_id,next_position,next_queue,provider_floor) VALUES (?1,?2,?3,?4,?5)",
-            params![
-                ids.branch(b.id)?.to_string(),
-                destination_key,
-                b.next_position,
-                b.next_queue,
-                b.provider_floor
-            ],
-        )
-        .map_err(db)?;
-    }
-    if anchor.is_some() {
-        let mut marks = tx
-            .prepare_cached(
-                "SELECT * FROM branch_marks WHERE branch_id=?1 AND position BETWEEN ?2 AND ?3",
-            )
-            .map_err(db)?;
-        for range in &spans {
-            copy_items(tx, &ids, &source_key, &destination_key, Some(range))?;
-            copy_marks(
-                tx,
-                &ids,
-                marks
-                    .query(params![range.owner.to_string(), range.first, range.last])
-                    .map_err(db)?,
-            )?;
-        }
-    } else {
-        copy_items(tx, &ids, &source_key, &destination_key, None)?;
-        copy_marks_and_queue(tx, &ids, &source_key, &destination_key)?;
-    }
-    for s in spans {
-        let (parent, parent_position) = mapped_cut(&ids, s.parent)?;
-        tx.execute("INSERT INTO history_spans(id,session_id,owner_branch_id,first_position,last_position,parent_span_id,parent_position)
-            VALUES (?1,?2,?3,?4,?5,?6,?7)", params![ids.span(s.id)?.to_string(), destination_key, ids.branch(s.owner)?.to_string(), s.first, s.last, parent, parent_position]).map_err(db)?;
-    }
-    for b in branches {
-        let (span, at) = mapped_cut(&ids, b.head)?;
-        tx.execute(
-            "UPDATE branches SET head_span_id=?2,head_position=?3,history_head=?4 WHERE id=?1",
-            params![ids.branch(b.id)?.to_string(), span, at, b.history],
-        )
-        .map_err(db)?;
-    }
+    write_history(tx, &ids, &source_key, &branches, &spans, anchor.is_some())?;
     Ok(Some(BranchScope {
         session_id: destination,
         branch_id: selected,

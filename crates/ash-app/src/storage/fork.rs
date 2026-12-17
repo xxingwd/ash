@@ -8,28 +8,10 @@ pub(in crate::storage) struct Prefix {
     pub history: Option<Position>,
 }
 
-fn previous(
-    c: &Connection,
-    scope: BranchScope,
-    mut range: Span,
-    mut before: u64,
-) -> Result<Prefix> {
+fn prefix(c: &Connection, scope: BranchScope, mut range: Span, mut before: u64) -> Result<Prefix> {
     let mut head = None;
     loop {
-        let (public, close) = c
-            .query_row(
-                "SELECT (SELECT max(position) FROM items WHERE branch_id=?1 AND visibility='public'
-                    AND position BETWEEN ?2 AND ?3) AS public,
-                (SELECT max(position) FROM branch_marks WHERE branch_id=?1 AND kind='closed'
-                    AND position BETWEEN ?2 AND ?3) AS closed",
-                params![
-                    range.owner.to_string(),
-                    integer(range.first.get())?,
-                    integer(before)?
-                ],
-                |r| Ok((position(r, "public")?, position(r, "closed")?)),
-            )
-            .map_err(db)?;
+        let (public, close) = boundaries::previous(c, scope, range, before)?;
         if head.is_none() {
             if public > close {
                 return Err(AppError::Conflict.into());
@@ -88,7 +70,7 @@ fn user(
         .locate(c, scope, at)?
         .filter(|range| range.owner == owner)
         .ok_or(AppError::NotFound)?;
-    Ok((previous(c, scope, anchor, at.get() - 1)?, content))
+    Ok((prefix(c, scope, anchor, at.get() - 1)?, content))
 }
 
 pub(in crate::storage) fn reply(
@@ -106,44 +88,9 @@ pub(in crate::storage) fn reply(
     else {
         return Err(AppError::Forbidden.into());
     };
-    let mut current = span(c, scope, branch(c, scope)?.head.ok_or(AppError::NotFound)?)?;
-    let mut close = None;
-    loop {
-        if current.cut.position < at {
-            return Err(AppError::NotFound.into());
-        }
-        if let Some(position) = c
-            .query_row(
-                "SELECT min(position) AS closed FROM branch_marks WHERE branch_id=?1
-            AND position BETWEEN ?2 AND ?3 AND position>?4 AND kind='closed'",
-                params![
-                    current.owner.to_string(),
-                    integer(current.first.get())?,
-                    integer(current.cut.position.get())?,
-                    integer(at.get())?
-                ],
-                |r| position(r, "closed"),
-            )
-            .map_err(db)?
-        {
-            close = Some(Span {
-                cut: Cut {
-                    position,
-                    ..current.cut
-                },
-                ..current
-            });
-        }
-        if current.first <= at {
-            break;
-        }
-        current = current.parent(c, scope)?.ok_or(AppError::NotFound)?;
-    }
-    if current.owner != owner {
-        return Err(AppError::NotFound.into());
-    }
-    let close = close.ok_or(AppError::Conflict)?;
-    let prefix = previous(c, scope, close, close.cut.position.get())?;
+    let ranges = boundaries::closed_ranges(c, scope, branch(c, scope)?.head, owner, at)?;
+    let close = *ranges.first().ok_or(AppError::Conflict)?;
+    let prefix = prefix(c, scope, close, close.cut.position.get())?;
     if prefix.history != Some(at) {
         return Err(AppError::Conflict.into());
     }

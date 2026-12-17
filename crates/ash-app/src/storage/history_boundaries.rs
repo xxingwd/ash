@@ -1,6 +1,6 @@
 //! A presentation boundary is the first public Item after a visible close.
 use super::{
-    db, integer, params, span, BranchId, BranchScope, Connection, Cut, HistoryItem,
+    db, integer, params, position, span, BranchId, BranchScope, Connection, Cut, HistoryItem,
     OptionalExtension, Position, Result, Span,
 };
 
@@ -68,54 +68,110 @@ pub(super) struct Close {
     pub elapsed_ms: Option<u64>,
 }
 
+/// Last public item and close in one visible range. The two ordered seeks
+/// stay bounded by the inherited cut, even if the writer continued later.
+pub(super) fn previous(
+    c: &Connection,
+    scope: BranchScope,
+    range: Span,
+    upper: u64,
+) -> Result<(Option<Position>, Option<Position>)> {
+    if upper < range.first.get() {
+        return Ok((None, None));
+    }
+    c.prepare_cached(
+        "SELECT
+         (SELECT position FROM items WHERE branch_id=?1 AND session_id=?2
+            AND position BETWEEN ?3 AND ?4 AND visibility='public'
+            ORDER BY position DESC LIMIT 1) AS item,
+         (SELECT position FROM branch_marks WHERE branch_id=?1
+            AND position BETWEEN ?3 AND ?4 AND kind='closed'
+            ORDER BY position DESC LIMIT 1) AS closed",
+    )
+    .map_err(db)?
+    .query_row(
+        params![
+            range.owner.to_string(),
+            scope.session_id.to_string(),
+            integer(range.first.get())?,
+            integer(upper)?
+        ],
+        |r| Ok((position(r, "item")?, position(r, "closed")?)),
+    )
+    .map_err(db)
+}
+
 fn close_before(
     c: &Connection,
     scope: BranchScope,
     mut range: Span,
     mut upper: u64,
 ) -> Result<Option<Close>> {
-    let session = scope.session_id.to_string();
-    // Separate ordered seeks preserve the bounded (owner, position) lookups.
-    // Private Items and non-closing marks cannot prove a presentation boundary.
-    let mut previous = c
-        .prepare_cached(
-            "SELECT
-            (SELECT position FROM items WHERE branch_id=?1 AND session_id=?2
-                AND position BETWEEN ?3 AND ?4 AND visibility='public'
-                ORDER BY position DESC LIMIT 1),
-            (SELECT position FROM branch_marks WHERE branch_id=?1
-                AND position BETWEEN ?3 AND ?4 AND kind='closed'
-                ORDER BY position DESC LIMIT 1)",
-        )
-        .map_err(db)?;
     loop {
-        let lower = range.first.get();
-        if lower <= upper {
-            let (item, close) = previous
-                .query_row(
-                    params![
-                        range.owner.to_string(),
-                        session,
-                        integer(lower)?,
-                        integer(upper)?
-                    ],
-                    |row| Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, Option<i64>>(1)?)),
-                )
-                .map_err(db)?;
-            if item.is_some() || close.is_some() {
-                let Some(close) = close.filter(|at| Some(*at) > item) else {
-                    return Ok(None);
-                };
-                return read_close(c, range.owner, close);
-            }
+        let (item, close) = previous(c, scope, range, upper)?;
+        if let Some(at) = close.filter(|at| Some(*at) > item) {
+            return read_close(c, range.owner, integer(at.get())?);
+        }
+        if item.is_some() {
+            return Ok(None);
         }
         let Some(parent) = range.parent(c, scope)? else {
-            break;
+            return Ok(None);
         };
         range = parent;
         upper = range.cut.position.get();
     }
-    Ok(None)
+}
+
+/// Walk back from the selected head to the anchor. Keep only the path
+/// from the nearest subsequent close through the anchor's span, newest first.
+pub(super) fn closed_ranges(
+    c: &Connection,
+    scope: BranchScope,
+    head: Option<Cut>,
+    owner: BranchId,
+    at: Position,
+) -> Result<Vec<Span>> {
+    use ash_core::AppError;
+    let mut current = span(c, scope, head.ok_or(AppError::NotFound)?)?;
+    let mut ranges = Vec::new();
+    let mut next = c
+        .prepare_cached(
+            "SELECT MIN(position) AS closed FROM branch_marks WHERE branch_id=?1
+         AND position BETWEEN ?2 AND ?3 AND position>?4 AND kind='closed'",
+        )
+        .map_err(db)?;
+    while current.cut.position >= at {
+        let close = next
+            .query_row(
+                params![
+                    current.owner.to_string(),
+                    integer(current.first.get())?,
+                    integer(current.cut.position.get())?,
+                    integer(at.get())?
+                ],
+                |r| position(r, "closed"),
+            )
+            .map_err(db)?;
+        if let Some(position) = close {
+            current.cut.position = position;
+            ranges.clear();
+        }
+        if close.is_some() || !ranges.is_empty() {
+            ranges.push(current);
+        }
+        if current.first <= at {
+            if current.owner != owner {
+                break;
+            }
+            return Ok(ranges);
+        }
+        let Some(parent) = current.parent(c, scope)? else {
+            break;
+        };
+        current = parent;
+    }
+    Err(AppError::NotFound.into())
 }
 
 pub(super) fn read_close(c: &Connection, owner: BranchId, position: i64) -> Result<Option<Close>> {

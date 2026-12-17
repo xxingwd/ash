@@ -8,7 +8,7 @@ use super::{
 };
 use crate::{
     session::SessionOwner,
-    session_publication::{BranchScope, ExecutionId},
+    session_publication::{BranchScope, CatalogOwner, ExecutionId, SessionSummary},
     Session,
 };
 use ash_core::{
@@ -171,6 +171,27 @@ enum Access {
     Edit,
 }
 
+impl super::startup::Sessions {
+    /// Publish only after the new branch and any input have committed.
+    fn publish_root(
+        &mut self,
+        catalog: CatalogOwner,
+        mut owner: SessionOwner,
+        row: Arc<SessionSummary>,
+    ) {
+        let id = row.session.id;
+        owner.publication.bind_catalog(catalog.clone());
+        let mut catalog = catalog.lock();
+        if let Some(mut previous) = self.active.insert(id, owner) {
+            previous.publication.deleted();
+            catalog.upsert(row);
+            catalog.mark_members(id);
+        } else {
+            catalog.created(row);
+        }
+    }
+}
+
 impl Store {
     pub(crate) async fn open_catalog(&self) -> Result<crate::session_publication::OpeningCatalog> {
         let control = self.control.clone();
@@ -262,10 +283,8 @@ impl Store {
                     catalog.lock().invalidate();
                 }
             })?;
-            if let Some((mut owner, row)) = owner {
-                owner.publication.bind_catalog(catalog.clone());
-                owners.active.insert(id, owner);
-                catalog.lock().created(row);
+            if let Some((owner, row)) = owner {
+                owners.publish_root(catalog, owner, row);
                 if first.is_some() { wake.ready.notify_one(); }
             }
             Ok(target)
@@ -344,17 +363,12 @@ impl Store {
                 let row = SessionOwner::catalog_summary(&tx, get_session(&tx, session.id)?)?;
                 Ok((owner, row))
             })();
-            let (mut owner, row) = commit_staged(tx, staged).inspect_err(|err| {
+            let (owner, row) = commit_staged(tx, staged).inspect_err(|err| {
                 if matches!(err, AshError::App(AppError::OutcomeUnknown)) {
                     current.publication.invalidate();
                 }
             })?;
-            current.publication.deleted();
-            owner.publication.bind_catalog(catalog.clone());
-            owners.active.insert(session.id, owner);
-            let mut catalog = catalog.lock();
-            catalog.upsert(row);
-            catalog.mark_members(session.id);
+            owners.publish_root(catalog, owner, row);
             wake.ready.notify_one();
             Ok(())
         })
@@ -384,7 +398,6 @@ impl Store {
                     return Err(AppError::Forbidden.into());
                 }
                 let current = owners.load(&tx, scope(&source))?;
-                current.check_scope(scope(&source))?;
                 current.publication.check_valid()?;
                 let Some(target) =
                     session_copy::copy_in(&tx, &source, destination, anchor, || {
@@ -416,10 +429,8 @@ impl Store {
                     catalog.lock().invalidate();
                 }
             })?;
-            if let Some((mut owner, row)) = committed {
-                owner.publication.bind_catalog(catalog.clone());
-                owners.active.insert(destination, owner);
-                catalog.lock().created(row);
+            if let Some((owner, row)) = committed {
+                owners.publish_root(catalog, owner, row);
             }
             Ok(())
         })

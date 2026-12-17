@@ -1,7 +1,8 @@
 //! Read-only copy and truncated-text detail for the flat text Store.
 use super::{
-    branch, db, id, integer, model_history, position, span, BranchId, BranchScope, Connection,
-    InputSlot, ItemId, OptionalExtension, Result, SessionOwner, TextBody, TextPreview,
+    boundaries, branch, db, id, integer, model_history, position, BranchId, BranchScope,
+    Connection, InputSlot, ItemId, OptionalExtension, Result, SessionOwner, Span, TextBody,
+    TextPreview,
 };
 use crate::MessageContentView;
 use ash_core::{AppError, MAX_INPUT_BYTES};
@@ -28,30 +29,7 @@ pub struct MessageDetailText {
     pub text: String,
 }
 
-struct Range {
-    owner: BranchId,
-    first: i64,
-    last: i64,
-}
-
-impl Range {
-    fn close(&self, c: &Connection, anchor: i64, after: bool) -> Result<Option<i64>> {
-        let sql = if after {
-            "SELECT MIN(position) FROM branch_marks
-             WHERE branch_id=?1 AND position BETWEEN ?2 AND ?3 AND position>?4 AND kind='closed'"
-        } else {
-            "SELECT MAX(position) FROM branch_marks
-             WHERE branch_id=?1 AND position BETWEEN ?2 AND ?3 AND position<?4 AND kind='closed'"
-        };
-        c.prepare_cached(sql)
-            .map_err(db)?
-            .query_row(
-                params![self.owner.to_string(), self.first, self.last, anchor],
-                |r| r.get(0),
-            )
-            .map_err(db)
-    }
-
+impl Span {
     fn responses(
         &self,
         c: &Connection,
@@ -72,8 +50,8 @@ impl Range {
                 params![
                     session,
                     self.owner.to_string(),
-                    self.first,
-                    self.last,
+                    integer(self.first.get())?,
+                    integer(self.cut.position.get())?,
                     after,
                     before
                 ],
@@ -100,8 +78,8 @@ impl Range {
             params![
                 session,
                 self.owner.to_string(),
-                self.first,
-                self.last,
+                integer(self.first.get())?,
+                integer(self.cut.position.get())?,
                 after,
                 before
             ],
@@ -117,7 +95,7 @@ impl Range {
         after: i64,
         before: i64,
     ) -> Result<Option<(ItemId, String)>> {
-        if self.last <= after || self.first >= before {
+        if integer(self.cut.position.get())? <= after || integer(self.first.get())? >= before {
             return Ok(None);
         }
         // This Store's assistant codec has exactly one Text slot; user/image
@@ -136,8 +114,8 @@ impl Range {
             .query(params![
                 session,
                 self.owner.to_string(),
-                self.first,
-                self.last,
+                integer(self.first.get())?,
+                integer(self.cut.position.get())?,
                 after,
                 before
             ])
@@ -181,55 +159,24 @@ impl SessionOwner {
         let at = at
             .filter(|at| Some(*at) <= selected.history_head)
             .ok_or(AppError::NotFound)?;
-        let mut cut = selected.head.ok_or(AppError::NotFound)?;
-        let anchor = integer(at.get())?;
-        let mut ranges = Vec::new();
-        let mut visible = false;
-        let mut end = None;
+        let mut ranges = boundaries::closed_ranges(&tx, scope, selected.head, owner, at)?;
+        let Some(close) = ranges.first() else {
+            return Ok(None);
+        };
+        let end = integer(close.cut.position.get())?;
+        // Extend the path backwards from the anchor to the preceding close.
         let mut start = 0;
-        loop {
-            let current = span(&tx, scope, cut)?;
-            let range = Range {
-                owner: current.owner,
-                first: integer(current.first.get())?,
-                last: integer(cut.position.get())?,
+        while let Some(segment) = ranges.last() {
+            let upper = (at.get() - 1).min(segment.cut.position.get());
+            if let Some(close) = boundaries::previous(&tx, scope, *segment, upper)?.1 {
+                start = integer(close.get())?;
+                break;
+            }
+            let Some(parent) = segment.parent(&tx, scope)? else {
+                break;
             };
-            if !visible && range.last < anchor {
-                return Err(AppError::NotFound.into());
-            }
-            if range.last > anchor {
-                if let Some(close) = range.close(&tx, anchor, true)? {
-                    // Closer to the anchor. None of the newer ranges can contribute now.
-                    end = Some(close);
-                    ranges.clear();
-                }
-            }
-            if !visible && range.first <= anchor {
-                if range.owner != owner {
-                    return Err(AppError::NotFound.into());
-                }
-                visible = true;
-                if end.is_none() {
-                    return Ok(None); // A committed Item is not a close boundary.
-                }
-            }
-            if visible && range.first < anchor {
-                if let Some(close) = range.close(&tx, anchor, false)? {
-                    start = close;
-                    ranges.push(range);
-                    break;
-                }
-            }
-            if end.is_some() {
-                ranges.push(range);
-            }
-            let Some(parent) = current.parent else { break };
-            cut = parent;
+            ranges.push(parent);
         }
-        if !visible {
-            return Err(AppError::NotFound.into());
-        }
-        let end = end.ok_or_else(|| db("missing close for flat copy window"))?;
         let mut ends = Vec::with_capacity(2);
         for range in &ranges {
             ends.extend(range.responses(&tx, &session, start, end)?);
