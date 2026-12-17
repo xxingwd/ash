@@ -1,3 +1,4 @@
+import { createVirtualizer, defaultRangeExtractor, type Range } from '@tanstack/solid-virtual';
 import { filterCommands } from '../command-search';
 import { Tooltip, TooltipTrigger } from './tooltip';
 import * as Dialog from '@kobalte/core/dialog';
@@ -24,13 +25,19 @@ export type Command = {
   run: () => void;
 };
 
-export function CommandPalette(props: { commands: () => Command[] }) {
+export function CommandPalette(props: {
+  commands: () => Command[];
+  sessions: (search: boolean) => Command[];
+}) {
   const [query, setQuery] = createSignal('');
   const [revealRequest, setRevealRequest] = createSignal(0);
   let input!: HTMLInputElement;
   let returnFocus: HTMLElement | null = null;
   let executing: Command | null = null;
-  const filtered = createMemo(() => filterCommands(props.commands(), query()));
+  const searching = createMemo(() => !!query().trim());
+  const sessions = createMemo(() => props.sessions(searching()));
+  const filtered = createMemo(() => filterCommands([...props.commands(), ...sessions()], query()));
+  const ids = createMemo(() => filtered().map((command) => command.id));
   const commandsById = createMemo(() => new Map(filtered().map((command) => [command.id, command])));
   const optionId = (id: string) => `command-option-${encodeURIComponent(id)}`;
   createEffect(() => {
@@ -49,7 +56,7 @@ export function CommandPalette(props: { commands: () => Command[] }) {
     const context = useComboboxContext();
     const manager = () => context.listState().selectionManager();
     const selected = () => manager().focusedKey();
-    const selectedIndex = () => filtered().findIndex((command) => command.id === selected());
+    const selectedIndex = createMemo(() => ids().indexOf(selected() ?? ''));
     // Keep a still-valid business identity through title, status and ordering updates.
     createEffect(() => {
       const command = commandsById().get(selected() ?? '');
@@ -57,6 +64,30 @@ export function CommandPalette(props: { commands: () => Command[] }) {
         manager().setFocusedKey(filtered().find((command) => !command.disabled)?.id);
     });
     let results!: HTMLDivElement;
+    const virtual = createVirtualizer<HTMLDivElement, HTMLDivElement>({
+      get count() {
+        return ids().length;
+      },
+      getScrollElement: () => results,
+      estimateSize: () => 52,
+      overscan: 5,
+      get getItemKey() {
+        const keys = ids();
+        return (index: number) => keys[index];
+      },
+      // aria-activedescendant must also resolve after wrapping or a manual scroll.
+      get rangeExtractor() {
+        const index = selectedIndex();
+        return (range: Range) => {
+          const visible = defaultRangeExtractor(range);
+          if (index >= 0 && index < range.count && !visible.includes(index)) visible.push(index);
+          return visible.sort((a, b) => a - b);
+        };
+      },
+    });
+    const visible = createMemo(
+      () => new Map(virtual.getVirtualItems().map((item) => [String(item.key), item])),
+    );
     // Keyboard/search follows the selection; direct list interaction releases it.
     let following = true;
     let scrollTop = 0;
@@ -121,54 +152,64 @@ export function CommandPalette(props: { commands: () => Command[] }) {
         onScrollDragChange={(dragging) => {
           if (dragging) pause();
         }}
-        // All options remain mounted. The custom collection renderer preserves business
-        // identities and owns scrolling instead of Kobalte's scrollIntoView behavior.
         scrollToItem={schedule}
       >
         {(collection) => (
-          <For
-            each={filtered().map((command) => command.id)}
+          <Show
+            when={ids().length}
             fallback={
               <p class="settings-empty" role="status">
                 没有匹配的命令或会话
               </p>
             }
           >
-            {(id) => {
-              let option!: HTMLDivElement;
-              const initial = collection().getItem(id)!;
-              const initialCommand = commandsById().get(id)!;
-              const item = () => collection().getItem(id) ?? initial;
-              const command = () => commandsById().get(id) ?? initialCommand;
-              onMount(() => resize.observe(option));
-              onCleanup(() => resize.unobserve(option));
-              return (
-                <Combobox.Item
-                  as="div"
-                  ref={option}
-                  item={item()}
-                  id={optionId(id)}
-                  class="command-option"
-                  onPointerMove={(event) => {
-                    if (event.pointerType === 'mouse' && !event.buttons) pause();
-                  }}
-                >
-                  <div>
-                    <Combobox.ItemLabel as="span">{command().label}</Combobox.ItemLabel>
-                    <Combobox.ItemDescription as="small">{command().detail}</Combobox.ItemDescription>
-                  </div>
-                  <Show when={command().keys}>
-                    <kbd>{command().keys}</kbd>
-                  </Show>
-                </Combobox.Item>
-              );
-            }}
-          </For>
+            <div class={styles.list} style={{ height: `${virtual.getTotalSize()}px` }}>
+              <For each={[...visible().keys()]}>
+                {(id) => {
+                  let option!: HTMLDivElement;
+                  const initial = collection().getItem(id)!;
+                  const initialCommand = commandsById().get(id)!;
+                  const item = () => collection().getItem(id) ?? initial;
+                  const command = () => commandsById().get(id) ?? initialCommand;
+                  onMount(() => {
+                    virtual.measureElement(option);
+                    resize.observe(option);
+                  });
+                  onCleanup(() => resize.unobserve(option));
+                  return (
+                    <Combobox.Item
+                      as="div"
+                      ref={option}
+                      item={item()}
+                      id={optionId(id)}
+                      class={`command-option ${styles.item}`}
+                      data-index={visible().get(id)?.index}
+                      style={{ transform: `translateY(${visible().get(id)?.start ?? 0}px)` }}
+                      onPointerMove={(event) => {
+                        if (event.pointerType === 'mouse' && !event.buttons) pause();
+                      }}
+                    >
+                      <div>
+                        <Combobox.ItemLabel as="span">{command().label}</Combobox.ItemLabel>
+                        <Combobox.ItemDescription as="small">{command().detail}</Combobox.ItemDescription>
+                      </div>
+                      <Show when={command().keys}>
+                        <kbd>{command().keys}</kbd>
+                      </Show>
+                    </Combobox.Item>
+                  );
+                }}
+              </For>
+            </div>
+          </Show>
         )}
       </Combobox.Listbox>
     );
   }
   function Search() {
+    // Kobalte queries the DOM before a newly focused virtual row is mounted.
+    const context = useComboboxContext();
+    const active = () => context.listState().selectionManager().focusedKey();
     onMount(() => {
       const guard = (event: KeyboardEvent) => {
         // Kobalte 0.13 handles Enter even when default is prevented.
@@ -184,6 +225,7 @@ export function CommandPalette(props: { commands: () => Command[] }) {
           class="text-input"
           ref={input}
           id="command-search"
+          aria-activedescendant={active() ? optionId(active()!) : undefined}
           aria-label="搜索命令或会话"
           onKeyDown={(event) => {
             if (['ArrowDown', 'ArrowUp', 'Home', 'End', 'PageDown', 'PageUp'].includes(event.key))
@@ -242,7 +284,7 @@ export function CommandPalette(props: { commands: () => Command[] }) {
             closeOnSelection={false}
             noResetInputOnBlur
             value={null}
-            options={filtered().map((command) => command.id)}
+            options={ids()}
             optionLabel={(id) => commandsById().get(id)?.label ?? id}
             optionTextValue={(id) => commandsById().get(id)?.label ?? id}
             optionDisabled={(id) => !!commandsById().get(id)?.disabled}

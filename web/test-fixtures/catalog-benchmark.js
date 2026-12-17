@@ -101,7 +101,26 @@ try {
   });
   await page.evaluate(() => window.updateCatalog({ title: 'Last edited session' }));
   await page.locator('#show-commands').click();
-  await page.locator('#command-palette input').fill('Last edited session');
+  const search = page.locator('#command-palette input');
+  const options = page.locator('#command-results [role=option]');
+  await options.first().waitFor();
+  assert.ok((await options.count()) < 40);
+  await search.fill('Session');
+  await options.first().getByText('Session 0', { exact: true }).waitFor();
+  assert.ok((await options.count()) < 40);
+  await search.press('ArrowUp');
+  await page.waitForFunction(() => {
+    const input = document.querySelector('#command-search');
+    const active = document.getElementById(input.getAttribute('aria-activedescendant'));
+    const list = document.querySelector('#command-results').getBoundingClientRect();
+    const box = active?.getBoundingClientRect();
+    return (
+      active?.textContent.includes('Last edited session') &&
+      box.top >= list.top &&
+      box.bottom <= list.bottom + 1
+    );
+  });
+  await search.fill('Last edited session');
   await page.locator('#command-palette').getByText('Last edited session', { exact: true }).waitFor();
   await page.keyboard.press('Escape');
   assert.deepEqual(errors, []);

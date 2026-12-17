@@ -3,10 +3,10 @@ export function filterCommands<T extends { label: string; detail: string; keywor
   commands: T[],
   query: string,
 ): T[] {
+  if (!query.trim()) return commands;
   const terms = query.trim().toLocaleLowerCase().split(/\s+/);
-  return commands.filter((command) =>
-    terms.every((term) =>
-      `${command.label} ${command.detail} ${command.keywords ?? ''}`.toLocaleLowerCase().includes(term),
-    ),
-  );
+  return commands.filter((command) => {
+    const text = `${command.label} ${command.detail} ${command.keywords ?? ''}`.toLocaleLowerCase();
+    return terms.every((term) => text.includes(term));
+  });
 }

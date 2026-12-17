@@ -20,6 +20,7 @@ import { shortcutLabel } from './shortcuts';
 import { boardPath, boardProjectPath, botsPath, projectPath, sessionPath } from './navigation';
 import { commandPaletteOpen, openProjectDialog, openSettings } from './overlays';
 import { toggleSide } from './layout';
+import { DEFAULT_SESSION_LIMIT } from './sidebar-state';
 import type { Project } from './protocol';
 
 export function App() {
@@ -77,12 +78,6 @@ export function App() {
   const commands = createMemo(() => {
     if (!commandPaletteOpen()) return [];
     const project = workspace.project();
-    const names = new Map(
-      workspace
-        .projects()
-        .filter((row) => !row.archived)
-        .map((row) => [row.id, row.name || row.directory]),
-    );
     return [
       {
         id: 'new-session',
@@ -155,17 +150,30 @@ export function App() {
         : []),
       ...workspace.commands(),
       ...sessionActions.commands(),
-      ...workspace
-        .sessions()
-        .filter((row) => !row.archived && names.has(row.project_id))
-        .map((row) => ({
-          id: `session:${row.id}`,
-          label: row.title || row.name || '新会话',
-          detail: `切换会话 · ${names.get(row.project_id)}`,
-          run: () => openSession(row.id),
-        })),
     ] satisfies Command[];
   });
+  function sessionCommands(search: boolean): Command[] {
+    if (!commandPaletteOpen()) return [];
+    const names = new Map(
+      workspace
+        .projects()
+        .filter((row) => !row.archived)
+        .map((row) => [row.id, row.name || row.directory]),
+    );
+    const rows = search
+      ? workspace.sessions().filter((row) => !row.archived && names.has(row.project_id))
+      : workspace
+          .directory()
+          .roots.filter((row) => names.has(row.project_id))
+          .slice(0, DEFAULT_SESSION_LIMIT)
+          .map(({ id }) => workspace.lookup(id)!);
+    return rows.map(({ id, title, name, project_id }) => ({
+      id: `session:${id}`,
+      label: title || name || '新会话',
+      detail: `切换会话 · ${names.get(project_id)}`,
+      run: () => openSession(id),
+    }));
+  }
   onMount(() => {
     const disposeShortcuts = installWorkspaceShortcuts(
       () => !!terminalProject(),
@@ -237,7 +245,7 @@ export function App() {
         refreshModels={workspace.refreshModels}
         directory={workspace.project()?.directory}
       />
-      <CommandPalette commands={commands} />
+      <CommandPalette commands={commands} sessions={sessionCommands} />
       <ToastRegion />
     </>
   );
