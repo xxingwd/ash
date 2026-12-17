@@ -1,5 +1,5 @@
 import { createVirtualizer, defaultRangeExtractor, type Range } from '@tanstack/solid-virtual';
-import { filterCommands } from '../command-search';
+import { commandSearch } from '../command-search';
 import { Tooltip, TooltipTrigger } from './tooltip';
 import * as Dialog from '@kobalte/core/dialog';
 import { Combobox, useComboboxContext } from '@kobalte/core/combobox';
@@ -35,8 +35,9 @@ export function CommandPalette(props: {
   let returnFocus: HTMLElement | null = null;
   let executing: Command | null = null;
   const searching = createMemo(() => !!query().trim());
-  const sessions = createMemo(() => props.sessions(searching()));
-  const filtered = createMemo(() => filterCommands([...props.commands(), ...sessions()], query()));
+  const commands = createMemo(() => commandSearch(props.commands()));
+  const sessions = createMemo(() => commandSearch(props.sessions(searching())));
+  const filtered = createMemo(() => [...commands()(query()), ...sessions()(query())]);
   const ids = createMemo(() => filtered().map((command) => command.id));
   const commandsById = createMemo(() => new Map(filtered().map((command) => [command.id, command])));
   const optionId = (id: string) => `command-option-${encodeURIComponent(id)}`;
