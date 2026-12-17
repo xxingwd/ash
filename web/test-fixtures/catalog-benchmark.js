@@ -99,6 +99,27 @@ try {
     if (!node.isConnected || document.activeElement !== node) throw new Error('lost focus');
     return stats;
   });
+  const focused = await top.elementHandle();
+  for (const [time, index] of [
+    [9994, 5],
+    [10001, 0],
+  ]) {
+    await page.evaluate(
+      (offset) =>
+        window.updateCatalog({
+          updated_at: new Date(Date.UTC(2026, 0, 1) + offset).toISOString(),
+        }),
+      time,
+    );
+    assert.equal(await focused.evaluate((node) => node === document.activeElement), true);
+    assert.equal(
+      await page
+        .locator('.recent-sessions button[data-session]')
+        .nth(index)
+        .evaluate((node, original) => node === original, focused),
+      true,
+    );
+  }
   await page.evaluate(() => window.updateCatalog({ title: 'Last edited session' }));
   await page.locator('#show-commands').click();
   const search = page.locator('#command-palette input');
