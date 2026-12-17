@@ -1,4 +1,4 @@
-# Ash Web 协议 v23
+# Ash Web 协议 v24
 
 客户端与服务端同步升级。请求解码与响应投影见 [RPC](crates/ash-web/src/rpc.rs) 和 [会话处理器](crates/ash-web/src/session_transport.rs)。Web 使用 [Item 类型](web/src/session-wire.ts) 和 [生成的共享类型](web/src/protocol.ts)。历史数据库的升级范围见[迁移指南](MIGRATING.md)。
 
@@ -11,7 +11,7 @@
 连接后发送初始化请求。版本不匹配返回 `-32602`，未知方法返回 `-32601`。业务请求使用具名参数和独立的请求 ID。请求 ID 只关联回执，重试身份由业务参数决定。
 
 ```json
-{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocol_version":23}}
+{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocol_version":24}}
 ```
 
 记录返回的 `instance_id` 和 `protocol_version`。只有明确获得 `host_resources` 权限的连接才能使用宿主资源。会话 ID、分支 ID、输入 Item ID 和执行 ID 各自标识不同对象。序号、位置、版本及队列顺序使用十进制字符串，避免损失整数精度。
@@ -50,6 +50,8 @@
 | `session/start` | `session_id, project_id, model, input_item_id, input`。创建会话并提交首条输入，返回 `session_id, branch_id, input_item_id` |
 | `session/create` | `session_id, project_id`，可选 `model`。只创建会话 |
 | `session/send` | `branch_id, input_item_id, input, mode`。接纳成功返回 `null` |
+| `session/input` | `session_id, branch_id, anchor_item_id`。只读返回该轮首条用户输入的完整 `{content}`，保留文字和图片顺序。单独调用，不能批量请求 |
+| `session/fork` | `branch_id, anchor_item_id, expected_head, input_item_id, input`。从该轮用户输入之前继续，原子切换历史并按 `followup` 入队，返回 `null` |
 | `session/queue` | `session_id, branch_id, after, version`。沿当前队列的 `next` 和版本补页，返回 `entries, next, version` |
 | `session/promote` | `branch_id, input_item_id, execution_id`。将排队输入补充到指定执行 |
 | `session/withdraw` | `session_id, input_item_id`。撤回后返回原始 `input` 和 `mode` |
@@ -60,11 +62,13 @@
 
 `input.content` 是有序文字和图片数组。`mode` 取 `followup`、`steer` 或 `inject`。接纳成功后仍需观察消费和执行结果。断线时在途写入结果未知，重试首发或发送必须复用原身份和原参数。相同身份携带不同内容会被拒绝。
 
+编辑历史仅限普通根会话。客户端用用户消息的 Item ID 定位，用打开编辑时的 `history_head` 十进制字符串作为 `expected_head`。提交时原路径和历史末尾必须仍匹配，执行已结束且队列为空。相同请求可原样重试。目录通知中的 `selected_branch_id` 改变后重新打开会话观察，旧观察终止。旧记录仍保留，工作区和工具产生的外部效果不随之回滚。
+
 ## 目录和设置
 
 - 项目操作包括 `project/create`、`project/rename`、`project/remove` 和 `project/reorder`。项目列表随目录观察提供。
 - `session/rename`、`session/setArchived`、`session/delete` 和 `session/setModel` 携带目标及期望版本。`session/archiveBatch` 逐项提供版本。`session/archived` 支持按 `after` 补页。
-- `session/copy {source_session_id, session_id}` 使用独立的目标会话 ID。重试复用同一目标。
+- `session/copy {source_session_id, session_id, anchor_item_id?}` 使用独立的目标会话 ID。省略锚点时复制整个会话。传入已结束一轮的末条完整助手回复 ID 时，仅复制当前路径到该回复及其收尾记录，不带后续消息和队列。新会话初始暂停。重试复用同一目标和锚点。
 - `model/list` 提供可选模型。宿主使用 `model/defaults`、`model/setDefault` 和 `model/setChildDefault` 管理默认值。Bot 和定时任务的请求由 [Web 客户端](web/src/bot-management.ts) 定义。
 
 ## 文件预览与原始下载资源

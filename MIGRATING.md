@@ -34,9 +34,9 @@ schema 12 支持指向历史调用的 Agent 消息来源，引用保留原会话
 
 schema 13 允许已投递的 Agent 完成消息保存原图片槽。离线升级只变更附件插入约束，不重写已有正文、图片或槽位。
 
-## Item 入口与隔离迁移演练（schema 48，RPC 23）
+## Item 入口与隔离迁移演练（schema 48，RPC 24）
 
-客户端和服务端需同步升级至 RPC 23。RPC 22 客户端依赖已移除的订阅和 Turn 读取接口，服务端在初始化时拒绝该版本。已使用 schema 48 的数据库无需因协议升级再次迁移。
+客户端和服务端需同步升级至 RPC 24。RPC 24 增加 `session/input`、`session/fork` 和 `session/copy` 的可选 `anchor_item_id`。Rust 调用方为 `App::copy_session` 的第三个参数传入 `None` 复制整会话，或传入 `Some(item_id)` 复制到指定回复。初始化拒绝 RPC 23 及更早客户端。已使用 schema 48 的数据库无需因协议升级再次迁移。
 
 本分支的 `ash web` 与 `ash run` 使用 Item。新数据目录直接创建 v48，旧库需要离线升级。当前只在已停服的隔离 v47 夹具上演练，未完成所有 v47 数据类型的验收，见下方限制。不要把正在运行的目录或热复制的 SQLite 主文件用作夹具。
 
@@ -61,7 +61,7 @@ ash-migrate --flat-candidate --data-dir /absolute/fixture-v47 \
 
 不带输出参数时完整预检，不生成文件。导出时两个新文件必须同时指定、不覆盖已有文件。候选和旧库备份来自同一个只读 SQLite 快照（包括已提交的 WAL 记录），分别重新打开并校验；先发布备份，再发布候选。若最终发布候选时文件系统报错，先前发布的备份可能保留，不能把这当成导出成功。报告只含版本、安装范围内的数量或失败阶段。候选是正式 Item 布局 **schema 48**，区别于开发预览 schema 13。命令不改写或安装源库，也不启动任务。
 
-`ash-app` 收窄了 Rust 公开接口。直接使用 `session::SessionOwner`、`ClaimedInput`、`session_publication::SessionPublication` 或提交、发布类型的宿主，改用 `App::send`、`App::history` 和 `App::watch_session`。写入和发布由 App 内部统一处理。快照、事件和历史页仍可公开读取。这项调整不改变 RPC 23 或 schema 48。
+`ash-app` 收窄了 Rust 公开接口。直接使用 `session::SessionOwner`、`ClaimedInput`、`session_publication::SessionPublication` 或提交、发布类型的宿主，改用 `App::send`、`App::history` 和 `App::watch_session`。写入和发布由 App 内部统一处理。快照、事件和历史页仍可公开读取。这项调整不改变 RPC 24 或 schema 48。
 
 Rust 宿主使用 `App::load`（读取 `model.yaml`）或 `App::open`（注入模型集合）。它们持有 `ash.lock`，只打开 `ash.sqlite3`：新目录直接建 schema 48，已有库在任何可写打开或启动恢复前校验版本和完整结构。不接受 v47、未知版本或改名后的预览库，不在仅有预览库的目录再创建空库。默认命令使用同一启动入口。原 `App::load_item` 和 `App::open_item` 调用方去掉 `_item` 后缀。创建和观察会话使用 `app.create_session(...)` 和 `app.watch_session(...)`，原子首发使用 `app.start_session(...)`。旧 Turn 系列入口已删除。旧库的版本检查、解码与升级由 `ash-migrate` 负责。
 

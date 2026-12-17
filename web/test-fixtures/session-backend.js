@@ -10,7 +10,7 @@ const input = lines[Symbol.asyncIterator]();
 const config = JSON.parse((await input.next()).value);
 const catalogFinished = Promise.withResolvers();
 let catalogWatch;
-const { browser, page, serve } = await launchBrowser();
+const { browser, page, serve } = await launchBrowser(config.history ? 'src/main.tsx' : undefined);
 const send = (message) => process.stdout.write(JSON.stringify(message) + '\n');
 const calls = new Map();
 let serial = 0;
@@ -28,7 +28,7 @@ const assets = [];
 const sockets = new Map();
 let socketCount = 0;
 let held = [];
-let holdClaim = !config.tools && !config.compact && !config.context;
+let holdClaim = !config.history && !config.tools && !config.compact && !config.context;
 const receive = async () => {
   for await (const line of input) {
     const message = JSON.parse(line);
@@ -95,9 +95,11 @@ try {
     });
     socket.onClose(() => closeSocket(id));
   });
-  await page.goto('https://flat.test/');
-  await page.evaluate(() => window.fixture.connect());
-  if (config.tools) {
+  await page.goto('https://flat.test/' + (config.history ? 'sessions/' + config.history : ''));
+  if (!config.history) await page.evaluate(() => window.fixture.connect());
+  if (config.history) {
+    await historyJourney();
+  } else if (config.tools) {
     await toolJourney({ page, requests, frames, resultFor, ask, disconnect });
   } else if (config.context) {
     await contextJourney({ page, requests, frames, resultFor, ask, disconnect });
@@ -275,4 +277,52 @@ async function mixedJourney() {
   console.error(
     'Chromium: real flat RPC, image resource, on-demand reasoning, and fixed-cut reconnect passed',
   );
+}
+
+async function historyJourney() {
+  const button = (name) => page.getByRole('button', { name, exact: true });
+  const edit = button('撤回到输入框');
+  const input = page.getByRole('textbox', { name: '向 Ash 发送消息' });
+  const users = page.locator('[data-user-section]');
+  const last = () => users.last().getAttribute('data-user-section');
+  await page.getByText('you said hello', { exact: true }).first().waitFor();
+  const initial = await last();
+  await users.first().hover();
+  await edit.first().click();
+  await button('取消编辑').waitFor();
+  assert.match(await input.inputValue(), /hello from RPC/);
+  await page.getByRole('img', { name: '待发送图片' }).waitFor();
+  await button('取消编辑').click();
+  assert.equal(await input.inputValue(), '');
+  assert.equal(await last(), initial);
+  assert.equal(
+    requests.some(({ call }) => call.method === 'session/fork'),
+    false,
+  );
+  await users.last().hover();
+  await edit.last().click();
+  await button('取消编辑').waitFor();
+  assert.equal(await input.inputValue(), 'what did I ask?');
+  await button('发送消息').click();
+  const changed = async (id) => {
+    await page.waitForFunction((id) => {
+      const users = document.querySelectorAll('[data-user-section]');
+      return users.length === 2 && users[1].dataset.userSection !== id;
+    }, id);
+    await button('重新生成').waitFor();
+    return last();
+  };
+  const edited = await changed(initial);
+  await page.locator('.conversation-message').last().hover();
+  await button('重新生成').click();
+  await changed(edited);
+  assert.equal(requests.filter(({ call }) => call.method === 'session/fork').length, 2);
+  await page.locator('.conversation-message').first().hover();
+  await button('从这里新建会话').first().click();
+  await page.waitForURL(
+    (url) => url.pathname.startsWith('/sessions/') && !url.pathname.endsWith(config.history),
+  );
+  await page.waitForFunction(() => document.querySelectorAll('[data-user-section]').length === 1);
+  await page.getByText('streamed answer', { exact: true }).first().waitFor();
+  assert.equal(await page.getByText('you said hello', { exact: true }).count(), 0);
 }

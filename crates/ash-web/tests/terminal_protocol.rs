@@ -183,7 +183,7 @@ async fn open_rpc(address: SocketAddr) -> Socket {
     let (mut socket, _) = within(connect_async(format!("ws://{address}/rpc")))
         .await
         .unwrap();
-    rpc(&mut socket, "initialize", json!({"protocol_version": 23})).await;
+    rpc(&mut socket, "initialize", json!({"protocol_version": 24})).await;
     socket
 }
 

@@ -72,7 +72,7 @@ await test('flat composer preserves the draft during cancel and explicitly retri
         const reply = (result) => socket.send(JSON.stringify({ jsonrpc: '2.0', id: call.id, result }));
         switch (call.method) {
           case 'initialize':
-            return reply({ instance_id: 'fixture', protocol_version: 23 });
+            return reply({ instance_id: 'fixture', protocol_version: 24 });
           case 'watch/open':
             assert.deepEqual(call.params, { kind: 'session', ...scope });
             return reply({
@@ -287,7 +287,7 @@ await test('idle session model switching waits for the observed revision without
         const reply = (value) => socket.send(JSON.stringify({ jsonrpc: '2.0', id: call.id, result: value }));
         switch (call.method) {
           case 'initialize':
-            return reply({ instance_id: 'fixture', protocol_version: 23 });
+            return reply({ instance_id: 'fixture', protocol_version: 24 });
           case 'watch/open':
             assert.deepEqual(call.params, { kind: 'session', ...scope });
             return reply({

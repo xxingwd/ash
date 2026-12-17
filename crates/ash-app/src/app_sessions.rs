@@ -419,10 +419,38 @@ impl App {
             .await
     }
 
-    pub async fn copy_session(&self, source: SessionId, destination: SessionId) -> Result<()> {
+    pub async fn fork_input(&self, scope: BranchScope, item: ItemId) -> Result<Input> {
+        self.ensure_open()?;
+        self.store.fork_input(scope, item).await
+    }
+
+    pub async fn fork_send(
+        &self,
+        source: BranchId,
+        anchor: ItemId,
+        expected: crate::session_publication::Position,
+        item: ItemId,
+        input: Input,
+    ) -> Result<()> {
+        self.ensure_open()?;
+        validate_user_input(&input)?;
+        let permit = self.write_budget(input.byte_len())?;
+        self.store
+            .fork_send(source, anchor, expected, item, input, permit)
+            .await
+    }
+
+    pub async fn copy_session(
+        &self,
+        source: SessionId,
+        destination: SessionId,
+        anchor: Option<ItemId>,
+    ) -> Result<()> {
         self.ensure_open()?;
         let permit = self.write_budget(0)?;
-        self.store.copy_session(source, destination, permit).await
+        self.store
+            .copy_session(source, destination, anchor, permit)
+            .await
     }
 
     pub async fn copy_target(

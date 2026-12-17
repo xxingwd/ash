@@ -1,6 +1,6 @@
 # Ash 扁平会话设计 · 完整评审稿
 
-> 目标设计；隔离候选实现不等于正式入口已切换。首版移除底层 Turn，历史与实时一起切换到扁平 Item；聚合归前端。**每个会话只展示并操作当前分支，暂不提供分支选择或分叉入口。** 沿用 WebSocket JSON-RPC，不改现有界面样式。协议可破坏性切换，范围内的旧数据必须保留。
+> 目标设计；隔离候选实现不等于正式入口已切换。首版移除底层 Turn，历史与实时一起切换到扁平 Item；聚合归前端。**每个会话只展示并操作当前分支，不提供分支选择器。** 沿用 WebSocket JSON-RPC，不改现有界面样式。协议可破坏性切换，范围内的旧数据必须保留。
 
 | 事实 | 谁提供 |
 | --- | --- |
@@ -20,8 +20,9 @@
 - **保留：** 普通会话、同根子 Agent、本地后台任务、Bot 管理及 Bot 定时任务都在首版范围内。Bot 保留自己的 Web 主会话、工作区授权和启停控制；定时任务只投递该主会话，不依赖外部渠道。候选版中，注册的 Web Bot 可创建直属子会话；父子共享启停屏障，恢复时只调度仍有工作区权限的成员。停用且收尾后可整树删除；有外部数据库引用时整笔回滚，不删除工作区文件。
 - **暂缓：** 首版不注册 Goal API／工具与续跑，也不接外部渠道账号、监听、会话路由或投递。不新增兼容入口；这两项未迁的业务数据随完整源库保留，后续重做见 [Roadmap](../ROADMAP.md)。
 
-- **前端：** 聊天页没有分支列表、选择器或热切换。暂不提供从历史分叉、编辑旧消息、重新生成；不以覆盖历史或隐式新建分支代替。普通发送、取消、文字复制，以及切换到另一个会话或子 Agent 都照常。
-- **协议：** 不发布 `session/branches`、`session/fork`、`session/edit`、`session/regenerate`、`branch/select`。保留 `branch_id` 作为历史位置所属范围和读写目标校验，不用请求里的值改变当前分支。不设 `branch.changed` 事件，不把已开的订阅改绑到别处。
+- 普通会话可以将用户输入放回输入框，取消编辑只清除本地草稿。编辑重发和重新生成共用一次 `session/fork`。服务端以用户 Item ID 定位该轮起点，在同一事务中继承此前的历史并提交新输入。按助手回复新建会话使用 `session/copy` 和该回复的 Item ID，独立复制到该轮结束。
+- 客户端使用 `branch_id` 校验读写范围。编辑提交后通过目录观察获取新的 `selected_branch_id`，重新打开详情观察。原观察固定在原路径，不提供手动分支切换。
+
 - **数据：** 新会话创建一条初始分支；旧会话保留原来的 `selected_branch_id`，不重置到第一条分支。非当前分支的历史、截点、引用和待执行队列保留在原处，但不出现在首版普通界面，也不参与认领。不合并、不清理、不挪到当前分支。
 
 ## 1. 内容格式：Item 带简介，展开读详情
@@ -560,7 +561,7 @@ type WatchClosed = { watch_id: Id; reason: 'Overloaded' | 'NotFound' | 'Forbidde
 
 发送回执与推送不保证谁先到。前端只从 `session` 安装队列／正文，不凭回执插行。同一 `input_item_id` 及原分支、模式、来源和请求内容（含回复引用）完全相同才返回原结果；不同内容或目标是 `Conflict`；结果不明返回 `OutcomeUnknown`，保留原请求身份核对，不换 ID 重发。来源由可信入口赋予，客户端不能假冒协作、Bot 定时任务或其他宿主来源。
 
-**版本与旧接口。** JSON-RPC `initialize` 严格核对新版本；当前实现是 [RPC 23](../crates/ash-web/src/rpc.rs#L28)，握手拒绝旧版客户端。替换旧 `subscription/subscribe`／`unsubscribe` 及会话失效事件（`items_changed`、`queue_changed`、`turn_changed`、`timeline_changed` 等），删除 `session/itemOverviews`、`session/timeline`、`session/groupItems`、`session/collaboration` 和旧 Turn Debug 三个 RPC（`session/debugTurns`、`session/debugItems`、`session/debugItemDetail`）。首版当前分支正文诊断复用普通读取；隐藏分支与游离内容由离线验证，不能用扁平 Item 反造 Turn 调试数据。`session/queue` 只留按需翻页，不是收队列变化的入口。项目导航的变更随 `catalog`。项目配置、资源读取和不含渠道的 [Bot 管理／定时任务接口](bots.md#bot-定时任务)各走自己的入口，不开第三种订阅。Goal 和外部渠道入口不注册到新版。
+**版本与旧接口。** JSON-RPC `initialize` 严格核对新版本；当前实现是 [RPC 24](../crates/ash-web/src/rpc.rs#L28)，握手拒绝旧版客户端。替换旧 `subscription/subscribe`／`unsubscribe` 及会话失效事件（`items_changed`、`queue_changed`、`turn_changed`、`timeline_changed` 等），删除 `session/itemOverviews`、`session/timeline`、`session/groupItems`、`session/collaboration` 和旧 Turn Debug 三个 RPC（`session/debugTurns`、`session/debugItems`、`session/debugItemDetail`）。首版当前分支正文诊断复用普通读取；隐藏分支与游离内容由离线验证，不能用扁平 Item 反造 Turn 调试数据。`session/queue` 只留按需翻页，不是收队列变化的入口。项目导航的变更随 `catalog`。项目配置、资源读取和不含渠道的 [Bot 管理／定时任务接口](bots.md#bot-定时任务)各走自己的入口，不开第三种订阅。Goal 和外部渠道入口不注册到新版。
 
 标准参数错误仍用 JSON-RPC 错误，业务错误用 `error.data.kind`。读超限返回 `PayloadTooLarge`／`ItemTooLarge`，不得装成空结果；订阅出站背压溢出明确关闭该 watch。授权撤回与会话删除也关闭相应 watch；仅从目录移出不能当作删除。保留现有帧上限和有界队列，不增加重放日志、通用 ACK 或 JSON Patch。
 

@@ -273,10 +273,99 @@ impl Store {
         .await
     }
 
+    pub(crate) async fn fork_input(&self, scope: BranchScope, item: ItemId) -> Result<Input> {
+        self.read(move |c| {
+            let source = get_session(c, scope.session_id)?;
+            if !allowed(c, &source)? {
+                return Err(AppError::Forbidden.into());
+            }
+            super::session::fork::original(c, scope, item)
+        })
+        .await
+    }
+
+    pub(crate) async fn fork_send(
+        &self,
+        source: BranchId,
+        anchor: ItemId,
+        expected: crate::session_publication::Position,
+        item: ItemId,
+        input: Input,
+        permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    ) -> Result<()> {
+        let control = self.control.clone();
+        let wake = self.input_changes.clone();
+        self.writer_call(move |c, owners| {
+            let _permit = permit;
+            let flags = control.read();
+            let catalog = owners.catalog()?;
+            let owners = owners.sessions()?;
+            let tx = c.transaction().map_err(db)?;
+            let session = session_for_branch(&tx, source)?;
+            if !allowed(&tx, &session)? {
+                return Err(AppError::Forbidden.into());
+            }
+            let target = BranchScope {
+                session_id: session.id,
+                branch_id: uuid::Uuid::new_v5(
+                    &source.into(),
+                    format!("edit/{anchor}/{expected}/{item}").as_bytes(),
+                )
+                .into(),
+            };
+            if session.selected_branch_id != source {
+                // A successful fork has already moved the selection away from the source.
+                if replay_user(&tx, target, item, &input, InputMode::Followup)? {
+                    return super::write::rollback(tx, Ok(()));
+                }
+                return Err(AppError::Conflict.into());
+            }
+            let current = owners.load(&tx, scope(&session))?;
+            current.publication.check_valid()?;
+            if flags.shutdown
+                || flags.is_stopping(&session)
+                || current.publication.has_running_tasks()
+            {
+                return Err(AppError::Busy.into());
+            }
+            let staged = (|| {
+                super::session::fork::select(&tx, &session, target, anchor, expected)?;
+                enqueue_user(
+                    &tx,
+                    target,
+                    item,
+                    &input,
+                    InputMode::Followup,
+                    &super::now(),
+                    true,
+                )?
+                .ok_or(AppError::Conflict)?;
+                let owner = SessionOwner::load_text_in(&tx, target, true)?;
+                let row = SessionOwner::catalog_summary(&tx, get_session(&tx, session.id)?)?;
+                Ok((owner, row))
+            })();
+            let (mut owner, row) = commit_staged(tx, staged).inspect_err(|err| {
+                if matches!(err, AshError::App(AppError::OutcomeUnknown)) {
+                    current.publication.invalidate();
+                }
+            })?;
+            current.publication.deleted();
+            owner.publication.bind_catalog(catalog.clone());
+            owners.active.insert(session.id, owner);
+            let mut catalog = catalog.lock();
+            catalog.upsert(row);
+            catalog.mark_members(session.id);
+            wake.ready.notify_one();
+            Ok(())
+        })
+        .await
+    }
+
     pub(crate) async fn copy_session(
         &self,
         source: SessionId,
         destination: SessionId,
+        anchor: Option<ItemId>,
         permit: Option<tokio::sync::OwnedSemaphorePermit>,
     ) -> Result<()> {
         let control = self.control.clone();
@@ -297,17 +386,18 @@ impl Store {
                 let current = owners.load(&tx, scope(&source))?;
                 current.check_scope(scope(&source))?;
                 current.publication.check_valid()?;
-                let Some(target) = session_copy::copy_in(&tx, &source, destination, || {
-                    if flags.is_stopping(&source)
-                        || flags.is_stopping_scope(destination, destination)
-                    {
-                        return Err(AppError::Busy.into());
-                    }
-                    if owners.active.contains_key(&destination) {
-                        return Err(AppError::StorageUnavailable.into());
-                    }
-                    Ok(())
-                })?
+                let Some(target) =
+                    session_copy::copy_in(&tx, &source, destination, anchor, || {
+                        if flags.is_stopping(&source)
+                            || flags.is_stopping_scope(destination, destination)
+                        {
+                            return Err(AppError::Busy.into());
+                        }
+                        if owners.active.contains_key(&destination) {
+                            return Err(AppError::StorageUnavailable.into());
+                        }
+                        Ok(())
+                    })?
                 else {
                     let existing = get_session(&tx, destination)?;
                     let owner = owners.load(&tx, scope(&existing))?;

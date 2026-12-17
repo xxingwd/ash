@@ -45,7 +45,7 @@ try {
       const reject = (message) => send({ error: { code: -32000, message } });
       switch (call.method) {
         case 'initialize':
-          return reply({ instance_id: 'archive-fixture', protocol_version: 23 });
+          return reply({ instance_id: 'archive-fixture', protocol_version: 24 });
         case 'watch/open':
           catalogOpens++;
           assert.deepEqual(call.params, { kind: 'catalog' });

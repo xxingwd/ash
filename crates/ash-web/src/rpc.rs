@@ -25,7 +25,7 @@ use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 use yawc::{Frame, HttpWebSocket, IncomingUpgrade, OpCode, Options};
 
-const PROTOCOL_VERSION: u64 = 23;
+const PROTOCOL_VERSION: u64 = 24;
 const MAX_BATCH_CALLS: usize = 32;
 const MAX_IN_FLIGHT_REQUESTS: usize = 16;
 const MAX_OUTBOUND_FRAME: usize = 32 * 1024 * 1024;
@@ -335,7 +335,7 @@ mod admission_tests {
 }
 
 async fn respond(c: &Arc<Connection>, calls: Vec<Call>, batch: bool) {
-    let large_reply = |call: &Call| matches!(call, Call::MethodCall(method) if matches!(method.method.as_str(), "session/withdraw" | "session/itemDetail"));
+    let large_reply = |call: &Call| matches!(call, Call::MethodCall(method) if matches!(method.method.as_str(), "session/input" | "session/withdraw" | "session/itemDetail"));
     let large_detail = !batch && calls.iter().any(large_reply);
     let results = futures::future::join_all(calls.into_iter().map(|call| async move {
         // Do not materialize an unbounded collection of complete message bodies in one response.

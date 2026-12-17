@@ -183,8 +183,8 @@ async fn collaboration_creates_and_dispatches_durable_direct_child_without_publi
     assert_eq!(entry.submission.original_mode, InputMode::Inject);
     assert!(app.withdraw(root, entry.id).await.is_err());
     let copy = SessionId::new();
-    app.copy_session(root, copy).await.unwrap();
-    app.copy_session(root, copy).await.unwrap();
+    app.copy_session(root, copy, None).await.unwrap();
+    app.copy_session(root, copy, None).await.unwrap();
     let summary = app.read_session(copy).await.unwrap();
     let copied_scope = BranchScope {
         session_id: copy,

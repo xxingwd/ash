@@ -12,6 +12,14 @@ user message starts a visual section: replies and process groups follow in Item
 order until the next user message. Other sources do not start a user section.
 History paging is independent of presentation boundaries.
 
+In an idle ordinary root session with an empty queue and composer, “撤回到输入框”
+loads the original user input at the start of an exchange. Canceling discards only
+the local edit. Sending keeps the preceding history and replaces the visible tail.
+“重新生成” resubmits the original input when the latest completed reply and its
+input are loaded together. “从这里新建会话” copies through a completed reply into
+an independent session. The UI follows the catalog selection without showing a
+branch picker. These operations leave files and other tool effects in place.
+
 In the flat transcript, `Working` uses the observed active execution start. A proven
 close adds the stored execution duration to the last loaded process heading. An old
 close or one recovered without its original monotonic clock shows `执行耗时未知`;

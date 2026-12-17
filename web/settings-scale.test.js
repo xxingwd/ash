@@ -13,7 +13,7 @@ await test('flat Settings supports direct percentage edits, debounced dragging a
         const reply = (result) => socket.send(JSON.stringify({ jsonrpc: '2.0', id: call.id, result }));
         switch (call.method) {
           case 'initialize':
-            return reply({ instance_id: 'scale-fixture', protocol_version: 23 });
+            return reply({ instance_id: 'scale-fixture', protocol_version: 24 });
           case 'watch/open':
             assert.deepEqual(call.params, { kind: 'catalog' });
             return reply({ watch_id: '1', seq: '0', bots: [], sessions: [], projects: [] });

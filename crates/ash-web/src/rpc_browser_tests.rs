@@ -88,6 +88,7 @@ async fn write_line(to_browser: &mut ChildStdin, message: Value) -> anyhow::Resu
 
 pub(super) enum BrowserGates<'a> {
     Mixed(&'a Semaphore),
+    History(SessionId, &'a Semaphore),
     Compact(&'a Semaphore),
     Context(&'a Semaphore),
     Tools {
@@ -101,6 +102,7 @@ impl BrowserGates<'_> {
     fn answer(&self) -> &Semaphore {
         match self {
             Self::Mixed(gate)
+            | Self::History(_, gate)
             | Self::Compact(gate)
             | Self::Context(gate)
             | Self::Tools { answer: gate, .. } => gate,
@@ -143,7 +145,7 @@ async fn drive(
     let mut commands = BufReader::new(from_browser).lines();
     write_line(
         &mut to_browser,
-        json!({"png": PNG, "tools": matches!(gates, BrowserGates::Tools { .. }), "compact": matches!(gates, BrowserGates::Compact(_)), "context": matches!(gates, BrowserGates::Context(_))}),
+        json!({"history": match &gates { BrowserGates::History(id, _) => Some(id), _ => None }, "png": PNG, "tools": matches!(gates, BrowserGates::Tools { .. }), "compact": matches!(gates, BrowserGates::Compact(_)), "context": matches!(gates, BrowserGates::Context(_))}),
     )
     .await?;
     let mut active: Option<Socket> = None;
@@ -222,6 +224,26 @@ async fn chromium_mixed_followup_recovers_from_real_backend() -> anyhow::Result<
     let gate = Arc::new(Semaphore::new(0));
     let (app, _) = App::session_fixture(Arc::new(BrowserModel(gate.clone()))).await?;
     run_browser(app, BrowserGates::Mixed(&gate)).await
+}
+
+#[tokio::test]
+#[ignore = "requires cached Node, Vite/Solid dependencies, and Playwright Chromium"]
+async fn chromium_edits_and_copies_history() -> anyhow::Result<()> {
+    let gate = Arc::new(Semaphore::new(4));
+    let (app, project) = App::session_fixture(Arc::new(TextModel(gate.clone()))).await?;
+    let id = SessionId::new();
+    let scope = app.create_session(id, project, None).await?;
+    for input in [mixed_input(), ash_core::Input::user("what did I ask?")] {
+        app.send(
+            scope.branch_id,
+            ItemId::new(),
+            input,
+            ash_core::InputMode::Followup,
+        )
+        .await?;
+        app.drain(id).await?;
+    }
+    run_browser(app, BrowserGates::History(id, &gate)).await
 }
 
 pub(super) async fn run_browser(app: App, gates: BrowserGates<'_>) -> anyhow::Result<()> {

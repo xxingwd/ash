@@ -209,6 +209,14 @@ export function connectWorkspace(
       );
     }),
   );
+  // A committed history edit changes the observed scope, including in other windows.
+  createEffect(() => {
+    const point = selection();
+    if (!point || !catalog.ready() || point.epoch !== rpc.identity()) return;
+    const row = catalog.snapshot()?.sessions.find((row) => row.id === point.summary.id);
+    if (row && row.selected_branch_id !== point.summary.selected_branch_id)
+      select({ ...point, summary: row });
+  });
   const selected = () => {
     const point = selection();
     return point && point.summary.id === sessionId() && point.instance === instance() ? point : undefined;

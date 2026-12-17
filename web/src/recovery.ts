@@ -4,7 +4,9 @@ import type { ComposerAttachment } from './composer-input';
 import type { InputWithdrawal } from './session-wire';
 import type { Input, InputMode } from './protocol';
 
+export type Edit = { anchor_item_id: string; expected_head: string };
 export type PendingRequest =
+  | ({ kind: 'fork'; branch_id: string; input_item_id: string; input: Input } & Edit)
   | { kind: 'send'; branch_id: string; input_item_id: string; input: Input; mode: InputMode }
   | {
       kind: 'start';
@@ -21,12 +23,13 @@ export type DraftInput = {
   model?: string;
   mode: InputMode;
   original?: Input;
+  edit?: Edit;
   withdrawal?: { item: string; receipt?: InputWithdrawal };
   pending?: { item: string; session: string; request: PendingRequest };
 };
 export type RecoveryValues = {
   flatDraft: DraftInput;
-  copy: { source_session_id: string; session_id: string };
+  copy: { source_session_id: string; session_id: string; anchor_item_id?: string };
 };
 export type RecoveryKind = keyof RecoveryValues;
 type RecoveryRecord<K extends RecoveryKind> = {
@@ -151,6 +154,13 @@ function knownKeys(value: Record<string, unknown>, keys: string[]): boolean {
 
 function isInputRequest(value: unknown): value is PendingRequest {
   if (!object(value) || typeof value.kind !== 'string') return false;
+  if (value.kind === 'fork') {
+    return (
+      knownKeys(value, ['kind', 'branch_id', 'input_item_id', 'input', 'anchor_item_id', 'expected_head']) &&
+      strings(value, ['branch_id', 'input_item_id', 'anchor_item_id', 'expected_head']) &&
+      input(value.input)
+    );
+  }
   if (value.kind === 'send') {
     return (
       knownKeys(value, ['kind', 'branch_id', 'input_item_id', 'input', 'mode']) &&
@@ -178,7 +188,7 @@ function pendingRequest(target: string, pending: unknown): boolean {
     return false;
   const { request } = pending;
   if (!isInputRequest(request) || request.input_item_id !== pending.item) return false;
-  return request.kind === 'send'
+  return request.kind !== 'start'
     ? target === `branch:${pending.session}:${request.branch_id}`
     : request.session_id === pending.session && target === `project:${request.project_id}`;
 }
@@ -205,14 +215,31 @@ function validateValue<K extends RecoveryKind>(
         (value.model === undefined || typeof value.model === 'string') &&
         Array.isArray(value.attachments) &&
         value.attachments.every(attachment) &&
-        knownKeys(value, ['text', 'attachments', 'model', 'mode', 'pending', 'original', 'withdrawal']) &&
+        knownKeys(value, [
+          'text',
+          'attachments',
+          'model',
+          'mode',
+          'pending',
+          'original',
+          'withdrawal',
+          'edit',
+        ]) &&
+        (value.edit === undefined ||
+          (object(value.edit) && strings(value.edit, ['anchor_item_id', 'expected_head']))) &&
         inputMode(value.mode) &&
         (value.original === undefined || input(value.original)) &&
         (value.withdrawal === undefined || withdrawal(value.withdrawal)) &&
         (value.pending === undefined || pendingRequest(target, value.pending));
       break;
     case 'copy':
-      valid = strings(value, ['source_session_id', 'session_id']) && value.source_session_id === target;
+      valid =
+        strings(value, ['source_session_id', 'session_id']) &&
+        (value.anchor_item_id === undefined
+          ? value.source_session_id === target
+          : typeof value.anchor_item_id === 'string' &&
+            typeof value.source_session_id === 'string' &&
+            target === `${value.source_session_id}:${value.anchor_item_id}`);
       break;
   }
   if (!valid) throw new RecoveryError('corrupt');
@@ -268,7 +295,14 @@ export async function forgetDeletedSessionRecovery(ids: readonly string[]) {
     const tx = db.transaction('recovery', 'readwrite');
     const keys = await tx.store.getAllKeys();
     for (const key of keys) {
-      if (ids.some((id) => key.startsWith(`ash.flatDraft.branch:${id}:`) || key === `ash.copy.${id}`))
+      if (
+        ids.some(
+          (id) =>
+            key.startsWith(`ash.flatDraft.branch:${id}:`) ||
+            key === `ash.copy.${id}` ||
+            key.startsWith(`ash.copy.${id}:`),
+        )
+      )
         await tx.store.put({ revision: newId(), value: null }, key);
     }
     await tx.done;

@@ -62,7 +62,7 @@ await test(
           const resolve = (result) => socket.send(JSON.stringify({ jsonrpc: '2.0', id, result }));
           switch (method) {
             case 'initialize':
-              return resolve({ instance_id: 'board-fixture', protocol_version: 23 });
+              return resolve({ instance_id: 'board-fixture', protocol_version: 24 });
             case 'model/list':
               return resolve({ current: session.model, choices: [] });
             case 'session/read':

@@ -33,6 +33,8 @@ mod boundaries;
 
 #[path = "copy_target.rs"]
 mod copy_target;
+#[path = "fork.rs"]
+pub(super) mod fork;
 pub use copy_target::{CopyTarget, MessageDetail, MessageDetailText};
 
 #[path = "session_copy.rs"]

@@ -73,7 +73,7 @@ await test('older history uses a fixed Item cut and preserves the visible anchor
         const reply = (result) => socket.send(JSON.stringify({ jsonrpc: '2.0', id: call.id, result }));
         switch (call.method) {
           case 'initialize':
-            return reply({ protocol_version: 23, instance_id: 'fixture' });
+            return reply({ protocol_version: 24, instance_id: 'fixture' });
           case 'model/list':
             return reply({ current: session.model, choices: [] });
           case 'session/read':

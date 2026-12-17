@@ -32,7 +32,7 @@ await test('flat project and board resource tabs require the current server capa
         const reply = (result) => current.send(JSON.stringify({ jsonrpc: '2.0', id: call.id, result }));
         switch (call.method) {
           case 'initialize':
-            return reply({ instance_id: 'fixture', protocol_version: 23, host_resources: authorized });
+            return reply({ instance_id: 'fixture', protocol_version: 24, host_resources: authorized });
           case 'model/list':
             return reply({ choices: [], current: '' });
           case 'watch/open':

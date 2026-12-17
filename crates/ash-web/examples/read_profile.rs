@@ -135,7 +135,7 @@ impl Drop for Server {
 type Socket = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>;
 async fn connect(server: &Server) -> anyhow::Result<Socket> {
     let (mut socket, _) = connect_async(format!("ws://{}/rpc", server.socket_address)).await?;
-    send(&mut socket, 1, "initialize", json!({"protocol_version":23})).await?;
+    send(&mut socket, 1, "initialize", json!({"protocol_version":24})).await?;
     let (reply, _) = receive(&mut socket).await?;
     anyhow::ensure!(
         reply["id"] == 1 && reply.get("error").is_none(),

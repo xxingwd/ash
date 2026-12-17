@@ -136,9 +136,13 @@ fn live_compaction_replays_exact_provider_tailed_cut_and_its_copy() {
 
     let tx = c.transaction().unwrap();
     let original = get_session(&tx, scope.session_id).unwrap();
-    let copied = session_copy::copy_in(&tx, &original, SessionId::from(Uuid::from_u128(4)), || {
-        Ok(())
-    })
+    let copied = session_copy::copy_in(
+        &tx,
+        &original,
+        SessionId::from(Uuid::from_u128(4)),
+        None,
+        || Ok(()),
+    )
     .unwrap()
     .unwrap();
     verify(&tx, copied);

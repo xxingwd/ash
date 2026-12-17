@@ -76,7 +76,7 @@ await test('standard session keeps completed copy actions and selected text duri
         const reply = (result) => socket.send(JSON.stringify({ jsonrpc: '2.0', id: call.id, result }));
         switch (call.method) {
           case 'initialize':
-            return reply({ instance_id: 'fixture', protocol_version: 23 });
+            return reply({ instance_id: 'fixture', protocol_version: 24 });
           case 'model/list':
             return reply({
               current: session.model,
@@ -192,7 +192,12 @@ await test('standard session keeps completed copy actions and selected text duri
     await page.keyboard.press('Enter');
     await page.waitForFunction(() => window.copiedText === 'Streaming prefix continued');
     assert.equal(await input.inputValue(), 'Keep the draft');
-    assert.equal(await page.getByRole('button', { name: '重新生成', exact: true }).count(), 0);
+    const regenerate = page.getByRole('button', { name: '重新生成', exact: true });
+    assert.equal(await regenerate.count(), 1);
+    assert.ok(await regenerate.isDisabled());
+    assert.ok(await page.getByRole('button', { name: '撤回到输入框' }).first().isDisabled());
+    await input.fill('');
+    assert.ok(await regenerate.isEnabled());
     assert.deepEqual(watches, [{ kind: 'catalog' }, { kind: 'session', ...scope }]);
     assert.deepEqual(errors, []);
   } finally {

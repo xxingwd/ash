@@ -1078,13 +1078,24 @@ struct DetailParams {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CopySessionParams {
+    anchor_item_id: Option<ItemId>,
     source_session_id: SessionId,
     session_id: SessionId,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct CopyTargetParams {
+struct ForkParams {
+    branch_id: BranchId,
+    anchor_item_id: ItemId,
+    expected_head: String,
+    input_item_id: ItemId,
+    input: super::dto::Input,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AnchorParams {
     session_id: SessionId,
     branch_id: BranchId,
     anchor_item_id: ItemId,
@@ -1129,16 +1140,15 @@ struct Covered {
 }
 
 fn position(p: Option<String>) -> Result<Option<app::Position>, jsonrpc_core::Error> {
-    p.map(|value| {
-        value
-            .parse::<u64>()
-            .ok()
-            .and_then(app::Position::new)
-            .ok_or_else(|| {
-                jsonrpc_core::Error::invalid_params("expected a positive decimal position")
-            })
-    })
-    .transpose()
+    p.map(parse_position).transpose()
+}
+
+fn parse_position(value: String) -> Result<app::Position, jsonrpc_core::Error> {
+    value
+        .parse::<u64>()
+        .ok()
+        .and_then(app::Position::new)
+        .ok_or_else(|| jsonrpc_core::Error::invalid_params("expected a positive decimal position"))
 }
 
 pub(super) async fn handle(
@@ -1378,6 +1388,34 @@ pub(super) async fn handle(
                 .map_err(business)?;
             Ok((serde_json::Value::Null, None))
         }
+        "session/input" => {
+            let p: AnchorParams = parse(params)?;
+            let input = app
+                .fork_input(
+                    app::BranchScope {
+                        session_id: p.session_id,
+                        branch_id: p.branch_id,
+                    },
+                    p.anchor_item_id,
+                )
+                .await
+                .map_err(business)?;
+            Ok((value(super::dto::Input::from(&input))?, None))
+        }
+        "session/fork" => {
+            let p: ForkParams = parse(params)?;
+            let head = parse_position(p.expected_head)?;
+            app.fork_send(
+                p.branch_id,
+                p.anchor_item_id,
+                head,
+                p.input_item_id,
+                p.input.try_into().map_err(submission_error)?,
+            )
+            .await
+            .map_err(submission_error)?;
+            Ok((serde_json::Value::Null, None))
+        }
         "session/send" => {
             let p: SendInputParams = parse(params)?;
             let input = p.input.try_into().map_err(submission_error)?;
@@ -1435,13 +1473,13 @@ pub(super) async fn handle(
         }
         "session/copy" => {
             let p: CopySessionParams = parse(params)?;
-            app.copy_session(p.source_session_id, p.session_id)
+            app.copy_session(p.source_session_id, p.session_id, p.anchor_item_id)
                 .await
                 .map_err(business)?;
             Ok((serde_json::Value::Null, None))
         }
         "session/copyTarget" => {
-            let p: CopyTargetParams = parse(params)?;
+            let p: AnchorParams = parse(params)?;
             let target = app
                 .copy_target(
                     app::BranchScope {

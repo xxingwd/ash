@@ -318,7 +318,8 @@ async fn provider_replays_exact_private_atom_to_fake_provider_but_not_the_copy()
                     let original = crate::storage::get_session(&tx, scope.session_id)?;
                     let destination = SessionId::from(Uuid::from_u128(30));
                     let copied =
-                        session_copy::copy_in(&tx, &original, destination, || Ok(()))?.unwrap();
+                        session_copy::copy_in(&tx, &original, destination, None, || Ok(()))?
+                            .unwrap();
                     let cut = branch(&tx, copied)?.head;
                     let rebuilt =
                         model_history::project(&tx, copied, cut, &Input::user("copied input"))?;

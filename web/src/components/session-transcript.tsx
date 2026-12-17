@@ -14,6 +14,8 @@ import {
 import type { bindSession } from '../session-client';
 import type { HistoryCoverage, TranscriptRow } from '../session-state';
 import { processGroups } from '../process-groups';
+import { IconButton } from './icon-button';
+import { Icon } from './icon';
 import { StepCopyButton } from './copy-button';
 import { ToolCall } from './session-tools';
 import { ExecutionProcess } from './execution-process';
@@ -26,11 +28,19 @@ import { ReadError, Step } from './step';
 import { createDetail } from '../session-detail';
 import styles from './session-transcript.module.css';
 
+type HistoryActions = {
+  edit: (item: string, regenerate?: boolean) => void;
+  copy: (item: string) => void;
+  canEdit: boolean;
+  busy: boolean;
+};
+
 type SessionBinding = ReturnType<typeof bindSession>;
 
 /** Body for an existing SessionPane and workspace, not a route or a watch owner. */
 export function SessionTranscript(props: {
   rows: Accessor<readonly TranscriptRow[]>;
+  actions?: HistoryActions;
   copy?: Pick<SessionBinding, 'copyAssistant' | 'ready'>;
   message: SessionBinding['message'];
   input?: SessionBinding['input'];
@@ -94,6 +104,25 @@ export function SessionTranscript(props: {
     while (i < cuts.length) close(cuts[i++], true);
     return actions;
   });
+  const latestInput = createMemo(() => {
+    const { rows, coverage } = view();
+    const tail = rows.at(-1);
+    if (!tail || !copy().has(tail.id)) return;
+    for (let i = rows.length - 1; i >= 0; i--) {
+      const row = rows[i];
+      const { item } = row.value();
+      if (item.kind === 'message' && item.submission) {
+        if (
+          item.source.kind === 'user' &&
+          (row.position === 1n || item.break_before) &&
+          coverage.ranges.some(([a, b]) => a <= row.position && tail.position <= b)
+        )
+          return row.id;
+        return;
+      }
+      if (item.break_before) return;
+    }
+  });
   const layout = createMemo((previous?: ReturnType<typeof processGroups>) =>
     processGroups(view().rows, view().coverage, view().running, previous?.groups),
   );
@@ -118,6 +147,8 @@ export function SessionTranscript(props: {
   ) => (
     <TextRow
       row={row}
+      actions={props.actions}
+      regenerate={row === view().rows.at(-1) ? latestInput() : undefined}
       afterContent={afterContent}
       continuation={continuation}
       copy={copy().get(row.id)}
@@ -167,6 +198,8 @@ export function SessionTranscript(props: {
 }
 
 function TextRow(props: {
+  actions?: HistoryActions;
+  regenerate?: string;
   row: TranscriptRow;
   afterContent?: Accessor<boolean>;
   continuation?: Accessor<boolean>;
@@ -276,6 +309,8 @@ function TextRow(props: {
                 reader={props.message}
                 copy={props.copy}
                 copyAssistant={props.copyAssistant}
+                actions={props.actions}
+                regenerate={props.regenerate}
               />
             }
           >
@@ -340,9 +375,30 @@ function TextRow(props: {
                       kind="input"
                       user
                       actions={
-                        (!truncated() || (expanded() && detail?.value())) && userText() ? (
-                          <StepCopyButton text={userText()} />
-                        ) : undefined
+                        <>
+                          <Show when={(!truncated() || (expanded() && detail?.value())) && userText()}>
+                            <StepCopyButton text={userText()} />
+                          </Show>
+                          <Show
+                            when={
+                              props.row.value().kind === 'committed' &&
+                              (props.row.position === 1n || item().break_before)
+                                ? props.actions
+                                : undefined
+                            }
+                          >
+                            {(actions) => (
+                              <IconButton
+                                variant="action"
+                                aria-label="撤回到输入框"
+                                disabled={!actions().canEdit}
+                                onClick={() => actions().edit(props.row.id)}
+                              >
+                                <Icon name="undo" />
+                              </IconButton>
+                            )}
+                          </Show>
+                        </>
                       }
                     >
                       {bubble()}
@@ -374,6 +430,8 @@ function TextRow(props: {
 }
 
 function AssistantMessage(props: {
+  actions?: HistoryActions;
+  regenerate?: string;
   row: TranscriptRow;
   slot: { text: string; truncated: boolean };
   streaming: boolean;
@@ -411,6 +469,32 @@ function AssistantMessage(props: {
         {(read) => (
           <div class="message-actions">
             <StepCopyButton text={() => read()(props.row, props.copy === 'local', full())} />
+            <Show when={props.actions}>
+              {(actions) => (
+                <>
+                  <IconButton
+                    variant="action"
+                    aria-label="从这里新建会话"
+                    disabled={actions().busy}
+                    onClick={() => actions().copy(props.row.id)}
+                  >
+                    <Icon name="message" />
+                  </IconButton>
+                  <Show when={props.regenerate}>
+                    {(id) => (
+                      <IconButton
+                        variant="action"
+                        aria-label="重新生成"
+                        disabled={!actions().canEdit}
+                        onClick={() => actions().edit(id(), true)}
+                      >
+                        <Icon name="refresh" />
+                      </IconButton>
+                    )}
+                  </Show>
+                </>
+              )}
+            </Show>
           </div>
         )}
       </Show>

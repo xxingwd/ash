@@ -201,7 +201,13 @@ impl Fixture {
 
     fn copy(&mut self, destination: SessionId) -> Result<Option<BranchScope>> {
         let tx = self.db.transaction().map_err(db)?;
-        let scope = copy_in(&tx, &get_session(&tx, self.source)?, destination, || Ok(()))?;
+        let scope = copy_in(
+            &tx,
+            &get_session(&tx, self.source)?,
+            destination,
+            None,
+            || Ok(()),
+        )?;
         tx.commit().map_err(db)?;
         Ok(scope)
     }
@@ -381,10 +387,13 @@ fn session_copy_replays_exact_destination_before_new_copy_admission() {
     let tx = f.db.transaction().unwrap();
     let source = get_session(&tx, f.source).unwrap();
     let busy = || Err(AppError::Busy.into());
-    assert_eq!(copy_in(&tx, &source, destination, busy).unwrap(), None);
+    assert_eq!(
+        copy_in(&tx, &source, destination, None, busy).unwrap(),
+        None
+    );
     let other = SessionId::from(Uuid::from_u128(121));
     assert!(matches!(
-        copy_in(&tx, &source, other, busy),
+        copy_in(&tx, &source, other, None, busy),
         Err(AshError::App(AppError::Busy))
     ));
     assert!(matches!(

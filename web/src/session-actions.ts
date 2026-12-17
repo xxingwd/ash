@@ -9,10 +9,18 @@ export async function copySession(
   rpc: SessionMutationRpc,
   source_session_id: string,
   current: () => boolean,
+  anchor_item_id?: string,
 ): Promise<string | undefined> {
-  const record = await readRecovery('copy', source_session_id);
+  const record = await readRecovery(
+    'copy',
+    anchor_item_id ? `${source_session_id}:${anchor_item_id}` : source_session_id,
+  );
   if (!current()) return;
-  const request = record.value ?? { source_session_id, session_id: newId() };
+  const request = record.value ?? {
+    source_session_id,
+    session_id: newId(),
+    ...(anchor_item_id ? { anchor_item_id } : {}),
+  };
   if (!record.value) await writeRecovery(record, request);
   if (!current()) return;
   await rpc.call('session/copy', request);

@@ -24,7 +24,7 @@ export function inputError(input: Input): string | undefined {
 export const draftPayload = (draft: DraftInput) =>
   draft.original ?? messageInput(draft.text, draft.attachments);
 export const canRestoreInput = (draft: DraftInput) =>
-  !draft.text && !draft.attachments.length && !draft.pending && !draft.original;
+  !draft.text && !draft.attachments.length && !draft.pending && !draft.original && !draft.edit;
 
 export function restoreInput(draft: DraftInput, receipt: InputWithdrawal): DraftInput {
   const { message, attachments } = composerFromInput(receipt.input);
@@ -69,6 +69,7 @@ export function createDraft(key: string) {
           value.mode === 'followup' &&
           !value.pending &&
           !value.original &&
+          !value.edit &&
           !value.withdrawal;
         if (!empty || owner.value !== null) await writeRecovery(owner, empty ? null : value);
       });
@@ -99,7 +100,7 @@ export function createDraft(key: string) {
         return;
       }
       if ('session' in target) {
-        const request = followup(target.branch, payload);
+        const request = followup(target.branch, payload, draft.edit);
         pending = { session: target.session, item: request.input_item_id, request };
       } else {
         const request = firstMessage(target.project, target.model, payload);

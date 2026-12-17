@@ -54,7 +54,7 @@ await test(
           const reply = (result) => socket.send(JSON.stringify({ jsonrpc: '2.0', id: call.id, result }));
           switch (call.method) {
             case 'initialize':
-              return reply({ instance_id: 'fixture', protocol_version: 23 });
+              return reply({ instance_id: 'fixture', protocol_version: 24 });
             case 'model/list':
               return reply({ current: root.model, choices: [] });
             case 'session/read':

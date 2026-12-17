@@ -12,7 +12,8 @@ import {
 } from '../session-draft';
 import type { bindSession } from '../session-client';
 import type { SessionSummary, InputWithdrawal } from '../session-wire';
-import type { Models, Project } from '../protocol';
+import { copySession } from '../session-actions';
+import type { Input, Models, Project } from '../protocol';
 import {
   assignScroll,
   bindTailPause,
@@ -62,7 +63,7 @@ export function Conversation(props: Props) {
   const { withdrawing, setWithdrawing } = draft;
   const withdrawal = () => input().withdrawal;
   const [readingFiles, setReadingFiles] = createSignal(false);
-  const editable = () => ready() && !input().pending && !sending();
+  const editable = () => ready() && !input().pending && !sending() && control() !== 'session/input';
   const [controlError, setControlError] = createSignal('');
   const [control, setControl] = createSignal<string>();
   const [compacting, setCompacting] = createSignal(false);
@@ -164,6 +165,7 @@ export function Conversation(props: Props) {
     !modelChange() &&
     !readingFiles() &&
     !withdrawing() &&
+    control() !== 'session/input' &&
     hasInput() &&
     (!!input().pending || !!binding || !!model());
 
@@ -249,6 +251,76 @@ export function Conversation(props: Props) {
       session_id: current.session.id,
       execution_id: current.execution_id,
     });
+  };
+
+  const historyBusy = () =>
+    !writable() ||
+    !ready() ||
+    sending() ||
+    !!control() ||
+    withdrawing() ||
+    !!modelChange() ||
+    compacting() ||
+    !!state()?.execution_id;
+  const canEditHistory = () =>
+    !historyBusy() &&
+    !withdrawal() &&
+    !readingFiles() &&
+    canRestoreInput(input()) &&
+    !state()?.queue.total &&
+    !!state()?.tail_closed;
+  async function editHistory(anchor_item_id: string, regenerate = false) {
+    const current = state();
+    if (!current?.history_head || !canEditHistory()) return;
+    const { id: session_id, selected_branch_id: branch_id } = current.session;
+    const epoch = rpc.identity();
+    const draftBefore = input();
+    setControl('session/input');
+    setControlError('');
+    try {
+      const original = await rpc.call<Input>('session/input', { session_id, branch_id, anchor_item_id });
+      if (!alive || epoch !== rpc.identity() || input() !== draftBefore || readingFiles() || sending())
+        return;
+      if (current.history_head !== state()?.history_head) throw new Error('会话已更新，请重新选择消息。');
+      const next = restoreInput(draftBefore, { input: original, mode: 'followup' });
+      if (!(await save({ ...next, edit: { anchor_item_id, expected_head: current.history_head } })) || !alive)
+        return;
+      if (regenerate) await draft.submit(rpc, { session: session_id, branch: branch_id }, writable);
+      else {
+        setControl(undefined);
+        inputField?.focus();
+      }
+    } catch (error) {
+      setControlError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setControl(undefined);
+    }
+  }
+  async function copyHistory(item: string) {
+    const current = state();
+    if (!current || historyBusy()) return;
+    const epoch = rpc.identity();
+    const matches = () => alive && epoch === rpc.identity();
+    setControl('session/copy');
+    setControlError('');
+    try {
+      const id = await copySession(rpc, current.session.id, matches, item);
+      if (id && matches()) props.onStart(id);
+    } catch (error) {
+      setControlError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setControl(undefined);
+    }
+  }
+  const historyActions = {
+    edit: editHistory,
+    copy: copyHistory,
+    get canEdit() {
+      return canEditHistory();
+    },
+    get busy() {
+      return historyBusy();
+    },
   };
 
   const mayWithdraw = () => writable() && ready() && !sending() && !control() && !withdrawing();
@@ -479,6 +551,7 @@ export function Conversation(props: Props) {
               <SessionTranscript
                 rows={reader().rows}
                 copy={reader()}
+                actions={!props.bot && state()?.session.parent_id === null ? historyActions : undefined}
                 coverage={reader().coverage}
                 running={() => state()?.tail_closed === false}
                 loadOlder={() => {
@@ -580,9 +653,27 @@ export function Conversation(props: Props) {
           if (editable()) void save({ ...input(), text, original: undefined });
         }}
         inputNotice={
-          <Show when={input().original}>
-            <p class="notice">已恢复撤回的消息。不编辑内容即可按原顺序重新发送。</p>
-          </Show>
+          <>
+            <Show when={input().edit && !input().pending}>
+              <p class="notice">
+                发送后将从这里继续，后续对话将被替换。{' '}
+                <Button
+                  type="button"
+                  class="text-button"
+                  disabled={!editable() || readingFiles()}
+                  onClick={() => {
+                    setSendError('');
+                    void save({ text: '', attachments: [], mode: 'followup', withdrawal: withdrawal() });
+                  }}
+                >
+                  取消编辑
+                </Button>
+              </p>
+            </Show>
+            <Show when={input().original && !input().edit}>
+              <p class="notice">已恢复撤回的消息。不编辑内容即可按原顺序重新发送。</p>
+            </Show>
+          </>
         }
         attachments={{
           scope: draft,

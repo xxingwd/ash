@@ -1,9 +1,10 @@
 import { v4 as newId } from 'uuid';
 import type { Input } from './protocol';
-import type { PendingRequest } from './recovery';
+import type { PendingRequest, Edit } from './recovery';
 import type { RpcClient } from './rpc-client';
 
-export function followup(branch_id: string, input: Input): PendingRequest {
+export function followup(branch_id: string, input: Input, edit?: Edit): PendingRequest {
+  if (edit) return { kind: 'fork', branch_id, input_item_id: newId(), input, ...edit };
   return { kind: 'send', branch_id, input_item_id: newId(), input, mode: 'followup' };
 }
 
@@ -17,8 +18,8 @@ export function firstMessage(
 
 export async function submitMessage(rpc: RpcClient, request: PendingRequest) {
   const { kind, ...params } = request;
-  if (kind === 'send') {
-    await rpc.call<null>('session/send', params);
+  if (kind !== 'start') {
+    await rpc.call<null>(kind === 'fork' ? 'session/fork' : 'session/send', params);
     return;
   }
   const receipt = await rpc.call<{ session_id: string }>('session/start', params);

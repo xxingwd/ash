@@ -78,7 +78,7 @@ await test('queue paging ignores stale revisions and withdrawal preserves a sepa
         const reply = (result) => socket.send(JSON.stringify({ jsonrpc: '2.0', id: call.id, result }));
         switch (call.method) {
           case 'initialize':
-            return reply({ protocol_version: 23, instance_id: 'queue-fixture' });
+            return reply({ protocol_version: 24, instance_id: 'queue-fixture' });
           case 'watch/open':
             assert.deepEqual(call.params, { kind: 'session', ...scope });
             return reply({
