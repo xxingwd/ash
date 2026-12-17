@@ -403,7 +403,7 @@ impl Store {
         Ok(opening)
     }
 
-    fn release_on_drop<E>(&self, watch: &mut crate::session_publication::Watch<E>) {
+    pub(super) fn release_on_drop<E>(&self, watch: &mut crate::session_publication::Watch<E>) {
         let sender = self.sender.downgrade();
         let control = self.control.clone();
         watch.on_drop(move || {

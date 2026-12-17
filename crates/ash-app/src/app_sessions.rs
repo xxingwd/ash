@@ -90,7 +90,12 @@ impl App {
         self.ensure_open()?;
         let permit = self.write_budget(message.input.byte_len())?;
         self.store
-            .send_agent_message(message, self.model_route.clone(), permit)
+            .send_agent_message(
+                message,
+                ash_core::InputMode::Steer,
+                self.model_route.clone(),
+                permit,
+            )
             .await
     }
 
@@ -110,7 +115,19 @@ impl App {
             .await
     }
 
-    /// Create an ordinary tool-free root in an existing project. The selected
+    pub(super) fn root_config(&self, model: String) -> Result<ash_agent::AgentConfig> {
+        let profile = self
+            .settings_enabled()
+            .then(|| ash_agent::Profile::builtin(&self.resources.config.profile))
+            .transpose()?;
+        Ok(ash_agent::AgentConfig::new(
+            ash_core::ModelId::new(model),
+            profile,
+            None,
+        ))
+    }
+
+    /// Create an ordinary root in an existing project. The selected
     /// branch is assigned once, and returned on an identical idempotent retry.
     pub async fn create_session(
         &self,
@@ -122,7 +139,7 @@ impl App {
         self.create_root(RootRequest {
             id,
             project,
-            config: ash_agent::AgentConfig::new(ash_core::ModelId::new(model), None, None),
+            config: self.root_config(model)?,
             first: None,
         })
         .await

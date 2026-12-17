@@ -23,12 +23,13 @@ pub(crate) fn replay_agent(
     input: &Input,
     parent: BranchScope,
     source_item: ItemId,
+    mode: InputMode,
 ) -> Result<bool> {
     replay_input(
         c,
         child,
         item,
-        None, // The host chooses the mode. It is not a sender-supplied parameter.
+        Some(mode),
         source(parent, source_item),
         input,
     )
@@ -83,19 +84,14 @@ impl SessionOwner {
         target: BranchScope,
         item: ItemId,
         input: &Input,
-        sender: BranchScope,
-        source_item: ItemId,
+        sender: crate::ChildSource,
+        mode: InputMode,
     ) -> Result<(Publication, bool)> {
         self.check_scope(target)?;
         let selected = self.current_branch(tx)?;
-        let source = source(sender, source_item);
-        let pending = selected.prepare_input(
-            item,
-            source,
-            input,
-            InputMode::Steer,
-            self.run.inbox.stopping(),
-        )?;
+        let source = source(sender.scope, sender.item);
+        let pending =
+            selected.prepare_input(item, source, input, mode, self.run.inbox.stopping())?;
         let payload = validate_agent_input(input)?;
         selected.validate_input_prefix(tx, target, source, payload)?;
         self.stage_input(tx, selected, pending, false)

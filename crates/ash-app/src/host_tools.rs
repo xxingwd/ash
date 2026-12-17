@@ -12,8 +12,8 @@ use crate::{
     },
 };
 use ash_core::{
-    define_tool, AppError, AshError, CancellationToken, Input, ItemId, SessionId, Tool,
-    ToolContext, ToolError, TurnId,
+    define_tool, AppError, AshError, CancellationToken, Input, InputMode, ItemId, ProjectId,
+    SessionId, Tool, ToolContext, ToolError, TurnId,
 };
 use std::{collections::BTreeMap, future::Future, pin::Pin, sync::Arc};
 use tokio::sync::{mpsc, Semaphore};
@@ -87,11 +87,55 @@ impl HostTools {
                         async move { host.spawn(ctx, args).await }
                     },
                 )?);
+                let host = binding.clone();
+                tools.push(define_tool("followup_task", "Queue a new task for your direct child after its current execution. Preserves context.", move |ctx, args: Followup| {
+                    let host = host.clone();
+                    async move { host.send(ctx, SendArgs { target: Some(args.target), message: args.message }, InputMode::Followup).await }
+                })?);
+                let host = binding.clone();
+                tools.push(define_tool("interrupt_agent", "Cancel a direct child's current execution and wait for it to end. Does not discard queued work or close its terminals.", move |ctx, args: Target| {
+                    let host = host.clone();
+                    async move { host.wait(ctx, args.target, true).await }
+                })?);
             }
+            let host = binding.clone();
+            tools.push(define_tool("wait_agent", "Wait up to 30 seconds for the target's active or queued execution to end. Specify a direct child ID, or your parent ID if you are a child. Reports arrive separately.", move |ctx, args: Target| {
+                let host = host.clone();
+                async move { host.wait(ctx, args.target, false).await }
+            })?);
+            let host = binding.clone();
+            tools.push(define_tool("list_agents", "List yourself and your direct collaboration relationships, including agent_id, workspace and status.", move |ctx, _: Empty| {
+                let host = host.clone();
+                async move { host.check(&ctx)?; host.agents(None).await.map_err(tool_error) }
+            })?);
+            let host = binding.clone();
+            tools.push(define_tool(
+                "list_workspaces",
+                "List the current and authorized workspace project IDs, directories and names.",
+                move |ctx, _: Empty| {
+                    let host = host.clone();
+                    async move {
+                        host.check(&ctx)?;
+                        host.workspaces().await.map_err(tool_error)
+                    }
+                },
+            )?);
+            let host = binding.clone();
+            tools.push(define_tool(
+                "query_workspace_agents",
+                "List visible agents in an authorized workspace in this collaboration tree.",
+                move |ctx, args: Workspace| {
+                    let host = host.clone();
+                    async move {
+                        host.check(&ctx)?;
+                        host.agents(Some(args.workspace)).await.map_err(tool_error)
+                    }
+                },
+            )?);
             let host = binding.clone();
             tools.push(define_tool("send_message", "Send a message to a direct child, or omit target to message your parent. The recipient reads it at the next model request or starts if idle.", move |ctx, args: SendArgs| {
                 let host = host.clone();
-                async move { host.send(ctx, args).await }
+                async move { host.send(ctx, args, InputMode::Steer).await }
             })?);
         }
         if !self.jobs.is_empty() {
@@ -113,16 +157,39 @@ impl HostTools {
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
+struct Empty {}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Target {
+    target: SessionId,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Followup {
+    target: SessionId,
+    message: String,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Workspace {
+    workspace: ProjectId,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct SpawnArgs {
     name: String,
     task: String,
-    workspace: Option<String>,
+    workspace: Option<ProjectId>,
 }
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct SendArgs {
-    target: Option<String>,
+    target: Option<SessionId>,
     message: String,
 }
 
@@ -164,14 +231,6 @@ impl Binding {
 
     async fn spawn(&self, ctx: ToolContext, args: SpawnArgs) -> Result<String, ToolError> {
         let call = self.check(&ctx)?;
-        let workspace = args
-            .workspace
-            .map(|workspace| {
-                workspace
-                    .parse()
-                    .map_err(|_| ToolError::Execution("Invalid workspace project ID".into()))
-            })
-            .transpose()?;
         let receipt = self
             .store
             .create_child(
@@ -181,7 +240,7 @@ impl Binding {
                     input_item: ItemId::from(Uuid::new_v5(&call, b"flat-child-input")),
                     name: args.name,
                     input: Input::user(args.task),
-                    workspace,
+                    workspace: args.workspace,
                 },
                 self.route.clone(),
                 self.child_models.clone(),
@@ -192,12 +251,15 @@ impl Binding {
         Ok(serde_json::json!({"agent_id": receipt.scope.session_id, "input_id": receipt.input_item}).to_string())
     }
 
-    async fn send(&self, ctx: ToolContext, args: SendArgs) -> Result<String, ToolError> {
+    async fn send(
+        &self,
+        ctx: ToolContext,
+        args: SendArgs,
+        mode: InputMode,
+    ) -> Result<String, ToolError> {
         let call = self.check(&ctx)?;
         let target = match args.target {
-            Some(target) => target
-                .parse()
-                .map_err(|_| ToolError::Execution("Invalid target Agent ID".into()))?,
+            Some(target) => target,
             None if self.root != self.source.scope.session_id => self.root,
             None => {
                 return Err(ToolError::Execution(
@@ -218,12 +280,52 @@ impl Binding {
                     input_item,
                     input: Input::user(args.message),
                 },
+                mode,
                 self.route.clone(),
                 None,
             )
             .await
             .map_err(tool_error)?;
         Ok(serde_json::json!({"input_id": input_item}).to_string())
+    }
+
+    async fn wait(
+        self,
+        ctx: ToolContext,
+        target: SessionId,
+        interrupt: bool,
+    ) -> Result<String, ToolError> {
+        use crate::session_publication::{Delivery, Event};
+        self.check(&ctx)?;
+        let ready =
+            |reason| Ok(serde_json::json!({"agent_id":target, "reason":reason}).to_string());
+        let Some(mut watch) = self
+            .observe_agent(target, interrupt)
+            .await
+            .map_err(tool_error)?
+        else {
+            return ready("idle");
+        };
+        let timeout = tokio::time::sleep(std::time::Duration::from_secs(30));
+        tokio::pin!(timeout);
+        loop {
+            tokio::select! {
+                () = ctx.cancellation.cancelled() => return Err(ToolError::Cancelled),
+                () = &mut timeout => return ready("timeout"),
+                delivery = watch.stream.recv() => {
+                    let Some(Delivery::Batch(batch)) = delivery else {
+                        return Err(ToolError::Execution("Agent subscription closed".into()));
+                    };
+                    for event in batch.events.iter() {
+                        match event {
+                            Event::ExecutionUpdated(None,..) => return ready("finished"),
+                            Event::QueueUpdated(q) if !interrupt && q.paused => return ready("paused"),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
     }
 
     async fn background(

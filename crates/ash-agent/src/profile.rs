@@ -153,6 +153,14 @@ impl Profile {
         self.tools.as_deref()
     }
 
+    /// Restrict a role to the operations available to a subordinate agent.
+    pub fn without_tools(mut self, excluded: &[&str]) -> Self {
+        if let Some(tools) = &mut self.tools {
+            tools.retain(|name| !excluded.contains(&name.as_str()));
+        }
+        self
+    }
+
     pub(crate) fn available_tools(&self, available: &[Arc<dyn Tool>]) -> Vec<Arc<dyn Tool>> {
         available
             .iter()

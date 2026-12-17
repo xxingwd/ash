@@ -16,7 +16,11 @@ cargo run -p ash-app --example collaboration --locked
 
 ## 模型工具
 
-[HostTools](crates/ash-app/src/host_tools.rs) 启用协作后，工具绑定到调用方的执行上下文。根可用 `spawn_agent`，根和子都可用 `send_message`。工具参数不携带调用方身份。
+[HostTools](crates/ash-app/src/host_tools.rs) 启用协作后，工具绑定到调用方的执行上下文。根可用 `spawn_agent`、`followup_task` 和 `interrupt_agent`。根和子都可用 `send_message`、`wait_agent` 和 `list_agents`。工具参数不携带调用方身份。普通子会话继承根角色的工具限制。Bot 根只做协作，子会话使用获准工作区的工具。
+
+- `followup_task` 接收 `target` 和 `message`，为直属子会话排入独立的新任务。
+- `wait_agent` 按 `target` 等待直属子会话或父会话，空闲时立即返回，最长等待 30 秒。`interrupt_agent` 只取消直属子会话的当前执行，保留队列和私有终端。两者订阅执行事件，结果中的 `reason` 标明结束原因。
+- `list_workspaces` 列出有权使用的工作区。`query_workspace_agents` 按 `workspace` 筛选当前协作关系内的成员。授权不会让其他根会话可见。
 
 根用 `spawn_agent` 创建子会话。名称和任务必填，`workspace` 可选，值为有权使用的项目 ID。默认使用当前绑定的工作区。授权范围用于托管协作，文件和 shell 工具的访问范围仍由宿主环境决定。
 
@@ -42,7 +46,7 @@ cargo run -p ash-app --example collaboration --locked
 
 | 来源 | 模式 | 接收时机 |
 | --- | --- | --- |
-| 子会话首条任务 | Followup | 启动新执行 |
+| 子会话首条任务或追加任务 | Followup | 启动新执行 |
 | 主动发送的消息 | Steer | 运行中在安全边界接收，空闲时启动 |
 | 执行失败或达到输出上限 | Steer | 提醒父会话处理异常 |
 | 正常完成、取消或恢复时发现中断 | Inject | 随后续请求接收，单独到达不会启动执行 |

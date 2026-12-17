@@ -165,7 +165,7 @@ impl App {
         self.create_root(crate::storage::session_access::RootRequest {
             id,
             project: project_id,
-            config: ash_agent::AgentConfig::new(ash_core::ModelId::new(model), None, None),
+            config: self.root_config(model)?,
             first: Some((item_id, input)),
         })
         .await

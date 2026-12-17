@@ -214,6 +214,7 @@ fn replay_creation(
             &request.input,
             source.scope,
             source.item,
+            ash_core::InputMode::Followup,
         )?
     {
         return Err(AppError::Conflict.into());

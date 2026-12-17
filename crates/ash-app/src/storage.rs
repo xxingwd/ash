@@ -2,6 +2,7 @@ mod bots;
 mod dispatch;
 pub(crate) use dispatch::DispatchState;
 pub(crate) mod agent_messages;
+mod agent_tools;
 mod background;
 mod bot_delete;
 pub(crate) mod bot_management;
@@ -492,7 +493,7 @@ fn query<T, P: rusqlite::Params>(
     c: &Connection,
     sql: &str,
     params: P,
-    read: fn(&Row<'_>) -> rusqlite::Result<T>,
+    read: impl FnMut(&Row<'_>) -> rusqlite::Result<T>,
 ) -> Result<Vec<T>> {
     let mut statement = c.prepare(sql).map_err(db)?;
     let rows = statement.query_map(params, read).map_err(db)?;

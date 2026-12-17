@@ -41,8 +41,11 @@ fn idle_agent_delivery_counts_the_sender_before_granting_dispatch() {
             parent,
             ItemId::new(),
             &Input::user("ok"),
-            child,
-            ItemId::new()
+            crate::ChildSource {
+                scope: child,
+                item: ItemId::new()
+            },
+            InputMode::Steer
         ),
         Err(AshError::App(AppError::PayloadTooLarge))
     ));
@@ -69,7 +72,17 @@ fn long_agent_message_keeps_full_input_when_it_enters_the_queue_window() {
     let id = ItemId::new();
     let tx = c.transaction().unwrap();
     let (plan, _) = owner
-        .stage_agent_message(&tx, parent, id, &Input::user(&text), child, ItemId::new())
+        .stage_agent_message(
+            &tx,
+            parent,
+            id,
+            &Input::user(&text),
+            crate::ChildSource {
+                scope: child,
+                item: ItemId::new(),
+            },
+            InputMode::Steer,
+        )
         .unwrap();
     tx.commit().unwrap();
     owner.publication.publish(plan);
@@ -200,9 +213,27 @@ fn agent_input_stages_the_child_queue_and_keeps_exact_provenance_after_claim() {
     let input = Input::user("fixture child instructions");
     let tx = c.transaction().unwrap();
     enqueue_agent(&tx, child, item, &input, parent, parent_item).unwrap();
-    assert!(replay_agent(&tx, child, item, &input, parent, parent_item).unwrap());
+    assert!(replay_agent(
+        &tx,
+        child,
+        item,
+        &input,
+        parent,
+        parent_item,
+        InputMode::Followup
+    )
+    .unwrap());
     tx.rollback().unwrap();
-    assert!(!replay_agent(&c, child, item, &input, parent, parent_item).unwrap());
+    assert!(!replay_agent(
+        &c,
+        child,
+        item,
+        &input,
+        parent,
+        parent_item,
+        InputMode::Followup
+    )
+    .unwrap());
     assert!(first_start_input(&c, child).unwrap().is_none());
 
     let tx = c.transaction().unwrap();
@@ -211,7 +242,7 @@ fn agent_input_stages_the_child_queue_and_keeps_exact_provenance_after_claim() {
     let entry = first_start_input(&c, child).unwrap().unwrap();
     assert_eq!(entry.source, source(parent, parent_item));
     assert!(replay_user(&c, child, item, &input, InputMode::Followup).is_err());
-    assert!(replay_agent(&c, child, item, &input, parent, item).is_err());
+    assert!(replay_agent(&c, child, item, &input, parent, item, InputMode::Followup).is_err());
     let mut owner = SessionOwner::load(&mut c, child).unwrap();
     let (execution, claim, _, _) = owner.start_execution(&mut c, child, item).unwrap();
     owner
@@ -220,7 +251,16 @@ fn agent_input_stages_the_child_queue_and_keeps_exact_provenance_after_claim() {
     owner
         .finish(&mut c, execution, ExecutionOutcome::Done)
         .unwrap();
-    assert!(replay_agent(&c, child, item, &input, parent, parent_item).unwrap());
+    assert!(replay_agent(
+        &c,
+        child,
+        item,
+        &input,
+        parent,
+        parent_item,
+        InputMode::Followup
+    )
+    .unwrap());
     let history = owner
         .confirmed_user_text(&mut c, child, claim.position)
         .unwrap()
@@ -356,8 +396,11 @@ fn paused_receiver_rejects_agent_messages_until_explicit_user_input() {
             parent,
             ItemId::new(),
             &Input::user("ping"),
-            child,
-            ItemId::new()
+            crate::ChildSource {
+                scope: child,
+                item: ItemId::new()
+            },
+            InputMode::Steer
         ),
         Err(AshError::App(AppError::Busy))
     ));

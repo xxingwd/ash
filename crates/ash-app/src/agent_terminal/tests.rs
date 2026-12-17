@@ -15,6 +15,7 @@ type ToolResult = Result<Value, String>;
 struct FixtureModel {
     results: Mutex<HashMap<ItemId, ToolResult>>,
     held: Notify,
+    tools: Mutex<HashMap<ItemId, Vec<String>>>,
     launch_context: Mutex<Option<String>>,
 }
 
@@ -29,7 +30,12 @@ struct Request {
 impl ModelClient for FixtureModel {
     fn stream(&self, request: ModelRequest) -> Result<ModelStream, ProtocolError> {
         let (input, items) = request.context.current().unwrap();
-        let request_data: Request = serde_json::from_str(&input.text()).unwrap();
+        let text = input.content.last().unwrap().display_text();
+        let request_data: Request = serde_json::from_str(&text).unwrap();
+        self.tools.lock().insert(
+            request_data.key,
+            request.tools.iter().map(|t| t.name.clone()).collect(),
+        );
         let events = if let Some(call) = items.iter().find_map(|item| item.tool_call()) {
             let result = call
                 .result
@@ -128,12 +134,20 @@ impl Fixture {
     }
 
     async fn create_session(&self) -> SessionId {
+        self.create_role("default").await
+    }
+
+    async fn create_role(&self, role: &str) -> SessionId {
         let id = SessionId::new();
         self.app
             .create_session_with_config(
                 id,
                 self.project,
-                ash_agent::AgentConfig::new(ash_core::ModelId::new("test/model"), None, None),
+                ash_agent::AgentConfig::new(
+                    ash_core::ModelId::new("test/model"),
+                    Some(ash_agent::Profile::builtin(role).unwrap()),
+                    None,
+                ),
             )
             .await
             .unwrap();
@@ -648,4 +662,189 @@ async fn close_reaps_the_shell_and_terminates_ordinary_descendants_with_inherite
     let child = std::fs::read_to_string(format!("/proc/{child}/stat"));
     // PID 1 may not immediately reap an orphan. A zombie is not a live process.
     assert!(child.is_err() || child.unwrap().contains(") Z "));
+}
+
+#[tokio::test]
+async fn delegated_terminals_use_the_child_workspace_and_stay_private() {
+    let fixture = Fixture::open().await;
+    let root = fixture.create_session().await;
+    let key = ItemId::new();
+    let task = json!({"key":key,"tool":"terminal_exec","args":{"command":"pwd"},"hold":false});
+    let receipt = fixture
+        .call(
+            root,
+            "spawn_agent",
+            json!({"name":"Worker","task":task.to_string()}),
+        )
+        .await
+        .unwrap();
+    let child = &receipt["agent_id"];
+    let result = fixture.model.results.lock().remove(&key).unwrap().unwrap();
+    assert!(result["stdout"]
+        .as_str()
+        .unwrap()
+        .contains(fixture.directory.to_str().unwrap()));
+    assert_eq!(fixture.list(root).await, json!([]));
+    let workspace = fixture
+        .call(root, "list_workspaces", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(workspace[0]["workspace"], json!(fixture.project));
+    let agents = fixture.call(root, "list_agents", json!({})).await.unwrap();
+    assert_eq!(agents.as_array().unwrap().len(), 2);
+    assert!(agents
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|a| a["agent_id"] == *child && a["relation"] == "child"));
+    assert_eq!(
+        fixture
+            .call(
+                root,
+                "query_workspace_agents",
+                json!({"workspace":fixture.project})
+            )
+            .await
+            .unwrap(),
+        agents
+    );
+    let foreign = fixture.create_session().await;
+    for name in ["interrupt_agent", "wait_agent"] {
+        assert!(fixture
+            .call(foreign, name, json!({"target":child}))
+            .await
+            .is_err());
+    }
+    let key = ItemId::new();
+    let message = json!({"key":key,"tool":"terminal_list","args":{},"hold":false});
+    fixture
+        .call(
+            root,
+            "followup_task",
+            json!({"target":child,"message":message.to_string()}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        fixture.model.results.lock().remove(&key).unwrap().unwrap()[0]["id"],
+        result["id"]
+    );
+    assert_eq!(
+        fixture
+            .call(root, "wait_agent", json!({"target":child}))
+            .await
+            .unwrap()["reason"],
+        "idle"
+    );
+    let held = ItemId::new();
+    let message = json!({"key":held,"tool":"terminal_list","args":{},"hold":true});
+    fixture
+        .issue(
+            root,
+            "followup_task",
+            json!({"target":child,"message":message.to_string()}),
+            false,
+        )
+        .await;
+    tokio::time::timeout(Duration::from_secs(5), fixture.model.held.notified())
+        .await
+        .unwrap();
+    let interrupted = fixture
+        .call(root, "interrupt_agent", json!({"target":child}))
+        .await
+        .unwrap();
+    assert_eq!(interrupted["reason"], "finished");
+    fixture.app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn restricted_roles_keep_their_tool_filter_when_delegating() {
+    let fixture = Fixture::open().await;
+    for role in ["review", "explore"] {
+        let root = fixture.create_role(role).await;
+        let key = ItemId::new();
+        let task = json!({"key":key,"tool":"list_agents","args":{},"hold":false});
+        let parent_key = fixture
+            .issue(
+                root,
+                "spawn_agent",
+                json!({"name":"Worker","task":task.to_string()}),
+                false,
+            )
+            .await;
+        tokio::time::timeout(Duration::from_secs(5), fixture.app.drain(root))
+            .await
+            .unwrap()
+            .unwrap();
+        let seen = fixture.model.tools.lock();
+        for id in [key, parent_key] {
+            let tools = &seen[&id];
+            assert!(tools.iter().any(|t| t == "read"));
+            assert!(!tools
+                .iter()
+                .any(|t| t.starts_with("terminal_") || t == "edit" || t == "write"));
+            assert_eq!(tools.iter().any(|t| t == "spawn_agent"), id == parent_key);
+        }
+    }
+    fixture.app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn bot_grants_delegate_shell_access_and_revocation_closes_the_child_terminal() {
+    let fixture = Fixture::open().await;
+    let root = SessionId::new();
+    let mut config = crate::BotConfiguration {
+        name: "Coordinator".into(),
+        model: None,
+        profile: crate::BotProfile::builtin().unwrap(),
+        allowed_projects: vec![fixture.project],
+        enabled: true,
+    };
+    fixture
+        .app
+        .create_bot(crate::CreateBot {
+            id: root,
+            config: config.clone(),
+        })
+        .await
+        .unwrap();
+    let key = ItemId::new();
+    let task = json!({"key":key,"tool":"terminal_exec","args":{"command":"pwd"},"hold":false});
+    let args = json!({"name":"Worker","workspace":fixture.project,"task":task.to_string()});
+    let parent = fixture
+        .issue(root, "spawn_agent", args.clone(), false)
+        .await;
+    tokio::time::timeout(Duration::from_secs(10), fixture.app.drain(root))
+        .await
+        .unwrap()
+        .unwrap();
+    let names = fixture.model.tools.lock()[&parent].clone();
+    assert_eq!(names.len(), 8);
+    assert!(!names
+        .iter()
+        .any(|name| name == "bash" || name == "terminal_exec"));
+    let result = fixture.model.results.lock().remove(&key).unwrap().unwrap();
+    assert!(result["stdout"]
+        .as_str()
+        .unwrap()
+        .contains(fixture.directory.to_str().unwrap()));
+    let pid = result["pid"].as_u64().unwrap();
+    let bot = fixture.app.bot(root).await.unwrap();
+    config.allowed_projects.clear();
+    fixture
+        .app
+        .update_bot(root, config, bot.session.session.revision)
+        .await
+        .unwrap();
+    assert!(fixture
+        .call(
+            root,
+            "query_workspace_agents",
+            json!({"workspace":fixture.project})
+        )
+        .await
+        .is_err());
+    assert!(fixture.call(root, "spawn_agent", args).await.is_err());
+    assert_reaped(pid);
+    fixture.app.shutdown().await.unwrap();
 }

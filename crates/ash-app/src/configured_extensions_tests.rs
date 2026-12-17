@@ -173,6 +173,12 @@ async fn fixture(home: &Path) {
         "webfetch",
         "skill",
         "spawn_agent",
+        "followup_task",
+        "list_workspaces",
+        "query_workspace_agents",
+        "list_agents",
+        "wait_agent",
+        "interrupt_agent",
         "send_message",
     ] {
         assert!(has_tool(first, name), "missing {name}");

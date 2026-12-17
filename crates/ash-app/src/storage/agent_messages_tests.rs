@@ -77,7 +77,7 @@ async fn reached(gate: &Semaphore, count: u32) {
 
 async fn send(app: &App, message: AgentMessage) -> Result<()> {
     app.store
-        .send_agent_message(message, Arc::from("fixture/text"), None)
+        .send_agent_message(message, InputMode::Steer, Arc::from("fixture/text"), None)
         .await
 }
 

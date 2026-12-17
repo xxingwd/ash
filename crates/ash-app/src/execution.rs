@@ -166,6 +166,7 @@ pub(crate) async fn run(
     }
     let tool_names = tools.iter().map(|tool| tool.name().to_owned()).collect();
     let has_baseline = prefix.baseline().is_some();
+    let has_role = config.profile.is_some();
     let mut agent = Agent::from_config(config, tools);
     let dynamic_tools = configured_sources.is_some();
     let mut extensions = if let Some(sources) = configured_sources {
@@ -238,7 +239,7 @@ pub(crate) async fn run(
         tool_names,
         dynamic_tools,
         unsupported: false,
-        workspace_context: workspace_context.enabled() || dynamic_tools,
+        accepts_context: workspace_context.enabled() || dynamic_tools || has_role,
         has_baseline,
         accepted_input: false,
         staged: None,
@@ -300,7 +301,7 @@ struct Host {
     tool_names: HashSet<String>,
     dynamic_tools: bool,
     unsupported: bool,
-    workspace_context: bool,
+    accepts_context: bool,
     has_baseline: bool,
     accepted_input: bool,
     staged: Option<Arc<[Part]>>,
@@ -754,7 +755,7 @@ impl Host {
                 let context = if updates.is_empty() {
                     None
                 } else {
-                    if !self.workspace_context {
+                    if !self.accepts_context {
                         self.reject_output();
                         return Err(AshError::Cancelled);
                     }
@@ -782,8 +783,7 @@ impl Host {
             self.commit_initial_context(&parts).await?;
             return Ok(parts);
         }
-        if self.accepted_input && self.workspace_context && (has_context || self.output.is_empty())
-        {
+        if self.accepted_input && self.accepts_context && (has_context || self.output.is_empty()) {
             if self.output.is_empty() && self.inbox_part.is_none() {
                 if let Some(update) = update_batch(&parts) {
                     self.edit(move |c, owner, execution| {
@@ -839,14 +839,14 @@ impl Host {
                 return Ok(());
             }
             (Some(ItemBody::ContextBaseline { values, system }), [_])
-                if !self.has_baseline && self.workspace_context =>
+                if !self.has_baseline && self.accepts_context =>
             {
                 Effect::Baseline {
                     values: values.clone(),
                     system: system.clone(),
                 }
             }
-            (Some(ItemBody::Context { .. }), _) if self.workspace_context => {
+            (Some(ItemBody::Context { .. }), _) if self.accepts_context => {
                 let Some(updates) = context_updates(parts) else {
                     self.reject_output();
                     return Err(AshError::Cancelled);

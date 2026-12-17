@@ -46,9 +46,35 @@ pub(super) fn same_creation(
         && project_in(c, existing.id)? == workspace)
 }
 
+pub(crate) struct ExecutionWorkspace {
+    pub directory: PathBuf,
+    pub bot: bool,
+    pub parent_role: Option<ash_agent::Profile>,
+}
+
 impl Store {
-    pub async fn workspace(&self, session: SessionId) -> Result<Project> {
-        self.call(move |c| workspace_in(c, session)).await
+    pub(crate) async fn execution_workspace(
+        &self,
+        session: SessionId,
+    ) -> Result<ExecutionWorkspace> {
+        self.call(move |c| {
+            c.query_row(
+                "SELECT p.directory, bot.session_id IS NOT NULL,
+                        CASE WHEN s.parent_id IS NOT NULL AND bot.session_id IS NULL THEN root.config END
+                 FROM sessions s JOIN sessions root ON root.id=s.root_id
+                 JOIN session_workspaces w ON w.session_id=s.id JOIN projects p ON p.id=w.project_id
+                 LEFT JOIN bots bot ON bot.session_id=root.id WHERE s.id=?1",
+                [session.to_string()],
+                |row| {
+                    let parent = row.get::<_,Option<String>>(2)?.map(super::decode::<ash_agent::AgentConfig>).transpose()?;
+                    Ok(ExecutionWorkspace {
+                        directory: PathBuf::from(row.get::<_,String>(0)?),
+                        bot: row.get(1)?,
+                        parent_role: parent.and_then(|config|config.profile),
+                    })
+                },
+            ).optional().map_err(db)?.ok_or(AppError::NotFound.into())
+        }).await
     }
 
     pub(crate) async fn read_workspace(&self, session: SessionId) -> Result<Project> {

@@ -23,6 +23,7 @@ impl Store {
     pub(crate) async fn send_agent_message(
         &self,
         message: AgentMessage,
+        mode: ash_core::InputMode,
         route: Arc<str>,
         permit: Option<OwnedSemaphorePermit>,
     ) -> Result<()> {
@@ -50,6 +51,7 @@ impl Store {
                     &input,
                     source.scope,
                     source.item,
+                    mode,
                 )? {
                     // The typed Agent source stores its globally unique ItemId
                     // and session. Derive the original branch from that Item,
@@ -105,8 +107,8 @@ impl Store {
                         target,
                         input_item,
                         &input,
-                        source.scope,
-                        source.item,
+                        source,
+                        mode,
                     ).map(Some)
             })();
             let publication = commit_staged(tx, staged).inspect_err(|error| {

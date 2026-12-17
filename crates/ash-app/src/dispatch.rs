@@ -159,7 +159,13 @@ impl Runtime {
             context_window,
         } = dispatch;
         let route = session.config.model.to_string();
-        let bot = self.store.is_bot_root(session.root_id).await?;
+        let mut config = session.config.clone();
+        let workspace = self.store.execution_workspace(session.id).await?;
+        let bot = workspace.bot;
+        if let Some(role) = workspace.parent_role {
+            config.profile =
+                Some(role.without_tools(&["spawn_agent", "followup_task", "interrupt_agent"]));
+        }
         let ordinary = session.parent_id.is_none() && !bot;
         let tool = if ordinary {
             self.model.tool.clone()
@@ -188,7 +194,7 @@ impl Runtime {
             None
         };
         let configured_sources = if matches!(workspace_context, WorkspaceContext::Configured) {
-            let directory = self.store.workspace(session.id).await?.directory;
+            let directory = workspace.directory;
             let builtins = self.resources.has_builtin_extensions();
             let (prompt, tools) = tokio::task::spawn_blocking(move || -> Result<_> {
                 let prompt = ash_agent::PromptContext::load(&directory)?;
@@ -202,7 +208,7 @@ impl Runtime {
             .await
             .map_err(|error| AshError::Config(error.into()))??;
             Some(self.resources.item_sources(
-                session.config.profile.as_ref(),
+                config.profile.as_ref(),
                 prompt,
                 tools,
                 #[cfg(target_os = "linux")]
@@ -248,10 +254,13 @@ impl Runtime {
         let request = ExecutionRequest {
             root_id: session.root_id,
             route,
-            config: if bot && session.parent_id.is_none() {
+            config: if bot
+                && session.parent_id.is_none()
+                && !self.resources.has_builtin_extensions()
+            {
                 ash_agent::AgentConfig::new(session.config.model, None, None)
             } else {
-                session.config
+                config
             },
             tool,
             host_tools,
