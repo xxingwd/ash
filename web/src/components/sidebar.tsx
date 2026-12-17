@@ -516,6 +516,8 @@ function ProjectGroup(props: {
   let projectTrigger: HTMLButtonElement | undefined;
   let projectContent: HTMLDivElement | undefined;
   const [expanded, setExpanded] = createSignal(!projectCollapsed(props.directory));
+  // Delay the first render, then retain the rows and their expanded Agent trees.
+  const mounted = createMemo((seen: boolean) => seen || expanded(), false);
   const range = createSessionLimit();
   createEffect(on(() => props.rangeVersion, range.reset));
   const changeExpanded = (value: boolean) => {
@@ -529,12 +531,14 @@ function ProjectGroup(props: {
   const sessions = () => props.groupedSessions().get(project().id) ?? [];
 
   const visible = createMemo(() =>
-    visibleSessionIds(
-      sessions().map((session) => session.id),
-      range.limit(),
-      source.selected()?.rootId ?? null,
-      projectContent,
-    ),
+    mounted()
+      ? visibleSessionIds(
+          sessions().map((session) => session.id),
+          range.limit(),
+          source.selected()?.rootId ?? null,
+          projectContent,
+        )
+      : [],
   );
   const listId = () => `project-sessions-${encodeURIComponent(props.directory)}`;
   const heading = () => (
@@ -638,7 +642,7 @@ function ProjectGroup(props: {
             />
           )}
         </For>
-        <Show when={sessions().length > visible().length}>
+        <Show when={mounted() && sessions().length > visible().length}>
           <Button class="more-sessions" type="button" data-more={props.directory} onClick={range.more}>
             更多会话
           </Button>
