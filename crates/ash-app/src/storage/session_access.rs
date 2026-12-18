@@ -1,7 +1,7 @@
 //! Durable ingress and admission policy for ordinary, tool-free text exchanges.
 
 use super::{
-    bot_management, bots, collaboration, commit_staged, configured_root, db, encode, get_project,
+    bot_management, collaboration, commit_staged, configured_root, db, encode, get_project,
     get_session, id, query,
     session::{enqueue_user, first_start_input, replay_user, session_copy},
     workspaces, Result, Store,
@@ -66,22 +66,59 @@ pub(super) fn scope(s: &Session) -> BranchScope {
     }
 }
 
-fn root_setup(c: &Connection, session: &Session) -> Result<bool> {
-    Ok(!session.archived
-        && session.parent_id.is_none()
-        && session.root_id == session.id
-        && !get_project(c, session.project_id)?.archived
-        && workspaces::project_in(c, session.id)? == session.project_id
-        && collaboration::managed_root(c, session.id)?)
+// Keep the same aliases for a single root, catalog rows and archive windows.
+// A Bot has separate route and dispatch checks. Never admit it as an ordinary root.
+pub(super) const ROOT_JOINS: &str = "
+    JOIN projects p ON p.id=r.project_id
+    LEFT JOIN session_workspaces w ON w.session_id=r.id
+    LEFT JOIN bot_workspaces bw ON bw.project_id=p.id
+    LEFT JOIN bots bot ON bot.session_id=r.id";
+
+pub(super) const ORDINARY: &str = "bw.project_id IS NULL AND bot.session_id IS NULL";
+pub(super) const MANAGED: &str = "NOT EXISTS(
+    SELECT 1 FROM sessions child WHERE child.root_id=r.id AND child.id<>r.id AND (
+        child.parent_id IS NOT r.id OR (
+        NOT EXISTS(SELECT 1 FROM flat_agent_creations a WHERE a.child_id=child.id AND a.parent_id=r.id)
+        AND NOT EXISTS(SELECT 1 FROM imported_agent_creations a WHERE a.child_id=child.id AND a.parent_id=r.id))))";
+
+// Archive and restore also need this check regardless of the archived bit.
+pub(super) fn ordinary_root(c: &Connection, session: &Session) -> Result<bool> {
+    Ok(root_access(c, session)? == RootAccess::Ordinary)
+}
+
+#[derive(PartialEq)]
+enum RootAccess {
+    Denied,
+    Ordinary,
+    CheckBot,
+}
+
+fn root_access(c: &Connection, session: &Session) -> Result<RootAccess> {
+    if session.parent_id.is_some() || session.root_id != session.id {
+        return Ok(RootAccess::Denied);
+    }
+    c.prepare_cached(&format!(
+        "SELECT w.project_id, NOT p.archived AND {MANAGED}, {ORDINARY}
+         FROM (SELECT ?1 AS id, ?2 AS project_id) r {ROOT_JOINS}"
+    ))
+    .map_err(db)?
+    .query_row(
+        params![session.id.to_string(), session.project_id.to_string()],
+        |row| {
+            if id::<ProjectId>(row, 0)? != session.project_id || !row.get::<_, bool>(1)? {
+                Ok(RootAccess::Denied)
+            } else if row.get(2)? {
+                Ok(RootAccess::Ordinary)
+            } else {
+                Ok(RootAccess::CheckBot)
+            }
+        },
+    )
+    .map_err(db)
 }
 
 pub(super) fn allowed(c: &Connection, session: &Session) -> Result<bool> {
-    Ok(root_setup(c, session)? && ordinary(c, session)?)
-}
-
-fn ordinary(c: &Connection, session: &Session) -> Result<bool> {
-    Ok(bots::bot_enabled(c, session.id)?.is_none()
-        && !bot_management::owns_project(c, session.project_id)?)
+    Ok(!session.archived && ordinary_root(c, session)?)
 }
 
 pub(super) fn allows_web_bot(
@@ -90,7 +127,9 @@ pub(super) fn allows_web_bot(
     route: &str,
     dispatch: bool,
 ) -> Result<bool> {
-    Ok(root_setup(c, session)? && bot_management::admits(c, session, route, dispatch)?)
+    Ok(!session.archived
+        && root_access(c, session)? == RootAccess::CheckBot
+        && bot_management::admits(c, session, route, dispatch)?)
 }
 
 pub(super) fn allows_input(
@@ -99,8 +138,14 @@ pub(super) fn allows_input(
     route: &str,
     dispatch: bool,
 ) -> Result<bool> {
-    Ok(root_setup(c, session)?
-        && (ordinary(c, session)? || bot_management::admits(c, session, route, dispatch)?))
+    if session.archived {
+        return Ok(false);
+    }
+    match root_access(c, session)? {
+        RootAccess::Ordinary => Ok(true),
+        RootAccess::CheckBot => bot_management::admits(c, session, route, dispatch),
+        RootAccess::Denied => Ok(false),
+    }
 }
 
 pub(super) fn eligible(c: &Connection, session: &Session, route: &str) -> Result<bool> {

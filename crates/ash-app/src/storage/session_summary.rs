@@ -117,6 +117,19 @@ pub(super) fn read(
     Ok((summary, selected))
 }
 
+pub(in crate::storage) fn stored(c: &Connection, id: SessionId) -> Result<Arc<SessionSummary>> {
+    let mut stmt = c
+        .prepare_cached(&format!(
+            "SELECT {SESSION_FIELDS}, {FIELDS} FROM sessions s
+         JOIN branches b ON b.id=s.selected_branch_id AND b.session_id=s.id WHERE s.id=?1"
+        ))
+        .map_err(db)?;
+    let mut rows = stmt.query([id.to_string()]).map_err(db)?;
+    let row = rows.next().map_err(db)?.ok_or(AppError::NotFound)?;
+    let last: Option<String> = row.get("last_result").map_err(db)?;
+    from_row(row, session(row).map_err(db)?, None, false, last.as_deref())
+}
+
 pub(in crate::storage) fn member(
     row: &Row<'_>,
     owners: &HashMap<SessionId, super::SessionOwner>,

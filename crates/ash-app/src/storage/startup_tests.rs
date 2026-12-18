@@ -370,12 +370,110 @@ async fn measure_catalog(store: Store, root: SessionId, children: usize) {
     store.close().await.unwrap();
 }
 
+async fn count_reads<T>(store: &Store, work: impl std::future::Future<Output = T>) -> (T, usize) {
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    thread_local! { static READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+    store
+        .call(|c| {
+            READS.set(0);
+            c.trace_v2(
+                TraceEventCodes::SQLITE_TRACE_STMT,
+                Some(|event| {
+                    if let TraceEvent::Stmt(_, sql) = event {
+                        let sql = sql.trim_start();
+                        if sql.starts_with("SELECT") || sql.starts_with("WITH") {
+                            READS.set(READS.get() + 1);
+                        }
+                    }
+                }),
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let result = work.await;
+    let reads = store
+        .call(|c| {
+            c.trace_v2(TraceEventCodes::empty(), None);
+            Ok(READS.get())
+        })
+        .await
+        .unwrap();
+    (result, reads)
+}
+
+#[tokio::test]
+async fn archive_window_reads_visible_rows_together() {
+    let (_dir, store, _) = catalog_fixture(65).await;
+    store.initialize_host("fixture/model".into()).await.unwrap();
+    store
+        .call(|c| c.execute("UPDATE sessions SET archived=1", []).map_err(db))
+        .await
+        .unwrap();
+    let (page, reads) = count_reads(&store, store.archived_sessions(0)).await;
+    let page = page.unwrap();
+    assert_eq!(page.sessions.len(), 64);
+    let tail = store.archived_sessions(page.next.unwrap()).await.unwrap();
+    assert_eq!(tail.sessions.len(), 1);
+    assert!(tail.next.is_none());
+    eprintln!("archive window reads={reads}");
+    assert_eq!(reads, 1);
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn archive_window_hides_children_unmanaged_roots_and_archived_projects() {
+    let (_dir, store, root) = catalog_fixture(5).await;
+    store
+        .call(|c| {
+            seed_catalog_history(c)?;
+            c.execute("UPDATE sessions SET archived=1", [])
+                .map_err(db)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    store.initialize_host("fixture/model".into()).await.unwrap();
+    let project = store.session(root).await.unwrap().project_id;
+    assert_eq!(store.archived_sessions(0).await.unwrap().sessions.len(), 4);
+    store
+        .call(|c| {
+            c.execute("DELETE FROM imported_agent_creations", [])
+                .map_err(db)
+        })
+        .await
+        .unwrap();
+    assert_eq!(store.archived_sessions(0).await.unwrap().sessions.len(), 3);
+    store
+        .update_project(project, None, true, None)
+        .await
+        .unwrap();
+    assert!(store
+        .archived_sessions(0)
+        .await
+        .unwrap()
+        .sessions
+        .is_empty());
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn cold_watch_reads_the_selected_tail_once() {
+    let (_dir, store, id) = catalog_fixture(5).await;
+    store.call(seed_catalog_history).await.unwrap();
+    let route: Arc<str> = "fixture/model".into();
+    store.initialize_host(route.clone()).await.unwrap();
+    let scope = crate::storage::session_access::scope(&store.session(id).await.unwrap());
+    let (opening, reads) = count_reads(&store, store.watch_session(scope, route)).await;
+    let _opening = opening.unwrap();
+    eprintln!("cold watch reads={reads}");
+    assert!(reads <= 11);
+    store.close().await.unwrap();
+}
+
 #[tokio::test]
 async fn catalog_rename_reads_only_the_target_and_notifies_both_windows() {
     use crate::session_publication::{CatalogEvent, Delivery};
-    use rusqlite::trace::{TraceEvent, TraceEventCodes};
-    use std::cell::Cell;
-    thread_local! { static READS: Cell<usize> = const { Cell::new(0) }; }
     for count in [1, 16, 32, 64] {
         let (_dir, store, root) = catalog_fixture(count).await;
         store.initialize_host("fixture/model".into()).await.unwrap();
@@ -388,39 +486,17 @@ async fn catalog_rename_reads_only_the_target_and_notifies_both_windows() {
                     windows.push(view.start_after_snapshot());
                 }
             }
-            store
-                .call(|c| {
-                    READS.set(0);
-                    c.trace_v2(
-                        TraceEventCodes::SQLITE_TRACE_STMT,
-                        Some(|event| {
-                            if let TraceEvent::Stmt(_, sql) = event {
-                                if sql.trim_start().starts_with("SELECT") {
-                                    READS.set(READS.get() + 1);
-                                }
-                            }
-                        }),
-                    );
-                    Ok(())
-                })
-                .await
-                .unwrap();
-            store
-                .rename_session(root, format!("title {revision}"), revision, None)
-                .await
-                .unwrap();
-            let reads = store
-                .call(|c| {
-                    c.trace_v2(TraceEventCodes::empty(), None);
-                    Ok(READS.get())
-                })
-                .await
-                .unwrap();
+            let (result, reads) = count_reads(
+                &store,
+                store.rename_session(root, format!("title {revision}"), revision, None),
+            )
+            .await;
+            result.unwrap();
             eprintln!(
                 "sessions={count} observers={} rename={reads}",
                 windows.len()
             );
-            assert!(reads <= 12, "{count} sessions required {reads} queries");
+            assert!(reads <= 3, "{count} sessions required {reads} queries");
             for window in &mut windows {
                 let Some(Delivery::Batch(batch)) =
                     tokio::time::timeout(std::time::Duration::from_secs(1), window.recv())
@@ -453,34 +529,10 @@ async fn catalog_snapshot_is_independent_of_mailbox_batch_size() {
 #[tokio::test]
 async fn catalog_shares_two_queries_across_adjacent_opens_and_stops_at_a_write() {
     use crate::session_publication::{CatalogEvent, Delivery};
-    use rusqlite::trace::{TraceEvent, TraceEventCodes};
-    thread_local! {static READS:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};}
     let (_dir, store, id) = catalog_fixture(65).await;
     store.initialize_host("fixture/model".into()).await.unwrap();
-    store
-        .call(|c| {
-            c.trace_v2(
-                TraceEventCodes::SQLITE_TRACE_STMT,
-                Some(|e| {
-                    if let TraceEvent::Stmt(_, sql) = e {
-                        if sql.trim_start().starts_with("SELECT") {
-                            READS.set(READS.get() + 1);
-                        }
-                    }
-                }),
-            );
-            Ok(())
-        })
-        .await
-        .unwrap();
-    let initial = store.open_catalog().await.unwrap();
-    let reads = store
-        .call(|c| {
-            c.trace_v2(TraceEventCodes::empty(), None);
-            Ok(READS.get())
-        })
-        .await
-        .unwrap();
+    let (initial, reads) = count_reads(&store, store.open_catalog()).await;
+    let initial = initial.unwrap();
     assert_eq!(reads, 2);
     drop(initial);
     // Hold the writer until both opens, the edit and a third open are queued.

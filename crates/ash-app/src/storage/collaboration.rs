@@ -69,10 +69,10 @@ pub(super) fn allows_managed_root(
 
 pub(super) fn managed_root(c: &Connection, root: SessionId) -> Result<bool> {
     c.query_row(
-        "SELECT NOT EXISTS(SELECT 1 FROM sessions s
-        WHERE s.root_id=?1 AND s.id<>?1 AND (s.parent_id IS NOT ?1 OR (
-            NOT EXISTS(SELECT 1 FROM flat_agent_creations a WHERE a.child_id=s.id AND a.parent_id=?1)
-            AND NOT EXISTS(SELECT 1 FROM imported_agent_creations a WHERE a.child_id=s.id AND a.parent_id=?1))))",
+        &format!(
+            "SELECT {} FROM (SELECT ?1 AS id) r",
+            session_access::MANAGED
+        ),
         [root.to_string()],
         |r| r.get(0),
     )

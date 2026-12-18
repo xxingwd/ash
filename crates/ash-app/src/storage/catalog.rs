@@ -1,4 +1,5 @@
 //! Read the directory on subscription and stage targeted changes on the writer.
+use super::session_access::{MANAGED, ORDINARY, ROOT_JOINS};
 use super::{
     bot_management, bots, commit_staged, db, get_project, get_session, id, project, query,
     session_access, session_controls, session_retirement, set_session_archived_in, LiveControl,
@@ -27,61 +28,64 @@ pub struct ArchivePage {
     pub next: Option<i64>,
 }
 
-fn archive_eligible(c: &Connection, mut session: crate::Session) -> Result<bool> {
-    // Use the same admissions as ordinary detail, except for the archived bit.
-    session.archived = false;
-    session_access::allowed(c, &session)
-}
+const ARCHIVED_ROOT: &str = "r.archived AND r.parent_id IS NULL AND r.root_id=r.id
+    AND NOT p.archived AND w.project_id=p.id";
 
 fn has_project_archives(c: &Connection, project: ProjectId) -> Result<bool> {
-    let ids = query(
-        c,
-        "SELECT id FROM sessions WHERE project_id=?1 AND archived AND parent_id IS NULL",
+    c.query_row(
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM sessions r {ROOT_JOINS}
+            WHERE r.project_id=?1 AND {ARCHIVED_ROOT} AND {ORDINARY} AND {MANAGED})"
+        ),
         [project.to_string()],
-        |row| id(row, "id"),
-    )?;
-    for id in ids {
-        if archive_eligible(c, get_session(c, id)?)? {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+        |r| r.get(0),
+    )
+    .map_err(db)
 }
 
 fn archived_page(c: &Connection, after: i64) -> Result<ArchivePage> {
-    // Bound actual index traversal even
-    // when the archive is sparse, and never disclose hidden session IDs as cursors.
-    let window = query(
-        c,
-        "SELECT rowid, id, archived FROM sessions WHERE rowid > ?1 ORDER BY rowid LIMIT ?2",
-        params![after, ARCHIVE_SCAN_LIMIT as i64 + 1],
-        |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                id::<SessionId>(row, "id")?,
-                row.get::<_, bool>(2)?,
-            ))
-        },
-    )?;
-    let next = window
-        .get(ARCHIVE_SCAN_LIMIT)
-        .map(|_| window[ARCHIVE_SCAN_LIMIT - 1].0);
+    // Limit scanned rows, including hidden and unarchived ones. Only the numeric
+    // scan position crosses the page boundary, never a hidden session ID.
+    let mut stmt = c
+        .prepare_cached(&format!(
+            "SELECT r.rowid, r.id, r.project_id, r.title, r.name, r.revision,
+            CASE WHEN {ARCHIVED_ROOT} AND {ORDINARY} THEN {MANAGED} ELSE 0 END AS visible
+         FROM sessions r {ROOT_JOINS}
+         WHERE r.rowid > ?1 ORDER BY r.rowid LIMIT ?2"
+        ))
+        .map_err(db)?;
+    let mut rows = stmt
+        .query(params![after, ARCHIVE_SCAN_LIMIT as i64 + 1])
+        .map_err(db)?;
     let mut sessions = Vec::new();
-    for (_, id, archived) in window.into_iter().take(ARCHIVE_SCAN_LIMIT) {
-        if !archived {
-            continue;
-        }
-        let session = get_session(c, id)?;
-        if archive_eligible(c, session.clone())? {
+    let mut cursor = after;
+    for _ in 0..ARCHIVE_SCAN_LIMIT {
+        let Some(row) = rows.next().map_err(db)? else {
+            return Ok(ArchivePage {
+                sessions,
+                next: None,
+            });
+        };
+        cursor = row.get(0).map_err(db)?;
+        if row.get("visible").map_err(db)? {
             sessions.push(ArchivedSession {
-                id,
-                project_id: session.project_id,
-                title: session.title.map(|title| title.chars().take(256).collect()),
-                name: session.name.chars().take(256).collect(),
-                revision: session.revision,
+                id: id(row, "id").map_err(db)?,
+                project_id: id(row, "project_id").map_err(db)?,
+                title: row
+                    .get::<_, Option<String>>("title")
+                    .map_err(db)?
+                    .map(|title| title.chars().take(256).collect()),
+                name: row
+                    .get::<_, String>("name")
+                    .map_err(db)?
+                    .chars()
+                    .take(256)
+                    .collect(),
+                revision: super::natural(row, "revision").map_err(db)?,
             });
         }
     }
+    let next = rows.next().map_err(db)?.is_some().then_some(cursor);
     Ok(ArchivePage { sessions, next })
 }
 
@@ -116,8 +120,7 @@ fn rows(
         Range::Root(id) => ("s.root_id=?1", Some(id.to_string())),
         Range::Project(id) => ("s.project_id=?1", Some(id.to_string())),
     };
-    // Match root_setup, managed_root and attached_member. A Web bot has
-    // a separate directory entry and never exposes children here.
+    // A Web bot has a separate directory entry and never exposes children here.
     #[cfg(test)]
     let started = std::time::Instant::now();
     let mut stmt=c.prepare_cached(&format!("SELECT {SESSION_FIELDS}, {FIELDS},
@@ -126,19 +129,12 @@ fn rows(
         FROM sessions s
         JOIN branches b ON b.session_id=s.id AND b.id=s.selected_branch_id
         JOIN sessions r ON r.id=s.root_id AND r.project_id=s.project_id
-        JOIN projects p ON p.id=r.project_id
-        LEFT JOIN session_workspaces w ON w.session_id=r.id
-        LEFT JOIN bot_workspaces bw ON bw.project_id=p.id
-        LEFT JOIN bots bot ON bot.session_id=r.id
+        {ROOT_JOINS}
         LEFT JOIN imported_agent_creations imported ON imported.child_id=s.id AND imported.parent_id=r.id
         WHERE {filter} AND NOT s.archived AND NOT r.archived AND r.parent_id IS NULL AND r.root_id=r.id
           AND ((s.id=r.id AND bw.bot_id=r.id AND bot.session_id=r.id
                 AND NOT EXISTS(SELECT 1 FROM bot_threads WHERE session_id=r.id))
-            OR (bw.project_id IS NULL AND bot.session_id IS NULL AND NOT p.archived AND w.project_id=p.id
-                AND NOT EXISTS(SELECT 1 FROM sessions child WHERE child.root_id=r.id AND child.id<>r.id AND (
-                    child.parent_id IS NOT r.id OR (
-                    NOT EXISTS(SELECT 1 FROM flat_agent_creations a WHERE a.child_id=child.id AND a.parent_id=r.id)
-                    AND NOT EXISTS(SELECT 1 FROM imported_agent_creations a WHERE a.child_id=child.id AND a.parent_id=r.id))))
+            OR ({ORDINARY} AND NOT p.archived AND w.project_id=p.id AND {MANAGED}
                 AND (s.id=r.id OR NOT EXISTS(SELECT 1 FROM bots WHERE session_id=s.id))))")).map_err(db)?;
     let mut query = stmt.query(rusqlite::params_from_iter(value)).map_err(db)?;
     let mut rows = Rows::default();
@@ -308,7 +304,7 @@ fn stage_archive(
         return Err(AppError::Conflict.into());
     }
     let id = session.id;
-    if !archive_eligible(tx, session.clone())? {
+    if !session_access::ordinary_root(tx, &session)? {
         return Err(AppError::Forbidden.into());
     }
     if session.archived == archived {
@@ -323,15 +319,16 @@ fn stage_archive(
     {
         return Err(AppError::Busy.into());
     }
-    let queued: bool = tx
-        .query_row(
-            "SELECT dispatch_state IN ('queued','resume') FROM sessions WHERE id=?1",
-            [id.to_string()],
-            |row| row.get(0),
-        )
-        .map_err(db)?;
+    let queued = archived
+        && tx
+            .query_row(
+                "SELECT dispatch_state IN ('queued','resume') FROM sessions WHERE id=?1",
+                [id.to_string()],
+                |row| row.get(0),
+            )
+            .map_err(db)?;
     set_session_archived_in(tx, id, archived, expected)?;
-    Ok(Some((id, archived && queued)))
+    Ok(Some((id, queued)))
 }
 
 #[derive(Default)]
@@ -340,14 +337,16 @@ struct Changes {
     projects_changed: bool,
     metadata: Vec<(SessionId, bool)>,
     archives_invalidated: bool,
+    restore: bool,
 }
 
 impl Changes {
-    fn archive(metadata: Vec<(SessionId, bool)>) -> Self {
+    fn archive(metadata: Vec<(SessionId, bool)>, archived: bool) -> Self {
         Self {
             project_visibility: None,
             projects_changed: false,
             archives_invalidated: !metadata.is_empty(),
+            restore: !archived,
             metadata,
         }
     }
@@ -429,7 +428,7 @@ impl super::Store {
                     }
                 } else if changed.archives_invalidated {
                     for &(root, _) in &changed.metadata {
-                        if get_session(&tx, root)?.archived {
+                        if !changed.restore {
                             removed.extend(query(
                                 &tx,
                                 "SELECT id FROM sessions WHERE root_id=?1 ORDER BY id",
@@ -450,8 +449,7 @@ impl super::Store {
                         plans.push((id, owner.stage_catalog_metadata(&tx, queue_changed)?));
                     } else if !changed.archives_invalidated && changed.project_visibility.is_none()
                     {
-                        let session = get_session(&tx, id)?;
-                        summaries.push(SessionOwner::catalog_summary(&tx, session)?);
+                        summaries.push(super::session::summary::stored(&tx, id)?);
                     }
                 }
                 Ok((
@@ -551,27 +549,39 @@ impl super::Store {
     ) -> Result<Project> {
         self.mutate_catalog(permit, move |tx, flags, has_running_tasks| {
             let previous = get_project(tx, id)?;
-            let mut changed = Changes { projects_changed: true, ..Changes::default() };
+            let mut changed = Changes::default();
             if archived && !previous.archived {
                 changed.archives_invalidated = has_project_archives(tx, id)?;
             }
             if archived {
-                let sessions: Vec<(SessionId, bool)> = query(tx, "SELECT id, dispatch_state IN ('queued','resume') AS queued FROM sessions WHERE project_id=?1 ORDER BY id", [id.to_string()], |r| Ok((super::id(r, "id")?, r.get("queued")?)))?;
-                for (session, queued) in sessions {
-                    let value = get_session(tx, session)?;
-                    if flags.is_stopping(&value) || has_running_tasks(session) { return Err(AppError::Busy.into()); }
-                    if queued { changed.metadata.push((session, true)); }
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT id, root_id, dispatch_state IN ('queued','resume')
+                     FROM sessions WHERE project_id=?1",
+                    )
+                    .map_err(db)?;
+                let mut rows = stmt.query([id.to_string()]).map_err(db)?;
+                while let Some(row) = rows.next().map_err(db)? {
+                    let session = super::id(row, 0).map_err(db)?;
+                    let root = super::id(row, 1).map_err(db)?;
+                    if flags.is_stopping_scope(session, root) || has_running_tasks(session) {
+                        return Err(AppError::Busy.into());
+                    }
+                    if row.get(2).map_err(db)? {
+                        changed.metadata.push((session, true));
+                    }
                 }
             }
-            let name=name.unwrap_or(previous.name.clone());
-            changed.projects_changed=previous.name!=name || previous.archived!=archived;
-            changed.project_visibility=(previous.archived!=archived).then_some((id,archived));
+            let name = name.unwrap_or_else(|| previous.name.clone());
+            changed.projects_changed = previous.name != name || previous.archived != archived;
+            changed.project_visibility = (previous.archived != archived).then_some((id, archived));
             let project = update(tx, id, name, archived)?;
             if previous.archived && !archived {
                 changed.archives_invalidated = has_project_archives(tx, id)?;
             }
             Ok((project, changed))
-        }).await
+        })
+        .await
     }
 
     pub(crate) async fn reorder_project(
@@ -679,7 +689,7 @@ impl super::Store {
                 let mut affected = vec![id];
                 let staged = (|| {
                     let root = get_session(&tx, id)?;
-                    if !archive_eligible(&tx, root.clone())? {
+                    if !session_access::ordinary_root(&tx, &root)? {
                         return Err(AppError::Forbidden.into());
                     }
                     if root.revision != expected {
@@ -688,20 +698,16 @@ impl super::Store {
                     let members = session_controls::members(&tx, &[id])?;
                     affected.extend(members.keys().copied().filter(|member| *member != id));
                     for (&member, &active) in &members {
-                        let session = if member == id {
-                            root.clone()
-                        } else {
-                            get_session(&tx, member)?
-                        };
                         if member != id && bots::bot_enabled(&tx, member)?.is_some() {
                             return Err(AppError::Forbidden.into());
                         }
-                        let owner = owners.load(&tx, session_access::scope(&session))?;
-                        owner.check_scope(session_access::scope(&session))?;
-                        owner.publication.check_valid()?;
+                        let owner = owners.active.get(&member);
+                        if let Some(owner) = owner {
+                            owner.publication.check_valid()?;
+                        }
                         if active
-                            || flags.is_stopping(&session)
-                            || owner.publication.has_running_tasks()
+                            || flags.is_stopping_scope(member, id)
+                            || owner.is_some_and(|owner| owner.publication.has_running_tasks())
                         {
                             return Err(AppError::Busy.into());
                         }
@@ -791,7 +797,10 @@ impl super::Store {
         self.mutate_catalog(None, move |tx, flags, has_running_tasks| {
             let session = get_session(tx, id)?;
             let changed = stage_archive(tx, flags, has_running_tasks, session, archived, expected)?;
-            Ok(((), Changes::archive(changed.into_iter().collect())))
+            Ok((
+                (),
+                Changes::archive(changed.into_iter().collect(), archived),
+            ))
         })
         .await
     }
@@ -822,7 +831,7 @@ impl super::Store {
                 )?;
                 changed.extend(plan);
             }
-            Ok(((), Changes::archive(changed)))
+            Ok(((), Changes::archive(changed, true)))
         })
         .await
     }
