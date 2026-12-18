@@ -272,6 +272,7 @@ async fn catalog_matches_individual_summaries_for_roots_and_children() {
     let catalog = store.open_catalog().await.unwrap();
     let rows = catalog.snapshot().sessions.clone();
     assert_eq!(rows.len(), 5);
+    assert!(rows.is_sorted_by_key(|row| row.session.id));
     let named = rows.iter().find(|r| r.session.id == root).unwrap();
     assert_eq!(named.session.name, "named");
     assert_eq!(named.session.title.as_deref(), Some("title"));

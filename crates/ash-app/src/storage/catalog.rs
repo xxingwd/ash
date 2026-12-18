@@ -118,7 +118,6 @@ fn rows(
     };
     // Match root_setup, managed_root and attached_member. A Web bot has
     // a separate directory entry and never exposes children here.
-
     #[cfg(test)]
     let started = std::time::Instant::now();
     let mut stmt=c.prepare_cached(&format!("SELECT {SESSION_FIELDS}, {FIELDS},
@@ -140,8 +139,7 @@ fn rows(
                     child.parent_id IS NOT r.id OR (
                     NOT EXISTS(SELECT 1 FROM flat_agent_creations a WHERE a.child_id=child.id AND a.parent_id=r.id)
                     AND NOT EXISTS(SELECT 1 FROM imported_agent_creations a WHERE a.child_id=child.id AND a.parent_id=r.id))))
-                AND (s.id=r.id OR NOT EXISTS(SELECT 1 FROM bots WHERE session_id=s.id))))
-        ORDER BY s.id")).map_err(db)?;
+                AND (s.id=r.id OR NOT EXISTS(SELECT 1 FROM bots WHERE session_id=s.id))))")).map_err(db)?;
     let mut query = stmt.query(rusqlite::params_from_iter(value)).map_err(db)?;
     let mut rows = Rows::default();
     #[cfg(test)]
@@ -162,8 +160,16 @@ fn rows(
             assembly += row_started.elapsed();
         }
     }
+    // Ordering by random UUIDs in SQLite forces scattered table reads. Sort
+    // the collected references instead, keeping the same order for each list.
+    #[cfg(test)]
+    let sort_started = std::time::Instant::now();
+    for list in [&mut rows.sessions, &mut rows.bots] {
+        list.sort_unstable_by_key(|row| row.session.id);
+    }
     #[cfg(test)]
     if rows.sessions.len() >= 10_000 {
+        assembly += sort_started.elapsed();
         eprintln!(
             "catalog SQL {:?}, assembly {:?}",
             started.elapsed() - assembly,
