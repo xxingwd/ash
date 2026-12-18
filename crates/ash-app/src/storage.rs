@@ -34,6 +34,24 @@ use tokio::sync::{mpsc, oneshot, RwLock};
 use transaction::commit_staged;
 use writer::{run_jobs, Job};
 pub(crate) type Result<T> = std::result::Result<T, AshError>;
+
+const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+fn configure_writer(connection: &Connection) -> Result<()> {
+    connection.busy_timeout(BUSY_TIMEOUT).map_err(db)?;
+    let mode: String = connection
+        .query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))
+        .map_err(db)?;
+    if mode != "wal" {
+        return Err(db(format!(
+            "SQLite could not enable WAL (journal mode: {mode})"
+        )));
+    }
+    connection
+        .execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;")
+        .map_err(db)
+}
+
 pub(super) fn db(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> AshError {
     AshError::Storage(error.into())
 }
@@ -137,8 +155,10 @@ pub(crate) struct StopCompletion {
 }
 #[derive(Clone)]
 enum Database {
-    File(Arc<RwLock<Option<ash_migrate::LockedDirectory>>>),
-    Preview(PathBuf),
+    File {
+        directory: Arc<RwLock<Option<ash_migrate::LockedDirectory>>>,
+        preview_root: Option<PathBuf>,
+    },
     #[cfg(any(test, feature = "session-test-fixture"))]
     Memory,
 }
@@ -146,12 +166,15 @@ enum Database {
 impl Database {
     fn workspace_root(&self) -> Result<Option<PathBuf>> {
         match self {
-            Self::File(directory) => {
+            Self::File {
+                preview_root: Some(path),
+                ..
+            } => Ok(Some(path.clone())),
+            Self::File { directory, .. } => {
                 let access = directory.blocking_read();
                 let lock = access.as_ref().ok_or(AppError::StorageUnavailable)?;
                 Ok(Some(lock.path().to_owned()))
             }
-            Self::Preview(path) => Ok(Some(path.clone())),
             #[cfg(any(test, feature = "session-test-fixture"))]
             Self::Memory => Ok(None),
         }
@@ -179,21 +202,20 @@ const LISTED_PROJECTS_SQL: &str = "SELECT p.* FROM projects p WHERE (
 )";
 impl Store {
     pub(crate) async fn open_item(directory: PathBuf) -> Result<Self> {
-        Self::open_worker(directory, |lock| {
+        Self::open_worker(None, move || {
+            let lock = ash_migrate::LockedDirectory::acquire(&directory).map_err(db)?;
             let connection = lock.open_item_database().map_err(|error| {
                 AshError::Config(format!("could not open Item database: {error}").into())
             })?;
-            connection
-                .execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;")
-                .map_err(db)?;
-            Ok(connection)
+            configure_writer(&connection)?;
+            Ok((connection, lock))
         })
         .await
     }
 
     async fn open_worker(
-        path: PathBuf,
-        open: impl FnOnce(&ash_migrate::LockedDirectory) -> Result<Connection> + Send + 'static,
+        preview_root: Option<PathBuf>,
+        open: impl FnOnce() -> Result<(Connection, ash_migrate::LockedDirectory)> + Send + 'static,
     ) -> Result<Self> {
         let directory = Arc::new(RwLock::new(None));
         let owner = directory.clone();
@@ -202,34 +224,36 @@ impl Store {
         thread::Builder::new()
             .name("ash-sqlite".into())
             .spawn(move || {
-                let opened = (|| {
-                    let lock = ash_migrate::LockedDirectory::acquire(&path).map_err(db)?;
-                    let connection = open(&lock)?;
-                    Ok::<_, AshError>((connection, lock))
-                })();
-                match opened {
-                    Ok((mut connection, lock)) => {
-                        *owner.blocking_write() = Some(lock);
-                        let closed = if ready.send(Ok(())).is_ok() {
-                            run_jobs(&mut connection, receiver)
-                        } else {
-                            None
-                        };
-                        drop(connection);
-                        // Only shutdown waits for readers, before releasing the directory to another host.
-                        drop(owner.blocking_write().take());
-                        if let Some(reply) = closed {
-                            let _ = reply.send(());
-                        }
-                    }
+                let (mut connection, lock) = match open() {
+                    Ok(opened) => opened,
                     Err(error) => {
                         let _ = ready.send(Err(error));
+                        return;
                     }
+                };
+                *owner.blocking_write() = Some(lock);
+                let closed = if ready.send(Ok(())).is_ok() {
+                    run_jobs(&mut connection, receiver)
+                } else {
+                    None
+                };
+                // Drain snapshots before closing the last writable connection and releasing ash.lock.
+                let mut directory = owner.blocking_write();
+                drop(connection);
+                drop(directory.take());
+                if let Some(reply) = closed {
+                    let _ = reply.send(());
                 }
             })
             .map_err(AshError::Io)?;
         result.await.map_err(|_| AppError::StorageUnavailable)??;
-        Ok(Self::from_worker(sender, Database::File(directory)))
+        Ok(Self::from_worker(
+            sender,
+            Database::File {
+                directory,
+                preview_root,
+            },
+        ))
     }
 
     fn from_worker(sender: mpsc::Sender<Job>, database: Database) -> Self {
@@ -264,28 +288,34 @@ impl Store {
         (Self::from_worker(sender, Database::Memory), worker)
     }
 
+    /// Keep authorization and data in the same committed snapshot.
     pub(crate) async fn read<T: Send + 'static>(
         &self,
         work: impl FnOnce(&Connection) -> Result<T> + Send + 'static,
     ) -> Result<T> {
-        let Database::File(directory) = &self.database else {
-            return self.call(move |c| work(c)).await;
+        let (directory, preview) = match &self.database {
+            Database::File {
+                directory,
+                preview_root,
+            } => (directory, preview_root.is_some()),
+            #[cfg(any(test, feature = "session-test-fixture"))]
+            Database::Memory => return self.call(move |c| work(c)).await,
         };
         let access = directory.clone().read_owned().await;
         tokio::task::spawn_blocking(move || {
             let directory = access.as_ref().ok_or(AppError::StorageUnavailable)?;
-            let mut connection = directory.open_read_only().map_err(db)?;
-            connection
-                .busy_timeout(std::time::Duration::from_secs(2))
-                .map_err(db)?;
+            let mut connection = if preview {
+                flat_preview::open_reader(directory)?
+            } else {
+                directory.open_read_only().map_err(db)?
+            };
+            connection.busy_timeout(BUSY_TIMEOUT).map_err(db)?;
             let snapshot = connection.transaction().map_err(db)?;
             work(&snapshot)
         })
         .await
         .map_err(db)?
     }
-    /// Advisory reads validate the tool invocation in the same committed
-    /// snapshot as its data. They do not wait for the execution coordinator.
     pub async fn call<T: Send + 'static>(
         &self,
         work: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,

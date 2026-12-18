@@ -1,6 +1,6 @@
 //! Isolated, schema-checked storage for the flat development host.
-use super::{db, run_jobs, Connection, Result, Store};
-use ash_core::{AppError, AshError};
+use super::{configure_writer, db, Connection, Result, Store};
+use ash_core::AshError;
 use ash_migrate::{
     initialize_flat_preview, verify_flat_preview, LockedDirectory, FLAT_PREVIEW_DATABASE,
 };
@@ -8,9 +8,7 @@ use rusqlite::OpenFlags;
 use std::{
     fs::{DirBuilder, OpenOptions},
     path::{Path, PathBuf},
-    thread,
 };
-use tokio::sync::{mpsc, oneshot};
 
 impl Store {
     pub(crate) async fn open_flat_preview(path: PathBuf, resume: bool) -> Result<Self> {
@@ -31,34 +29,19 @@ impl Store {
                 "Flat preview data directory must be absolute".into(),
             ));
         }
-        let (sender, receiver) = mpsc::channel(128);
-        let (ready, result) = oneshot::channel();
-        let worker_path = path.clone();
-        thread::Builder::new()
-            .name("ash-flat-preview-sqlite".into())
-            .spawn(
-                move || match open_database(&worker_path, resume, create_directory) {
-                    Ok((mut connection, lock)) => {
-                        let closed = if ready.send(Ok(())).is_ok() {
-                            run_jobs(&mut connection, receiver)
-                        } else {
-                            None
-                        };
-                        drop(connection);
-                        drop(lock);
-                        if let Some(reply) = closed {
-                            let _ = reply.send(());
-                        }
-                    }
-                    Err(error) => {
-                        let _ = ready.send(Err(error));
-                    }
-                },
-            )
-            .map_err(AshError::Io)?;
-        result.await.map_err(|_| AppError::StorageUnavailable)??;
-        Ok(Self::from_worker(sender, super::Database::Preview(path)))
+        Self::open_worker(Some(path.clone()), move || {
+            open_database(&path, resume, create_directory)
+        })
+        .await
     }
+}
+
+pub(super) fn open_reader(lock: &LockedDirectory) -> Result<Connection> {
+    Connection::open_with_flags(
+        lock.path().join(FLAT_PREVIEW_DATABASE),
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(db)
 }
 
 fn open_database(
@@ -79,11 +62,8 @@ fn open_database(
     }
     let lock = LockedDirectory::acquire(path).map_err(db)?;
     let database = lock.path().join(FLAT_PREVIEW_DATABASE);
-    let nofollow = OpenFlags::SQLITE_OPEN_NOFOLLOW;
     if resume {
-        let probe =
-            Connection::open_with_flags(&database, OpenFlags::SQLITE_OPEN_READ_ONLY | nofollow)
-                .map_err(db)?;
+        let probe = open_reader(&lock)?;
         verify_flat_preview(&probe).map_err(|error| {
             AshError::Config(
                 format!("Incompatible flat preview database: {error}; see MIGRATING.md").into(),
@@ -101,12 +81,12 @@ fn open_database(
             .open(&database)
             .map_err(AshError::Io)?;
     }
-    let mut connection =
-        Connection::open_with_flags(&database, OpenFlags::SQLITE_OPEN_READ_WRITE | nofollow)
-            .map_err(db)?;
-    connection
-        .execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;")
-        .map_err(db)?;
+    let mut connection = Connection::open_with_flags(
+        &database,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(db)?;
+    configure_writer(&connection)?;
     if !resume {
         let tx = connection.transaction().map_err(db)?;
         initialize_flat_preview(&tx).map_err(db)?;

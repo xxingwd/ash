@@ -5,6 +5,7 @@ use crate::{
 };
 use ash_core::{AshError, BranchId};
 use rusqlite::params;
+use std::time::Duration;
 
 #[tokio::test]
 async fn failed_boot_commit_never_admits_and_restart_expires_only_stale_grants() {
@@ -146,6 +147,82 @@ async fn catalog_starts_with_projects_in_stored_order() {
     assert!(catalog.snapshot().sessions.is_empty());
     store.close().await.unwrap();
     worker.join().unwrap();
+}
+
+#[tokio::test]
+async fn item_and_preview_commit_writes_without_changing_open_snapshots() {
+    let dir = tempfile::tempdir().unwrap();
+    let item = Store::open_item(dir.path().join("item")).await.unwrap();
+    check_concurrent_commit(item).await;
+    let preview = Store::open_flat_preview(dir.path().join("preview"), false)
+        .await
+        .unwrap();
+    check_concurrent_commit(preview).await;
+}
+
+async fn check_concurrent_commit(store: Store) {
+    fn count(c: &Connection) -> Result<i64> {
+        c.query_row("SELECT count(*) FROM projects", [], |row| row.get(0))
+            .map_err(db)
+    }
+
+    store
+        .call(|c| {
+            let mode: String = c
+                .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+                .map_err(db)?;
+            let sync: i64 = c
+                .query_row("PRAGMA synchronous", [], |r| r.get(0))
+                .map_err(db)?;
+            assert_eq!(mode, "wal");
+            assert_eq!(sync, 2); // FULL
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let (ready, wait) = tokio::sync::oneshot::channel();
+    let (release, hold) = std::sync::mpsc::channel();
+    let reader = store.clone();
+    let task = tokio::spawn(async move {
+        reader
+            .read(move |c| {
+                assert!(c.is_readonly(rusqlite::MAIN_DB).map_err(db)?);
+                assert_eq!(count(c)?, 0);
+                ready.send(()).unwrap();
+                hold.recv_timeout(Duration::from_secs(5)).unwrap();
+                count(c)
+            })
+            .await
+    });
+    wait.await.unwrap();
+    let commit = tokio::time::timeout(
+        Duration::from_secs(3),
+        store.call(|c| {
+            c.execute(
+                "INSERT INTO projects(id,directory) VALUES (?1,'/wal-test')",
+                [ash_core::ProjectId::new().to_string()],
+            )
+            .map_err(db)
+        }),
+    )
+    .await;
+    assert_eq!(commit.expect("writer blocked by reader").unwrap(), 1);
+    assert_eq!(store.read(count).await.unwrap(), 1);
+
+    let close = store.close();
+    tokio::pin!(close);
+    tokio::select! {
+        result = &mut close => panic!("closed before the reader finished: {result:?}"),
+        () = store.sender.closed() => {}
+    }
+    release.send(()).unwrap();
+    assert_eq!(task.await.unwrap().unwrap(), 0);
+    close.await.unwrap();
+    assert!(matches!(
+        store.read(count).await,
+        Err(AshError::App(AppError::StorageUnavailable))
+    ));
 }
 
 async fn catalog_fixture(count: usize) -> (tempfile::TempDir, Store, SessionId) {
@@ -367,6 +444,29 @@ async fn measure_catalog(store: Store, root: SessionId, children: usize) {
         .await
         .unwrap();
     eprintln!("rename {:?} {}", start.elapsed(), rss());
+
+    let (ready, wait) = tokio::sync::oneshot::channel();
+    let (release, hold) = std::sync::mpsc::channel();
+    let reader = store.clone();
+    let snapshot = tokio::spawn(async move {
+        reader
+            .read(move |c| {
+                assert_eq!(crate::storage::get_session(c, root)?.revision, 2);
+                ready.send(()).unwrap();
+                hold.recv_timeout(Duration::from_secs(5)).unwrap();
+                Ok(crate::storage::get_session(c, root)?.revision)
+            })
+            .await
+    });
+    wait.await.unwrap();
+    let start = Instant::now();
+    store
+        .rename_session(root, "concurrent".into(), 2, None)
+        .await
+        .unwrap();
+    eprintln!("rename during snapshot {:?}", start.elapsed());
+    release.send(()).unwrap();
+    assert_eq!(snapshot.await.unwrap().unwrap(), 2);
     store.close().await.unwrap();
 }
 
