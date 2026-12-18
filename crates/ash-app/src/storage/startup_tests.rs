@@ -257,6 +257,43 @@ fn seed_catalog_history(c: &mut Connection) -> Result<()> {
     tx.commit().map_err(db)
 }
 
+#[tokio::test]
+async fn catalog_matches_individual_summaries_for_roots_and_children() {
+    let (_dir, store, root) = catalog_fixture(5).await;
+    store.call(move |c| {
+        seed_catalog_history(c)?;
+        c.execute(
+            "UPDATE sessions SET name='named',title='title',last_result='done',revision=3 WHERE id=?1",
+            [root.to_string()],
+        ).map_err(db)?;
+        Ok(())
+    }).await.unwrap();
+    store.initialize_host("fixture/model".into()).await.unwrap();
+    let catalog = store.open_catalog().await.unwrap();
+    let rows = catalog.snapshot().sessions.clone();
+    assert_eq!(rows.len(), 5);
+    assert_eq!(
+        rows.iter()
+            .filter(|r| r.session.parent_id.is_some())
+            .count(),
+        1
+    );
+    store
+        .read(move |c| {
+            for row in rows {
+                let session = crate::storage::get_session(c, row.session.id)?;
+                assert_eq!(
+                    row,
+                    crate::session::SessionOwner::catalog_summary(c, session)?
+                );
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    store.close().await.unwrap();
+}
+
 async fn measure_catalog(store: Store, root: SessionId, children: usize) {
     use std::time::Instant;
     fn rss() -> String {

@@ -146,21 +146,9 @@ fn rows(
     while let Some(row) = query.next().map_err(db)? {
         #[cfg(test)]
         let row_started = std::time::Instant::now();
-        let session = super::session(row).map_err(db)?;
-        if !super::collaboration::member_config(&session, row.get("imported").map_err(db)?) {
+        let Some(summary) = summary::member(row, owners, flags)? else {
             continue;
-        }
-        let live = owners
-            .get(&session.id)
-            .and_then(|owner| owner.publication.latest_message());
-        let stopping = flags.is_stopping(&session);
-        let (summary, _) = summary::from_row(
-            session_access::scope(&session),
-            row,
-            session,
-            live,
-            stopping,
-        )?;
+        };
         if row.get::<_, bool>("is_bot").map_err(db)? {
             rows.bots.push(summary);
         } else {

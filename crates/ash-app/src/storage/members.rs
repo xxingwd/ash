@@ -1,5 +1,5 @@
 //! Member projections exist only while someone is watching the group.
-use super::{collaboration, db, get_session, session, session_access, LiveControl, Result};
+use super::{collaboration, db, get_session, session::summary, LiveControl, Result};
 use crate::{session::SessionOwner, session_publication::SessionSummary};
 use ash_core::{ProjectId, SessionId};
 use rusqlite::Connection;
@@ -17,7 +17,7 @@ pub(super) fn read(
     project: ProjectId,
     flags: &LiveControl,
 ) -> Result<Vec<Arc<SessionSummary>>> {
-    let fields = session::summary::FIELDS;
+    let fields = summary::FIELDS;
     let mut stmt=c.prepare_cached(&format!("SELECT {fields}, imported.child_id IS NOT NULL AS imported
         FROM sessions s JOIN branches b ON b.id=s.selected_branch_id AND b.session_id=s.id
         LEFT JOIN imported_agent_creations imported ON imported.child_id=s.id AND imported.parent_id=?1
@@ -30,22 +30,9 @@ pub(super) fn read(
         .map_err(db)?;
     let mut group = Vec::new();
     while let Some(row) = query.next().map_err(db)? {
-        let session = session(row).map_err(db)?;
-        if !collaboration::member_config(&session, row.get("imported").map_err(db)?) {
-            continue;
+        if let Some(summary) = summary::member(row, owners, flags)? {
+            group.push(summary);
         }
-        let live = owners
-            .get(&session.id)
-            .and_then(|owner| owner.publication.latest_message());
-        let stopping = flags.is_stopping(&session);
-        let (summary, _) = session::summary::from_row(
-            session_access::scope(&session),
-            row,
-            session,
-            live,
-            stopping,
-        )?;
-        group.push(summary);
     }
     Ok(group)
 }

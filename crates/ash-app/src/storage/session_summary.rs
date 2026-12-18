@@ -5,12 +5,12 @@ use super::{
 };
 use crate::{
     preview::PREVIEW_CHARS,
-    storage::{decode, encode, session},
+    storage::{collaboration, decode, encode, session, LiveControl},
     Session, StepPreview, StepPreviewBody,
 };
-use ash_core::AppError;
+use ash_core::{AppError, SessionId};
 use rusqlite::{params, Row};
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 pub(super) fn decorate(
     c: &Connection,
@@ -55,7 +55,9 @@ pub(super) fn record_usage(c: &Connection, scope: BranchScope, execution: Usage)
 // lookup to that cut. Search backwards by (branch_id, position) and only
 // visit the parent if this span has no public assistant reply.
 pub(in crate::storage) const FIELDS: &str = "
-    s.*, b.head_span_id, b.head_position, b.history_head, b.next_position, b.queue_version,
+    s.id, s.project_id, s.parent_id, s.root_id, s.selected_branch_id, s.name, s.title,
+    s.config, s.origin, s.archived, s.revision, s.created_at, s.updated_at,
+    s.usage, s.started_at, s.last_result,
     (SELECT count(*) FROM queue q WHERE q.session_id=s.id AND q.branch_id=b.id) AS queued,
     (SELECT count(*) FROM sessions child WHERE child.root_id=s.id AND child.parent_id=s.id AND NOT child.archived
         AND (EXISTS(SELECT 1 FROM flat_agent_creations a WHERE a.child_id=child.id AND a.parent_id=s.id)
@@ -85,9 +87,13 @@ pub(super) fn read(
     live: Option<&MessageText>,
     stopping: bool,
 ) -> Result<(Arc<SessionSummary>, Branch)> {
-    let mut stmt = c.prepare_cached(&format!(
-        "SELECT {FIELDS} FROM sessions s JOIN branches b ON b.session_id=s.id WHERE s.id=?1 AND b.id=?2"
-    )).map_err(db)?;
+    let mut stmt = c
+        .prepare_cached(&format!(
+            "SELECT {FIELDS}, s.execution_id, s.execution_branch_id, s.dispatch_state,
+                b.head_span_id, b.head_position, b.history_head, b.next_position, b.queue_version
+         FROM sessions s JOIN branches b ON b.session_id=s.id WHERE s.id=?1 AND b.id=?2"
+        ))
+        .map_err(db)?;
     let mut rows = stmt
         .query(params![
             scope.session_id.to_string(),
@@ -99,22 +105,47 @@ pub(super) fn read(
         Some(session) => session,
         None => session(row).map_err(db)?,
     };
-    from_row(scope, row, session, live, stopping)
+    let selected = read_branch(row, scope)?;
+    let summary = from_row(
+        row,
+        session,
+        live,
+        stopping,
+        selected.last_result.as_deref(),
+    )?;
+    if summary.active_started_at.is_some() != selected.execution.is_some() {
+        return Err(AppError::Conflict.into());
+    }
+    Ok((summary, selected))
 }
 
-pub(in crate::storage) fn from_row(
-    scope: BranchScope,
+pub(in crate::storage) fn member(
+    row: &Row<'_>,
+    owners: &HashMap<SessionId, super::SessionOwner>,
+    flags: &LiveControl,
+) -> Result<Option<Arc<SessionSummary>>> {
+    let session = session(row).map_err(db)?;
+    if !collaboration::member_config(&session, row.get("imported").map_err(db)?) {
+        return Ok(None);
+    }
+    let live = owners
+        .get(&session.id)
+        .and_then(|owner| owner.publication.latest_message());
+    let stopping = flags.is_stopping(&session);
+    let last_result: Option<String> = row.get("last_result").map_err(db)?;
+    from_row(row, session, live, stopping, last_result.as_deref()).map(Some)
+}
+
+fn from_row(
     row: &Row<'_>,
     session: Session,
     live: Option<&MessageText>,
     stopping: bool,
-) -> Result<(Arc<SessionSummary>, Branch)> {
-    let selected = read_branch(row, scope)?;
+    last_result: Option<&str>,
+) -> Result<Arc<SessionSummary>> {
+    // SQLite ties started_at to the execution on the selected branch.
     let active_started_at: Option<String> = row.get("started_at").map_err(db)?;
-    if active_started_at.is_some() != selected.execution.is_some() {
-        return Err(AppError::Conflict.into());
-    }
-    let status = match (selected.execution, stopping) {
+    let status = match (&active_started_at, stopping) {
         (None, _) => SessionStatus::Idle,
         (Some(_), true) => SessionStatus::Stopping,
         (Some(_), false) => SessionStatus::Running,
@@ -138,9 +169,9 @@ pub(in crate::storage) fn from_row(
         current_step,
         active_started_at,
         status,
-        last_result: result(selected.last_result.as_deref())?,
+        last_result: result(last_result)?,
     };
-    Ok((Arc::new(summary), selected))
+    Ok(Arc::new(summary))
 }
 
 fn step(id: ash_core::ItemId, text: &str) -> StepPreview {
