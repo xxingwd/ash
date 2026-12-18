@@ -345,7 +345,7 @@ impl Store {
                 }
             })?;
             if let Some((mut child, child_row, publication)) = staged {
-                catalog.lock().mark_members(parent_id);
+                owners.member_roots.insert(parent_id);
                 catalog.lock().created(child_row);
                 child.publication.bind_catalog(catalog.clone());
                 owners.active.insert(request.child, child);

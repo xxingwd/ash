@@ -185,7 +185,7 @@ impl super::startup::Sessions {
         if let Some(mut previous) = self.active.insert(id, owner) {
             previous.publication.deleted();
             catalog.upsert(row);
-            catalog.mark_members(id);
+            self.member_roots.insert(id);
         } else {
             catalog.created(row);
         }

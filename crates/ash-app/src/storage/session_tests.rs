@@ -1718,7 +1718,7 @@ fn expired_promotion_rolls_back_the_whole_reserved_batch() {
 #[test]
 fn member_refresh_shares_root_checks_and_clears_archived_peers() {
     use crate::storage::{self, members, session_access, LiveControl};
-    use std::collections::BTreeSet;
+    use std::collections::BTreeMap;
     for children in [0, 1, 4, 16] {
         let mut c = Connection::open_in_memory().unwrap();
         c.execute_batch("PRAGMA foreign_keys=ON").unwrap();
@@ -1761,9 +1761,8 @@ fn member_refresh_shares_root_checks_and_clears_archived_peers() {
         }
         tx.commit().unwrap();
         let flags = LiveControl::default();
-        let mut dirty = BTreeSet::new();
         let idle = count_selects(&mut c, |c| {
-            members::refresh(c, &mut owners, root, "fixture/model", &flags, &mut dirty).unwrap()
+            members::refresh(c, &mut owners, root, "fixture/model", &flags).unwrap()
         });
         assert_eq!(idle, 0);
         let mut group = Vec::new();
@@ -1781,7 +1780,7 @@ fn member_refresh_shares_root_checks_and_clears_archived_peers() {
         }
         let mut changed = group.iter().find(|r| r.session.id == root).unwrap().clone();
         Arc::make_mut(&mut changed).session.revision += 1;
-        let changes = HashMap::from([(root, changed)]);
+        let changes = BTreeMap::from([(root, changed)]);
         let update = count_selects(&mut c, |_| {
             for (&id, owner) in &mut owners {
                 assert_eq!(owner.publication.update_members(&changes), id != root);
@@ -1794,8 +1793,7 @@ fn member_refresh_shares_root_checks_and_clears_archived_peers() {
             [],
         )
         .unwrap();
-        members::refresh(&c, &mut owners, root, "fixture/model", &flags, &mut dirty).unwrap();
-        assert_eq!(dirty.len(), if children == 0 { 0 } else { children + 1 });
+        members::refresh(&c, &mut owners, root, "fixture/model", &flags).unwrap();
         for owner in owners.values_mut() {
             let view = owner.publication.open_current().unwrap();
             assert!(view.snapshot().members.is_empty());

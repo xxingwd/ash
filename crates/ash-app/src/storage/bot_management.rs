@@ -337,7 +337,7 @@ impl Store {
                 owners.active.get_mut(&owner).ok_or(AppError::StorageUnavailable)?.publication.publish(plan);
             }
             // Runtime's existing root scope cancels and settles all descendants.
-            catalog.lock().mark_members(id);
+            owners.member_roots.insert(id);
             if stop { store.track_committed_stop(&mut flags, id, [id]); }
             if resume { store.input_changes.ready.notify_one(); }
             store.input_changes.schedules.notify_one();

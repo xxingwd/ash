@@ -53,10 +53,7 @@ pub(crate) struct CatalogPublication {
     // Keep only routing information while the directory is observed.
     visible: HashSet<SessionId>,
     bots: HashSet<SessionId>,
-    pending: BTreeMap<SessionId, Arc<SessionSummary>>,
-    detail_dirty: std::collections::BTreeSet<SessionId>,
-    members_dirty: std::collections::BTreeSet<SessionId>,
-    pub(crate) changes: HashMap<SessionId, Arc<SessionSummary>>,
+    changes: BTreeMap<SessionId, Arc<SessionSummary>>,
     watches: HashMap<WatchId, Mailbox<CatalogEvent>>,
     valid: bool,
 }
@@ -66,10 +63,7 @@ impl CatalogPublication {
         Arc::new(Mutex::new(Self {
             visible: HashSet::new(),
             bots: HashSet::new(),
-            pending: BTreeMap::new(),
-            detail_dirty: Default::default(),
-            members_dirty: Default::default(),
-            changes: HashMap::new(),
+            changes: BTreeMap::new(),
             watches: HashMap::new(),
             valid: true,
         }))
@@ -135,26 +129,6 @@ impl CatalogPublication {
         Ok(stream)
     }
 
-    pub(crate) fn mark_detail(&mut self, id: SessionId) {
-        self.detail_dirty.insert(id);
-    }
-
-    pub(crate) fn mark_members(&mut self, root: SessionId) {
-        self.members_dirty.insert(root);
-    }
-
-    pub(crate) fn take_detail_work(
-        &mut self,
-    ) -> (
-        std::collections::BTreeSet<SessionId>,
-        std::collections::BTreeSet<SessionId>,
-    ) {
-        (
-            std::mem::take(&mut self.detail_dirty),
-            std::mem::take(&mut self.members_dirty),
-        )
-    }
-
     pub(crate) fn created(&mut self, row: Arc<SessionSummary>) {
         if !self.watches.is_empty()
             && row
@@ -168,26 +142,25 @@ impl CatalogPublication {
     }
 
     pub(crate) fn upsert(&mut self, row: Arc<SessionSummary>) {
-        let id = row.session.id;
-        self.changes.insert(id, row.clone());
-        if self.visible.contains(&id) || self.bots.contains(&id) {
-            self.pending.insert(id, row);
-        }
+        self.changes.insert(row.session.id, row);
     }
 
-    pub(crate) fn flush(&mut self) {
+    pub(crate) fn flush(&mut self) -> BTreeMap<SessionId, Arc<SessionSummary>> {
         self.watches.retain(|_, m| !m.sender.is_closed());
+        let changes = std::mem::take(&mut self.changes);
         if self.watches.is_empty() {
             self.visible = HashSet::new();
             self.bots = HashSet::new();
-            self.pending.clear();
-            return;
+        } else if !changes.is_empty() {
+            self.publish_summaries(changes.values());
         }
-        if self.pending.is_empty() {
-            return;
-        }
-        let (bots, mut sessions): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending)
-            .into_values()
+        changes
+    }
+
+    fn publish_summaries<'a>(&mut self, rows: impl Iterator<Item = &'a Arc<SessionSummary>>) {
+        let (bots, mut sessions): (Vec<_>, Vec<_>) = rows
+            .filter(|r| self.visible.contains(&r.session.id) || self.bots.contains(&r.session.id))
+            .cloned()
             .partition(|r| self.bots.contains(&r.session.id));
         sessions.sort_by_key(|r| r.session.parent_id.is_some());
         let mut events = Vec::new();
@@ -221,12 +194,12 @@ impl CatalogPublication {
             events.push(CatalogEvent::ProjectsUpdated(projects.into()));
         }
         removed.retain(|id| {
-            self.pending.remove(id);
+            self.changes.remove(id);
             self.visible.remove(id)
         });
         for row in &sessions {
             self.visible.insert(row.session.id);
-            self.pending.remove(&row.session.id);
+            self.changes.remove(&row.session.id);
         }
         if !sessions.is_empty() || !removed.is_empty() {
             events.push(CatalogEvent::SessionsUpdated { sessions, removed });
@@ -255,7 +228,10 @@ impl CatalogPublication {
         }
     }
     pub(crate) fn bots_updated(&mut self) {
-        self.flush();
+        if !self.changes.is_empty() {
+            let changes = std::mem::take(&mut self.changes);
+            self.publish_summaries(changes.values());
+        }
         self.publish(vec![CatalogEvent::BotsUpdated]);
     }
 

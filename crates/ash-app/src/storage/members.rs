@@ -7,10 +7,7 @@ use super::{
 use crate::{session::SessionOwner, session_publication::SessionSummary};
 use ash_core::{ProjectId, SessionId};
 use rusqlite::Connection;
-use std::{
-    collections::{BTreeSet, HashMap},
-    sync::Arc,
-};
+use std::{collections::HashMap, sync::Arc};
 
 type Sessions = HashMap<SessionId, SessionOwner>;
 
@@ -46,7 +43,6 @@ pub(super) fn refresh(
     root: SessionId,
     route: &str,
     flags: &LiveControl,
-    detail: &mut BTreeSet<SessionId>,
 ) -> Result<()> {
     let watching: Vec<_> = owners
         .iter()
@@ -71,9 +67,7 @@ pub(super) fn refresh(
     })?;
     for id in watching {
         if let Some(owner) = owners.get_mut(&id) {
-            if owner.publication.stage_members(&group) {
-                detail.insert(id);
-            }
+            owner.publication.stage_members(&group);
         }
     }
     Ok(())

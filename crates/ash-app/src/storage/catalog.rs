@@ -457,14 +457,13 @@ impl super::Store {
                         terminals.cancel_owners(&removed.iter().copied().chain(external).collect());
                     }
                     if archives || !removed.is_empty() || !added.is_empty() {
-                        let mut publication = catalog.lock();
                         for id in removed
                             .iter()
                             .copied()
                             .chain(added.iter().map(|s| s.session.root_id))
                             .chain(plans.iter().map(|(id, ..)| *id))
                         {
-                            publication.mark_members(id);
+                            owners.member_roots.insert(id);
                         }
                     }
                     for (id, plan) in plans {

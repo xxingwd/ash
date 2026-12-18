@@ -11,13 +11,17 @@ use crate::{session_publication::OpeningWatch, Session};
 use ash_core::ItemId;
 use ash_core::{AppError, SessionId};
 use rusqlite::{Connection, OptionalExtension, Transaction};
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{BTreeSet, HashMap},
+    sync::Arc,
+};
 
 #[derive(Default)]
 pub(super) struct Owners(Option<Sessions>);
 
 pub(super) struct Sessions {
     pub(super) active: HashMap<SessionId, SessionOwner>,
+    pub(super) member_roots: BTreeSet<SessionId>,
     recent: HashMap<SessionId, Arc<[crate::session_publication::TaskSummary]>>,
     catalog: Option<CatalogOwner>,
     route: Option<Arc<str>>,
@@ -72,8 +76,18 @@ impl Sessions {
         self.active.remove(id)
     }
 
-    fn release_idle(&mut self) {
+    fn flush_sessions(
+        &mut self,
+        changes: &std::collections::BTreeMap<
+            SessionId,
+            Arc<crate::session_publication::SessionSummary>,
+        >,
+    ) {
         self.active.retain(|&id, owner| {
+            if !changes.is_empty() {
+                owner.publication.update_members(changes);
+            }
+            owner.publication.flush_detail();
             if owner.publication.retain_live() {
                 return true;
             }
@@ -98,35 +112,19 @@ impl Owners {
         let (Some(catalog), Some(route)) = (&owners.catalog, &owners.route) else {
             return;
         };
-        let (mut detail, roots, mut changes) = {
-            let mut catalog = catalog.lock();
-            catalog.flush();
-            let (detail, roots) = catalog.take_detail_work();
-            (detail, roots, std::mem::take(&mut catalog.changes))
-        };
-        let flags = control.read();
-        changes.retain(|_, row| !roots.contains(&row.session.root_id));
-        if !changes.is_empty() {
-            for (&id, owner) in &mut owners.active {
-                if owner.publication.update_members(&changes) {
-                    detail.insert(id);
+        let mut changes = catalog.lock().flush();
+        if !owners.member_roots.is_empty() {
+            let flags = control.read();
+            changes.retain(|_, row| !owners.member_roots.contains(&row.session.root_id));
+            for root in std::mem::take(&mut owners.member_roots) {
+                if let Err(error) =
+                    super::members::refresh(c, &mut owners.active, root, route, &flags)
+                {
+                    tracing::error!(%root, %error, "cannot refresh collaboration members");
                 }
             }
         }
-        for root in roots {
-            match super::members::refresh(c, &mut owners.active, root, route, &flags, &mut detail) {
-                Ok(()) => {}
-                Err(error) => {
-                    tracing::error!(%root, %error, "cannot refresh collaboration members")
-                }
-            }
-        }
-        for id in detail {
-            if let Some(owner) = owners.active.get_mut(&id) {
-                owner.publication.flush_detail();
-            }
-        }
-        owners.release_idle();
+        owners.flush_sessions(&changes);
     }
 
     pub(super) fn sessions(&mut self) -> Result<&mut Sessions> {
@@ -271,6 +269,7 @@ fn boot(c: &mut Connection, route: Option<&str>) -> Result<Sessions> {
         Ok(Sessions {
             active: HashMap::new(),
             recent: HashMap::new(),
+            member_roots: BTreeSet::new(),
             catalog: route.map(|_| CatalogPublication::new()),
             route: route.map(Arc::from),
         })

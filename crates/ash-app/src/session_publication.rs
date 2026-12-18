@@ -1641,11 +1641,9 @@ impl SessionPublication {
             return;
         }
         if let Some(catalog) = &self.catalog {
-            let mut catalog = catalog.lock();
-            catalog.mark_detail(self.scope.session_id);
             for event in events.iter() {
                 if let Event::SessionUpdated(row) = event {
-                    catalog.upsert(row.clone());
+                    catalog.lock().upsert(row.clone());
                 }
             }
             self.pending.extend(events.iter().cloned());
@@ -1744,7 +1742,7 @@ impl SessionPublication {
 
     pub(crate) fn update_members(
         &mut self,
-        changes: &HashMap<SessionId, Arc<SessionSummary>>,
+        changes: &BTreeMap<SessionId, Arc<SessionSummary>>,
     ) -> bool {
         if self.observed_root().is_none()
             || !self
@@ -1764,17 +1762,16 @@ impl SessionPublication {
         true
     }
 
-    pub(crate) fn stage_members(&mut self, group: &[Arc<SessionSummary>]) -> bool {
+    pub(crate) fn stage_members(&mut self, group: &[Arc<SessionSummary>]) {
         let id = self.scope.session_id;
         let visible = group.iter().any(|row| row.session.id == id);
         let peers = group.iter().filter(|row| visible && row.session.id != id);
         if !self.valid || peers.clone().eq(self.members.iter()) {
-            return false;
+            return;
         }
         let members: Arc<[_]> = peers.cloned().collect();
         self.members = members.clone();
         self.pending.push(Event::MembersUpdated(members));
-        true
     }
 
     pub(crate) fn flush_detail(&mut self) {
