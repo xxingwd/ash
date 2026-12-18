@@ -180,6 +180,84 @@ async fn catalog_fixture(count: usize) -> (tempfile::TempDir, Store, SessionId) 
 #[tokio::test]
 #[ignore = "isolated SQLite cold-start and catalog benchmark"]
 async fn catalog_scale() {
+    let (_dir, store, root) = catalog_fixture(10_000).await;
+    measure_catalog(store, root, 0).await;
+}
+
+#[tokio::test]
+#[ignore = "isolated SQLite benchmark with 8k roots, 2k children and 100k messages"]
+async fn catalog_scale_with_history() {
+    let (dir, store, root) = catalog_fixture(10_000).await;
+    store.call(seed_catalog_history).await.unwrap();
+    store.close().await.unwrap();
+    let store = Store::open_item(dir.path().to_owned()).await.unwrap();
+    measure_catalog(store, root, 2_000).await;
+}
+
+fn seed_catalog_history(c: &mut Connection) -> Result<()> {
+    let tx = c.transaction().map_err(db)?;
+    let sessions = crate::storage::query(
+        &tx,
+        "SELECT id,selected_branch_id FROM sessions ORDER BY rowid",
+        [],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+    )?;
+    for (i, (id, branch)) in sessions.iter().enumerate() {
+        let span = uuid::Uuid::new_v4().to_string();
+        tx.prepare_cached("INSERT INTO history_spans VALUES(?1,?2,?3,1,10,NULL,NULL)")
+            .map_err(db)?
+            .execute([&span, id, branch])
+            .map_err(db)?;
+        let input = ItemId::new();
+        for position in 1..=10 {
+            let item = if position == 1 { input } else { ItemId::new() };
+            let mut preview = if position % 2 == 0 {
+                serde_json::json!({"source":"assistant","text":format!("answer {position}"),"truncated":false,"incomplete":false})
+            } else {
+                serde_json::json!({"source":"user","content":[{"kind":"text","text":"question","truncated":false}],
+                        "submission":{"original_branch_id":branch,"original_mode":"inject","queue_order":(position+1)/2,"created_at":"2026-01-01T00:00:00Z"}})
+            };
+            let encoded_preview = preview.to_string();
+            if position % 2 == 0 {
+                preview.as_object_mut().unwrap().remove("truncated");
+            } else {
+                preview["content"][0]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("truncated");
+            }
+            tx.prepare_cached(
+                "INSERT INTO items(id,session_id,branch_id,position,kind,visibility,body,preview)
+                    VALUES(?1,?2,?3,?4,'message','public',?5,?6)",
+            )
+            .map_err(db)?
+            .execute(params![
+                item.to_string(),
+                id,
+                branch,
+                position,
+                preview.to_string(),
+                encoded_preview
+            ])
+            .map_err(db)?;
+        }
+        tx.prepare_cached("UPDATE branches SET head_span_id=?2,head_position=10,history_head=10,next_position=11,next_queue=6 WHERE id=?1")
+                .map_err(db)?.execute([branch,&span]).map_err(db)?;
+        if i % 5 == 4 {
+            let parent = &sessions[i - 1].0;
+            tx.prepare_cached("UPDATE sessions SET root_id=?1,parent_id=?1 WHERE id=?2")
+                .map_err(db)?
+                .execute([parent, id])
+                .map_err(db)?;
+            tx.prepare_cached("INSERT INTO imported_agent_creations(child_id,parent_id,input_item_id,child_branch_id,source,request)
+                    VALUES(?1,?2,?3,?4,'{}','{}')").map_err(db)?
+                    .execute(params![id,parent,input.to_string(),branch]).map_err(db)?;
+        }
+    }
+    tx.commit().map_err(db)
+}
+
+async fn measure_catalog(store: Store, root: SessionId, children: usize) {
     use std::time::Instant;
     fn rss() -> String {
         std::fs::read_to_string("/proc/self/status")
@@ -189,7 +267,6 @@ async fn catalog_scale() {
             .collect::<Vec<_>>()
             .join(" ")
     }
-    let (_dir, store, root) = catalog_fixture(10_000).await;
     eprintln!("before boot {}", rss());
     let start = Instant::now();
     store.initialize_host("fixture/model".into()).await.unwrap();
@@ -221,7 +298,25 @@ async fn catalog_scale() {
         rss()
     );
     for opening in [first, second, third] {
-        assert_eq!(opening.unwrap().snapshot().sessions.len(), 10_000);
+        let opening = opening.unwrap();
+        let rows = &opening.snapshot().sessions;
+        assert_eq!(rows.len(), 10_000);
+        assert_eq!(
+            rows.iter()
+                .filter(|r| r.session.parent_id.is_some())
+                .count(),
+            children
+        );
+        assert_eq!(
+            rows.iter().map(|r| r.child_count as usize).sum::<usize>(),
+            children
+        );
+        if children > 0 {
+            assert!(rows
+                .iter()
+                .all(|r| matches!(r.current_step.as_ref().map(|s| &s.body),
+                Some(crate::StepPreviewBody::Text { text }) if text == "answer 10")));
+        }
     }
     let start = Instant::now();
     store
