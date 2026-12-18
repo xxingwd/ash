@@ -3,7 +3,7 @@
 use super::{
     bot_management, collaboration, commit_staged, configured_root, db, encode, get_project,
     get_session, id, query,
-    session::{enqueue_user, first_start_input, replay_user, session_copy},
+    session::{self, enqueue_user, first_start_input, replay_user, session_copy},
     workspaces, Result, Store,
 };
 use crate::{
@@ -47,16 +47,17 @@ fn start_receipt(
 }
 
 fn session_for_branch(c: &Connection, branch: BranchId) -> Result<Session> {
-    let session = c
-        .query_row(
-            "SELECT session_id FROM branches WHERE id=?1",
-            [branch.to_string()],
-            |row| id(row, "session_id"),
-        )
-        .optional()
-        .map_err(db)?
-        .ok_or(AppError::NotFound)?;
-    get_session(c, session)
+    c.query_row(
+        &format!(
+            "SELECT {} FROM sessions s JOIN branches b ON b.session_id=s.id WHERE b.id=?1",
+            super::SESSION_FIELDS
+        ),
+        [branch.to_string()],
+        super::session,
+    )
+    .optional()
+    .map_err(db)?
+    .ok_or(AppError::NotFound.into())
 }
 
 pub(super) fn scope(s: &Session) -> BranchScope {
@@ -189,14 +190,7 @@ fn authorize(
     access: &Access,
 ) -> Result<Session> {
     let session = get_session(c, session)?;
-    let selected = scope(&session);
-    // Implicit resource scope comes from the current selection, never
-    // from the Item's writing branch or an earlier database read.
-    let requested = BranchScope {
-        branch_id: expected_branch.unwrap_or(selected.branch_id),
-        ..selected
-    };
-    if requested != selected {
+    if expected_branch.is_some_and(|branch| branch != session.selected_branch_id) {
         return Err(AppError::Conflict.into());
     }
     let allowed = if !matches!(access, Access::Edit) && session.parent_id.is_some() {
@@ -210,9 +204,8 @@ fn authorize(
     Ok(session)
 }
 
-enum Access {
+pub(super) enum Access {
     Read,
-    Watch,
     Edit,
 }
 
@@ -465,17 +458,40 @@ impl Store {
         .await
     }
 
-    pub(crate) async fn read_session<T: Send + 'static>(
+    pub(crate) async fn read_session(
         &self,
-        session: SessionId,
-        expected_branch: Option<BranchId>,
+        id: SessionId,
         route: Arc<str>,
-        read: impl FnOnce(&mut Connection, &mut SessionOwner, Session, bool) -> Result<T>
-            + Send
-            + 'static,
-    ) -> Result<T> {
-        self.access_session(session, expected_branch, route, Access::Read, read)
-            .await
+    ) -> Result<Arc<SessionSummary>> {
+        self.access_session(
+            id,
+            None,
+            route,
+            Access::Read,
+            move |c, sessions, session, flags| {
+                let stopping = flags.is_stopping(&session);
+                session::summary::current(c, sessions.active.get(&id), session, stopping)
+            },
+        )
+        .await
+    }
+
+    pub(crate) async fn item_detail(
+        &self,
+        scope: BranchScope,
+        route: Arc<str>,
+        item: ItemId,
+    ) -> Result<Option<session::ItemDetail>> {
+        self.access_session(
+            scope.session_id,
+            Some(scope.branch_id),
+            route,
+            Access::Read,
+            move |c, sessions, _, _| {
+                session::item_detail(sessions.active.get(&scope.session_id), c, scope, item)
+            },
+        )
+        .await
     }
 
     pub(crate) async fn edit_root<T: Send + 'static>(
@@ -487,30 +503,81 @@ impl Store {
             + Send
             + 'static,
     ) -> Result<T> {
-        self.access_session(session, expected_branch, route, Access::Edit, read)
-            .await
+        self.access_session(
+            session,
+            expected_branch,
+            route,
+            Access::Edit,
+            move |c, sessions, session, flags| {
+                let stopping = flags.is_stopping(&session);
+                read(c, sessions.load(c, scope(&session))?, session, stopping)
+            },
+        )
+        .await
+    }
+
+    // Authorization and data must come from the same committed SQLite snapshot.
+    async fn read_selected<T: Send + 'static>(
+        &self,
+        session: SessionId,
+        expected_branch: Option<BranchId>,
+        route: Arc<str>,
+        read: impl FnOnce(&Connection, BranchScope) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let control = self.control.clone();
+        self.read(move |c| {
+            if control.read().shutdown {
+                return Err(AppError::StorageUnavailable.into());
+            }
+            let session = authorize(c, session, expected_branch, &route, &Access::Read)?;
+            read(c, scope(&session))
+        })
+        .await
     }
 
     pub(crate) async fn history(
         &self,
         scope: BranchScope,
         route: Arc<str>,
-        read: super::session::HistoryRead,
-    ) -> Result<super::session::HistoryPage> {
-        let control = self.control.clone();
-        self.read(move |c| {
-            if control.read().shutdown {
-                return Err(AppError::StorageUnavailable.into());
-            }
-            authorize(
-                c,
-                scope.session_id,
-                Some(scope.branch_id),
-                &route,
-                &Access::Read,
-            )?;
-            super::session::history(c, scope, read)
-        })
+        read: session::HistoryRead,
+    ) -> Result<session::HistoryPage> {
+        self.read_selected(
+            scope.session_id,
+            Some(scope.branch_id),
+            route,
+            move |c, scope| session::history(c, scope, read),
+        )
+        .await
+    }
+
+    pub(crate) async fn queue_page(
+        &self,
+        scope: BranchScope,
+        route: Arc<str>,
+        after: session::QueueCursor,
+        version: u64,
+    ) -> Result<session::QueuePage> {
+        self.read_selected(
+            scope.session_id,
+            Some(scope.branch_id),
+            route,
+            move |c, scope| session::queue_page(c, scope, after, version),
+        )
+        .await
+    }
+
+    pub(crate) async fn copy_target(
+        &self,
+        scope: BranchScope,
+        route: Arc<str>,
+        anchor: ItemId,
+    ) -> Result<Option<session::CopyTarget>> {
+        self.read_selected(
+            scope.session_id,
+            Some(scope.branch_id),
+            route,
+            move |c, scope| session::copy_target(c, scope, anchor),
+        )
         .await
     }
 
@@ -524,21 +591,26 @@ impl Store {
                 scope.session_id,
                 Some(scope.branch_id),
                 route,
-                Access::Watch,
-                |c, owner, session, stopping| owner.open_text_view(c, session, stopping),
+                Access::Read,
+                |c, sessions, session, flags| session::watch(c, sessions, session, flags),
             )
             .await?;
         self.release_on_drop(&mut opening.stream);
         Ok(opening)
     }
 
-    async fn access_session<T: Send + 'static>(
+    pub(super) async fn access_session<T: Send + 'static>(
         &self,
         session: SessionId,
         expected_branch: Option<BranchId>,
         route: Arc<str>,
         access: Access,
-        read: impl FnOnce(&mut Connection, &mut SessionOwner, Session, bool) -> Result<T>
+        read: impl FnOnce(
+                &mut Connection,
+                &mut super::writer::Sessions,
+                Session,
+                &super::LiveControl,
+            ) -> Result<T>
             + Send
             + 'static,
     ) -> Result<T> {
@@ -549,26 +621,7 @@ impl Store {
                 return Err(AppError::StorageUnavailable.into());
             }
             let session = authorize(c, session, expected_branch, &route, &access)?;
-            let selected = scope(&session);
-            let stopping = flags.is_stopping(&session);
-            let owner = owners.sessions()?.load(c, selected)?;
-            if matches!(access, Access::Watch) && owner.publication.observed_root().is_none() {
-                let owners = owners.sessions()?;
-                let group = super::members::read(
-                    c,
-                    &owners.active,
-                    session.root_id,
-                    session.project_id,
-                    &flags,
-                )?;
-                let owner = owners
-                    .active
-                    .get_mut(&session.id)
-                    .ok_or(AppError::NotFound)?;
-                owner.publication.observe(session.root_id, &group);
-                return read(c, owner, session, stopping);
-            }
-            read(c, owner, session, stopping)
+            read(c, owners.sessions()?, session, &flags)
         })
         .await
     }
@@ -579,17 +632,19 @@ impl Store {
     ) -> Result<Vec<(Session, ItemId)>> {
         self.writer_call(move |c, owners| {
             owners.sessions()?;
-            let ids = query(
+            let sessions = query(
                 c,
-                "SELECT s.id FROM sessions s
+                &format!(
+                    "SELECT {} FROM sessions s
                 WHERE s.dispatch_state IN ('queued','resume') AND s.execution_id IS NULL
                 ORDER BY s.updated_at, s.id",
+                    super::SESSION_FIELDS
+                ),
                 [],
-                |row| id::<SessionId>(row, "id"),
+                super::session,
             )?;
             let mut candidates = Vec::new();
-            for id in ids {
-                let session = get_session(c, id)?;
+            for session in sessions {
                 if eligible(c, &session, &route)? {
                     if let Some(entry) = first_start_input(c, scope(&session))? {
                         candidates.push((session, entry.id));
@@ -609,9 +664,8 @@ impl Store {
         index: u64,
         route: Arc<str>,
     ) -> Result<crate::Attachment> {
-        self.read_session(session, expected_branch, route, move |c, _, session, _| {
-            let tx = c.transaction().map_err(db)?;
-            super::session::attachment(&tx, scope(&session), item, index)
+        self.read_selected(session, expected_branch, route, move |c, scope| {
+            session::attachment(c, scope, item, index)
         })
         .await
     }

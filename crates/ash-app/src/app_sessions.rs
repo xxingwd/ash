@@ -182,12 +182,7 @@ impl App {
     ) -> Result<QueuePage> {
         self.ensure_open()?;
         self.store
-            .read_session(
-                scope.session_id,
-                Some(scope.branch_id),
-                self.model_route.clone(),
-                move |c, owner, _, _| owner.queue_page(c, after, version),
-            )
+            .queue_page(scope, self.model_route.clone(), after, version)
             .await
     }
 
@@ -228,14 +223,7 @@ impl App {
         id: SessionId,
     ) -> Result<Arc<crate::session_publication::SessionSummary>> {
         self.ensure_open()?;
-        self.store
-            .read_session(
-                id,
-                None,
-                self.model_route.clone(),
-                |c, owner, session, stopping| owner.text_summary(c, session, stopping),
-            )
-            .await
+        self.store.read_session(id, self.model_route.clone()).await
     }
 
     pub async fn list_models(&self) -> Result<crate::ModelList> {
@@ -460,12 +448,7 @@ impl App {
     ) -> Result<Option<CopyTarget>> {
         self.ensure_open()?;
         self.store
-            .read_session(
-                scope.session_id,
-                Some(scope.branch_id),
-                self.model_route.clone(),
-                move |c, owner, _, _| owner.copy_target(c, scope, anchor),
-            )
+            .copy_target(scope, self.model_route.clone(), anchor)
             .await
     }
 
@@ -476,12 +459,7 @@ impl App {
     ) -> Result<Option<ItemDetail>> {
         self.ensure_open()?;
         self.store
-            .read_session(
-                scope.session_id,
-                Some(scope.branch_id),
-                self.model_route.clone(),
-                move |c, owner, _, _| owner.item_detail(c, scope, item),
-            )
+            .item_detail(scope, self.model_route.clone(), item)
             .await
     }
 

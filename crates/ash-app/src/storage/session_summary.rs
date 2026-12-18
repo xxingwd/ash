@@ -117,6 +117,21 @@ pub(super) fn read(
     Ok((summary, selected))
 }
 
+pub(in crate::storage) fn current(
+    c: &Connection,
+    owner: Option<&super::SessionOwner>,
+    session: Session,
+    stopping: bool,
+) -> Result<Arc<SessionSummary>> {
+    let scope = crate::storage::session_access::scope(&session);
+    if let Some(owner) = owner {
+        owner.check_scope(scope)?;
+        owner.publication.check_valid()?;
+    }
+    let live = owner.and_then(|owner| owner.publication.latest_message());
+    read(c, scope, Some(session), live, stopping).map(|(summary, _)| summary)
+}
+
 pub(in crate::storage) fn stored(c: &Connection, id: SessionId) -> Result<Arc<SessionSummary>> {
     let mut stmt = c
         .prepare_cached(&format!(

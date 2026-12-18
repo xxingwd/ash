@@ -35,6 +35,7 @@ mod boundaries;
 mod copy_target;
 #[path = "fork.rs"]
 pub(super) mod fork;
+pub(super) use copy_target::copy_target;
 pub use copy_target::{CopyTarget, MessageDetail, MessageDetailText};
 
 #[path = "session_copy.rs"]
@@ -253,31 +254,77 @@ impl ExecutionOutcome {
     }
 }
 
+fn tail_close(
+    c: &Connection,
+    scope: BranchScope,
+    head: Option<Cut>,
+) -> Result<Option<boundaries::Close>> {
+    let Some(cut) = head else { return Ok(None) };
+    let owner = span(c, scope, cut)?.owner;
+    boundaries::read_close(c, owner, integer(cut.position.get())?)
+}
+
+pub(super) fn watch(
+    c: &Connection,
+    sessions: &mut super::writer::Sessions,
+    session: crate::Session,
+    flags: &super::LiveControl,
+) -> Result<OpeningWatch> {
+    let scope = super::session_access::scope(&session);
+    let root = session.root_id;
+    let active = sessions.active.get(&session.id);
+    let group = if active
+        .and_then(|owner| owner.publication.observed_root())
+        .is_none()
+    {
+        Some(super::members::read(
+            c,
+            &sessions.active,
+            root,
+            session.project_id,
+            flags,
+        )?)
+    } else {
+        None
+    };
+    let stopping = flags.is_stopping(&session);
+    let live = active.and_then(|owner| owner.publication.latest_message());
+    let (summary, selected) = summary::read(c, scope, Some(session), live, stopping)?;
+    let close = tail_close(c, scope, selected.head)?;
+    let owner = sessions.load_with(scope, || {
+        let queue = queue_with_total(c, scope, &selected, summary.queued)?;
+        let closed = selected.head.is_none() || close.is_some();
+        SessionOwner::from_branch(scope, &selected, queue, closed, true)
+    })?;
+    owner.check_current(&selected)?;
+    if let Some(group) = group {
+        owner.publication.observe(root, &group);
+    }
+    Ok(owner
+        .publication
+        .open_current()?
+        .with_tail_elapsed(close.and_then(|close| close.elapsed_ms))
+        .with_summary(summary)?)
+}
+
 impl SessionOwner {
     /// Cold load on the writer. Do not replace a live owner to refresh its queue.
     #[cfg(test)]
     pub fn load(c: &mut Connection, scope: BranchScope) -> Result<Self> {
         let tx = c.transaction().map_err(db)?;
-        let owner = Self::load_in(&tx, scope)?;
+        let owner = Self::load_text_in(&tx, scope, false)?;
         tx.commit().map_err(db)?;
         Ok(owner)
     }
 
-    pub(super) fn load_in(c: &Connection, scope: BranchScope) -> Result<Self> {
-        let branch = branch(c, scope)?;
-        let queue = queue(c, scope, &branch)?;
-        let tail_closed = match branch.head {
-            None => true,
-            Some(cut) => {
-                let span = span(c, scope, cut)?;
-                c.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM branch_marks WHERE branch_id=?1 AND position=?2 AND kind='closed')",
-                    params![span.owner.to_string(), integer(cut.position.get())?],
-                    |r| r.get(0),
-                ).map_err(db)?
-            }
-        };
-        let publication = SessionPublication::new(
+    fn from_branch(
+        scope: BranchScope,
+        branch: &Branch,
+        queue: Arc<Queue>,
+        tail_closed: bool,
+        text_summaries: bool,
+    ) -> Result<Self> {
+        let mut publication = SessionPublication::new(
             scope,
             Baseline {
                 history_head: branch.history_head,
@@ -293,10 +340,13 @@ impl SessionOwner {
                 live_summary: None,
             },
         )?;
+        if text_summaries {
+            publication.defer_delivery();
+        }
         Ok(Self {
             publication,
             run: ExecutionState::default(),
-            text_summaries: false,
+            text_summaries,
         })
     }
 
@@ -352,33 +402,21 @@ impl SessionOwner {
         scope: BranchScope,
         text_summaries: bool,
     ) -> Result<Self> {
-        let mut owner = Self::load_in(tx, scope)?;
-        owner.text_summaries = text_summaries;
-        if text_summaries {
-            owner.publication.defer_delivery();
-        }
-        Ok(owner)
+        let selected = branch(tx, scope)?;
+        let queue = queue(tx, scope, &selected)?;
+        let closed = selected.head.is_none() || tail_close(tx, scope, selected.head)?.is_some();
+        Self::from_branch(scope, &selected, queue, closed, text_summaries)
     }
 
     #[cfg(test)]
     pub fn open(&mut self, c: &Connection, target: BranchScope) -> Result<OpeningWatch> {
         self.check_scope(target)?;
         let selected = self.current_branch(c)?;
-        self.open_at(c, selected.head)
-    }
-
-    fn open_at(&mut self, c: &Connection, head: Option<Cut>) -> Result<OpeningWatch> {
-        let elapsed_ms = if let Some(cut) = head {
-            let owner = span(c, self.publication.scope(), cut)?.owner;
-            boundaries::read_close(c, owner, integer(cut.position.get())?)?
-                .and_then(|close| close.elapsed_ms)
-        } else {
-            None
-        };
+        let close = tail_close(c, target, selected.head)?;
         Ok(self
             .publication
             .open_current()?
-            .with_tail_elapsed(elapsed_ms))
+            .with_tail_elapsed(close.and_then(|close| close.elapsed_ms)))
     }
 
     pub(super) fn catalog_summary(
@@ -387,46 +425,6 @@ impl SessionOwner {
     ) -> Result<Arc<SessionSummary>> {
         let scope = super::session_access::scope(&session);
         summary::read(c, scope, Some(session), None, false).map(|(summary, _)| summary)
-    }
-
-    pub(crate) fn text_summary(
-        &self,
-        c: &Connection,
-        session: crate::Session,
-        stopping: bool,
-    ) -> Result<Arc<SessionSummary>> {
-        self.text_view(c, session, stopping)
-            .map(|(summary, _)| summary)
-    }
-
-    fn text_view(
-        &self,
-        c: &Connection,
-        session: crate::Session,
-        stopping: bool,
-    ) -> Result<(Arc<SessionSummary>, Branch)> {
-        if !self.text_summaries {
-            return Err(AppError::StorageUnavailable.into());
-        }
-        let current = self.publication.latest_message();
-        summary::read(
-            c,
-            self.publication.scope(),
-            Some(session),
-            current,
-            stopping,
-        )
-    }
-
-    pub(crate) fn open_text_view(
-        &mut self,
-        c: &Connection,
-        session: crate::Session,
-        stopping: bool,
-    ) -> Result<OpeningWatch> {
-        let (summary, selected) = self.text_view(c, session, stopping)?;
-        self.check_current(&selected)?;
-        Ok(self.open_at(c, selected.head)?.with_summary(summary)?)
     }
 
     #[cfg(test)]
@@ -479,29 +477,6 @@ impl SessionOwner {
                     false,
                 )?,
             })
-        })
-    }
-
-    pub(crate) fn queue_page(
-        &self,
-        c: &Connection,
-        after: QueueCursor,
-        version: u64,
-    ) -> Result<QueuePage> {
-        self.publication.check_valid()?;
-        let scope = self.publication.scope();
-        let branch = branch(c, scope)?;
-        if after.branch_id != scope.branch_id
-            || after.version != version
-            || branch.queue_version != version
-        {
-            return Err(AppError::Conflict.into());
-        }
-        let (entries, next) = queue_window(c, scope, branch.execution, after.order)?;
-        Ok(QueuePage {
-            version,
-            entries,
-            next,
         })
     }
 
@@ -565,7 +540,21 @@ impl SessionOwner {
         tx: &Transaction<'_>,
         queue_changed: bool,
     ) -> Result<Publication> {
-        self.plan_metadata(tx, self.current_branch(tx)?, queue_changed, false)
+        if queue_changed {
+            return self.plan_metadata(tx, self.current_branch(tx)?, true, false);
+        }
+        let (summary, selected) = summary::read(
+            tx,
+            self.publication.scope(),
+            None,
+            self.publication.latest_message(),
+            false,
+        )?;
+        self.check_current(&selected)?;
+        Ok(self.publication.plan_commit(SessionCommit {
+            change: Commit::Metadata,
+            summary: Some(summary),
+        })?)
     }
 
     fn plan_metadata(
@@ -1177,73 +1166,6 @@ impl SessionOwner {
         }
         draft.item = item;
         Ok(())
-    }
-
-    pub(crate) fn item_detail(
-        &self,
-        c: &Connection,
-        scope: BranchScope,
-        item: ItemId,
-    ) -> Result<Option<ItemDetail>> {
-        self.check_scope(scope)?;
-        self.publication.check_valid()?;
-        let selected = branch(c, scope)?;
-        if selected.execution.is_some() && selected.execution == self.publication.execution() {
-            if let Some(draft) = self.run.reasoning.get(&item) {
-                return Ok(Some(ItemDetail::Reasoning(ReasoningDetail {
-                    text: draft.text.clone(),
-                    elapsed_seconds: draft
-                        .finished_elapsed
-                        .unwrap_or_else(|| draft.started.elapsed().as_secs()),
-                })));
-            }
-            if self.live_compaction(item) {
-                return Ok(Some(ItemDetail::Summary(SummaryDetail::Empty)));
-            }
-            if let Some(tool) = self.live_tool_detail(item) {
-                return Ok(Some(ItemDetail::Tool(tool)));
-            }
-        }
-        let key = item.to_string();
-        let (owner, at, kind) = c.query_row(
-            "SELECT branch_id, position, kind FROM items WHERE id=?1 AND session_id=?2 AND position IS NOT NULL AND visibility='public' AND provider IS NULL",
-            params![key, scope.session_id.to_string()], |r| Ok((id::<BranchId>(r, "branch_id")?, position(r, "position")?, r.get::<_, String>("kind")?)),
-        ).optional().map_err(db)?.ok_or(AppError::NotFound)?;
-        let (Some(at), Some(head)) = (at, selected.head) else {
-            return Err(AppError::NotFound.into());
-        };
-        if Some(at) > selected.history_head || owner_at(c, scope, head, at)? != Some(owner) {
-            return Err(AppError::NotFound.into());
-        }
-        if kind == "message" {
-            return copy_target::message_detail(c, &key)
-                .map(|detail| detail.map(ItemDetail::Message));
-        }
-        if !matches!(kind.as_str(), "reasoning" | "tool" | "summary") {
-            return Ok(None);
-        }
-        let mut stmt = c
-            .prepare("SELECT body FROM items WHERE id=?1")
-            .map_err(db)?;
-        let mut rows = stmt.query([key]).map_err(db)?;
-        let row = rows.next().map_err(db)?.ok_or(AppError::NotFound)?;
-        if kind == "summary" {
-            return Ok(Some(ItemDetail::Summary(compaction::read_detail(
-                row,
-                BranchScope {
-                    branch_id: owner,
-                    ..scope
-                },
-            )?)));
-        }
-        if kind == "tool" {
-            return Ok(Some(ItemDetail::Tool(tool::read_detail(row)?)));
-        }
-        let body = reasoning_body(row, 0)?;
-        Ok(Some(ItemDetail::Reasoning(ReasoningDetail {
-            text: body.text,
-            elapsed_seconds: body.elapsed_seconds,
-        })))
     }
 
     #[cfg(test)]
@@ -2005,6 +1927,27 @@ fn entry(row: &Row<'_>, execution: Option<ExecutionId>) -> rusqlite::Result<Queu
     })
 }
 
+pub(super) fn queue_page(
+    c: &Connection,
+    scope: BranchScope,
+    after: QueueCursor,
+    version: u64,
+) -> Result<QueuePage> {
+    let branch = branch(c, scope)?;
+    if after.branch_id != scope.branch_id
+        || after.version != version
+        || branch.queue_version != version
+    {
+        return Err(AppError::Conflict.into());
+    }
+    let (entries, next) = queue_window(c, scope, branch.execution, after.order)?;
+    Ok(QueuePage {
+        version,
+        entries,
+        next,
+    })
+}
+
 fn queue(c: &Connection, scope: BranchScope, branch: &Branch) -> Result<Arc<Queue>> {
     let session = scope.session_id.to_string();
     let owner = scope.branch_id.to_string();
@@ -2016,7 +1959,20 @@ fn queue(c: &Connection, scope: BranchScope, branch: &Branch) -> Result<Arc<Queu
         )
         .map_err(db)?;
     let total = usize::try_from(total).map_err(db)?;
-    let (entries, next) = queue_window(c, scope, branch.execution, QueueOrder(0))?;
+    queue_with_total(c, scope, branch, total)
+}
+
+fn queue_with_total(
+    c: &Connection,
+    scope: BranchScope,
+    branch: &Branch,
+    total: usize,
+) -> Result<Arc<Queue>> {
+    let (entries, next) = if total == 0 {
+        (Vec::new(), None)
+    } else {
+        queue_window(c, scope, branch.execution, QueueOrder(0))?
+    };
     Ok(Arc::new(Queue {
         paused: branch.dispatch.is_paused(),
         total,
@@ -2833,6 +2789,72 @@ fn finish(
             elapsed_ms,
         },
     })
+}
+
+pub(super) fn item_detail(
+    owner: Option<&SessionOwner>,
+    c: &Connection,
+    scope: BranchScope,
+    item: ItemId,
+) -> Result<Option<ItemDetail>> {
+    let selected = branch(c, scope)?;
+    if let Some(owner) = owner {
+        owner.check_scope(scope)?;
+        owner.check_current(&selected)?;
+        if let Some(draft) = owner.run.reasoning.get(&item) {
+            return Ok(Some(ItemDetail::Reasoning(ReasoningDetail {
+                text: draft.text.clone(),
+                elapsed_seconds: draft
+                    .finished_elapsed
+                    .unwrap_or_else(|| draft.started.elapsed().as_secs()),
+            })));
+        }
+        if owner.live_compaction(item) {
+            return Ok(Some(ItemDetail::Summary(SummaryDetail::Empty)));
+        }
+        if let Some(tool) = owner.live_tool_detail(item) {
+            return Ok(Some(ItemDetail::Tool(tool)));
+        }
+    }
+    let key = item.to_string();
+    let (owner, at, kind) = c.query_row(
+            "SELECT branch_id, position, kind FROM items WHERE id=?1 AND session_id=?2 AND position IS NOT NULL AND visibility='public' AND provider IS NULL",
+            params![key, scope.session_id.to_string()], |r| Ok((id::<BranchId>(r, "branch_id")?, position(r, "position")?, r.get::<_, String>("kind")?)),
+        ).optional().map_err(db)?.ok_or(AppError::NotFound)?;
+    let (Some(at), Some(head)) = (at, selected.head) else {
+        return Err(AppError::NotFound.into());
+    };
+    if Some(at) > selected.history_head || owner_at(c, scope, head, at)? != Some(owner) {
+        return Err(AppError::NotFound.into());
+    }
+    if kind == "message" {
+        return copy_target::message_detail(c, &key).map(|detail| detail.map(ItemDetail::Message));
+    }
+    if !matches!(kind.as_str(), "reasoning" | "tool" | "summary") {
+        return Ok(None);
+    }
+    let mut stmt = c
+        .prepare("SELECT body FROM items WHERE id=?1")
+        .map_err(db)?;
+    let mut rows = stmt.query([key]).map_err(db)?;
+    let row = rows.next().map_err(db)?.ok_or(AppError::NotFound)?;
+    if kind == "summary" {
+        return Ok(Some(ItemDetail::Summary(compaction::read_detail(
+            row,
+            BranchScope {
+                branch_id: owner,
+                ..scope
+            },
+        )?)));
+    }
+    if kind == "tool" {
+        return Ok(Some(ItemDetail::Tool(tool::read_detail(row)?)));
+    }
+    let body = reasoning_body(row, 0)?;
+    Ok(Some(ItemDetail::Reasoning(ReasoningDetail {
+        text: body.text,
+        elapsed_seconds: body.elapsed_seconds,
+    })))
 }
 
 fn text_row(r: &Row<'_>) -> rusqlite::Result<Message> {

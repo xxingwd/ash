@@ -1,8 +1,7 @@
 //! Read-only copy and truncated-text detail for the flat text Store.
 use super::{
     boundaries, branch, db, id, integer, model_history, position, BranchId, BranchScope,
-    Connection, InputSlot, ItemId, OptionalExtension, Result, SessionOwner, Span, TextBody,
-    TextPreview,
+    Connection, InputSlot, ItemId, OptionalExtension, Result, Span, TextBody, TextPreview,
 };
 use crate::MessageContentView;
 use ash_core::{AppError, MAX_INPUT_BYTES};
@@ -134,80 +133,74 @@ impl Span {
     }
 }
 
-impl SessionOwner {
-    pub(crate) fn copy_target(
-        &self,
-        c: &mut Connection,
-        scope: BranchScope,
-        anchor: ItemId,
-    ) -> Result<Option<CopyTarget>> {
-        self.check_scope(scope)?;
-        self.publication.check_valid()?;
-        let tx = c.transaction().map_err(db)?;
-        let selected = branch(&tx, scope)?;
-        let session = scope.session_id.to_string();
-        let (owner, at) = tx
-            .query_row(
-                "SELECT branch_id,position FROM items
+pub(in crate::storage) fn copy_target(
+    c: &Connection,
+    scope: BranchScope,
+    anchor: ItemId,
+) -> Result<Option<CopyTarget>> {
+    let selected = branch(c, scope)?;
+    let session = scope.session_id.to_string();
+    let (owner, at) = c
+        .query_row(
+            "SELECT branch_id,position FROM items
              WHERE id=?1 AND session_id=?2 AND visibility='public' AND position IS NOT NULL",
-                params![anchor.to_string(), session],
-                |r| Ok((id::<BranchId>(r, "branch_id")?, position(r, "position")?)),
-            )
-            .optional()
-            .map_err(db)?
-            .ok_or(AppError::NotFound)?;
-        let at = at
-            .filter(|at| Some(*at) <= selected.history_head)
-            .ok_or(AppError::NotFound)?;
-        let mut ranges = boundaries::closed_ranges(&tx, scope, selected.head, owner, at)?;
-        let Some(close) = ranges.first() else {
-            return Ok(None);
+            params![anchor.to_string(), session],
+            |r| Ok((id::<BranchId>(r, "branch_id")?, position(r, "position")?)),
+        )
+        .optional()
+        .map_err(db)?
+        .ok_or(AppError::NotFound)?;
+    let at = at
+        .filter(|at| Some(*at) <= selected.history_head)
+        .ok_or(AppError::NotFound)?;
+    let mut ranges = boundaries::closed_ranges(c, scope, selected.head, owner, at)?;
+    let Some(close) = ranges.first() else {
+        return Ok(None);
+    };
+    let end = integer(close.cut.position.get())?;
+    // Extend the path backwards from the anchor to the preceding close.
+    let mut start = 0;
+    while let Some(segment) = ranges.last() {
+        let upper = (at.get() - 1).min(segment.cut.position.get());
+        if let Some(close) = boundaries::previous(c, scope, *segment, upper)?.1 {
+            start = integer(close.get())?;
+            break;
+        }
+        let Some(parent) = segment.parent(c, scope)? else {
+            break;
         };
-        let end = integer(close.cut.position.get())?;
-        // Extend the path backwards from the anchor to the preceding close.
-        let mut start = 0;
-        while let Some(segment) = ranges.last() {
-            let upper = (at.get() - 1).min(segment.cut.position.get());
-            if let Some(close) = boundaries::previous(&tx, scope, *segment, upper)?.1 {
-                start = integer(close.get())?;
-                break;
-            }
-            let Some(parent) = segment.parent(&tx, scope)? else {
-                break;
-            };
-            ranges.push(parent);
-        }
-        let mut ends = Vec::with_capacity(2);
-        for range in &ranges {
-            ends.extend(range.responses(&tx, &session, start, end)?);
-            if ends.len() >= 2 {
-                break;
-            }
-        }
-        let Some(&last_response) = ends.first() else {
-            return Ok(None);
-        };
-        let previous_response = ends.get(1).copied().unwrap_or(start);
-        // A tool-bearing response isn't the answer, even if it emitted text.
-        for range in &ranges {
-            if range.contains_tool(&tx, &session, previous_response, end)? {
-                return Ok(None);
-            }
-        }
-        for range in ranges {
-            if let Some((item_id, text)) =
-                range.last_text(&tx, &session, previous_response, last_response)?
-            {
-                // Blank is a fact about the winning slot, not a predicate for
-                // finding a different winner. Match the client trim policy.
-                return Ok((!text
-                    .trim_matches(|c| COPY_WHITESPACE.contains(c))
-                    .is_empty())
-                .then_some(CopyTarget { item_id, index: 0 }));
-            }
-        }
-        Ok(None)
+        ranges.push(parent);
     }
+    let mut ends = Vec::with_capacity(2);
+    for range in &ranges {
+        ends.extend(range.responses(c, &session, start, end)?);
+        if ends.len() >= 2 {
+            break;
+        }
+    }
+    let Some(&last_response) = ends.first() else {
+        return Ok(None);
+    };
+    let previous_response = ends.get(1).copied().unwrap_or(start);
+    // A tool-bearing response isn't the answer, even if it emitted text.
+    for range in &ranges {
+        if range.contains_tool(c, &session, previous_response, end)? {
+            return Ok(None);
+        }
+    }
+    for range in ranges {
+        if let Some((item_id, text)) =
+            range.last_text(c, &session, previous_response, last_response)?
+        {
+            // Blank is a fact about the winning slot, not a predicate for
+            // finding a different winner. Match the client trim policy.
+            return Ok((!text
+                .trim_matches(|c| COPY_WHITESPACE.contains(c))
+                .is_empty())
+            .then_some(CopyTarget { item_id, index: 0 }));
+        }
+    }
+    Ok(None)
 }
 
 /// Called by `item_detail` only for a committed message that passed its selected

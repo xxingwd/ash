@@ -84,7 +84,7 @@ fn head(c: &Connection, scope: BranchScope, span: Uuid, at: i64, public: i64) {
 #[test]
 fn copy_target_uses_anchor_closures_and_the_selected_cut() {
     use serde_json::json;
-    let (mut c, selected, hidden, queued) = fixture_with_hidden_input();
+    let (c, selected, hidden, queued) = fixture_with_hidden_input();
     let old = text(&c, hidden, 1, "prior answer", None, false);
     response(&c, hidden, 2);
     closed(&c, hidden, 3);
@@ -123,11 +123,10 @@ fn copy_target_uses_anchor_closures_and_the_selected_cut() {
     );
     let s = stored_span(&c, selected, 7, 10, Some((p, 6)));
     head(&c, selected, s, 10, 10);
-    let owner = SessionOwner::load(&mut c, selected).unwrap();
 
     for requested in [anchor, image] {
         assert_eq!(
-            owner.copy_target(&mut c, selected, requested).unwrap(),
+            copy_target(&c, selected, requested).unwrap(),
             Some(CopyTarget {
                 item_id: target,
                 index: 0
@@ -135,54 +134,52 @@ fn copy_target_uses_anchor_closures_and_the_selected_cut() {
         );
     }
     assert_eq!(
-        owner.copy_target(&mut c, selected, old).unwrap(),
+        copy_target(&c, selected, old).unwrap(),
         Some(CopyTarget {
             item_id: old,
             index: 0
         })
     );
-    assert_eq!(owner.copy_target(&mut c, selected, open).unwrap(), None);
+    assert_eq!(copy_target(&c, selected, open).unwrap(), None);
     for invalid in [detached, queued, ItemId::new()] {
         assert!(matches!(
-            owner.copy_target(&mut c, selected, invalid),
+            copy_target(&c, selected, invalid),
             Err(AshError::App(AppError::NotFound))
         ));
     }
-    assert!(owner.copy_target(&mut c, hidden, old).is_err());
+    assert!(copy_target(&c, hidden, old).is_err());
 }
 
 #[test]
 fn copy_target_blank_final_slot_masks_earlier_text() {
-    let (mut c, selected, _, _) = fixture_with_hidden_input();
+    let (c, selected, _, _) = fixture_with_hidden_input();
     let anchor = text(&c, selected, 1, "stale answer", None, false);
     text(&c, selected, 2, "\u{feff}\u{3000}\n", None, false);
     response(&c, selected, 3);
     closed(&c, selected, 4);
     let s = stored_span(&c, selected, 1, 4, None);
     head(&c, selected, s, 4, 2);
-    let owner = SessionOwner::load(&mut c, selected).unwrap();
-    assert_eq!(owner.copy_target(&mut c, selected, anchor).unwrap(), None);
+    assert_eq!(copy_target(&c, selected, anchor).unwrap(), None);
 }
 
 #[test]
 fn copy_target_does_not_promote_tool_response_text_to_an_answer() {
     use serde_json::json;
-    let (mut c, selected, _, _) = fixture_with_hidden_input();
+    let (c, selected, _, _) = fixture_with_hidden_input();
     let progress = text(&c, selected, 1, "I will check", None, false);
     item(&c, selected, 2, "tool", json!({}), json!({}));
     response(&c, selected, 3);
     closed(&c, selected, 4);
     let s = stored_span(&c, selected, 1, 4, None);
     head(&c, selected, s, 4, 2);
-    let owner = SessionOwner::load(&mut c, selected).unwrap();
-    assert_eq!(owner.copy_target(&mut c, selected, progress).unwrap(), None);
+    assert_eq!(copy_target(&c, selected, progress).unwrap(), None);
 }
 
 #[test]
 fn copy_target_detail_returns_only_genuinely_truncated_authoritative_text() {
     use crate::session::ItemDetail;
 
-    let (mut c, selected, hidden, _) = fixture_with_hidden_input();
+    let (c, selected, hidden, _) = fixture_with_hidden_input();
     let full = "你好，完整的答复";
     let truncated = text(&c, selected, 1, full, Some("你好"), false);
     let already_complete = text(&c, selected, 2, full, None, false);
@@ -191,8 +188,7 @@ fn copy_target_detail_returns_only_genuinely_truncated_authoritative_text() {
     let detached = text(&c, hidden, 1, full, Some("你好"), false);
     let span = stored_span(&c, selected, 1, 4, None);
     head(&c, selected, span, 4, 4);
-    let owner = SessionOwner::load(&mut c, selected).unwrap();
-    let read = |item| owner.item_detail(&c, selected, item);
+    let read = |item| super::super::item_detail(None, &c, selected, item);
     let Some(ItemDetail::Message(detail)) = read(truncated).unwrap() else {
         panic!("missing committed message detail");
     };

@@ -822,7 +822,7 @@ async fn provider_interleaves_text_thoughts_and_tools_in_live_history_then_repla
                     assert_eq!(&page.items[..first.len()], &first);
                     let final_text = &page.items[FIRST.len() + 3];
                     assert_eq!(
-                        owner.copy_target(c, scope, first[1].id())?,
+                        crate::session::copy_target(c, scope, first[1].id())?,
                         Some(CopyTarget {
                             item_id: final_text.id(),
                             index: 0

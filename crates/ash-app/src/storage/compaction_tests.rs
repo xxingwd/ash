@@ -1258,8 +1258,7 @@ fn summary_reads_session_facts_together_and_prefers_live_text() {
     f.owner.text_summaries = true;
     let session = get_session(&f.c, f.scope.session_id).unwrap();
     let empty = count_selects(&mut f.c, |c| {
-        let watch = f.owner.open_text_view(c, session, false).unwrap();
-        let summary = watch.snapshot().summary.as_ref().unwrap();
+        let summary = crate::session::summary::current(c, Some(&f.owner), session, false).unwrap();
         assert_eq!(summary.status, SessionStatus::Idle);
         assert_eq!(summary.queued, 0);
         assert!(summary.current_step.is_none());
@@ -1271,14 +1270,15 @@ fn summary_reads_session_facts_together_and_prefers_live_text() {
     let (execution, input, _) = f.claim("again");
     f.accept(execution, input);
     let session = get_session(&f.c, f.scope.session_id).unwrap();
-    let stored = f.owner.text_summary(&f.c, session.clone(), false).unwrap();
+    let stored =
+        crate::session::summary::current(&f.c, Some(&f.owner), session.clone(), false).unwrap();
     assert_eq!(stored.current_step.as_ref().unwrap().id, reply);
     let live = ItemId::new();
     f.owner
         .start_assistant_text(&mut f.c, execution, live, "draft")
         .unwrap();
     let running = count_selects(&mut f.c, |c| {
-        let summary = f.owner.text_summary(c, session, true).unwrap();
+        let summary = crate::session::summary::current(c, Some(&f.owner), session, true).unwrap();
         assert_eq!(summary.status, SessionStatus::Stopping);
         assert_eq!(summary.current_step.as_ref().unwrap().id, live);
         assert!(summary.active_started_at.is_some());

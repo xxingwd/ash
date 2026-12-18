@@ -1523,7 +1523,7 @@ fn full_size_input_survives_retry_withdrawal_detail_and_next_exchange() {
         .unwrap();
     repo.finish(&mut c, execution, ExecutionOutcome::Done)
         .unwrap();
-    let detail = repo.item_detail(&c, scope, item).unwrap();
+    let detail = item_detail(Some(&repo), &c, scope, item).unwrap();
     assert!(
         matches!(detail, Some(ItemDetail::Message(detail)) if detail.texts == vec![MessageDetailText { index: 0, text: payload }])
     );

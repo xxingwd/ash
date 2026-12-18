@@ -86,10 +86,21 @@ pub(super) struct Sessions {
 
 impl Sessions {
     pub(super) fn load(&mut self, c: &Connection, scope: BranchScope) -> Result<&mut SessionOwner> {
+        let text_summaries = self.route.is_some();
+        self.load_with(scope, || {
+            SessionOwner::load_text_in(c, scope, text_summaries)
+        })
+    }
+
+    pub(super) fn load_with(
+        &mut self,
+        scope: BranchScope,
+        load: impl FnOnce() -> Result<SessionOwner>,
+    ) -> Result<&mut SessionOwner> {
         let owner = match self.active.entry(scope.session_id) {
             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::hash_map::Entry::Vacant(entry) => {
-                let mut owner = SessionOwner::load_text_in(c, scope, self.route.is_some())?;
+                let mut owner = load()?;
                 if let Some(tasks) = self.recent.remove(&scope.session_id) {
                     owner.publication.restore_tasks(tasks);
                 }

@@ -18,12 +18,13 @@ impl Store {
         origin: Option<(ExecutionId, ItemId)>,
     ) -> Result<BackgroundTask> {
         let policy = route.clone();
-        self.read_session(
+        self.access_session(
             scope.session_id,
             Some(scope.branch_id),
             route,
-            move |c, owner, session, stopping| {
-                if stopping
+            session_access::Access::Read,
+            move |c, sessions, session, flags| {
+                if flags.is_stopping(&session)
                     || dispatch::state(c, session.id)?.is_paused()
                     || saturated.contains(&session.root_id)
                 {
@@ -55,7 +56,10 @@ impl Store {
                     session: session.id,
                     root: session.root_id,
                 };
-                owner.publication.start_task(task.id, title)?;
+                sessions
+                    .load(c, scope)?
+                    .publication
+                    .start_task(task.id, title)?;
                 Ok(task)
             },
         )

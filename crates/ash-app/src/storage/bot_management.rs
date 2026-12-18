@@ -114,7 +114,7 @@ fn save_grants(tx: &Transaction<'_>, bot: SessionId, projects: &[ProjectId]) -> 
 
 fn view(
     c: &Connection,
-    owner: &SessionOwner,
+    owner: Option<&SessionOwner>,
     session: Session,
     bot: Bot,
     stopping: bool,
@@ -135,13 +135,12 @@ fn view(
     {
         return Err(AppError::Forbidden.into());
     }
-    owner.check_scope(session_access::scope(&session))?;
     let name = session
         .title
         .clone()
         .unwrap_or_else(|| session.name.clone());
     Ok(BotView {
-        session: owner.text_summary(c, session, stopping)?,
+        session: super::session::summary::current(c, owner, session, stopping)?,
         configuration: BotConfiguration {
             name,
             model: bot.model,
@@ -180,9 +179,9 @@ impl Store {
             };
             ids.into_iter().map(|id| {
                 let bot = main(c, id)?.ok_or(AppError::NotFound)?;
-                let owner = owners.load_id(c,id)?;
                 let session = get_session(c, id)?;
-                view(c, owner, session.clone(), bot, flags.is_stopping(&session))
+                let stopping = flags.is_stopping(&session);
+                view(c, owners.active.get(&id), session, bot, stopping)
             }).collect()
         }).await
     }
@@ -208,8 +207,8 @@ impl Store {
                 saved.config.profile.clone_from(&request.config.profile);
                 if saved != request { return Err(AppError::Conflict.into()); }
                 let session = get_session(c, id)?;
-                let owner = owners.load_id(c,id)?;
-                return view(c, owner, session.clone(), bot, flags.is_stopping(&session));
+                let stopping = flags.is_stopping(&session);
+                return view(c, owners.active.get(&id), session, bot, stopping);
             }
             catalog.check_valid()?;
             let workspace = WorkspacePath::new(database.workspace_root()?, id);
@@ -233,7 +232,7 @@ impl Store {
                 if !request.config.enabled { dispatch::set(&tx, id, dispatch::DispatchState::Paused)?; }
                 let owner = SessionOwner::boot_in(&tx, session_access::scope(&session), true)?;
                 let bot = main(&tx, id)?.ok_or(AppError::NotFound)?;
-                let view = view(&tx, &owner, session, bot, false)?;
+                let view = view(&tx, Some(&owner), session, bot, false)?;
                 // A failed commit can leave an empty workspace. Retrying adopts
                 // that directory; cleanup must never remove user files.
                 workspace.provision()?;
@@ -319,7 +318,7 @@ impl Store {
                 }
                 let session = get_session(&tx, id)?;
                 let bot = main(&tx, id)?.ok_or(AppError::NotFound)?;
-                let view = view(&tx, owner, session, bot, !enabled)?;
+                let view = view(&tx, Some(owner), session, bot, !enabled)?;
                 Ok((plans, view, stop, resume))
             })();
             let (plans, view, stop, resume) = commit_staged(tx, staged).inspect_err(|error| {

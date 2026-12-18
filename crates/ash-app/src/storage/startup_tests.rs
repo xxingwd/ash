@@ -464,10 +464,14 @@ async fn cold_watch_reads_the_selected_tail_once() {
     let route: Arc<str> = "fixture/model".into();
     store.initialize_host(route.clone()).await.unwrap();
     let scope = crate::storage::session_access::scope(&store.session(id).await.unwrap());
+    let (summary, reads) = count_reads(&store, store.read_session(id, route.clone())).await;
+    eprintln!("cold summary reads={reads}");
+    assert_eq!(reads, 3);
     let (opening, reads) = count_reads(&store, store.watch_session(scope, route)).await;
-    let _opening = opening.unwrap();
+    let opening = opening.unwrap();
+    assert_eq!(opening.snapshot().summary.as_ref(), Some(&summary.unwrap()));
     eprintln!("cold watch reads={reads}");
-    assert!(reads <= 11);
+    assert!(reads <= 6);
     store.close().await.unwrap();
 }
 
@@ -720,10 +724,60 @@ async fn history_reads_the_committed_authorization_while_the_writer_is_busy() {
             .unwrap();
     });
     wait.await.unwrap();
-    let page = tokio::time::timeout(std::time::Duration::from_secs(2), history(scope)).await;
+    let cursor = crate::session::QueueCursor {
+        branch_id: scope.branch_id,
+        version: 0,
+        order: ash_core::QueueOrder(0),
+    };
+    let result = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        let page = history(scope).await.unwrap();
+        let queue = store
+            .queue_page(scope, "fixture/model".into(), cursor, 0)
+            .await
+            .unwrap();
+        assert!(queue.entries.is_empty());
+        assert!(matches!(
+            store
+                .queue_page(scope, "fixture/model".into(), cursor, 1)
+                .await,
+            Err(AshError::App(AppError::Conflict))
+        ));
+        assert!(matches!(
+            store
+                .copy_target(scope, "fixture/model".into(), ItemId::new())
+                .await,
+            Err(AshError::App(AppError::NotFound))
+        ));
+        assert!(matches!(
+            store
+                .read_attachment(id, None, ItemId::new(), 0, "fixture/model".into())
+                .await,
+            Err(AshError::App(AppError::NotFound))
+        ));
+        page
+    })
+    .await;
     release.send(()).unwrap();
     task.await.unwrap();
-    assert!(page.unwrap().unwrap().items.is_empty());
+    assert!(result.unwrap().items.is_empty());
+    assert!(matches!(
+        store
+            .queue_page(scope, "fixture/model".into(), cursor, 0)
+            .await,
+        Err(AshError::App(AppError::Forbidden))
+    ));
+    assert!(matches!(
+        store
+            .copy_target(scope, "fixture/model".into(), ItemId::new())
+            .await,
+        Err(AshError::App(AppError::Forbidden))
+    ));
+    assert!(matches!(
+        store
+            .read_attachment(id, None, ItemId::new(), 0, "fixture/model".into())
+            .await,
+        Err(AshError::App(AppError::Forbidden))
+    ));
     assert!(matches!(
         history(scope).await,
         Err(AshError::App(AppError::Forbidden))
