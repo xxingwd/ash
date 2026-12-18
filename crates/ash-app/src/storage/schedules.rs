@@ -242,27 +242,27 @@ impl Store {
 }
 
 fn schedule_catalog(
-    owners: &super::startup::Owners,
-) -> Result<crate::session_publication::CatalogOwner> {
+    owners: &mut super::startup::Owners,
+) -> Result<&mut crate::session_publication::CatalogPublication> {
     let catalog = owners.catalog()?;
-    catalog.lock().check_valid()?;
+    catalog.check_valid()?;
     Ok(catalog)
 }
 
 fn commit_schedule<T>(
     tx: Transaction<'_>,
     staged: Result<T>,
-    catalog: crate::session_publication::CatalogOwner,
+    catalog: &mut crate::session_publication::CatalogPublication,
     bot: SessionId,
     changes: &super::dispatch::InputChanges,
 ) -> Result<T> {
     let outcome = super::commit_staged(tx, staged);
     match &outcome {
         Ok(_) => {
-            catalog.lock().schedules_updated(bot);
+            catalog.schedules_updated(bot);
             changes.schedules.notify_one();
         }
-        Err(AshError::App(AppError::OutcomeUnknown)) => catalog.lock().invalidate(),
+        Err(AshError::App(AppError::OutcomeUnknown)) => catalog.invalidate(),
         Err(_) => {}
     }
     outcome

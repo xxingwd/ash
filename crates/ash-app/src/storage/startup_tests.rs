@@ -534,6 +534,63 @@ async fn catalog_shares_two_queries_across_adjacent_opens_and_stops_at_a_write()
 }
 
 #[tokio::test]
+async fn child_watch_tracks_parent_changes_without_a_catalog_subscription() {
+    use crate::session_publication::{Delivery, Event};
+    let (_dir, store, _) = catalog_fixture(5).await;
+    store.call(seed_catalog_history).await.unwrap();
+    store.initialize_host("fixture/model".into()).await.unwrap();
+    let (scope, parent) = store
+        .read(|c| {
+            c.query_row(
+                "SELECT id,selected_branch_id,parent_id FROM sessions WHERE parent_id IS NOT NULL",
+                [],
+                |row| {
+                    Ok((
+                        BranchScope {
+                            session_id: id(row, "id")?,
+                            branch_id: id(row, "selected_branch_id")?,
+                        },
+                        id(row, "parent_id")?,
+                    ))
+                },
+            )
+            .map_err(db)
+        })
+        .await
+        .unwrap();
+    let mut child = store
+        .watch_session(scope, "fixture/model".into())
+        .await
+        .unwrap()
+        .start_after_snapshot();
+    store
+        .rename_session(parent, "renamed".into(), 0, None)
+        .await
+        .unwrap();
+    store.archive_session(parent, true, 1).await.unwrap();
+    store.archive_session(parent, false, 2).await.unwrap();
+    for revision in [Some(1), None, Some(3)] {
+        let Some(Delivery::Batch(batch)) =
+            tokio::time::timeout(std::time::Duration::from_secs(2), child.recv())
+                .await
+                .unwrap()
+        else {
+            panic!("missing member update");
+        };
+        let [Event::MembersUpdated(members)] = batch.events.as_ref() else {
+            panic!("expected a single member update");
+        };
+        assert_eq!(members.len(), usize::from(revision.is_some()));
+        if let Some(revision) = revision {
+            assert_eq!(members[0].session.id, parent);
+            assert_eq!(members[0].session.revision, revision);
+            assert_eq!(members[0].session.title.as_deref(), Some("renamed"));
+        }
+    }
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn only_observed_idle_sessions_stay_loaded_until_the_last_watch_drops() {
     async fn loaded(store: &Store) -> usize {
         store

@@ -354,6 +354,9 @@ impl SessionOwner {
     ) -> Result<Self> {
         let mut owner = Self::load_in(tx, scope)?;
         owner.text_summaries = text_summaries;
+        if text_summaries {
+            owner.publication.defer_delivery();
+        }
         Ok(owner)
     }
 

@@ -200,8 +200,8 @@ impl Store {
             let flags = control.read();
             if flags.shutdown { return Err(AppError::StorageUnavailable.into()); }
             let id = request.id;
-            let catalog = owners.catalog()?;
-            let owners = owners.sessions()?;
+            let (owners, catalog) = owners.sessions_and_catalog()?;
+
             if let Some(bot) = main(c, id)? {
                 let mut saved: CreateBot = c.query_row("SELECT creation_spec FROM bots WHERE session_id=?1", [id.to_string()], |r| decode(r.get(0)?)).map_err(db)?;
                 // Profile is fixed by this binary, not by creation or editable configuration.
@@ -211,7 +211,7 @@ impl Store {
                 let owner = owners.load_id(c,id)?;
                 return view(c, owner, session.clone(), bot, flags.is_stopping(&session));
             }
-            catalog.lock().check_valid()?;
+            catalog.check_valid()?;
             let workspace = WorkspacePath::new(database.workspace_root()?, id);
             let directory = workspace.directory.to_str().ok_or(AppError::Forbidden)?;
             let project = ProjectId::from(uuid::Uuid::from(id));
@@ -239,13 +239,12 @@ impl Store {
                 workspace.provision()?;
                 Ok((owner, view))
             })();
-            let (mut owner, view) = commit_staged(tx, staged).inspect_err(|error| {
-                if matches!(error, AshError::App(AppError::OutcomeUnknown)) { catalog.lock().invalidate(); }
+            let (owner, view) = commit_staged(tx, staged).inspect_err(|error| {
+                if matches!(error, AshError::App(AppError::OutcomeUnknown)) { catalog.invalidate(); }
             })?;
-            owner.publication.bind_catalog(catalog.clone());
             owners.active.insert(id, owner);
-            catalog.lock().bot_created(view.session.clone());
-            catalog.lock().bots_updated();
+            catalog.bot_created(view.session.clone());
+            catalog.bots_updated();
             Ok(view)
         }).await
     }
@@ -262,9 +261,9 @@ impl Store {
             let _permit = permit;
             let mut flags = store.control.write();
             if flags.shutdown { return Err(AppError::StorageUnavailable.into()); }
-            let catalog = owners.catalog()?;
-            catalog.lock().check_valid()?;
-            let owners = owners.sessions()?;
+            let (owners, catalog) = owners.sessions_and_catalog()?;
+            catalog.check_valid()?;
+
             let tx = c.transaction().map_err(db)?;
             let bot = main(&tx, id)?.ok_or(AppError::NotFound)?;
             let session = get_session(&tx, id)?;
@@ -325,7 +324,7 @@ impl Store {
             })();
             let (plans, view, stop, resume) = commit_staged(tx, staged).inspect_err(|error| {
                 if matches!(error, AshError::App(AppError::OutcomeUnknown)) {
-                    catalog.lock().invalidate();
+                    catalog.invalidate();
                     for id in members.keys() {
                         if let Some(owner) = owners.active.get_mut(id) { owner.publication.invalidate(); }
                     }
@@ -341,7 +340,7 @@ impl Store {
             if stop { store.track_committed_stop(&mut flags, id, [id]); }
             if resume { store.input_changes.ready.notify_one(); }
             store.input_changes.schedules.notify_one();
-            catalog.lock().bots_updated();
+            catalog.bots_updated();
             Ok(view)
         }).await
     }

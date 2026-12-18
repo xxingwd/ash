@@ -1,12 +1,9 @@
 //! Directory projection owned by the same writer as the selected branches.
 use super::*;
 use crate::Project;
-use parking_lot::Mutex;
 
 // Snapshots are delivered once, outside the bounded event mailbox.
 const MAX_CATALOG_BYTES: usize = 32 * 1024 * 1024;
-
-pub(crate) type CatalogOwner = Arc<Mutex<CatalogPublication>>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CatalogEvent {
@@ -53,20 +50,20 @@ pub(crate) struct CatalogPublication {
     // Keep only routing information while the directory is observed.
     visible: HashSet<SessionId>,
     bots: HashSet<SessionId>,
-    changes: BTreeMap<SessionId, Arc<SessionSummary>>,
+    pending: Vec<CatalogEvent>,
     watches: HashMap<WatchId, Mailbox<CatalogEvent>>,
     valid: bool,
 }
 
 impl CatalogPublication {
-    pub(crate) fn new() -> CatalogOwner {
-        Arc::new(Mutex::new(Self {
+    pub(crate) fn new() -> Self {
+        Self {
             visible: HashSet::new(),
             bots: HashSet::new(),
-            changes: BTreeMap::new(),
+            pending: Vec::new(),
             watches: HashMap::new(),
             valid: true,
-        }))
+        }
     }
 
     pub(crate) fn open(
@@ -129,36 +126,35 @@ impl CatalogPublication {
         Ok(stream)
     }
 
-    pub(crate) fn created(&mut self, row: Arc<SessionSummary>) {
+    pub(crate) fn created(&mut self, session: &crate::Session) {
         if !self.watches.is_empty()
-            && row
-                .session
+            && session
                 .parent_id
                 .is_none_or(|id| self.visible.contains(&id))
         {
-            self.visible.insert(row.session.id);
-            self.upsert(row);
+            self.visible.insert(session.id);
         }
     }
 
-    pub(crate) fn upsert(&mut self, row: Arc<SessionSummary>) {
-        self.changes.insert(row.session.id, row);
-    }
-
-    pub(crate) fn flush(&mut self) -> BTreeMap<SessionId, Arc<SessionSummary>> {
+    pub(crate) fn flush(&mut self, changes: &BTreeMap<SessionId, Arc<SessionSummary>>) {
         self.watches.retain(|_, m| !m.sender.is_closed());
-        let changes = std::mem::take(&mut self.changes);
+        let pending = std::mem::take(&mut self.pending);
         if self.watches.is_empty() {
             self.visible = HashSet::new();
             self.bots = HashSet::new();
-        } else if !changes.is_empty() {
-            self.publish_summaries(changes.values());
+            return;
         }
-        changes
+        // Visibility events already contain the restored rows. Bot configuration
+        // invalidation follows the corresponding summary in a separate batch.
+        if pending.is_empty() || matches!(&pending[..], [CatalogEvent::BotsUpdated]) {
+            self.publish_summaries(changes);
+        }
+        self.publish(pending);
     }
 
-    fn publish_summaries<'a>(&mut self, rows: impl Iterator<Item = &'a Arc<SessionSummary>>) {
-        let (bots, mut sessions): (Vec<_>, Vec<_>) = rows
+    fn publish_summaries(&mut self, changes: &BTreeMap<SessionId, Arc<SessionSummary>>) {
+        let (bots, mut sessions): (Vec<_>, Vec<_>) = changes
+            .values()
             .filter(|r| self.visible.contains(&r.session.id) || self.bots.contains(&r.session.id))
             .cloned()
             .partition(|r| self.bots.contains(&r.session.id));
@@ -193,13 +189,9 @@ impl CatalogPublication {
         if let Some(projects) = projects {
             events.push(CatalogEvent::ProjectsUpdated(projects.into()));
         }
-        removed.retain(|id| {
-            self.changes.remove(id);
-            self.visible.remove(id)
-        });
+        removed.retain(|id| self.visible.remove(id));
         for row in &sessions {
             self.visible.insert(row.session.id);
-            self.changes.remove(&row.session.id);
         }
         if !sessions.is_empty() || !removed.is_empty() {
             events.push(CatalogEvent::SessionsUpdated { sessions, removed });
@@ -207,7 +199,7 @@ impl CatalogPublication {
         if archives {
             events.push(CatalogEvent::ArchivesInvalidated);
         }
-        self.publish(events);
+        self.pending = events;
     }
 
     pub(crate) fn bot_created(&mut self, row: Arc<SessionSummary>) {
@@ -228,11 +220,7 @@ impl CatalogPublication {
         }
     }
     pub(crate) fn bots_updated(&mut self) {
-        if !self.changes.is_empty() {
-            let changes = std::mem::take(&mut self.changes);
-            self.publish_summaries(changes.values());
-        }
-        self.publish(vec![CatalogEvent::BotsUpdated]);
+        self.pending.push(CatalogEvent::BotsUpdated);
     }
 
     pub(crate) fn schedules_updated(&mut self, bot_id: SessionId) {

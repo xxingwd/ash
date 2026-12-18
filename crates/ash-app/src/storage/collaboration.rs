@@ -284,8 +284,8 @@ impl Store {
             let flags = control.read();
             if flags.shutdown { return Err(AppError::StorageUnavailable.into()); }
             let parent_id = request.source.scope.session_id;
-            let catalog = owners.catalog()?;
-            let owners = owners.sessions()?;
+            let (owners, catalog) = owners.sessions_and_catalog()?;
+
             if request.name.trim().is_empty() || request.name.len() > 200 || request.child == parent_id {
                 return Err(AppError::Conflict.into());
             }
@@ -341,13 +341,13 @@ impl Store {
             let (receipt, staged) = commit_staged(tx, staged).inspect_err(|error| {
                 if matches!(error, AshError::App(AppError::OutcomeUnknown)) {
                     if let Some(owner) = owners.active.get_mut(&parent_id) { owner.publication.invalidate(); }
-                    catalog.lock().invalidate();
+                    catalog.invalidate();
                 }
             })?;
-            if let Some((mut child, child_row, publication)) = staged {
+            if let Some((child, child_row, publication)) = staged {
                 owners.member_roots.insert(parent_id);
-                catalog.lock().created(child_row);
-                child.publication.bind_catalog(catalog.clone());
+                catalog.created(&child_row.session);
+                owners.changes.insert(request.child, child_row);
                 owners.active.insert(request.child, child);
                 owners.active.get_mut(&parent_id).ok_or(AppError::StorageUnavailable)?.publication.publish(publication);
                 wake.ready.notify_one();

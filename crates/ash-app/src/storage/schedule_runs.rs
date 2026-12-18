@@ -236,9 +236,9 @@ impl Store {
             if flags.shutdown {
                 return Err(AppError::StorageUnavailable.into());
             }
-            let catalog = owners.catalog()?;
-            catalog.lock().check_valid()?;
-            let owners = owners.sessions()?;
+            let (owners, catalog) = owners.sessions_and_catalog()?;
+            catalog.check_valid()?;
+
             let session = match super::get_session(c, value.bot_id) {
                 Ok(session) => session,
                 Err(AshError::App(AppError::NotFound)) => return Ok(None),
@@ -299,14 +299,14 @@ impl Store {
                     if staged.wake {
                         wake.ready.notify_one();
                     }
-                    catalog.lock().schedules_updated(value.bot_id);
+                    catalog.schedules_updated(value.bot_id);
                     Ok(Some(run))
                 }
                 Ok(None) => Ok(None),
                 Err(error) => {
                     if matches!(error, AshError::App(AppError::OutcomeUnknown)) {
                         owner.publication.invalidate();
-                        catalog.lock().invalidate();
+                        catalog.invalidate();
                     }
                     Err(error)
                 }
@@ -772,9 +772,9 @@ impl Store {
                 Err(AshError::App(AppError::NotFound)) => return Ok(None),
                 Err(error) => return Err(error),
             };
-            let catalog = owners.catalog()?;
-            catalog.lock().check_valid()?;
-            let owners = owners.sessions()?;
+            let (owners, catalog) = owners.sessions_and_catalog()?;
+            catalog.check_valid()?;
+
             let owner = owners.load(c, super::session_access::scope(&session))?;
             owner.publication.check_valid()?;
             let tx = c.transaction().map_err(super::db)?;
@@ -798,14 +798,14 @@ impl Store {
                 Ok(Some((due, workspace))) => {
                     let token = ash_core::CancellationToken::new();
                     tokens.lock().insert(value.id, token.clone());
-                    catalog.lock().schedules_updated(value.bot_id);
+                    catalog.schedules_updated(value.bot_id);
                     Ok(Some((due, workspace, token)))
                 }
                 Ok(None) => Ok(None),
                 Err(error) => {
                     if matches!(error, AshError::App(AppError::OutcomeUnknown)) {
                         owner.publication.invalidate();
-                        catalog.lock().invalidate();
+                        catalog.invalidate();
                     }
                     Err(error)
                 }
@@ -828,9 +828,9 @@ impl Store {
         let wake = self.input_changes.clone();
         self.writer_call(move |c, owners| {
             let flags = control.read();
-            let catalog = owners.catalog()?;
-            catalog.lock().check_valid()?;
-            let owners = owners.sessions()?;
+            let (owners, catalog) = owners.sessions_and_catalog()?;
+            catalog.check_valid()?;
+
             let tx = c.transaction().map_err(super::db)?;
             let staged = (|| {
                 let current = match schedules::schedule(&tx, started.bot_id, started.id) {
@@ -878,17 +878,17 @@ impl Store {
                         owners.active.get_mut(&started.bot_id).ok_or(AppError::StorageUnavailable)?.publication.publish(plan);
                     }
                     if staged.wake { wake.ready.notify_one(); }
-                    catalog.lock().schedules_updated(started.bot_id);
+                    catalog.schedules_updated(started.bot_id);
                     Ok(())
                 }
                 Ok(Some(None)) => {
-                    catalog.lock().schedules_updated(started.bot_id);
+                    catalog.schedules_updated(started.bot_id);
                     Ok(())
                 }
                 Ok(None) => Ok(()),
                 Err(error) => {
                     if matches!(error, AshError::App(AppError::OutcomeUnknown)) {
-                        catalog.lock().invalidate();
+                        catalog.invalidate();
                         if let Some(owner) = owners.active.get_mut(&started.bot_id) { owner.publication.invalidate(); }
                     }
                     Err(error)

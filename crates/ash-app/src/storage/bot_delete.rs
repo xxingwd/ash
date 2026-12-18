@@ -30,8 +30,8 @@ impl Store {
         self.writer_call(move |c, owners| {
             let flags = store.control.read();
             if flags.shutdown { return Err(AppError::StorageUnavailable.into()); }
-            let catalog = owners.catalog()?;
-            let owners = owners.sessions()?;
+            let (owners, catalog) = owners.sessions_and_catalog()?;
+
             let tx = c.transaction().map_err(db)?;
             let mut affected = vec![id];
             let staged = (|| {
@@ -74,7 +74,7 @@ impl Store {
                 } {
                     return Err(AppError::Busy.into());
                 }
-                catalog.lock().check_valid()?;
+                catalog.check_valid()?;
                 retire_bot(&tx, id, &affected)
             })();
             match commit_staged(tx, staged) {
@@ -86,8 +86,8 @@ store.agent_terminals.cancel_scope(id);
                             owner.publication.deleted();
                         }
                     }
-                    catalog.lock().bot_deleted(id);
-                    catalog.lock().bots_updated();
+                    catalog.bot_deleted(id);
+                    catalog.bots_updated();
                     store.input_changes.schedules.notify_one();
                     Ok(())
                 }
@@ -98,7 +98,7 @@ store.agent_terminals.cancel_scope(id);
                                 owner.publication.invalidate();
                             }
                         }
-                        catalog.lock().invalidate();
+                        catalog.invalidate();
                     }
                     Err(error)
                 }

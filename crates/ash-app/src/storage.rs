@@ -146,13 +146,13 @@ fn run_jobs(
                             break;
                         };
                         let result = owners.catalog().and_then(|catalog| {
-                            catalog.lock().reopen(first.snapshot()).map_err(Into::into)
+                            catalog.reopen(first.snapshot()).map_err(Into::into)
                         });
                         let _ = reply.send(result);
                     }
                 }
                 drop(flags);
-                owners.flush_detail(connection, &control);
+                owners.flush(connection, &control);
                 let _ = reply.send(opening);
             }
             Some(Job::Run(work)) => {
@@ -356,7 +356,7 @@ impl Store {
             .send(Job::Run(Box::new(move |connection, owners| {
                 let outcome = work(connection, owners);
                 let outcome = if connection.is_autocommit() {
-                    owners.flush_detail(connection, &control);
+                    owners.flush(connection, &control);
                     outcome
                 } else {
                     Err(AppError::OutcomeUnknown.into())

@@ -3,7 +3,7 @@
 use super::{commit_staged, db, id, query, LiveControl, Result, Store};
 use crate::{
     session::SessionOwner,
-    session_publication::{BranchScope, CatalogOwner, CatalogPublication},
+    session_publication::{BranchScope, CatalogPublication, SessionSummary, TaskSummary},
 };
 #[cfg(test)]
 use crate::{session_publication::OpeningWatch, Session};
@@ -12,18 +12,21 @@ use ash_core::ItemId;
 use ash_core::{AppError, SessionId};
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     sync::Arc,
 };
 
 #[derive(Default)]
-pub(super) struct Owners(Option<Sessions>);
+pub(super) struct Owners {
+    sessions: Option<Sessions>,
+    catalog: Option<CatalogPublication>,
+}
 
 pub(super) struct Sessions {
     pub(super) active: HashMap<SessionId, SessionOwner>,
+    pub(super) changes: BTreeMap<SessionId, Arc<SessionSummary>>,
     pub(super) member_roots: BTreeSet<SessionId>,
-    recent: HashMap<SessionId, Arc<[crate::session_publication::TaskSummary]>>,
-    catalog: Option<CatalogOwner>,
+    recent: HashMap<SessionId, Arc<[TaskSummary]>>,
     route: Option<Arc<str>>,
 }
 
@@ -32,10 +35,7 @@ impl Sessions {
         let owner = match self.active.entry(scope.session_id) {
             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::hash_map::Entry::Vacant(entry) => {
-                let mut owner = SessionOwner::load_text_in(c, scope, self.catalog.is_some())?;
-                if let Some(catalog) = &self.catalog {
-                    owner.publication.bind_catalog(catalog.clone());
-                }
+                let mut owner = SessionOwner::load_text_in(c, scope, self.route.is_some())?;
                 if let Some(tasks) = self.recent.remove(&scope.session_id) {
                     owner.publication.restore_tasks(tasks);
                 }
@@ -76,13 +76,7 @@ impl Sessions {
         self.active.remove(id)
     }
 
-    fn flush_sessions(
-        &mut self,
-        changes: &std::collections::BTreeMap<
-            SessionId,
-            Arc<crate::session_publication::SessionSummary>,
-        >,
-    ) {
+    fn flush_sessions(&mut self, changes: &BTreeMap<SessionId, Arc<SessionSummary>>) {
         self.active.retain(|&id, owner| {
             if !changes.is_empty() {
                 owner.publication.update_members(changes);
@@ -101,18 +95,22 @@ impl Sessions {
 }
 
 impl Owners {
-    pub(super) fn flush_detail(
-        &mut self,
-        c: &Connection,
-        control: &parking_lot::RwLock<LiveControl>,
-    ) {
-        let Some(owners) = &mut self.0 else {
+    pub(super) fn flush(&mut self, c: &Connection, control: &parking_lot::RwLock<LiveControl>) {
+        let Some(owners) = &mut self.sessions else {
             return;
         };
-        let (Some(catalog), Some(route)) = (&owners.catalog, &owners.route) else {
+        let (Some(catalog), Some(route)) = (&mut self.catalog, &owners.route) else {
             return;
         };
-        let mut changes = catalog.lock().flush();
+        let mut changes = std::mem::take(&mut owners.changes);
+        for owner in owners.active.values() {
+            if owner.publication.check_valid().is_err() {
+                catalog.invalidate();
+            } else if let Some(summary) = owner.publication.pending_summary() {
+                changes.insert(summary.session.id, summary.clone());
+            }
+        }
+        catalog.flush(&changes);
         if !owners.member_roots.is_empty() {
             let flags = control.read();
             changes.retain(|_, row| !owners.member_roots.contains(&row.session.root_id));
@@ -120,6 +118,7 @@ impl Owners {
                 if let Err(error) =
                     super::members::refresh(c, &mut owners.active, root, route, &flags)
                 {
+                    catalog.invalidate();
                     tracing::error!(%root, %error, "cannot refresh collaboration members");
                 }
             }
@@ -128,15 +127,25 @@ impl Owners {
     }
 
     pub(super) fn sessions(&mut self) -> Result<&mut Sessions> {
-        self.0.as_mut().ok_or(AppError::StorageUnavailable.into())
+        self.sessions
+            .as_mut()
+            .ok_or(AppError::StorageUnavailable.into())
     }
     pub(super) fn route(&self) -> Option<Arc<str>> {
-        self.0.as_ref()?.route.clone()
+        self.sessions.as_ref()?.route.clone()
     }
-    pub(super) fn catalog(&self) -> Result<CatalogOwner> {
-        self.0
-            .as_ref()
-            .and_then(|o| o.catalog.clone())
+    pub(super) fn catalog(&mut self) -> Result<&mut CatalogPublication> {
+        self.catalog
+            .as_mut()
+            .ok_or(AppError::StorageUnavailable.into())
+    }
+
+    pub(super) fn sessions_and_catalog(
+        &mut self,
+    ) -> Result<(&mut Sessions, &mut CatalogPublication)> {
+        self.sessions
+            .as_mut()
+            .zip(self.catalog.as_mut())
             .ok_or(AppError::StorageUnavailable.into())
     }
 }
@@ -160,8 +169,9 @@ impl Store {
             if flags.shutdown {
                 return Err(AppError::StorageUnavailable.into());
             }
-            if owners.0.is_none() {
-                owners.0 = Some(boot(c, route.as_deref())?);
+            if owners.sessions.is_none() {
+                owners.sessions = Some(boot(c, route.as_deref())?);
+                owners.catalog = route.map(|_| CatalogPublication::new());
             }
             Ok(())
         })
@@ -269,8 +279,8 @@ fn boot(c: &mut Connection, route: Option<&str>) -> Result<Sessions> {
         Ok(Sessions {
             active: HashMap::new(),
             recent: HashMap::new(),
+            changes: BTreeMap::new(),
             member_roots: BTreeSet::new(),
-            catalog: route.map(|_| CatalogPublication::new()),
             route: route.map(Arc::from),
         })
     })();

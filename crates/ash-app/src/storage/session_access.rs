@@ -8,7 +8,7 @@ use super::{
 };
 use crate::{
     session::SessionOwner,
-    session_publication::{BranchScope, CatalogOwner, ExecutionId, SessionSummary},
+    session_publication::{BranchScope, CatalogPublication, ExecutionId, SessionSummary},
     Session,
 };
 use ash_core::{
@@ -175,20 +175,18 @@ impl super::startup::Sessions {
     /// Publish only after the new branch and any input have committed.
     fn publish_root(
         &mut self,
-        catalog: CatalogOwner,
-        mut owner: SessionOwner,
+        catalog: &mut CatalogPublication,
+        owner: SessionOwner,
         row: Arc<SessionSummary>,
     ) {
         let id = row.session.id;
-        owner.publication.bind_catalog(catalog.clone());
-        let mut catalog = catalog.lock();
         if let Some(mut previous) = self.active.insert(id, owner) {
             previous.publication.deleted();
-            catalog.upsert(row);
             self.member_roots.insert(id);
         } else {
-            catalog.created(row);
+            catalog.created(&row.session);
         }
+        self.changes.insert(id, row);
     }
 }
 
@@ -229,8 +227,8 @@ impl Store {
             if flags.is_stopping_scope(id, id) {
                 return Err(AppError::Busy.into());
             }
-            let catalog = owners.catalog()?;
-            let owners = owners.sessions()?;
+            let (owners, catalog) = owners.sessions_and_catalog()?;
+
             let tx = c.transaction().map_err(db)?;
             let staged = (|| {
                 let proposed = configured_root(id, project, config);
@@ -279,7 +277,7 @@ impl Store {
             }
             let (target, owner) = commit_staged(tx, staged).inspect_err(|error| {
                 if matches!(error, AshError::App(AppError::OutcomeUnknown)) {
-                    catalog.lock().invalidate();
+                    catalog.invalidate();
                 }
             })?;
             if let Some((owner, row)) = owner {
@@ -316,8 +314,8 @@ impl Store {
         self.writer_call(move |c, owners| {
             let _permit = permit;
             let flags = control.read();
-            let catalog = owners.catalog()?;
-            let owners = owners.sessions()?;
+            let (owners, catalog) = owners.sessions_and_catalog()?;
+
             let tx = c.transaction().map_err(db)?;
             let session = session_for_branch(&tx, source)?;
             if !allowed(&tx, &session)? {
@@ -388,8 +386,8 @@ impl Store {
             if flags.shutdown {
                 return Err(AppError::StorageUnavailable.into());
             }
-            let catalog = owners.catalog()?;
-            let owners = owners.sessions()?;
+            let (owners, catalog) = owners.sessions_and_catalog()?;
+
             let tx = c.transaction().map_err(db)?;
             let staged = (|| {
                 let source = get_session(&tx, source)?;
@@ -425,7 +423,7 @@ impl Store {
             }
             let committed = commit_staged(tx, staged).inspect_err(|error| {
                 if matches!(error, AshError::App(AppError::OutcomeUnknown)) {
-                    catalog.lock().invalidate();
+                    catalog.invalidate();
                 }
             })?;
             if let Some((owner, row)) = committed {
@@ -510,7 +508,7 @@ impl Store {
             if let Some(sender) = sender.upgrade() {
                 // A full writer queue already guarantees another cleanup pass.
                 let _ = sender.try_send(super::Job::Run(Box::new(move |c, owners| {
-                    owners.flush_detail(c, &control)
+                    owners.flush(c, &control)
                 })));
             }
         });

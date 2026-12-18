@@ -184,10 +184,10 @@ pub(super) fn open(
     owners: &mut super::startup::Owners,
     flags: &LiveControl,
 ) -> Result<crate::session_publication::OpeningCatalog> {
-    let catalog = owners.catalog()?;
+    let (owners, catalog) = owners.sessions_and_catalog()?;
     let projects = projects(c)?;
-    let rows = rows(c, &owners.sessions()?.active, flags, Range::All)?;
-    let opening = catalog.lock().open(projects, rows.sessions, rows.bots)?;
+    let rows = rows(c, &owners.active, flags, Range::All)?;
+    let opening = catalog.open(projects, rows.sessions, rows.bots)?;
     Ok(opening)
 }
 
@@ -374,9 +374,9 @@ impl super::Store {
             if flags.shutdown {
                 return Err(AppError::StorageUnavailable.into());
             }
-            let catalog = owners.catalog()?;
-            catalog.lock().check_valid()?;
-            let owners = owners.sessions()?;
+            let (owners, catalog) = owners.sessions_and_catalog()?;
+            catalog.check_valid()?;
+
             let tx = c.transaction().map_err(db)?;
             #[cfg(target_os = "linux")]
             let mut external = Vec::new();
@@ -474,16 +474,15 @@ impl super::Store {
                             .publication
                             .publish(plan);
                     }
-                    let mut catalog = catalog.lock();
                     for row in summaries {
-                        catalog.upsert(row);
+                        owners.changes.insert(row.session.id, row);
                     }
                     catalog.visibility(projects, added, removed, archives);
                     Ok(value)
                 }
                 Err(error) => {
                     if matches!(error, ash_core::AshError::App(AppError::OutcomeUnknown)) {
-                        catalog.lock().invalidate();
+                        catalog.invalidate();
                         for owner in owners.active.values_mut() {
                             owner.publication.invalidate();
                         }
@@ -659,9 +658,9 @@ impl super::Store {
                 if flags.shutdown {
                     return Err(AppError::StorageUnavailable.into());
                 }
-                let catalog = owners.catalog()?;
-                catalog.lock().check_valid()?;
-                let owners = owners.sessions()?;
+                let (owners, catalog) = owners.sessions_and_catalog()?;
+                catalog.check_valid()?;
+
                 let tx = c.transaction().map_err(db)?;
                 let mut affected = vec![id];
                 let staged = (|| {
@@ -699,9 +698,7 @@ impl super::Store {
                 })();
                 match commit_staged(tx, staged) {
                     Ok(archives) => {
-                        catalog
-                            .lock()
-                            .visibility(None, vec![], affected.clone(), archives);
+                        catalog.visibility(None, vec![], affected.clone(), archives);
                         for id in affected {
                             if let Some(mut owner) = owners.remove(&id) {
                                 owner.publication.deleted();
@@ -720,7 +717,7 @@ impl super::Store {
                                     owner.publication.invalidate();
                                 }
                             }
-                            catalog.lock().invalidate();
+                            catalog.invalidate();
                         }
                         Err(error)
                     }

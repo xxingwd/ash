@@ -16,8 +16,8 @@ use uuid::Uuid;
 
 #[path = "catalog_publication.rs"]
 mod catalog;
+pub(crate) use catalog::CatalogPublication;
 pub use catalog::{CatalogEvent, CatalogSnapshot, OpeningCatalog};
-pub(crate) use catalog::{CatalogOwner, CatalogPublication};
 
 type Result<T> = std::result::Result<T, AppError>;
 
@@ -1443,7 +1443,7 @@ impl State {
 
 pub(crate) struct Publication {
     state: State,
-    events: Arc<[Event]>,
+    events: Vec<Event>,
 }
 
 fn oversized(events: &[Event]) -> bool {
@@ -1456,10 +1456,7 @@ impl Publication {
         if oversized(&events) {
             return Err(AppError::PayloadTooLarge);
         }
-        Ok(Self {
-            state,
-            events: events.into(),
-        })
+        Ok(Self { state, events })
     }
 }
 
@@ -1468,7 +1465,7 @@ pub(crate) struct SessionPublication {
     scope: BranchScope,
     state: State,
     watches: HashMap<WatchId, Mailbox<Event>>,
-    catalog: Option<CatalogOwner>,
+    deferred: bool,
     observed_root: Option<SessionId>,
     members: Arc<[Arc<SessionSummary>]>,
     tasks: Arc<[TaskSummary]>,
@@ -1512,7 +1509,7 @@ impl SessionPublication {
             scope,
             state,
             watches: HashMap::new(),
-            catalog: None,
+            deferred: false,
             observed_root: None,
             members: Arc::from([]),
             tasks: Arc::from([]),
@@ -1603,7 +1600,7 @@ impl SessionPublication {
             // retained bytes before mutating the draft shared with snapshots.
             self.state.check_size(delta.len())?;
             self.state.apply_live(update, &mut events)?;
-            self.emit(events.into());
+            self.emit(events);
         } else {
             let mut state = self.state.clone();
             state.apply_live(update, &mut events)?;
@@ -1627,8 +1624,15 @@ impl SessionPublication {
         }
     }
 
-    pub(crate) fn bind_catalog(&mut self, catalog: CatalogOwner) {
-        self.catalog = Some(catalog);
+    pub(crate) fn defer_delivery(&mut self) {
+        self.deferred = true;
+    }
+
+    pub(crate) fn pending_summary(&self) -> Option<&Arc<SessionSummary>> {
+        self.pending.iter().rev().find_map(|event| match event {
+            Event::SessionUpdated(row) => Some(row),
+            _ => None,
+        })
     }
 
     pub(crate) fn publish(&mut self, publication: Publication) {
@@ -1636,18 +1640,18 @@ impl SessionPublication {
         self.emit(publication.events);
     }
 
-    fn emit(&mut self, events: Arc<[Event]>) {
+    fn emit(&mut self, events: Vec<Event>) {
         if events.is_empty() {
             return;
         }
-        if let Some(catalog) = &self.catalog {
-            for event in events.iter() {
-                if let Event::SessionUpdated(row) = event {
-                    catalog.lock().upsert(row.clone());
-                }
+        if self.deferred {
+            if self.pending.is_empty() {
+                self.pending = events;
+            } else {
+                self.pending.extend(events);
             }
-            self.pending.extend(events.iter().cloned());
         } else {
+            let events = events.into();
             self.watches
                 .retain(|&id, mailbox| mailbox.send(id, &events));
         }
@@ -1796,9 +1800,6 @@ impl SessionPublication {
     pub(crate) fn invalidate(&mut self) {
         self.valid = false;
         close_all(&mut self.watches, CloseReason::StorageUnavailable);
-        if let Some(catalog) = &self.catalog {
-            catalog.lock().invalidate();
-        }
     }
 }
 
@@ -1823,7 +1824,7 @@ impl OpeningWatch {
     ) -> Result<(Self, impl FnOnce(CloseReason))> {
         let mut publication = SessionPublication::new(scope, baseline)?;
         let opening = publication.open_current()?;
-        publication.emit(events.into());
+        publication.emit(events);
         Ok((opening, move |reason| {
             close_all(&mut publication.watches, reason)
         }))
