@@ -52,24 +52,31 @@ pub(super) fn record_usage(c: &Connection, scope: BranchScope, execution: Usage)
 }
 
 // The selected path can end partway through an ancestor's span. Restrict each
-// preview lookup to the inherited cut, including after its writer has advanced.
+// lookup to that cut. Search backwards by (branch_id, position) and only
+// visit the parent if this span has no public assistant reply.
 pub(in crate::storage) const FIELDS: &str = "
     s.*, b.head_span_id, b.head_position, b.history_head, b.next_position, b.queue_version,
     (SELECT count(*) FROM queue q WHERE q.session_id=s.id AND q.branch_id=b.id) AS queued,
     (SELECT count(*) FROM sessions child WHERE child.root_id=s.id AND child.parent_id=s.id AND NOT child.archived
         AND (EXISTS(SELECT 1 FROM flat_agent_creations a WHERE a.child_id=child.id AND a.parent_id=s.id)
           OR EXISTS(SELECT 1 FROM imported_agent_creations a WHERE a.child_id=child.id AND a.parent_id=s.id))) AS child_count,
-    (WITH RECURSIVE path(span, last) AS (
-         SELECT b.head_span_id, b.head_position WHERE b.head_span_id IS NOT NULL
-         UNION ALL
-         SELECT h.parent_span_id, h.parent_position FROM path JOIN history_spans h ON h.id=path.span
-         WHERE h.session_id=s.id AND h.parent_span_id IS NOT NULL AND h.parent_position<h.first_position
-     )
-     SELECT json_array(i.id, json_extract(i.preview,'$.text')) FROM path JOIN history_spans h ON h.id=path.span AND h.session_id=s.id
-     JOIN items i ON i.session_id=s.id AND i.branch_id=h.owner_branch_id
-       AND i.position BETWEEN h.first_position AND path.last
-     WHERE i.visibility='public' AND i.kind='message' AND json_extract(i.preview,'$.source')='assistant'
-     ORDER BY i.position DESC LIMIT 1) AS reply";
+    CASE WHEN b.head_span_id IS NOT NULL THEN (
+        WITH RECURSIVE path(span, last, reply) AS (
+            SELECT b.head_span_id, b.head_position, NULL
+            UNION ALL
+            SELECT h.parent_span_id, h.parent_position, (
+                SELECT json_array(i.id, json_extract(i.preview,'$.text')) FROM items i
+                WHERE i.branch_id=h.owner_branch_id AND i.session_id=s.id
+                  AND i.position BETWEEN h.first_position AND path.last
+                  AND i.visibility='public' AND i.kind='message'
+                  AND json_extract(i.preview,'$.source')='assistant'
+                ORDER BY i.position DESC LIMIT 1
+            )
+            FROM path JOIN history_spans h ON h.id=path.span AND h.session_id=s.id
+            WHERE path.reply IS NULL
+        )
+        SELECT reply FROM path WHERE reply IS NOT NULL
+    ) END AS reply";
 
 pub(super) fn read(
     c: &Connection,

@@ -615,13 +615,27 @@ async fn catalog_preview_uses_the_inherited_cut_in_long_history() {
             }
         }
         tx.execute(
-            "INSERT INTO history_spans VALUES(?1,?2,?3,10001,10001,?4,10000)",
+            "INSERT INTO history_spans VALUES(?1,?2,?3,10001,10002,?4,10000)",
             [&child, &id, &selected, &span],
         )
         .map_err(db)?;
         tx.execute("INSERT INTO items(id,session_id,branch_id,position,kind,visibility,body,preview) VALUES(?1,?2,?3,10001,'message','public',?4,?4)",params![ItemId::new().to_string(),id,selected,r#"{"source":"user","text":"new question"}"#]).map_err(db)?;
-        for (branch, head) in [(&parent, &span), (&selected, &child)] {
-            tx.execute("UPDATE branches SET head_span_id=?2,head_position=10001,history_head=10001,next_position=10002 WHERE id=?1",[branch,head]).map_err(db)?;
+        tx.execute(
+            "INSERT INTO items(id,session_id,branch_id,position,kind,visibility,body,preview)
+             VALUES(?1,?2,?3,10002,'message','private',?4,?4)",
+            params![
+                ItemId::new().to_string(),
+                id,
+                selected,
+                r#"{"source":"assistant","text":"private"}"#
+            ],
+        )
+        .map_err(db)?;
+        for (branch, head, position) in [(&parent, &span, 10001), (&selected, &child, 10002)] {
+            tx.execute(
+                "UPDATE branches SET head_span_id=?2,head_position=?3,history_head=?3,next_position=?3+1 WHERE id=?1",
+                params![branch,head,position],
+            ).map_err(db)?;
         }
         tx.commit().map_err(db)?;
         Ok(expected)
