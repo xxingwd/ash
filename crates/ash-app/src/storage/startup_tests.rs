@@ -286,11 +286,11 @@ async fn catalog_matches_individual_summaries_for_roots_and_children() {
     );
     store
         .read(move |c| {
-            for row in rows {
+            for row in rows.iter() {
                 let session = crate::storage::get_session(c, row.session.id)?;
                 assert_eq!(
                     row,
-                    crate::session::SessionOwner::catalog_summary(c, session)?
+                    &crate::session::SessionOwner::catalog_summary(c, session)?
                 );
             }
             Ok(())
@@ -550,8 +550,13 @@ async fn catalog_shares_two_queries_across_adjacent_opens_and_stops_at_a_write()
     let (first, second, third) = (first.unwrap(), second.unwrap(), third.unwrap());
     assert_ne!(first.snapshot().watch_id, second.snapshot().watch_id);
     assert!(Arc::ptr_eq(
-        &first.snapshot().sessions[0],
-        &second.snapshot().sessions[0]
+        &first.snapshot().sessions,
+        &second.snapshot().sessions
+    ));
+    assert!(Arc::ptr_eq(&first.snapshot().bots, &second.snapshot().bots));
+    assert!(!Arc::ptr_eq(
+        &first.snapshot().sessions,
+        &third.snapshot().sessions
     ));
     for (opening, expected) in [(first, 0), (second, 0), (third, 1)] {
         let revision = opening

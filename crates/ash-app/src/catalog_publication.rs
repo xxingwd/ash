@@ -27,8 +27,8 @@ pub enum CatalogEvent {
 pub struct CatalogSnapshot {
     pub watch_id: WatchId,
     pub projects: Arc<[Project]>,
-    pub sessions: Vec<Arc<SessionSummary>>,
-    pub bots: Vec<Arc<SessionSummary>>,
+    pub sessions: Arc<[Arc<SessionSummary>]>,
+    pub bots: Arc<[Arc<SessionSummary>]>,
 }
 
 pub struct OpeningCatalog {
@@ -94,8 +94,8 @@ impl CatalogPublication {
             snapshot: CatalogSnapshot {
                 watch_id: stream.watch_id,
                 projects: projects.into(),
-                sessions,
-                bots,
+                sessions: sessions.into(),
+                bots: bots.into(),
             },
             stream,
         })
