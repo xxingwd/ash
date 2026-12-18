@@ -1,6 +1,7 @@
 //! Queue admission, immutable submission receipts and staged publication.
 use super::super::{bots, dispatch, now};
 use super::*;
+use crate::session_publication::validate_content;
 
 pub(crate) fn validate_user_input(input: &Input) -> Result<()> {
     validate_input_size(input, MAX_INPUT_BYTES).map(drop)
@@ -138,28 +139,6 @@ impl SessionOwner {
         )?;
         Ok((self.publication.plan_commit(commit)?, wake))
     }
-}
-
-pub(super) fn queue_commit(
-    tx: &Transaction<'_>,
-    scope: BranchScope,
-    mut branch: Branch,
-    summaries: bool,
-    current: Option<&MessageText>,
-    stopping: bool,
-) -> Result<SessionCommit> {
-    branch.queue_version = tx.query_row(
-        "UPDATE branches SET queue_version=queue_version+1 WHERE session_id=?1 AND id=?2 RETURNING queue_version",
-        params![scope.session_id.to_string(), scope.branch_id.to_string()], |r| natural(r, "queue_version"),
-    ).map_err(db)?;
-    summary::decorate(
-        tx,
-        scope,
-        Commit::Queue(queue(tx, scope, &branch)?),
-        summaries,
-        current,
-        stopping,
-    )
 }
 
 pub(in crate::storage) fn replay_user(
