@@ -136,7 +136,7 @@ impl CatalogPublication {
         }
     }
 
-    pub(crate) fn flush(&mut self, changes: &BTreeMap<SessionId, Arc<SessionSummary>>) {
+    pub(crate) fn flush(&mut self, changes: &mut BTreeMap<SessionId, Arc<SessionSummary>>) {
         self.watches.retain(|_, m| !m.sender.is_closed());
         let pending = std::mem::take(&mut self.pending);
         if self.watches.is_empty() {
@@ -144,9 +144,16 @@ impl CatalogPublication {
             self.bots = HashSet::new();
             return;
         }
-        // Visibility events already contain the restored rows. Bot configuration
-        // invalidation follows the corresponding summary in a separate batch.
-        if pending.is_empty() || matches!(&pending[..], [CatalogEvent::BotsUpdated]) {
+        // A restore already includes the affected rows and refreshes their
+        // member groups. Suppress only those summaries, never unrelated edits.
+        if !changes.is_empty() {
+            for event in &pending {
+                if let CatalogEvent::SessionsUpdated { sessions, .. } = event {
+                    for row in sessions {
+                        changes.remove(&row.session.id);
+                    }
+                }
+            }
             self.publish_summaries(changes);
         }
         self.publish(pending);
@@ -185,7 +192,7 @@ impl CatalogPublication {
         if self.watches.is_empty() {
             return;
         }
-        let mut events = Vec::new();
+        let events = &mut self.pending;
         if let Some(projects) = projects {
             events.push(CatalogEvent::ProjectsUpdated(projects.into()));
         }
@@ -199,7 +206,6 @@ impl CatalogPublication {
         if archives {
             events.push(CatalogEvent::ArchivesInvalidated);
         }
-        self.pending = events;
     }
 
     pub(crate) fn bot_created(&mut self, row: Arc<SessionSummary>) {

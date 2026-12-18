@@ -162,10 +162,9 @@ impl Store {
     pub(crate) async fn drain_pending(&self, root: SessionId) -> Result<bool> {
         let store = self.clone();
         self.writer_call(move |c, owners| {
-            let route = owners.route();
             let sessions = owners.sessions()?;
             let flags = store.control.read();
-            super::session_controls::drain_pending(c, sessions, &flags, root, route.as_deref())
+            super::session_controls::drain_pending(c, sessions, &flags, root)
         })
         .await
     }

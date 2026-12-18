@@ -17,9 +17,10 @@ pub(crate) mod session_access;
 mod session_controls;
 mod session_retirement;
 mod startup;
+pub(crate) mod transaction;
 mod workspaces;
-pub(crate) mod write;
-use crate::{session_publication::OpeningCatalog, Project, Session};
+mod writer;
+use crate::{Project, Session};
 use ash_core::{AppError, AshError, BranchId, ProjectId, SessionId};
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::{de::DeserializeOwned, Serialize};
@@ -30,7 +31,8 @@ use std::{
     thread,
 };
 use tokio::sync::{mpsc, oneshot, RwLock};
-use write::commit_staged;
+use transaction::commit_staged;
+use writer::{run_jobs, Job};
 pub(crate) type Result<T> = std::result::Result<T, AshError>;
 pub(super) fn db(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> AshError {
     AshError::Storage(error.into())
@@ -112,61 +114,6 @@ fn session(row: &Row<'_>) -> rusqlite::Result<Session> {
         updated_at: row.get(12)?,
     })
 }
-type Work = Box<dyn FnOnce(&mut Connection, &mut startup::Owners) + Send>;
-enum Job {
-    Run(Work),
-    OpenCatalog {
-        control: Arc<parking_lot::RwLock<LiveControl>>,
-        reply: oneshot::Sender<Result<OpeningCatalog>>,
-    },
-    Close(oneshot::Sender<()>),
-}
-fn run_jobs(
-    connection: &mut Connection,
-    mut receiver: mpsc::Receiver<Job>,
-) -> Option<oneshot::Sender<()>> {
-    let mut owners = startup::Owners::default();
-    let mut next = None;
-    loop {
-        match next.take().or_else(|| receiver.blocking_recv()) {
-            Some(Job::OpenCatalog { control, reply }) => {
-                let flags = control.read();
-                if flags.shutdown {
-                    let _ = reply.send(Err(AppError::StorageUnavailable.into()));
-                    continue;
-                }
-                let opening = catalog::open(connection, &mut owners, &flags);
-                // Only adjacent opens share this cut. Never look past a write or
-                // wait for another request while holding the stop barrier.
-                if let Ok(first) = &opening {
-                    for _ in 0..receiver.len() {
-                        let Ok(job) = receiver.try_recv() else { break };
-                        let Job::OpenCatalog { reply, .. } = job else {
-                            next = Some(job);
-                            break;
-                        };
-                        let result = owners.catalog().and_then(|catalog| {
-                            catalog.reopen(first.snapshot()).map_err(Into::into)
-                        });
-                        let _ = reply.send(result);
-                    }
-                }
-                drop(flags);
-                owners.flush(connection, &control);
-                let _ = reply.send(opening);
-            }
-            Some(Job::Run(work)) => {
-                work(connection, &mut owners);
-                if !connection.is_autocommit() {
-                    return None;
-                }
-            }
-            Some(Job::Close(reply)) => return Some(reply),
-            None => return None,
-        }
-    }
-}
-
 /// Volatile barriers only; durable dispatch admission remains in SQLite.
 #[derive(Default, Clone)]
 pub(crate) struct LiveControl {
@@ -345,27 +292,6 @@ impl Store {
     ) -> Result<T> {
         self.writer_call(move |connection, _| work(connection))
             .await
-    }
-    async fn writer_call<T: Send + 'static>(
-        &self,
-        work: impl FnOnce(&mut Connection, &mut startup::Owners) -> Result<T> + Send + 'static,
-    ) -> Result<T> {
-        let (reply, result) = oneshot::channel();
-        let control = self.control.clone();
-        self.sender
-            .send(Job::Run(Box::new(move |connection, owners| {
-                let outcome = work(connection, owners);
-                let outcome = if connection.is_autocommit() {
-                    owners.flush(connection, &control);
-                    outcome
-                } else {
-                    Err(AppError::OutcomeUnknown.into())
-                };
-                let _ = reply.send(outcome);
-            })))
-            .await
-            .map_err(|_| AppError::StorageUnavailable)?;
-        result.await.map_err(|_| AppError::StorageUnavailable)?
     }
     pub async fn close(&self) -> Result<()> {
         self.shutdown.cancel();

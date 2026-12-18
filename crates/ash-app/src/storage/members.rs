@@ -9,11 +9,9 @@ use ash_core::{ProjectId, SessionId};
 use rusqlite::Connection;
 use std::{collections::HashMap, sync::Arc};
 
-type Sessions = HashMap<SessionId, SessionOwner>;
-
 pub(super) fn read(
     c: &Connection,
-    owners: &Sessions,
+    owners: &HashMap<SessionId, SessionOwner>,
     root: SessionId,
     project: ProjectId,
     flags: &LiveControl,
@@ -39,7 +37,7 @@ pub(super) fn read(
 
 pub(super) fn refresh(
     c: &Connection,
-    owners: &mut Sessions,
+    owners: &mut HashMap<SessionId, SessionOwner>,
     root: SessionId,
     route: &str,
     flags: &LiveControl,

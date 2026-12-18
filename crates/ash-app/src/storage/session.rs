@@ -1,6 +1,6 @@
 //! Selected branch, execution and publication state owned by the serialized Store writer.
 
-use super::write::{write_session, WriteDecision};
+use super::transaction::{write_session, WriteDecision};
 use super::{db, id, integer, natural, optional_id, DispatchState, Result};
 use crate::session_publication::{
     content_bytes, validate_content, AgentFinished, AgentReference, Baseline, BranchScope, Commit,

@@ -171,7 +171,7 @@ enum Access {
     Edit,
 }
 
-impl super::startup::Sessions {
+impl super::writer::Sessions {
     /// Publish only after the new branch and any input have committed.
     fn publish_root(
         &mut self,
@@ -191,20 +191,6 @@ impl super::startup::Sessions {
 }
 
 impl Store {
-    pub(crate) async fn open_catalog(&self) -> Result<crate::session_publication::OpeningCatalog> {
-        let (reply, result) = tokio::sync::oneshot::channel();
-        self.sender
-            .send(super::Job::OpenCatalog {
-                control: self.control.clone(),
-                reply,
-            })
-            .await
-            .map_err(|_| AppError::StorageUnavailable)?;
-        let mut opening = result.await.map_err(|_| AppError::StorageUnavailable)??;
-        self.release_on_drop(&mut opening.stream);
-        Ok(opening)
-    }
-
     pub(crate) async fn create_root(
         &self,
         request: RootRequest,
@@ -273,7 +259,7 @@ impl Store {
                 }
             })();
             if let Ok((target, None)) = staged {
-                return super::write::rollback(tx, Ok(target));
+                return super::transaction::rollback(tx, Ok(target));
             }
             let (target, owner) = commit_staged(tx, staged).inspect_err(|error| {
                 if matches!(error, AshError::App(AppError::OutcomeUnknown)) {
@@ -332,7 +318,7 @@ impl Store {
             if session.selected_branch_id != source {
                 // A successful fork has already moved the selection away from the source.
                 if replay_user(&tx, target, item, &input, InputMode::Followup)? {
-                    return super::write::rollback(tx, Ok(()));
+                    return super::transaction::rollback(tx, Ok(()));
                 }
                 return Err(AppError::Conflict.into());
             }
@@ -419,7 +405,7 @@ impl Store {
                 Ok(Some((owner, SessionOwner::catalog_summary(&tx, copied)?)))
             })();
             if matches!(staged, Ok(None)) {
-                return super::write::rollback(tx, Ok(()));
+                return super::transaction::rollback(tx, Ok(()));
             }
             let committed = commit_staged(tx, staged).inspect_err(|error| {
                 if matches!(error, AshError::App(AppError::OutcomeUnknown)) {
@@ -499,19 +485,6 @@ impl Store {
             .await?;
         self.release_on_drop(&mut opening.stream);
         Ok(opening)
-    }
-
-    pub(super) fn release_on_drop<E>(&self, watch: &mut crate::session_publication::Watch<E>) {
-        let sender = self.sender.downgrade();
-        let control = self.control.clone();
-        watch.on_drop(move || {
-            if let Some(sender) = sender.upgrade() {
-                // A full writer queue already guarantees another cleanup pass.
-                let _ = sender.try_send(super::Job::Run(Box::new(move |c, owners| {
-                    owners.flush(c, &control)
-                })));
-            }
-        });
     }
 
     async fn access_session<T: Send + 'static>(

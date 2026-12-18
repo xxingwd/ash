@@ -7,7 +7,7 @@ use ash_core::{AppError, AshError, SessionId};
 use rusqlite::{Connection, OptionalExtension};
 use std::collections::{HashMap, HashSet};
 
-use super::startup::Sessions as Owners;
+use super::writer::Sessions;
 
 fn require_root(c: &Connection, root: SessionId) -> Result<()> {
     let is_root = c
@@ -42,7 +42,7 @@ pub(super) fn members(c: &Connection, roots: &[SessionId]) -> Result<HashMap<Ses
 
 pub(super) fn load_members(
     c: &Connection,
-    owners: &mut Owners,
+    owners: &mut Sessions,
     ids: impl IntoIterator<Item = SessionId>,
 ) -> Result<()> {
     for id in ids {
@@ -53,7 +53,7 @@ pub(super) fn load_members(
 
 pub(super) fn stop_root(
     c: &mut Connection,
-    owners: &mut Owners,
+    owners: &mut Sessions,
     root: SessionId,
 ) -> Result<Vec<SessionId>> {
     let tx = c.transaction().map_err(db)?;
@@ -94,10 +94,9 @@ pub(super) fn stop_root(
 
 pub(super) fn drain_pending(
     c: &Connection,
-    owners: &Owners,
+    owners: &Sessions,
     flags: &LiveControl,
     root: SessionId,
-    route: Option<&str>,
 ) -> Result<bool> {
     let members = members(c, &[root])?;
     for id in members.keys() {
@@ -120,7 +119,7 @@ pub(super) fn drain_pending(
         [root.to_string()],
         |row| id::<SessionId>(row, "id"),
     )?;
-    let Some(route) = route else {
+    let Some(route) = owners.route.as_deref() else {
         return Ok(!queued.is_empty());
     };
     for id in queued {

@@ -242,7 +242,7 @@ impl Store {
 }
 
 fn schedule_catalog(
-    owners: &mut super::startup::Owners,
+    owners: &mut super::writer::Writer,
 ) -> Result<&mut crate::session_publication::CatalogPublication> {
     let catalog = owners.catalog()?;
     catalog.check_valid()?;

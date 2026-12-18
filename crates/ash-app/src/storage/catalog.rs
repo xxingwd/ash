@@ -181,7 +181,7 @@ fn rows(
 
 pub(super) fn open(
     c: &Connection,
-    owners: &mut super::startup::Owners,
+    owners: &mut super::writer::Writer,
     flags: &LiveControl,
 ) -> Result<crate::session_publication::OpeningCatalog> {
     let (owners, catalog) = owners.sessions_and_catalog()?;
@@ -354,6 +354,20 @@ impl Changes {
 }
 
 impl super::Store {
+    pub(crate) async fn open_catalog(&self) -> Result<crate::session_publication::OpeningCatalog> {
+        let (reply, result) = tokio::sync::oneshot::channel();
+        self.sender
+            .send(super::Job::OpenCatalog {
+                control: self.control.clone(),
+                reply,
+            })
+            .await
+            .map_err(|_| AppError::StorageUnavailable)?;
+        let mut opening = result.await.map_err(|_| AppError::StorageUnavailable)??;
+        self.release_on_drop(&mut opening.stream);
+        Ok(opening)
+    }
+
     async fn mutate_catalog<T: Send + 'static>(
         &self,
         permit: Option<tokio::sync::OwnedSemaphorePermit>,
