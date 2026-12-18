@@ -144,45 +144,48 @@ pub(in crate::storage) fn item_detail(
             return Ok(Some(ItemDetail::Tool(tool)));
         }
     }
-    let key = item.to_string();
-    let (owner, at, kind) = c.query_row(
-            "SELECT branch_id, position, kind FROM items WHERE id=?1 AND session_id=?2 AND position IS NOT NULL AND visibility='public' AND provider IS NULL",
-            params![key, scope.session_id.to_string()], |r| Ok((id::<BranchId>(r, "branch_id")?, position(r, "position")?, r.get::<_, String>("kind")?)),
-        ).optional().map_err(db)?.ok_or(AppError::NotFound)?;
+    let mut stmt = c
+        .prepare_cached(
+            "SELECT body, preview, branch_id, position, kind FROM items
+         WHERE id=?1 AND session_id=?2 AND position IS NOT NULL
+           AND visibility='public' AND provider IS NULL",
+        )
+        .map_err(db)?;
+    let mut rows = stmt
+        .query(params![item.to_string(), scope.session_id.to_string()])
+        .map_err(db)?;
+    let row = rows.next().map_err(db)?.ok_or(AppError::NotFound)?;
+    let owner = id::<BranchId>(row, "branch_id").map_err(db)?;
+    let at = position(row, "position").map_err(db)?;
     let (Some(at), Some(head)) = (at, selected.head) else {
         return Err(AppError::NotFound.into());
     };
     if Some(at) > selected.history_head || owner_at(c, scope, head, at)? != Some(owner) {
         return Err(AppError::NotFound.into());
     }
-    if kind == "message" {
-        return copy_target::message_detail(c, &key).map(|detail| detail.map(ItemDetail::Message));
-    }
-    if !matches!(kind.as_str(), "reasoning" | "tool" | "summary") {
-        return Ok(None);
-    }
-    let mut stmt = c
-        .prepare("SELECT body FROM items WHERE id=?1")
-        .map_err(db)?;
-    let mut rows = stmt.query([key]).map_err(db)?;
-    let row = rows.next().map_err(db)?.ok_or(AppError::NotFound)?;
-    if kind == "summary" {
-        return Ok(Some(ItemDetail::Summary(compaction::read_detail(
+    match row
+        .get_ref("kind")
+        .and_then(|v| Ok(v.as_str()?))
+        .map_err(db)?
+    {
+        "message" => Ok(copy_target::message_detail(row)?.map(ItemDetail::Message)),
+        "summary" => Ok(Some(ItemDetail::Summary(compaction::read_detail(
             row,
             BranchScope {
                 branch_id: owner,
                 ..scope
             },
-        )?)));
+        )?))),
+        "tool" => Ok(Some(ItemDetail::Tool(tool::read_detail(row)?))),
+        "reasoning" => {
+            let body = reasoning_body(row, 0)?;
+            Ok(Some(ItemDetail::Reasoning(ReasoningDetail {
+                text: body.text,
+                elapsed_seconds: body.elapsed_seconds,
+            })))
+        }
+        _ => Ok(None),
     }
-    if kind == "tool" {
-        return Ok(Some(ItemDetail::Tool(tool::read_detail(row)?)));
-    }
-    let body = reasoning_body(row, 0)?;
-    Ok(Some(ItemDetail::Reasoning(ReasoningDetail {
-        text: body.text,
-        elapsed_seconds: body.elapsed_seconds,
-    })))
 }
 
 fn text_row(r: &Row<'_>) -> rusqlite::Result<Message> {

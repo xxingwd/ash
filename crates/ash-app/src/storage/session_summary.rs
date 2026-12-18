@@ -85,9 +85,14 @@ pub(super) fn read(
     live: Option<&MessageText>,
     stopping: bool,
 ) -> Result<(Arc<SessionSummary>, Branch)> {
+    let session_fields = if loaded.is_some() {
+        "s.selected_branch_id"
+    } else {
+        SESSION_FIELDS
+    };
     let mut stmt = c
         .prepare_cached(&format!(
-            "SELECT {SESSION_FIELDS}, {FIELDS}, s.execution_id, s.execution_branch_id, s.dispatch_state,
+            "SELECT {session_fields}, {FIELDS}, s.execution_id, s.execution_branch_id, s.dispatch_state,
                 b.head_span_id, b.head_position, b.history_head, b.next_position, b.queue_version
          FROM sessions s JOIN branches b ON b.session_id=s.id WHERE s.id=?1 AND b.id=?2"
         ))

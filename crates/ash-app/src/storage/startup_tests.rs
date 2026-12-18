@@ -290,7 +290,7 @@ async fn catalog_matches_individual_summaries_for_roots_and_children() {
                 let session = crate::storage::get_session(c, row.session.id)?;
                 assert_eq!(
                     row,
-                    &crate::session::SessionOwner::catalog_summary(c, session)?
+                    &crate::session::summary::current(c, None, session, false)?
                 );
             }
             Ok(())
@@ -472,6 +472,11 @@ async fn cold_watch_reads_the_selected_tail_once() {
     assert_eq!(opening.snapshot().summary.as_ref(), Some(&summary.unwrap()));
     eprintln!("cold watch reads={reads}");
     assert!(reads <= 6);
+    let (result, reads) =
+        count_reads(&store, store.rename_session(id, "updated".into(), 0, None)).await;
+    result.unwrap();
+    eprintln!("watched rename reads={reads}");
+    assert_eq!(reads, 3);
     store.close().await.unwrap();
 }
 

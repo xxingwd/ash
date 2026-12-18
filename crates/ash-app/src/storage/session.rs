@@ -317,14 +317,6 @@ impl SessionOwner {
             .with_tail_elapsed(close.and_then(|close| close.elapsed_ms)))
     }
 
-    pub(super) fn catalog_summary(
-        c: &Connection,
-        session: crate::Session,
-    ) -> Result<Arc<SessionSummary>> {
-        let scope = super::session_access::scope(&session);
-        summary::read(c, scope, Some(session), None, false).map(|(summary, _)| summary)
-    }
-
     #[cfg(test)]
     pub fn send_text(
         &mut self,

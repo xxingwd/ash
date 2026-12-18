@@ -335,7 +335,7 @@ impl Store {
                     request.source.item.to_string(), scope.branch_id.to_string(), request.input_item.to_string(), encode(&spec)?]).map_err(db)?;
                 let child = session::SessionOwner::boot_in(&tx, scope, true)?;
                 let parent_plan = parent_owner.stage_catalog_metadata(&tx, false)?;
-                let child_row = session::SessionOwner::catalog_summary(&tx, session)?;
+                let child_row = session::summary::current(&tx, None, session, false)?;
                 Ok((ChildReceipt { scope, input_item: request.input_item }, Some((child, child_row, parent_plan))))
             })();
             let (receipt, staged) = commit_staged(tx, staged).inspect_err(|error| {

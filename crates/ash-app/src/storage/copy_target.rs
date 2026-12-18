@@ -205,13 +205,11 @@ pub(in crate::storage) fn copy_target(
 
 /// Called by `item_detail` only for a committed message that passed its selected
 /// scope, public position and exact owner/range check.
-pub(super) fn message_detail(c: &Connection, item: &str) -> Result<Option<MessageDetail>> {
-    let mut stmt = c
-        .prepare_cached("SELECT preview, body FROM items WHERE id=?1")
+pub(super) fn message_detail(row: &rusqlite::Row<'_>) -> Result<Option<MessageDetail>> {
+    let raw = row
+        .get_ref("preview")
+        .and_then(|v| Ok(v.as_str()?))
         .map_err(db)?;
-    let mut rows = stmt.query([item]).map_err(db)?;
-    let row = rows.next().map_err(db)?.ok_or(AppError::NotFound)?;
-    let raw = row.get_ref(0).and_then(|v| Ok(v.as_str()?)).map_err(db)?;
     // JSON can use six bytes for one escaped byte. Use the Store's existing
     // message body budget before decoding the preview as well as the body.
     if raw.len() > 6 * model_history::MAX_PREFIX_BYTES {
@@ -254,7 +252,7 @@ pub(super) fn message_detail(c: &Connection, item: &str) -> Result<Option<Messag
             if !truncated {
                 return Ok(None);
             }
-            let (_, saved, slots) = model_history::text_body(row, 1, MAX_INPUT_BYTES)?
+            let (_, saved, slots) = model_history::text_body(row, 0, MAX_INPUT_BYTES)?
                 .into_input()
                 .ok_or_else(|| db("input preview does not match message body"))?;
             if saved != submission || slots.len() != content.len() {
@@ -296,7 +294,7 @@ pub(super) fn message_detail(c: &Connection, item: &str) -> Result<Option<Messag
     let TextBody::Assistant {
         text,
         incomplete: stored_incomplete,
-    } = model_history::text_body(row, 1, model_history::MAX_PREFIX_BYTES)?
+    } = model_history::text_body(row, 0, model_history::MAX_PREFIX_BYTES)?
     else {
         return Err(db("truncated assistant preview has no assistant body"));
     };

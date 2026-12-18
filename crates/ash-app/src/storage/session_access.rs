@@ -290,7 +290,7 @@ impl Store {
                                 params![id.to_string(), project.to_string(), requested_model, target.branch_id.to_string(), item.to_string()]).map_err(db)?;
                         }
                         let owner = SessionOwner::boot_in(&tx, target, true)?;
-                        let row = SessionOwner::catalog_summary(&tx, proposed)?;
+                        let row = session::summary::current(&tx, None, proposed, false)?;
                         Ok((target, Some((owner, row))))
                     }
                     Err(error) => Err(error),
@@ -381,7 +381,7 @@ impl Store {
                 )?
                 .ok_or(AppError::Conflict)?;
                 let owner = SessionOwner::load_text_in(&tx, target, true)?;
-                let row = SessionOwner::catalog_summary(&tx, get_session(&tx, session.id)?)?;
+                let row = session::summary::stored(&tx, session.id)?;
                 Ok((owner, row))
             })();
             let (owner, row) = commit_staged(tx, staged).inspect_err(|err| {
@@ -418,8 +418,10 @@ impl Store {
                 if !allowed(&tx, &source)? {
                     return Err(AppError::Forbidden.into());
                 }
-                let current = owners.load(&tx, scope(&source))?;
-                current.publication.check_valid()?;
+                if let Some(current) = owners.active.get(&source.id) {
+                    current.check_scope(scope(&source))?;
+                    current.publication.check_valid()?;
+                }
                 let Some(target) =
                     session_copy::copy_in(&tx, &source, destination, anchor, || {
                         if flags.is_stopping(&source)
@@ -433,14 +435,13 @@ impl Store {
                         Ok(())
                     })?
                 else {
-                    let existing = get_session(&tx, destination)?;
-                    let owner = owners.load(&tx, scope(&existing))?;
-                    owner.publication.check_valid()?;
+                    if let Some(owner) = owners.active.get(&destination) {
+                        owner.publication.check_valid()?;
+                    }
                     return Ok(None);
                 };
-                let copied = get_session(&tx, destination)?;
                 let owner = SessionOwner::boot_in(&tx, target, true)?;
-                Ok(Some((owner, SessionOwner::catalog_summary(&tx, copied)?)))
+                Ok(Some((owner, session::summary::stored(&tx, destination)?)))
             })();
             if matches!(staged, Ok(None)) {
                 return super::transaction::rollback(tx, Ok(()));
