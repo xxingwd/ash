@@ -1,6 +1,7 @@
 //! Model-facing reads and controls share the same authorization cut as their target.
 use super::{
-    collaboration, db, get_session, id, project, query, session, session_access, workspaces, Result,
+    collaboration, db, get_session, id, project, query, session, session_access, workspaces,
+    Result, SESSION_FIELDS,
 };
 use crate::{host_tools::Binding, session_publication::OpeningWatch, Session};
 use ash_core::{AppError, ProjectId, SessionId};
@@ -10,7 +11,7 @@ use serde_json::json;
 impl Binding {
     fn caller(&self, c: &Connection) -> Result<Session> {
         let source = c.query_row(
-            "SELECT * FROM sessions WHERE id=?1 AND execution_id=?2 AND dispatch_state<>'paused'",
+            &format!("SELECT {SESSION_FIELDS} FROM sessions s WHERE id=?1 AND execution_id=?2 AND dispatch_state<>'paused'"),
             [self.source.scope.session_id.to_string(), self.execution.0.to_string()],
             session,
         ).optional().map_err(db)?.ok_or(AppError::Forbidden)?;

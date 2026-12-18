@@ -107,7 +107,10 @@ fn rows(
     flags: &LiveControl,
     range: Range,
 ) -> Result<Rows> {
-    use super::session::summary;
+    use super::{
+        session::summary::{self, FIELDS},
+        SESSION_FIELDS,
+    };
     let (filter, value) = match range {
         Range::All => ("1", None),
         Range::Root(id) => ("s.root_id=?1", Some(id.to_string())),
@@ -115,10 +118,10 @@ fn rows(
     };
     // Match root_setup, managed_root and attached_member. A Web bot has
     // a separate directory entry and never exposes children here.
-    let fields = summary::FIELDS;
+
     #[cfg(test)]
     let started = std::time::Instant::now();
-    let mut stmt=c.prepare_cached(&format!("SELECT {fields},
+    let mut stmt=c.prepare_cached(&format!("SELECT {SESSION_FIELDS}, {FIELDS},
         bot.session_id IS NOT NULL AS is_bot,
         imported.child_id IS NOT NULL AS imported
         FROM sessions s

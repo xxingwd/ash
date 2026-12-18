@@ -5,7 +5,7 @@ use super::{
 };
 use crate::{
     preview::PREVIEW_CHARS,
-    storage::{collaboration, decode, encode, session, LiveControl},
+    storage::{collaboration, decode, encode, session, LiveControl, SESSION_FIELDS},
     Session, StepPreview, StepPreviewBody,
 };
 use ash_core::{AppError, SessionId};
@@ -55,8 +55,6 @@ pub(super) fn record_usage(c: &Connection, scope: BranchScope, execution: Usage)
 // lookup to that cut. Search backwards by (branch_id, position) and only
 // visit the parent if this span has no public assistant reply.
 pub(in crate::storage) const FIELDS: &str = "
-    s.id, s.project_id, s.parent_id, s.root_id, s.selected_branch_id, s.name, s.title,
-    s.config, s.origin, s.archived, s.revision, s.created_at, s.updated_at,
     s.usage, s.started_at, s.last_result,
     (SELECT count(*) FROM queue q WHERE q.session_id=s.id AND q.branch_id=b.id) AS queued,
     (SELECT count(*) FROM sessions child WHERE child.root_id=s.id AND child.parent_id=s.id AND NOT child.archived
@@ -89,7 +87,7 @@ pub(super) fn read(
 ) -> Result<(Arc<SessionSummary>, Branch)> {
     let mut stmt = c
         .prepare_cached(&format!(
-            "SELECT {FIELDS}, s.execution_id, s.execution_branch_id, s.dispatch_state,
+            "SELECT {SESSION_FIELDS}, {FIELDS}, s.execution_id, s.execution_branch_id, s.dispatch_state,
                 b.head_span_id, b.head_position, b.history_head, b.next_position, b.queue_version
          FROM sessions s JOIN branches b ON b.session_id=s.id WHERE s.id=?1 AND b.id=?2"
         ))

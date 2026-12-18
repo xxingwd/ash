@@ -46,7 +46,7 @@ fn decode<T: DeserializeOwned>(value: String) -> rusqlite::Result<T> {
         rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))
     })
 }
-fn id<T: std::str::FromStr>(row: &Row<'_>, column: &str) -> rusqlite::Result<T>
+fn id<T: std::str::FromStr>(row: &Row<'_>, column: impl rusqlite::RowIndex) -> rusqlite::Result<T>
 where
     T::Err: std::error::Error + Send + Sync + 'static,
 {
@@ -54,7 +54,10 @@ where
         rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))
     })
 }
-fn optional_id<T: std::str::FromStr>(row: &Row<'_>, column: &str) -> rusqlite::Result<Option<T>>
+fn optional_id<T: std::str::FromStr>(
+    row: &Row<'_>,
+    column: impl rusqlite::RowIndex,
+) -> rusqlite::Result<Option<T>>
 where
     T::Err: std::error::Error + Send + Sync + 'static,
 {
@@ -70,7 +73,7 @@ where
         })
         .transpose()
 }
-fn natural(row: &Row<'_>, column: &str) -> rusqlite::Result<u64> {
+fn natural(row: &Row<'_>, column: impl rusqlite::RowIndex) -> rusqlite::Result<u64> {
     let value: i64 = row.get(column)?;
     value.try_into().map_err(|e| {
         rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Integer, Box::new(e))
@@ -87,24 +90,26 @@ fn project(row: &Row<'_>) -> rusqlite::Result<Project> {
         archived: row.get("archived")?,
     })
 }
+// Keep the projection and decoder together. Resolving each column by name
+// scans the statement metadata for every field of every catalog row.
+const SESSION_FIELDS: &str = "s.id, s.project_id, s.parent_id, s.root_id, s.selected_branch_id,
+    s.name, s.title, s.config, s.origin, s.archived, s.revision, s.created_at, s.updated_at";
+
 fn session(row: &Row<'_>) -> rusqlite::Result<Session> {
     Ok(Session {
-        id: id(row, "id")?,
-        project_id: id(row, "project_id")?,
-        parent_id: optional_id(row, "parent_id")?,
-        root_id: id(row, "root_id")?,
-        selected_branch_id: id(row, "selected_branch_id")?,
-        name: row.get("name")?,
-        title: row.get("title")?,
-        config: decode(row.get("config")?)?,
-        archived: row.get("archived")?,
-        revision: natural(row, "revision")?,
-        origin: row
-            .get::<_, Option<String>>("origin")?
-            .map(decode)
-            .transpose()?,
-        created_at: row.get("created_at")?,
-        updated_at: row.get("updated_at")?,
+        id: id(row, 0)?,
+        project_id: id(row, 1)?,
+        parent_id: optional_id(row, 2)?,
+        root_id: id(row, 3)?,
+        selected_branch_id: id(row, 4)?,
+        name: row.get(5)?,
+        title: row.get(6)?,
+        config: decode(row.get(7)?)?,
+        origin: row.get::<_, Option<String>>(8)?.map(decode).transpose()?,
+        archived: row.get(9)?,
+        revision: natural(row, 10)?,
+        created_at: row.get(11)?,
+        updated_at: row.get(12)?,
     })
 }
 type Work = Box<dyn FnOnce(&mut Connection, &mut startup::Owners) + Send>;
@@ -512,7 +517,7 @@ fn get_project(c: &Connection, id: ProjectId) -> Result<Project> {
 }
 fn get_session(c: &Connection, id: SessionId) -> Result<Session> {
     c.query_row(
-        "SELECT * FROM sessions WHERE id=?1",
+        &format!("SELECT {SESSION_FIELDS} FROM sessions s WHERE id=?1"),
         [id.to_string()],
         session,
     )

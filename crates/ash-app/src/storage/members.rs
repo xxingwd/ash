@@ -1,5 +1,9 @@
 //! Member projections exist only while someone is watching the group.
-use super::{collaboration, db, get_session, session::summary, LiveControl, Result};
+use super::{
+    collaboration, db, get_session,
+    session::summary::{self, FIELDS},
+    LiveControl, Result, SESSION_FIELDS,
+};
 use crate::{session::SessionOwner, session_publication::SessionSummary};
 use ash_core::{ProjectId, SessionId};
 use rusqlite::Connection;
@@ -17,8 +21,7 @@ pub(super) fn read(
     project: ProjectId,
     flags: &LiveControl,
 ) -> Result<Vec<Arc<SessionSummary>>> {
-    let fields = summary::FIELDS;
-    let mut stmt=c.prepare_cached(&format!("SELECT {fields}, imported.child_id IS NOT NULL AS imported
+    let mut stmt=c.prepare_cached(&format!("SELECT {SESSION_FIELDS}, {FIELDS}, imported.child_id IS NOT NULL AS imported
         FROM sessions s JOIN branches b ON b.id=s.selected_branch_id AND b.session_id=s.id
         LEFT JOIN imported_agent_creations imported ON imported.child_id=s.id AND imported.parent_id=?1
         WHERE s.root_id=?1 AND s.project_id=?2 AND NOT s.archived
