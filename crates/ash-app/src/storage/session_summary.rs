@@ -150,18 +150,26 @@ pub(in crate::storage) fn stored(c: &Connection, id: SessionId) -> Result<Arc<Se
     from_row(row, session(row).map_err(db)?, None, false, last.as_deref())
 }
 
-pub(in crate::storage) fn member(
+pub(in crate::storage) fn messages<'a>(
+    owners: &'a HashMap<SessionId, super::SessionOwner>,
+) -> impl Fn(SessionId) -> Option<&'a MessageText> {
+    |id| {
+        owners
+            .get(&id)
+            .and_then(|owner| owner.publication.latest_message())
+    }
+}
+
+pub(in crate::storage) fn member<'a>(
     row: &Row<'_>,
-    owners: &HashMap<SessionId, super::SessionOwner>,
+    latest: impl FnOnce(SessionId) -> Option<&'a MessageText>,
     flags: &LiveControl,
 ) -> Result<Option<Arc<SessionSummary>>> {
     let session = session(row).map_err(db)?;
     if !collaboration::member_config(&session, row.get("imported").map_err(db)?) {
         return Ok(None);
     }
-    let live = owners
-        .get(&session.id)
-        .and_then(|owner| owner.publication.latest_message());
+    let live = latest(session.id);
     let stopping = flags.is_stopping(&session);
     let last_result: Option<String> = row.get("last_result").map_err(db)?;
     from_row(row, session, live, stopping, last_result.as_deref()).map(Some)

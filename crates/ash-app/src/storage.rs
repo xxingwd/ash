@@ -163,7 +163,45 @@ enum Database {
     Memory,
 }
 
+// Keep the directory locked until the SQLite snapshot closes, including on cancellation.
+struct Reader {
+    connection: Connection,
+    _directory: tokio::sync::OwnedRwLockReadGuard<Option<ash_migrate::LockedDirectory>>,
+}
+
 impl Database {
+    fn is_file(&self) -> bool {
+        matches!(self, Self::File { .. })
+    }
+
+    fn reader(&self) -> Result<Reader> {
+        let (directory, preview) = match self {
+            Self::File {
+                directory,
+                preview_root,
+            } => (directory, preview_root.is_some()),
+            #[cfg(any(test, feature = "session-test-fixture"))]
+            Self::Memory => return Err(AppError::StorageUnavailable.into()),
+        };
+        // Only shutdown takes the exclusive guard.
+        let access = directory
+            .clone()
+            .try_read_owned()
+            .map_err(|_| AppError::StorageUnavailable)?;
+        let directory = access.as_ref().ok_or(AppError::StorageUnavailable)?;
+        let connection = if preview {
+            flat_preview::open_reader(directory)?
+        } else {
+            directory.open_read_only().map_err(db)?
+        };
+        connection.busy_timeout(BUSY_TIMEOUT).map_err(db)?;
+        connection.execute_batch("BEGIN").map_err(db)?;
+        Ok(Reader {
+            connection,
+            _directory: access,
+        })
+    }
+
     fn workspace_root(&self) -> Result<Option<PathBuf>> {
         match self {
             Self::File {
@@ -293,28 +331,13 @@ impl Store {
         &self,
         work: impl FnOnce(&Connection) -> Result<T> + Send + 'static,
     ) -> Result<T> {
-        let (directory, preview) = match &self.database {
-            Database::File {
-                directory,
-                preview_root,
-            } => (directory, preview_root.is_some()),
-            #[cfg(any(test, feature = "session-test-fixture"))]
-            Database::Memory => return self.call(move |c| work(c)).await,
-        };
-        let access = directory.clone().read_owned().await;
-        tokio::task::spawn_blocking(move || {
-            let directory = access.as_ref().ok_or(AppError::StorageUnavailable)?;
-            let mut connection = if preview {
-                flat_preview::open_reader(directory)?
-            } else {
-                directory.open_read_only().map_err(db)?
-            };
-            connection.busy_timeout(BUSY_TIMEOUT).map_err(db)?;
-            let snapshot = connection.transaction().map_err(db)?;
-            work(&snapshot)
-        })
-        .await
-        .map_err(db)?
+        if !self.database.is_file() {
+            return self.call(move |c| work(c)).await;
+        }
+        let database = self.database.clone();
+        tokio::task::spawn_blocking(move || work(&database.reader()?.connection))
+            .await
+            .map_err(db)?
     }
     pub async fn call<T: Send + 'static>(
         &self,

@@ -2,9 +2,7 @@
 use super::{catalog, db, LiveControl, Result, Store};
 use crate::{
     session::SessionOwner,
-    session_publication::{
-        BranchScope, CatalogPublication, OpeningCatalog, SessionSummary, TaskSummary,
-    },
+    session_publication::{BranchScope, CatalogPublication, SessionSummary, TaskSummary},
 };
 use ash_core::{AppError, SessionId};
 use rusqlite::{Connection, OptionalExtension};
@@ -18,8 +16,9 @@ type Work = Box<dyn FnOnce(&mut Connection, &mut Writer) + Send>;
 pub(super) enum Job {
     Run(Work),
     OpenCatalog {
-        control: Arc<parking_lot::RwLock<LiveControl>>,
-        reply: oneshot::Sender<Result<OpeningCatalog>>,
+        store: Box<Store>,
+        runtime: tokio::runtime::Handle,
+        reply: catalog::Reply,
     },
     Close(oneshot::Sender<()>),
 }
@@ -31,31 +30,23 @@ pub(super) fn run_jobs(
     let mut next = None;
     loop {
         match next.take().or_else(|| receiver.blocking_recv()) {
-            Some(Job::OpenCatalog { control, reply }) => {
-                let flags = control.read();
-                if flags.shutdown {
-                    let _ = reply.send(Err(AppError::StorageUnavailable.into()));
-                    continue;
+            Some(Job::OpenCatalog {
+                store,
+                runtime,
+                reply,
+            }) => {
+                // Never pass an intervening write or wait for more opens.
+                let mut replies = vec![reply];
+                for _ in 0..receiver.len() {
+                    let Ok(job) = receiver.try_recv() else { break };
+                    let Job::OpenCatalog { reply, .. } = job else {
+                        next = Some(job);
+                        break;
+                    };
+                    replies.push(reply);
                 }
-                let opening = catalog::open(connection, &mut writer, &flags);
-                // Only adjacent opens share this cut. Never look past a write or
-                // wait for another request while holding the stop barrier.
-                if let Ok(first) = &opening {
-                    for _ in 0..receiver.len() {
-                        let Ok(job) = receiver.try_recv() else { break };
-                        let Job::OpenCatalog { reply, .. } = job else {
-                            next = Some(job);
-                            break;
-                        };
-                        let result = writer.catalog().and_then(|catalog| {
-                            catalog.reopen(first.snapshot()).map_err(Into::into)
-                        });
-                        let _ = reply.send(result);
-                    }
-                }
-                drop(flags);
-                writer.flush(connection, &control);
-                let _ = reply.send(opening);
+                catalog::open(connection, &mut writer, &store, runtime, replies);
+                writer.flush(connection, &store.control);
             }
             Some(Job::Run(work)) => {
                 work(connection, &mut writer);

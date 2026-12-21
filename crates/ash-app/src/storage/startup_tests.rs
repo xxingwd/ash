@@ -643,7 +643,7 @@ async fn catalog_shares_two_queries_across_adjacent_opens_and_stops_at_a_write()
     let (initial, reads) = count_reads(&store, store.open_catalog()).await;
     let initial = initial.unwrap();
     assert_eq!(reads, 2);
-    drop(initial);
+    // Keep the original subscription alive to exercise shared WAL reads.
     // Hold the writer until both opens, the edit and a third open are queued.
     let (resume, paused) = std::sync::mpsc::channel();
     let (barrier, first, second, write, third, ()) = tokio::join!(biased;
@@ -655,6 +655,7 @@ async fn catalog_shares_two_queries_across_adjacent_opens_and_stops_at_a_write()
         async { resume.send(()).unwrap() },
     );
     barrier.unwrap();
+    drop(initial);
     write.unwrap();
     let (first, second, third) = (first.unwrap(), second.unwrap(), third.unwrap());
     assert_ne!(first.snapshot().watch_id, second.snapshot().watch_id);
@@ -696,6 +697,221 @@ async fn catalog_shares_two_queries_across_adjacent_opens_and_stops_at_a_write()
                 .is_err()
         );
     }
+    store.close().await.unwrap();
+}
+
+// Saturate this test's blocking pool. The writer must commit independently,
+// while the catalog's pinned SQLite snapshot waits to read its sessions.
+fn with_paused_reader(test: impl AsyncFnOnce(std::sync::mpsc::Sender<()>)) {
+    tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let (release, hold) = std::sync::mpsc::channel();
+            let blocked = tokio::task::spawn_blocking(move || {
+                hold.recv_timeout(Duration::from_secs(10)).unwrap();
+            });
+            test(release).await;
+            blocked.await.unwrap();
+        });
+}
+
+#[test]
+fn reconnect_preserves_the_cut_after_the_last_old_window_closes() {
+    use crate::session_publication::{CatalogEvent, Delivery};
+    with_paused_reader(async |release| {
+        let (_dir, store, id) = catalog_fixture(1).await;
+        store.initialize_host("fixture/model".into()).await.unwrap();
+        let old = store.open_catalog().await.unwrap();
+        let (a, b, ()) = tokio::join!(biased;
+            store.open_catalog(),
+            store.open_catalog(),
+            async {
+                // Pass registration on the writer before the old receiver closes.
+                store.call(|_| Ok(())).await.unwrap();
+                drop(old);
+                store.rename_session(id, "edited".into(), 0, None).await.unwrap();
+                store.archive_session(id, true, 1).await.unwrap();
+                release.send(()).unwrap();
+            }
+        );
+        let (a, b) = (a.unwrap(), b.unwrap());
+        for opening in [a, b] {
+            let row = &opening.snapshot().sessions[0].session;
+            assert_eq!(row.revision, 0);
+            assert!(!row.archived);
+            let mut watch = opening.start_after_snapshot();
+            for seq in [1, 2] {
+                let Some(Delivery::Batch(batch)) =
+                    tokio::time::timeout(Duration::from_secs(1), watch.recv())
+                        .await
+                        .unwrap()
+                else {
+                    panic!("lost catalog change")
+                };
+                assert_eq!(batch.seq, seq);
+                let CatalogEvent::SessionsUpdated { sessions, removed } = &batch.events[0] else {
+                    panic!("expected a session update");
+                };
+                if seq == 1 {
+                    assert_eq!(sessions[0].session.title.as_deref(), Some("edited"));
+                } else {
+                    assert_eq!(removed, &[id]);
+                }
+            }
+        }
+        assert!(store
+            .open_catalog()
+            .await
+            .unwrap()
+            .snapshot()
+            .sessions
+            .is_empty());
+        store.close().await.unwrap();
+    });
+}
+
+#[test]
+fn reconnect_uses_live_text_and_stop_state_from_registration() {
+    use crate::session_publication::SessionStatus;
+    with_paused_reader(async |release| {
+        let (_dir, store, id) = catalog_fixture(1).await;
+        store.initialize_host("fixture/model".into()).await.unwrap();
+        let old = store.open_catalog().await.unwrap();
+        let scope = crate::storage::session_access::scope(&old.snapshot().sessions[0].session);
+        let output = ItemId::new();
+        let execution = store
+            .with_session(scope, move |c, owner| {
+                let input = ItemId::new();
+                owner.send_text(c, scope, input, ash_core::InputMode::Followup, "hello")?;
+                let (execution, claimed) = owner.start_authorized(c, scope, input)?;
+                owner.accept_engine_input(c, execution, claimed.position)?;
+                owner.start_assistant_text(c, execution, output, "before")?;
+                Ok(execution)
+            })
+            .await
+            .unwrap();
+        store.control.write().scopes.insert(id);
+        let (opening, ()) = tokio::join!(biased;
+            store.open_catalog(),
+            async {
+                store.with_session(scope, move |_, owner| {
+                    owner.append_assistant_delta(execution, output, 6, " after")
+                }).await.unwrap();
+                store.control.write().scopes.remove(&id);
+                release.send(()).unwrap();
+            }
+        );
+        let before = opening.unwrap();
+        let after = store.open_catalog().await.unwrap();
+        for (opening, status, expected) in [
+            (before, SessionStatus::Stopping, "before"),
+            (after, SessionStatus::Running, "before after"),
+        ] {
+            let summary = &opening.snapshot().sessions[0];
+            assert_eq!(summary.status, status);
+            assert!(matches!(&summary.current_step, Some(crate::StepPreview {
+                    body: crate::StepPreviewBody::Text { text }, ..
+                }) if text == expected));
+        }
+        store.close().await.unwrap();
+    });
+}
+
+#[test]
+fn reconnect_rejects_an_overflowed_mailbox_and_can_start_again() {
+    with_paused_reader(async |release| {
+        let (_dir, store, id) = catalog_fixture(1).await;
+        store.initialize_host("fixture/model".into()).await.unwrap();
+        let old = store.open_catalog().await.unwrap();
+        let (opening, ()) = tokio::join!(biased;
+            store.open_catalog(),
+            async {
+                // Pass registration on the writer before the old receiver closes.
+                store.call(|_| Ok(())).await.unwrap();
+                drop(old);
+                for revision in 0..17 {
+                    store.rename_session(id, revision.to_string(), revision, None).await.unwrap();
+                }
+                release.send(()).unwrap();
+            }
+        );
+        assert!(matches!(opening, Err(AshError::App(AppError::Overloaded))));
+        let fresh = store.open_catalog().await.unwrap();
+        assert_eq!(fresh.snapshot().sessions[0].session.revision, 17);
+        store.close().await.unwrap();
+    });
+}
+
+#[test]
+fn shutdown_rejects_a_reconnect_waiting_to_read_its_sessions() {
+    with_paused_reader(async |release| {
+        let (_dir, store, _) = catalog_fixture(1).await;
+        store.initialize_host("fixture/model".into()).await.unwrap();
+        let _old = store.open_catalog().await.unwrap();
+        let (opening, closed, ()) = tokio::join!(biased;
+            store.open_catalog(),
+            async {
+                store.call(|_| Ok(())).await.unwrap();
+                store.close().await
+            },
+            async {
+                store.sender.closed().await;
+                release.send(()).unwrap();
+            }
+        );
+        assert!(matches!(
+            opening,
+            Err(AshError::App(AppError::StorageUnavailable))
+        ));
+        closed.unwrap();
+    });
+}
+
+#[tokio::test]
+async fn failed_reconnect_releases_its_watch_without_invalidating_the_original() {
+    let (_dir, store, id) = catalog_fixture(1).await;
+    store.initialize_host("fixture/model".into()).await.unwrap();
+    let mut old = store.open_catalog().await.unwrap().start_after_snapshot();
+    let usage = store
+        .call(|c| {
+            let usage: String = c
+                .query_row("SELECT usage FROM sessions", [], |r| r.get(0))
+                .map_err(db)?;
+            c.execute("UPDATE sessions SET usage='{}'", [])
+                .map_err(db)?;
+            Ok(usage)
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        store.open_catalog().await,
+        Err(AshError::Storage(_))
+    ));
+    store
+        .call(move |c| {
+            c.execute("UPDATE sessions SET usage=?1", [usage])
+                .map_err(db)
+        })
+        .await
+        .unwrap();
+    store
+        .rename_session(id, "ok".into(), 0, None)
+        .await
+        .unwrap();
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(1), old.recv())
+            .await
+            .unwrap(),
+        Some(crate::session_publication::Delivery::Batch(_))
+    ));
+    drop(old);
+    assert!(!store
+        .writer_call(|_, writer| Ok(writer.catalog()?.observed()))
+        .await
+        .unwrap());
     store.close().await.unwrap();
 }
 

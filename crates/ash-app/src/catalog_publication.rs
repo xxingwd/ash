@@ -33,10 +33,63 @@ pub struct CatalogSnapshot {
 
 pub struct OpeningCatalog {
     snapshot: CatalogSnapshot,
-    pub(crate) stream: Watch<CatalogEvent>,
+    stream: Watch<CatalogEvent>,
+}
+
+impl Watch<CatalogEvent> {
+    pub(crate) fn id(&self) -> WatchId {
+        self.watch_id
+    }
+}
+
+impl CatalogSnapshot {
+    pub(crate) fn new(
+        watch_id: WatchId,
+        projects: Vec<Project>,
+        sessions: Vec<Arc<SessionSummary>>,
+        bots: Vec<Arc<SessionSummary>>,
+    ) -> Result<Self> {
+        let bytes = sessions
+            .iter()
+            .chain(&bots)
+            .map(|row| RECORD_BYTES + row.bytes())
+            .sum::<usize>()
+            + projects
+                .iter()
+                .map(|p| {
+                    RECORD_BYTES
+                        + p.directory.as_os_str().len()
+                        + p.name.as_ref().map_or(0, String::len)
+                })
+                .sum::<usize>();
+        if bytes > MAX_CATALOG_BYTES {
+            return Err(AppError::PayloadTooLarge);
+        }
+        Ok(Self {
+            watch_id,
+            projects: projects.into(),
+            sessions: sessions.into(),
+            bots: bots.into(),
+        })
+    }
 }
 
 impl OpeningCatalog {
+    pub(crate) fn new(snapshot: &CatalogSnapshot, stream: Watch<CatalogEvent>) -> Result<Self> {
+        match *stream.closed.borrow() {
+            Some(CloseReason::Overloaded) => return Err(AppError::Overloaded),
+            Some(_) => return Err(AppError::StorageUnavailable),
+            None => {}
+        }
+        Ok(Self {
+            snapshot: CatalogSnapshot {
+                watch_id: stream.watch_id,
+                ..snapshot.clone()
+            },
+            stream,
+        })
+    }
+
     pub fn snapshot(&self) -> &CatalogSnapshot {
         &self.snapshot
     }
@@ -66,64 +119,18 @@ impl CatalogPublication {
         }
     }
 
-    pub(crate) fn open(
-        &mut self,
-        projects: Vec<Project>,
-        sessions: Vec<Arc<SessionSummary>>,
-        bots: Vec<Arc<SessionSummary>>,
-    ) -> Result<OpeningCatalog> {
-        self.check_valid()?;
-        let bytes = sessions
-            .iter()
-            .chain(&bots)
-            .map(|row| RECORD_BYTES + row.bytes())
-            .sum::<usize>()
-            + projects
-                .iter()
-                .map(|p| {
-                    RECORD_BYTES
-                        + p.directory.as_os_str().len()
-                        + p.name.as_ref().map_or(0, String::len)
-                })
-                .sum::<usize>();
-        if bytes > MAX_CATALOG_BYTES {
-            return Err(AppError::PayloadTooLarge);
-        }
-        let stream = self.subscribe(&sessions, &bots)?;
-        Ok(OpeningCatalog {
-            snapshot: CatalogSnapshot {
-                watch_id: stream.watch_id,
-                projects: projects.into(),
-                sessions: sessions.into(),
-                bots: bots.into(),
-            },
-            stream,
-        })
+    pub(crate) fn observed(&self) -> bool {
+        !self.watches.is_empty()
     }
 
-    pub(crate) fn reopen(&mut self, snapshot: &CatalogSnapshot) -> Result<OpeningCatalog> {
+    pub(crate) fn subscribe(&mut self) -> Result<Watch<CatalogEvent>> {
         self.check_valid()?;
-        let stream = self.subscribe(&snapshot.sessions, &snapshot.bots)?;
-        Ok(OpeningCatalog {
-            snapshot: CatalogSnapshot {
-                watch_id: stream.watch_id,
-                ..snapshot.clone()
-            },
-            stream,
-        })
+        register(&mut self.watches)
     }
 
-    fn subscribe(
-        &mut self,
-        sessions: &[Arc<SessionSummary>],
-        bots: &[Arc<SessionSummary>],
-    ) -> Result<Watch<CatalogEvent>> {
-        let stream = register(&mut self.watches)?;
-        if self.watches.len() == 1 {
-            self.visible = sessions.iter().map(|r| r.session.id).collect();
-            self.bots = bots.iter().map(|r| r.session.id).collect();
-        }
-        Ok(stream)
+    pub(crate) fn seed(&mut self, snapshot: &CatalogSnapshot) {
+        self.visible = snapshot.sessions.iter().map(|r| r.session.id).collect();
+        self.bots = snapshot.bots.iter().map(|r| r.session.id).collect();
     }
 
     pub(crate) fn created(&mut self, session: &crate::Session) {

@@ -28,7 +28,7 @@ pub(super) fn read(
         .map_err(db)?;
     let mut group = Vec::new();
     while let Some(row) = query.next().map_err(db)? {
-        if let Some(summary) = summary::member(row, owners, flags)? {
+        if let Some(summary) = summary::member(row, summary::messages(owners), flags)? {
             group.push(summary);
         }
     }

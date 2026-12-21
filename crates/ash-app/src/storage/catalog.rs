@@ -6,8 +6,11 @@ use super::{
     Result,
 };
 use crate::{
-    session::SessionOwner, session_publication::SessionSummary, Project, Session,
-    SessionArchiveTarget,
+    session::summary,
+    session_publication::{
+        CatalogEvent, CatalogSnapshot, MessageText, OpeningCatalog, SessionSummary, Watch, WatchId,
+    },
+    Project, Session, SessionArchiveTarget,
 };
 use ash_core::{AppError, AshError, ModelId, ProjectId, SessionId};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
@@ -105,16 +108,13 @@ enum Range {
     Project(ProjectId),
 }
 
-fn rows(
+fn rows<'a>(
     c: &Connection,
-    owners: &HashMap<SessionId, SessionOwner>,
+    latest: impl Fn(SessionId) -> Option<&'a MessageText>,
     flags: &LiveControl,
     range: Range,
 ) -> Result<Rows> {
-    use super::{
-        session::summary::{self, FIELDS},
-        SESSION_FIELDS,
-    };
+    use super::{session::summary::FIELDS, SESSION_FIELDS};
     let (filter, value) = match range {
         Range::All => ("1", None),
         Range::Root(id) => ("s.root_id=?1", Some(id.to_string())),
@@ -143,7 +143,7 @@ fn rows(
     while let Some(row) = query.next().map_err(db)? {
         #[cfg(test)]
         let row_started = std::time::Instant::now();
-        let Some(summary) = summary::member(row, owners, flags)? else {
+        let Some(summary) = summary::member(row, &latest, flags)? else {
             continue;
         };
         if row.get::<_, bool>("is_bot").map_err(db)? {
@@ -175,16 +175,127 @@ fn rows(
     Ok(rows)
 }
 
+pub(super) type Reply = tokio::sync::oneshot::Sender<Result<OpeningCatalog>>;
+type Subscriber = (Reply, Watch<CatalogEvent>);
+
 pub(super) fn open(
     c: &Connection,
-    owners: &mut super::writer::Writer,
+    writer: &mut super::writer::Writer,
+    store: &super::Store,
+    runtime: tokio::runtime::Handle,
+    replies: Vec<Reply>,
+) {
+    let flags = store.control.read();
+    if flags.shutdown {
+        return unavailable(replies);
+    }
+    let Ok((owners, catalog)) = writer.sessions_and_catalog() else {
+        return unavailable(replies);
+    };
+    let observed = catalog.observed();
+    let mut waiting = Vec::new();
+    for reply in replies.into_iter().filter(|reply| !reply.is_closed()) {
+        match catalog.subscribe() {
+            Ok(mut stream) => {
+                store.release_on_drop(&mut stream);
+                waiting.push((reply, stream));
+            }
+            Err(error) => {
+                let _ = reply.send(Err(error.into()));
+            }
+        }
+    }
+    let Some((_, first)) = waiting.first() else {
+        return;
+    };
+    let watch_id = first.id();
+
+    // The first observer seeds routing before the writer accepts any changes.
+    if !observed || !store.database.is_file() {
+        let result = projects(c).and_then(|projects| {
+            snapshot(
+                c,
+                projects,
+                summary::messages(&owners.active),
+                &flags,
+                watch_id,
+            )
+        });
+        if let Ok(snapshot) = &result {
+            catalog.seed(snapshot);
+        }
+        deliver(waiting, result);
+        return;
+    }
+
+    // BEGIN is deferred. Reading projects pins the WAL snapshot before the
+    // writer can publish any later commits to the new mailboxes.
+    let reader = match store.database.reader() {
+        Ok(reader) => reader,
+        Err(error) => return deliver(waiting, Err(error)),
+    };
+    let projects = match projects(&reader.connection) {
+        Ok(projects) => projects,
+        Err(error) => return deliver(waiting, Err(error)),
+    };
+    let live: HashMap<_, _> = owners
+        .active
+        .iter()
+        .filter_map(|(&id, owner)| Some((id, owner.publication.latest_message()?.clone())))
+        .collect();
+    let stopping = LiveControl {
+        scopes: flags.scopes.clone(),
+        ..Default::default()
+    };
+    let shutdown = store.shutdown.clone();
+    runtime.spawn_blocking(move || {
+        if waiting.iter().all(|(reply, _)| reply.is_closed()) {
+            return;
+        }
+        let result = snapshot(
+            &reader.connection,
+            projects,
+            |id| live.get(&id),
+            &stopping,
+            watch_id,
+        );
+        drop(reader);
+        if shutdown.is_cancelled() {
+            return unavailable(waiting.into_iter().map(|(reply, _)| reply));
+        }
+        deliver(waiting, result);
+    });
+}
+
+fn snapshot<'a>(
+    c: &Connection,
+    projects: Vec<Project>,
+    latest: impl Fn(SessionId) -> Option<&'a MessageText>,
     flags: &LiveControl,
-) -> Result<crate::session_publication::OpeningCatalog> {
-    let (owners, catalog) = owners.sessions_and_catalog()?;
-    let projects = projects(c)?;
-    let rows = rows(c, &owners.active, flags, Range::All)?;
-    let opening = catalog.open(projects, rows.sessions, rows.bots)?;
-    Ok(opening)
+    watch_id: WatchId,
+) -> Result<CatalogSnapshot> {
+    let rows = rows(c, latest, flags, Range::All)?;
+    CatalogSnapshot::new(watch_id, projects, rows.sessions, rows.bots).map_err(Into::into)
+}
+
+fn unavailable(replies: impl IntoIterator<Item = Reply>) {
+    for reply in replies {
+        let _ = reply.send(Err(AppError::StorageUnavailable.into()));
+    }
+}
+
+fn deliver(waiting: Vec<Subscriber>, result: Result<CatalogSnapshot>) {
+    let result = result.map_err(Arc::new);
+    for (reply, stream) in waiting {
+        let opening = match &result {
+            Ok(snapshot) => OpeningCatalog::new(snapshot, stream).map_err(Into::into),
+            Err(error) => Err(match error.as_ref() {
+                AshError::App(e) => (*e).into(),
+                _ => db(error.clone()),
+            }),
+        };
+        let _ = reply.send(opening);
+    }
 }
 
 pub(super) fn register(
@@ -353,18 +464,17 @@ impl Changes {
 }
 
 impl super::Store {
-    pub(crate) async fn open_catalog(&self) -> Result<crate::session_publication::OpeningCatalog> {
+    pub(crate) async fn open_catalog(&self) -> Result<OpeningCatalog> {
         let (reply, result) = tokio::sync::oneshot::channel();
         self.sender
             .send(super::Job::OpenCatalog {
-                control: self.control.clone(),
+                store: Box::new(self.clone()),
+                runtime: tokio::runtime::Handle::current(),
                 reply,
             })
             .await
             .map_err(|_| AppError::StorageUnavailable)?;
-        let mut opening = result.await.map_err(|_| AppError::StorageUnavailable)??;
-        self.release_on_drop(&mut opening.stream);
-        Ok(opening)
+        result.await.map_err(|_| AppError::StorageUnavailable)?
     }
 
     async fn mutate_catalog<T: Send + 'static>(
@@ -424,7 +534,7 @@ impl super::Store {
                         )?;
                     } else {
                         added =
-                            rows(&tx, &owners.active, &flags, Range::Project(project))?.sessions;
+                            rows(&tx, summary::messages(&owners.active), &flags, Range::Project(project))?.sessions;
                     }
                 } else if changed.archives_invalidated {
                     for &(root, _) in &changed.metadata {
@@ -437,7 +547,7 @@ impl super::Store {
                             )?);
                         } else {
                             added.extend(
-                                rows(&tx, &owners.active, &flags, Range::Root(root))?.sessions,
+                                rows(&tx, summary::messages(&owners.active), &flags, Range::Root(root))?.sessions,
                             );
                         }
                     }
