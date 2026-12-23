@@ -1625,7 +1625,6 @@ async fn large_input_wire_allowance_keeps_both_byte_and_token_admission() {
                 cancellation: CancellationToken::new(),
                 limits: Limits {
                     models: Arc::new(Semaphore::new(1)),
-                    tools: Arc::new(Semaphore::new(1)),
                 },
             },
         ));

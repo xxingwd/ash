@@ -3,7 +3,7 @@ pub use super::RpcSender;
 use super::{
     business, parse, revision, submission_error, value, Archive, ArchiveBatch, ChildDefaultModel,
     DefaultModel, Empty, ExecutionTarget, ProjectCreate, ProjectParam, ProjectRename,
-    ProjectReorder, RenameSession, Revision, Root, SessionModel, SessionParam,
+    ProjectReorder, RenameSession, Revision, Root, SessionModel, SessionParam, TerminalParam,
 };
 use ash_app::{
     session::{
@@ -93,9 +93,7 @@ impl<'a> From<&'a Submission> for Submitted<'a> {
 enum Source {
     User,
     Assistant,
-    Agent {
-        source: app::AgentReference,
-    },
+    Agent(app::AgentReference),
     AgentFinished {
         session_id: SessionId,
         execution_id: app::ExecutionId,
@@ -111,7 +109,7 @@ impl From<app::InputSource> for Source {
     fn from(source: app::InputSource) -> Self {
         match source {
             app::InputSource::User => Self::User,
-            app::InputSource::Agent { source } => Self::Agent { source },
+            app::InputSource::Agent { source } => Self::Agent(source),
             app::InputSource::AgentFinished { report } => Self::AgentFinished {
                 session_id: report.session_id,
                 execution_id: report.execution_id,
@@ -133,7 +131,6 @@ struct MessageFields<'a> {
     source: Source,
     content: std::borrow::Cow<'a, [ash_app::MessageContentView]>,
     submission: Option<Submitted<'a>>,
-    reply_to: (), // Agent provenance is not a reply target.
 }
 
 impl<'a> MessageFields<'a> {
@@ -146,7 +143,6 @@ impl<'a> MessageFields<'a> {
             source,
             content: content.into(),
             submission: submission.map(Into::into),
-            reply_to: (),
         }
     }
 }
@@ -188,7 +184,7 @@ impl<'a> Message<'a> {
         let (source, submission, incomplete) = match &message.source {
             app::MessageSource::User { submission } => (Source::User, Some(submission), None),
             app::MessageSource::Agent { source, submission } => {
-                (Source::Agent { source: *source }, Some(submission), None)
+                (Source::Agent(*source), Some(submission), None)
             }
             app::MessageSource::AgentFinished { report, submission } => (
                 Source::from(app::InputSource::AgentFinished { report: *report }),
@@ -632,17 +628,31 @@ struct Context {
     position: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     break_before: Option<bool>,
-    text: &'static str,
+    text: String,
 }
 
 impl From<&app::ContextItem> for Context {
     fn from(item: &app::ContextItem) -> Self {
+        use app::ContextChange;
+        let labels = item
+            .changes
+            .iter()
+            .map(|change| match change {
+                ContextChange::InstructionsUpdated => "项目指令已更新",
+                ContextChange::InstructionsRemoved => "项目指令已移除",
+                ContextChange::SkillsUpdated => "技能已更新",
+                ContextChange::McpUpdated => "MCP 服务已更新",
+                ContextChange::EnvironmentUpdated => "运行环境已更新",
+                ContextChange::TerminalUpdated => "终端配置已更新",
+                ContextChange::ExtensionUpdated => "扩展上下文已更新",
+            })
+            .collect::<Vec<_>>();
         Self {
             kind: "context",
             id: item.id,
             position: item.position.to_string(),
             break_before: item.break_before.then_some(true),
-            text: item.text(),
+            text: labels.join("，"),
         }
     }
 }
@@ -706,7 +716,6 @@ struct Tool<'a> {
     phase: ToolPhase,
     preview: &'a str,
     resource: Option<crate::dto::ToolResource>,
-    waiting_for_agent: bool,
 }
 
 impl<'a> Tool<'a> {
@@ -721,7 +730,6 @@ impl<'a> Tool<'a> {
             phase,
             preview: &item.preview,
             resource: None,
-            waiting_for_agent: false,
         }
     }
     fn live(tool: &'a app::LiveTool) -> Self {
@@ -824,8 +832,6 @@ enum Event<'a> {
         item_id: ItemId,
         phase: ActiveToolPhase,
         preview: &'a str,
-        resource: (),
-        waiting_for_agent: bool,
     },
     #[serde(rename = "tool.ended")]
     ToolEnded { item: Tool<'a> },
@@ -898,8 +904,6 @@ impl<'a> TryFrom<&'a app::Event> for Event<'a> {
                 item_id: tool.item.id,
                 phase: tool.phase.into(),
                 preview: &tool.item.preview,
-                resource: (),
-                waiting_for_agent: false,
             },
             app::Event::ToolEnded(tool) => Self::ToolEnded {
                 item: Tool::confirmed(tool),
@@ -1014,14 +1018,14 @@ enum CatalogEvent<'a> {
 }
 
 pub(super) enum Opening {
-    Session(app::OpeningWatch, bool),
+    Session(app::OpeningWatch),
     Catalog(app::OpeningCatalog),
 }
 
 impl Opening {
     pub(super) fn id(&self) -> app::WatchId {
         match self {
-            Self::Session(watch, _) => watch.snapshot().watch_id,
+            Self::Session(watch) => watch.snapshot().watch_id,
             Self::Catalog(watch) => watch.snapshot().watch_id,
         }
     }
@@ -1155,17 +1159,7 @@ pub(super) async fn handle(
     app: &ash_app::App,
     method: &str,
     params: jsonrpc_core::Params,
-    trusted_host: bool,
 ) -> Result<(serde_json::Value, Option<Opening>), jsonrpc_core::Error> {
-    if trusted_host
-        && matches!(
-            method,
-            "model/defaults" | "model/setDefault" | "model/setChildDefault"
-        )
-        && !app.settings_enabled()
-    {
-        return Err(business(AppError::Forbidden.into()));
-    }
     match method {
         "project/create" => {
             let p: ProjectCreate = parse(params)?;
@@ -1275,20 +1269,47 @@ pub(super) async fn handle(
                 None,
             ))
         }
+        "terminal/list" => {
+            let p: ProjectParam = parse(params)?;
+            let tabs = app.terminals(p.project_id).await.map_err(business)?;
+            Ok((
+                value(
+                    tabs.into_iter()
+                        .map(super::dto::Terminal::from)
+                        .collect::<Vec<_>>(),
+                )?,
+                None,
+            ))
+        }
+        "terminal/create" => {
+            let p: TerminalParam = parse(params)?;
+            let tab = app
+                .create_terminal(p.project_id, p.terminal_id)
+                .await
+                .map_err(business)?;
+            Ok((value(super::dto::Terminal::from(tab))?, None))
+        }
+        "terminal/stop" => {
+            let p: TerminalParam = parse(params)?;
+            app.stop_terminal(p.project_id, p.terminal_id)
+                .await
+                .map_err(business)?;
+            Ok((serde_json::Value::Null, None))
+        }
         "model/list" => {
             let _: Empty = parse(params)?;
             Ok((value(app.list_models().await.map_err(business)?)?, None))
         }
-        "model/defaults" if trusted_host => {
+        "model/defaults" => {
             let _: Empty = parse(params)?;
             Ok((value(app.model_defaults().await.map_err(business)?)?, None))
         }
-        "model/setDefault" if trusted_host => {
+        "model/setDefault" => {
             let p: DefaultModel = parse(params)?;
             app.set_default_model(p.model).await.map_err(business)?;
             Ok((serde_json::Value::Null, None))
         }
-        "model/setChildDefault" if trusted_host => {
+        "model/setChildDefault" => {
             let p: ChildDefaultModel = parse(params)?;
             app.set_child_default_model(p.model)
                 .await
@@ -1466,7 +1487,7 @@ pub(super) async fn handle(
                 }
                 Ok((
                     value(Snapshot::from(opening.snapshot()))?,
-                    Some(Opening::Session(opening, trusted_host)),
+                    Some(Opening::Session(opening)),
                 ))
             }
         },
@@ -1582,7 +1603,7 @@ pub(super) async fn handle(
                 )
                 .await
                 .map_err(business)?;
-            Ok((history_result_for(&page, trusted_host)?, None))
+            Ok((history_result(&page)?, None))
         }
         _ => Err(jsonrpc_core::Error::method_not_found()),
     }
@@ -1602,7 +1623,7 @@ pub fn start(
     match sender.try_emit(&response) {
         Ok(()) if ok => Ok(Some(Pump::after_response(
             sender.clone(),
-            Opening::Session(opening, false),
+            Opening::Session(opening),
         ))),
         Ok(()) => Ok(None),
         Err(AppError::PayloadTooLarge) => {
@@ -1625,16 +1646,14 @@ pub struct Pump {
 }
 
 enum PumpWatch {
-    Session(app::Watch, bool),
+    Session(app::Watch),
     Catalog(app::Watch<app::CatalogEvent>),
 }
 
 impl Pump {
     pub(super) fn after_response(sender: RpcSender, opening: Opening) -> Self {
         let watch = match opening {
-            Opening::Session(opening, trusted_host) => {
-                PumpWatch::Session(opening.start_after_snapshot(), trusted_host)
-            }
+            Opening::Session(opening) => PumpWatch::Session(opening.start_after_snapshot()),
             Opening::Catalog(opening) => PumpWatch::Catalog(opening.start_after_snapshot()),
         };
         Self { sender, watch }
@@ -1642,12 +1661,12 @@ impl Pump {
 
     pub async fn run(self, connection_closed: &CancellationToken) -> Result<(), AppError> {
         match self.watch {
-            PumpWatch::Session(watch, trusted_host) => {
+            PumpWatch::Session(watch) => {
                 pump(&self.sender, connection_closed, watch, |sender, batch| {
                     let events = batch
                         .events
                         .iter()
-                        .map(|event| project_event(event, trusted_host))
+                        .map(Event::try_from)
                         .collect::<Result<_, _>>();
                     emit_batch(
                         sender,
@@ -1780,23 +1799,6 @@ struct History<'a> {
 
 /// Project read results through exactly the same confirmed Item DTO as batches.
 pub fn history_result(page: &HistoryPage) -> Result<serde_json::Value, jsonrpc_core::Error> {
-    history_result_for(page, false)
-}
-
-fn project_event(event: &app::Event, trusted_host: bool) -> Result<Event<'_>, app::CloseReason> {
-    let mut event = Event::try_from(event)?;
-    if !trusted_host {
-        if let Event::ToolEnded { item } = &mut event {
-            item.resource = None;
-        }
-    }
-    Ok(event)
-}
-
-fn history_result_for(
-    page: &HistoryPage,
-    trusted_host: bool,
-) -> Result<serde_json::Value, jsonrpc_core::Error> {
     value(History {
         items: page
             .items
@@ -1806,13 +1808,7 @@ fn history_result_for(
                     HistoryItem::Message(Message::confirmed(message))
                 }
                 AppHistoryItem::Reasoning(row) => HistoryItem::Reasoning(Reasoning::confirmed(row)),
-                AppHistoryItem::Tool(tool) => {
-                    let mut item = Tool::confirmed(tool);
-                    if !trusted_host {
-                        item.resource = None;
-                    }
-                    HistoryItem::Tool(item)
-                }
+                AppHistoryItem::Tool(tool) => HistoryItem::Tool(Tool::confirmed(tool)),
                 AppHistoryItem::Context(item) => HistoryItem::Context(item.into()),
                 AppHistoryItem::Summary(item) => HistoryItem::Summary(item.into()),
                 AppHistoryItem::Error(error) => HistoryItem::Error(error.into()),

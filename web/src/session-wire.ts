@@ -12,13 +12,7 @@ import type {
 // Session snapshots and events from crates/ash-web/src/session_transport.rs.
 export type SessionScope = { session_id: string; branch_id: string };
 type Text = Extract<MessageContentView, { kind: 'text' }>;
-type Fields = { id: string; reply_to: null };
-export type AgentSource = {
-  kind: 'agent';
-  source:
-    | { kind: 'item'; target: { session_id: string; item_id: string; content_index?: number } }
-    | { kind: 'invocation'; target: { session_id: string; execution_id: string; tool_item_id: string } };
-};
+export type AgentSource = { kind: 'agent'; session_id: string; item_id: string };
 export type AgentFinishedSource = {
   kind: 'agent_finished';
   session_id: string;
@@ -40,7 +34,7 @@ type InputMessage = {
 };
 type Assistant = { source: { kind: 'assistant' }; submission: null; content: readonly [Text] };
 type ItemKey = { id: string; position: string; break_before?: true };
-type Message = ItemKey & Fields & { kind: 'message' };
+type Message = ItemKey & { kind: 'message' };
 export type SessionMessage = Message & (InputMessage | (Assistant & { incomplete?: true }));
 export type CopyTarget = { item_id: string; index: number };
 export type MessageDetail = {
@@ -74,7 +68,6 @@ type Tool<Phase> = ItemKey & {
   phase: Phase;
   preview: string;
   resource: Extract<ToolResource, { kind: 'file' | 'edit' | 'url' }> | null;
-  waiting_for_agent: false;
 };
 export type SessionTool = Tool<ActiveToolPhase | EndPhase>;
 export type ToolDetail = {
@@ -98,7 +91,7 @@ export type SessionItem =
   | Reasoning<'finished' | 'incomplete'>
   | Tool<EndPhase>
   | SummaryItem<EndPhase>;
-export type QueueEntry = Fields & InputMessage & { mode: InputMode };
+export type QueueEntry = InputMessage & { id: string; mode: InputMode };
 export type SessionQueue = {
   paused: boolean;
   total: number;
@@ -160,10 +153,7 @@ type Event =
   | { type: 'reasoning.progress'; item_id: string; preview: string; elapsed_seconds: number }
   | { type: 'reasoning.ended'; item: Reasoning<'finished' | 'incomplete'> }
   | { type: 'tool.started'; item: Tool<ActiveToolPhase> }
-  | ({ type: 'tool.progress'; item_id: string } & Pick<
-      Tool<ActiveToolPhase>,
-      'phase' | 'preview' | 'resource' | 'waiting_for_agent'
-    >)
+  | ({ type: 'tool.progress'; item_id: string } & Pick<Tool<ActiveToolPhase>, 'phase' | 'preview'>)
   | { type: 'tool.ended'; item: Tool<EndPhase> }
   | { type: 'summary.started'; item: SummaryItem<'running'> }
   | { type: 'summary.ended'; item: SummaryItem<EndPhase> }

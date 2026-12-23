@@ -29,7 +29,6 @@ const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwM
 const queued = {
   id: 'queued-input',
   source: { kind: 'user' },
-  reply_to: null,
   submission: {
     original_branch_id: scope.branch_id,
     original_mode: 'followup',
@@ -41,7 +40,6 @@ const queued = {
 };
 const held = {
   source: queued.source,
-  reply_to: queued.reply_to,
   submission: queued.submission,
   id: 'held-input',
   kind: 'message',
@@ -72,7 +70,7 @@ await test('flat composer preserves the draft during cancel and explicitly retri
         const reply = (result) => socket.send(JSON.stringify({ jsonrpc: '2.0', id: call.id, result }));
         switch (call.method) {
           case 'initialize':
-            return reply({ instance_id: 'fixture', protocol_version: 24 });
+            return reply({ instance_id: 'fixture', protocol_version: 25 });
           case 'watch/open':
             assert.deepEqual(call.params, { kind: 'session', ...scope });
             return reply({
@@ -193,7 +191,6 @@ await test('flat composer preserves the draft during cancel and explicitly retri
           kind: 'message',
           source: { kind: 'assistant' },
           submission: null,
-          reply_to: null,
           open_text: [0],
           content: [{ kind: 'text', text: 'Streaming reply', truncated: false }],
         },
@@ -287,7 +284,7 @@ await test('idle session model switching waits for the observed revision without
         const reply = (value) => socket.send(JSON.stringify({ jsonrpc: '2.0', id: call.id, result: value }));
         switch (call.method) {
           case 'initialize':
-            return reply({ instance_id: 'fixture', protocol_version: 24 });
+            return reply({ instance_id: 'fixture', protocol_version: 25 });
           case 'watch/open':
             assert.deepEqual(call.params, { kind: 'session', ...scope });
             return reply({

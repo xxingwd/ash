@@ -7,32 +7,39 @@ for the tests that also run a real App and SQLite database.
 The Solid client in `web` is used by development tasks and embedded builds.
 The experimental React client has been moved out of the repository.
 
-The Web entry uses Catalog and Session watches and renders Item history. Each
-user message starts a visual section: replies and process groups follow in Item
-order until the next user message. Other sources do not start a user section.
+The Web entry requires RPC 25. It uses Catalog and Session watches and renders Item history. Each
+user or scheduled input starts a visual section. Incoming Agent messages and
+completion reports join the surrounding process, including replies between
+consecutive Agent handoffs. The final reply stays visible outside the
+process. Expanding the process shows collaboration in Item order, with a link
+to each sender and a disclosure for the full message.
+The initial context baseline is private. Each later change batch contributes one process row.
+Display the server-provided `context.text` as plain text in both live events and history.
 History paging is independent of presentation boundaries.
 
-In an idle ordinary root session with an empty queue and composer, “撤回到输入框”
-loads the original user input at the start of an exchange. Canceling discards only
-the local edit. Sending keeps the preceding history and replaces the visible tail.
+In an idle ordinary root session with an empty queue, “撤回输入” moves the original
+input ahead of any existing draft and focuses the end of the composer. The transcript
+shows the preceding history while editing. Clearing all text and attachments restores
+the original history. Only sending commits the replacement.
 “重新生成” resubmits the original input when the latest completed reply and its
 input are loaded together. “从这里新建会话” copies through a completed reply into
 an independent session. The UI follows the catalog selection without showing a
 branch picker. These operations leave files and other tool effects in place.
 
 In the flat transcript, `Working` uses the observed active execution start. A proven
-close adds the stored execution duration to the last loaded process heading. An old
-close or one recovered without its original monotonic clock shows `执行耗时未知`;
-reasoning durations and session timestamps cannot replace it. See the [offline
-preview upgrade](../MIGRATING.md#隔离-flat-previewschema-0--1--2--3--4--5).
-Process headings show loaded tool call counts or describe a non-tool group as
+close adds the stored execution duration to the last loaded process heading.
+A process spanning Agent handoffs sums the known execution durations only when
+all its durations are available. A close recovered without its original monotonic clock shows
+`执行耗时未知`. Reasoning durations and session timestamps cannot replace it.
+Process headings show loaded collaboration message and tool call counts or describe other groups as
 `思考`, `上下文压缩`, `上下文更新`, or `执行过程` for mixed content. Incomplete
 groups are marked `已加载`. Confirmed successful `edit` or `write` calls with
 no trusted file-effect identity show `编辑文件数未知`; arguments, previews, and
 free-text results are not effect receipts.
 Trusted successful write and edit receipts deduplicate by resolved file destination; an unrecorded
-receipt keeps the count unknown. Resource actions reuse the workspace inspector and require `host_resources`.
-Flat preview does not register filesystem or URL tools as part of this change.
+receipt keeps the count unknown. File and Diff actions use the current project directory.
+Web previews can open without a directory. Reconnecting RPC to the same instance keeps
+the selected project's resource tabs and live PTY attachment mounted.
 
 The current isolated browser regression commands are:
 
@@ -42,7 +49,7 @@ The current isolated browser regression commands are:
 - `npm run test:history-order`: live Item order and DOM identity survive reconnect and one fixed-cut read of the missing history, even with newer Items arriving.
 - `npm run test:queue`: revision-bound pages, stale reply rejection, withdrawal without overwriting an existing draft, and promotion/recovery with the Item composer fixtures.
 - `npm run test:layout`: actual `index.html` with theme and viewport initialization; light/dark, panel width persistence, keyboard resize, 150% scale, responsive breakpoints and simulated touch.
-- `npm run test:mobile-overlays`: standard App with an isolated host-capability fixture; responsive settings, keyboard viewport, compact confirmations, Escape and focus restoration, and draft continuity.
+- `npm run test:mobile-overlays`: standard App with an isolated settings fixture; responsive settings, keyboard viewport, compact confirmations, Escape and focus restoration, and draft continuity.
 
 These commands use the bundled application and intercepted Catalog/Session RPC in Chromium, not the running developer or production backend. The separate real Axum fixtures cover committed persistence and cross-window propagation. Other legacy browser commands have not all been migrated to the Item protocol.
 
@@ -362,8 +369,7 @@ of its parent's chosen model.
 
 Bot management uses nullable `model_override`, not the resolved session model, to display and edit
 “跟随普通默认”. Following is resolved at the next execution, while explicit overrides remain independent.
-Older Bots migrate to their current explicit model under schema 22; the original creation identity
-is not used to infer current follow intent. Generic Bot session model changes set an explicit override.
+Generic Bot session model changes set an explicit override.
 Unresolved catalog references stay visible for correction. New invalid settings are rejected.
 Creating a view does not import application state; rendering only reads prepared views.
 If transferring an input to its server session fails, the original input and creation request remain
@@ -373,7 +379,8 @@ resizes with its pane without JavaScript measurements.
 
 The session and Agent board surfaces have separate layouts under the shared project navigation.
 The sidebar has two collapsible sections: “最近” lists sessions globally, while “项目” groups
-sessions by project. Sidebar rows have no project-name subtitles or status counts.
+sessions by project. Sidebar headings omit status counts. Individual sessions show activity and unread indicators.
+Ordinary session titles use up to 100 characters of the first nonblank user text. A manual rename takes precedence.
 The board shows recent cards above project groups. Project headings retain a new-session `+` entry
 (including empty projects) and share the sidebar's project context menu. New sessions open the same
 per-project draft and `SessionPane` in the board's right sidebar at `/board/projects/:id`, without
@@ -674,11 +681,8 @@ The global `prefers-reduced-motion` policy disables CSS animations and transitio
 own any necessary static presentation, such as readable shimmer text. JS/WAAPI effects read the same
 tokens through `src/motion.ts`, honor reduced motion and cancel on cleanup. Never apply global smooth
 scrolling or ease the thumb position: native input, streaming follow, history anchors and reading
-restoration stay immediate. Only the explicit return-to-bottom button animates scroll placement, with
-per-frame programmatic-scroll markers and cancellation on reader gestures, selection or navigation.
-`src/scroll-motion.ts` owns only the animation clock and interpolation. `conversation-scroll.ts`
-still owns follow/anchor policy, permission to continue, and the placement callback; the executor
-never changes reading state and reads the controller's latest target each frame.
+restoration stay immediate. The conversation uses Item IDs for reading anchors.
+`src/reading.ts` handles scroll placement and selection preservation.
 Live message completion updates the existing status text without replaying an entrance animation.
 A fresh local submission moves only its confirmed input bubble upward by one spacing step, without
 fading or changing the message layout. History loads and incoming stream updates do not replay it.
@@ -743,7 +747,7 @@ and fallback copying remain available.
 
 Run `npm --prefix web run test:motion` for isolated real-component Chromium fixtures covering
 return-button accessibility, popup presence and focus restoration, disclosure drafts, both themes,
-desktop/narrow widths and reduced motion. The suite also runs explicit-scroll, detail presence,
+desktop/narrow widths and reduced motion. The suite also runs detail presence,
 Agent tree, drawer and queue fixtures. `npm --prefix web run test:motion-feedback` runs just the
 copy, attachment and resource-tab fixtures. No backend is required.
 `npm --prefix web run test:flat` checks node, selection and focus continuity during streaming and completion.
@@ -768,7 +772,7 @@ It excludes network delay, server work and subsequent browser paint. The fixture
 also checks focus, row identity and searching for an updated title.
 
 The Item suite covers navigation, history pagination, queue revisions, composer identity,
-Markdown streaming, workspace permissions and IndexedDB conflicts. The motion and image
+Markdown streaming, workspace tabs across reconnects and IndexedDB conflicts. The motion and image
 suites check focus, selection and retained nodes across different motion preferences.
 
 For real WebSocket, SQLite, Bot and terminal checks on Linux, run this command with a private shell.

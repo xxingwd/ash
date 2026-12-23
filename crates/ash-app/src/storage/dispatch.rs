@@ -1,5 +1,5 @@
 //! Durable scheduling authority. The Runtime owns wakeups, never permission.
-use super::{db, id, query, LiveControl, Result, Store};
+use super::{db, LiveControl, Result, Store};
 use ash_core::{AppError, SessionId};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use std::collections::HashMap;
@@ -107,17 +107,6 @@ pub(super) fn queue(
     update(tx, session, current, DispatchState::Queued).map(drop)
 }
 
-pub(super) fn stop_roots(c: &Connection, root: SessionId) -> Result<Vec<SessionId>> {
-    let mut scopes = query(
-        c,
-        "SELECT session_id FROM bot_threads WHERE owner_id=?1",
-        [root.to_string()],
-        |row| id(row, "session_id"),
-    )?;
-    scopes.push(root);
-    Ok(scopes)
-}
-
 pub(super) fn disable_stopped_bot(tx: &Transaction<'_>, root: SessionId) -> Result<()> {
     let changed = tx
         .execute(
@@ -172,12 +161,9 @@ impl Store {
         &self,
         flags: &mut LiveControl,
         root: SessionId,
-        scopes: impl IntoIterator<Item = SessionId>,
     ) -> ash_core::CancellationToken {
-        for scope in scopes {
-            flags.scopes.insert(scope);
-            flags.pending_stops.insert(scope);
-        }
+        flags.scopes.insert(root);
+        flags.pending_stops.insert(root);
         let settled = flags.stop_settled.entry(root).or_default().settled.clone();
         self.input_changes.ready.notify_one();
         self.input_changes.schedules.notify_one();
@@ -193,8 +179,8 @@ impl Store {
             if flags.shutdown {
                 return Err(AppError::StorageUnavailable.into());
             }
-            let scopes = super::session_controls::stop_root(c, owners.sessions()?, root)?;
-            Ok(store.track_committed_stop(&mut flags, root, scopes))
+            super::session_controls::stop_root(c, owners.sessions()?, root)?;
+            Ok(store.track_committed_stop(&mut flags, root))
         })
         .await
     }

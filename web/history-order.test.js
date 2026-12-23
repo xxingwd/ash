@@ -44,7 +44,6 @@ const message = (position, live = false) => ({
   source: { kind: 'assistant' },
   content: [{ kind: 'text', text: `Ordered reply ${position}`, truncated: false }],
   submission: null,
-  reply_to: null,
   ...(live ? { open_text: [0] } : {}),
 });
 const items = Array.from({ length: 26 }, (_, index) => message(index + 1));
@@ -69,7 +68,7 @@ await test('live Items stay ordered while fixed-cut history is held and reconnec
         const reply = (result) => socket.send(JSON.stringify(envelope({ id: call.id, result })));
         switch (call.method) {
           case 'initialize':
-            return reply({ protocol_version: 24, instance_id: 'history-order' });
+            return reply({ protocol_version: 25, instance_id: 'history-order' });
           case 'watch/open':
             assert.deepEqual(call.params, { kind: 'session', ...scope });
             return reply({

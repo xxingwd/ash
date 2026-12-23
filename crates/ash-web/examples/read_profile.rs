@@ -82,7 +82,7 @@ impl Server {
     async fn start(app: Arc<App>, bytes_per_second: u64) -> anyhow::Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
-        let router = ash_web::router(app)?;
+        let router = ash_web::router(app);
         let server = tokio::spawn(async move {
             if let Err(error) = axum::serve(listener, router).await {
                 eprintln!("profile server: {error}");
@@ -135,7 +135,7 @@ impl Drop for Server {
 type Socket = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>;
 async fn connect(server: &Server) -> anyhow::Result<Socket> {
     let (mut socket, _) = connect_async(format!("ws://{}/rpc", server.socket_address)).await?;
-    send(&mut socket, 1, "initialize", json!({"protocol_version":24})).await?;
+    send(&mut socket, 1, "initialize", json!({"protocol_version":25})).await?;
     let (reply, _) = receive(&mut socket).await?;
     anyhow::ensure!(
         reply["id"] == 1 && reply.get("error").is_none(),
@@ -234,7 +234,7 @@ async fn seed(
         scope.branch_id,
         stream.session_id,
         stream.branch_id,
-        ash_migrate::ITEM_SCHEMA_VERSION,
+        ash_app::SCHEMA_VERSION,
     ))
 }
 
@@ -394,7 +394,7 @@ async fn profile_copy(path: &Path, serve: bool, bandwidth: u64) -> anyhow::Resul
         let reads = read_profile(&mut socket, session.parse()?, branch.parse()?).await?;
         println!(
             "{}",
-            json!({"source":"migrated-temporary-copy","schema":schema,"open_ms":open_ms,"bytes_per_second":bandwidth,"reads":reads,"rss_mib":memory_mib()?})
+            json!({"source":"temporary-copy","schema":schema,"open_ms":open_ms,"bytes_per_second":bandwidth,"reads":reads,"rss_mib":memory_mib()?})
         );
         socket.close(None).await?;
     }
@@ -405,9 +405,9 @@ async fn profile_copy(path: &Path, serve: bool, bandwidth: u64) -> anyhow::Resul
 
 fn require_current_schema(schema: i64) -> anyhow::Result<()> {
     anyhow::ensure!(
-        schema == ash_migrate::ITEM_SCHEMA_VERSION,
-        "--copy requires a temporary copy already at schema {}; found {schema}; migrate the copy separately before profiling",
-        ash_migrate::ITEM_SCHEMA_VERSION
+        schema == ash_app::SCHEMA_VERSION,
+        "--copy requires a temporary copy already at schema {}; found {schema}",
+        ash_app::SCHEMA_VERSION
     );
     Ok(())
 }
@@ -435,7 +435,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("ash.sqlite3");
         let db = rusqlite::Connection::open(&path).unwrap();
-        let old = ash_migrate::ITEM_SCHEMA_VERSION - 1;
+        let old = ash_app::SCHEMA_VERSION - 1;
         db.pragma_update(None, "user_version", old).unwrap();
         drop(db);
         let error = profile_copy(dir.path(), false, 0).await.unwrap_err();
@@ -450,7 +450,7 @@ mod tests {
 
     #[test]
     fn copy_requires_current_schema_without_migration() {
-        let current = ash_migrate::ITEM_SCHEMA_VERSION;
+        let current = ash_app::SCHEMA_VERSION;
         assert!(require_current_schema(current).is_ok());
         for version in [0, current - 1, current + 1] {
             let error = require_current_schema(version).unwrap_err().to_string();

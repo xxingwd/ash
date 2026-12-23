@@ -43,7 +43,6 @@ const reply = (text) => ({
   source: { kind: 'assistant' },
   content: [{ kind: 'text', text, truncated: false }],
   submission: null,
-  reply_to: null,
 });
 
 async function assertProcessLayout(group, selectors) {
@@ -102,7 +101,7 @@ await test(
           requests.push(request);
           switch (request.method) {
             case 'initialize':
-              return respond({ instance_id: connection === 4 ? 'different' : 'same', protocol_version: 24 });
+              return respond({ instance_id: connection === 4 ? 'different' : 'same', protocol_version: 25 });
             case 'watch/open': {
               assert.deepEqual(request.params, { kind: 'session', ...scope });
               const result = {
@@ -161,7 +160,6 @@ await test(
       const entry = {
         id,
         source: { kind: 'user' },
-        reply_to: null,
         submission: {
           original_branch_id: 'branch',
           original_mode: 'followup',
@@ -293,7 +291,8 @@ await test(
                 position: '5',
                 source: {
                   kind: 'agent',
-                  source: { kind: 'item', target: { session_id: 'child', item_id: 'sent' } },
+                  session_id: 'child',
+                  item_id: 'sent',
                 },
               },
             },
@@ -357,7 +356,7 @@ await test(
           const respond = (result) => socket.send(JSON.stringify(envelope({ id, result })));
           switch (method) {
             case 'initialize':
-              return respond({ instance_id: 'tools', protocol_version: 24 });
+              return respond({ instance_id: 'tools', protocol_version: 25 });
             case 'watch/open':
               return respond({
                 watch_id: '1',
@@ -387,9 +386,15 @@ await test(
         phase: 'preparing',
         preview: 'First call',
         resource: null,
-        waiting_for_agent: false,
       };
-      const t2 = { ...t1, id: 't2', position: '8', call_id: 'b', name: 'read', preview: 'Second call' };
+      const t2 = {
+        ...t1,
+        id: 't2',
+        position: '8',
+        call_id: 'b',
+        name: 'read',
+        preview: '/tool-fixture/src/main.rs',
+      };
       await page.goto('https://flat.test/');
       await page.evaluate(() => window.fixture.connect());
       emit('1', [{ type: 'tool.started', item: t1 }]);
@@ -418,8 +423,6 @@ await test(
           item_id: 't1',
           phase: 'running',
           preview: 'Progress preview',
-          resource: null,
-          waiting_for_agent: false,
         },
       ]);
       const openCall = group.locator('[data-item="t1"]').getByRole('button', { name: /Progress preview/ });
@@ -441,10 +444,8 @@ await test(
         { type: 'tool.started', item: t2 },
         { type: 'tool.ended', item: { ...t2, phase: 'failed' } },
       ]);
-      await group
-        .getByRole('button', { name: /Second call/ })
-        .first()
-        .waitFor();
+      await header.getByText('src/main.rs').waitFor();
+      await group.locator('[data-item="t2"]').getByRole('button', { name: 'Read src/main.rs' }).waitFor();
       assert.equal(await page.locator('[data-process-group]').count(), 1);
       assert.equal(await group.getByText(/次工具调用/).count(), 0);
       await assertProcessLayout(group, [
@@ -508,7 +509,6 @@ await test(
         name: 'read',
         preview: `Tool ${index}`,
         resource: null,
-        waiting_for_agent: false,
       });
       const items = Array.from({ length: 5000 }, (_, index) =>
         index === 1
@@ -527,7 +527,7 @@ await test(
           if (method === 'session/itemDetail') reads.push(method);
           const result =
             method === 'initialize'
-              ? { instance_id: 'large', protocol_version: 24 }
+              ? { instance_id: 'large', protocol_version: 25 }
               : { watch_id: '1', seq: '0', state: { ...state, tail_closed: false }, live_items: [] };
           socket.send(JSON.stringify({ jsonrpc: '2.0', id, result }));
         });
@@ -630,7 +630,7 @@ await test('a million-character reply defers offscreen layout and stays selectab
         const respond = (result) => socket.send(JSON.stringify({ jsonrpc: '2.0', id, result }));
         switch (method) {
           case 'initialize':
-            return respond({ instance_id: 'large', protocol_version: 24 });
+            return respond({ instance_id: 'large', protocol_version: 25 });
           case 'watch/open':
             return respond({
               watch_id: '1',
@@ -698,7 +698,6 @@ await test('cold history reads a truncated reply and can copy earlier replies an
       position: '1',
       kind: 'message',
       source: { kind: 'user' },
-      reply_to: null,
       content: [{ kind: 'text', text: 'first question', truncated: false }],
       submission: {
         original_branch_id: scope.branch_id,
@@ -729,7 +728,12 @@ await test('cold history reads a truncated reply and can copy earlier replies an
         id: 'standalone-report',
         position: '4',
         break_before: true,
-        content: [{ kind: 'text', text: 'Standalone report', truncated: false }],
+        source: {
+          kind: 'agent',
+          session_id: 'peer',
+          item_id: 'source',
+        },
+        content: [{ kind: 'text', text: 'Follow-up', truncated: true }],
       },
       { ...user, id: 'second-input', position: '5', break_before: true },
       {
@@ -739,6 +743,7 @@ await test('cold history reads a truncated reply and can copy earlier replies an
       },
     ];
     const full = 'short preview with the remainder of the response';
+    let collaborationReads = 0;
     const detail = Promise.withResolvers();
     let reads = 0;
     let historyReads = 0;
@@ -750,12 +755,16 @@ await test('cold history reads a truncated reply and can copy earlier replies an
         const respond = (result) => socket.send(JSON.stringify({ id, jsonrpc: '2.0', result }));
         switch (method) {
           case 'initialize':
-            return respond({ protocol_version: 24, instance_id: 'fixture' });
+            return respond({ protocol_version: 25, instance_id: 'fixture' });
           case 'watch/open':
             return respond({
               watch_id: '1',
               seq: '0',
-              state: { ...state, history_head: '6', members: [child] },
+              state: {
+                ...state,
+                history_head: '6',
+                members: [child, { ...child, id: 'peer', parent_id: 'other', name: 'Peer' }],
+              },
               live_items: [],
             });
           case 'session/history':
@@ -764,8 +773,24 @@ await test('cold history reads a truncated reply and can copy earlier replies an
               const error = { code: -32000, message: 'busy', data: { kind: 'Overloaded' } };
               return socket.send(JSON.stringify({ id, jsonrpc: '2.0', error }));
             }
-            return respond({ items, more: false, through: '6' });
+            return respond({
+              items,
+              more: false,
+              through: '6',
+              elapsed_before: [
+                ['4', 42000],
+                ['5', 2000],
+              ],
+            });
           case 'session/itemDetail':
+            if (params.item_id === 'standalone-report') {
+              collaborationReads++;
+              return respond({
+                item_id: params.item_id,
+                kind: 'message',
+                texts: [{ index: 0, text: 'Follow-up details' }],
+              });
+            }
             assert.deepEqual(params, { ...scope, item_id: 'reply' });
             reads++;
             return detail.resolve(() =>
@@ -782,7 +807,13 @@ await test('cold history reads a truncated reply and can copy earlier replies an
     await page.goto('https://flat.test/');
     await page.evaluate(() => window.fixture.connect());
     assert.equal(historyReads, 2);
-    const childRow = page.locator('[data-item="child-report"]');
+    const group = page.locator('[data-process-group]');
+    const heading = group.getByRole('button', { name: '2 条协作消息 · 耗时 44s' });
+    await heading.waitFor();
+    assert.equal(await group.count(), 1);
+    assert.equal(await heading.getAttribute('aria-expanded'), 'false');
+    await heading.press('Enter');
+    const childRow = group.locator('[data-item="child-report"]');
     await childRow.getByRole('link', { name: 'Child fixture' }).waitFor();
     const excerpt = childRow.getByRole('button', { name: 'First line…' });
     await excerpt.waitFor();
@@ -791,9 +822,14 @@ await test('cold history reads a truncated reply and can copy earlier replies an
     await excerpt.click();
     await childRow.getByText(/Detail line/).waitFor();
     assert.equal(await page.locator('[data-user-section]').count(), 2);
-    const standalone = page.locator('[data-item="standalone-report"]');
-    await standalone.locator('.input-body').filter({ hasText: 'Standalone report' }).waitFor();
-    assert.equal(await standalone.getByRole('button').count(), 0, 'a closing boundary starts a new input');
+    const peer = group.locator('[data-item="standalone-report"]');
+    await peer.getByRole('link', { name: 'Peer' }).waitFor();
+    assert.equal(collaborationReads, 0);
+    await peer.getByRole('button', { name: 'Follow-up…' }).click();
+    await peer.getByText('Follow-up details', { exact: true }).waitFor();
+    assert.equal(collaborationReads, 1);
+    await group.locator('[data-item="earlier-reply"]').waitFor();
+    assert.equal(await group.locator('[data-item="reply"]').count(), 0);
     const assistant = page.locator('[data-item="reply"] .markdown p');
     await assistant.waitFor();
     assert.equal(await assistant.textContent(), 'short preview');
@@ -828,12 +864,11 @@ await test('cold history reads a truncated reply and can copy earlier replies an
   }
 });
 
-await test('confirmed file, Diff and URL actions use the inspector only with host resources', async () => {
+await test('confirmed file, Diff and URL actions use the inspector across reconnects', async () => {
   const { browser, page, serve } = await launchBrowser();
   try {
     await serve((route) => route.abort());
     const envelope = (fields) => ({ jsonrpc: '2.0', ...fields });
-    let connection = 0;
     let detailReads = 0;
     const tool = (id, pos, name, resource, phase = 'finished') => ({
       id,
@@ -844,25 +879,26 @@ await test('confirmed file, Diff and URL actions use the inspector only with hos
       preview: 'Tool preview',
       resource,
       phase,
-      waiting_for_agent: false,
     });
     const file = (read) => ({ kind: 'file', path: '/tool-fixture/result.txt', line: 7, limit: null, read });
     const items = [
       tool('write', 1, 'write', file(false)),
-      tool('edit', 2, 'edit', { kind: 'edit', path: '/tool-fixture/result.txt' }),
+      {
+        ...tool('edit', 2, 'edit', { kind: 'edit', path: '/tool-fixture/result.txt' }),
+        preview: '/tool-fixture/result.txt · +1 −1',
+      },
       tool('read', 3, 'read', file(true)),
       tool('web', 4, 'webfetch', { kind: 'url', url: 'https://example.invalid/' }),
       tool('unsafe', 5, 'webfetch', { kind: 'url', url: 'javascript:alert(0)' }),
       tool('failed', 6, 'edit', { kind: 'edit', path: '/tool-fixture/failed.txt' }, 'failed'),
     ];
     await page.routeWebSocket('**/*', (socket) => {
-      const active = ++connection === 1;
       socket.onMessage((raw) => {
         const { id, method, params } = JSON.parse(raw);
         const reply = (result) => socket.send(JSON.stringify(envelope({ id, result })));
         switch (method) {
           case 'initialize':
-            return reply({ instance_id: 'actions', protocol_version: 24, host_resources: active });
+            return reply({ instance_id: 'actions', protocol_version: 25 });
           case 'watch/open':
             return reply({ watch_id: '1', seq: '0', live_items: [], state: { ...state, history_head: '6' } });
           case 'session/history':
@@ -895,7 +931,7 @@ await test('confirmed file, Diff and URL actions use the inspector only with hos
       line: 7,
     });
     assert.equal(detailReads, 0);
-    await item('edit').getByRole('button', { name: 'result.txt' }).click();
+    await item('edit').getByRole('button', { name: 'result.txt · +1 −1', exact: true }).click();
     assert.deepEqual(await spec(), {
       kind: 'diff',
       target: {
@@ -911,11 +947,8 @@ await test('confirmed file, Diff and URL actions use the inspector only with hos
     assert.equal(await item('unsafe').getByRole('link').count(), 0);
     assert.equal(await item('failed').getByRole('button', { name: 'failed.txt' }).count(), 0);
     await page.evaluate(() => window.fixture.connect());
-    await item('read')
-      .getByRole('button', { name: /Tool preview/ })
-      .waitFor();
-    assert.equal(await item('read').getByRole('link').count(), 0);
-    assert.equal(await item('web').getByRole('link').count(), 0);
+    await item('read').getByRole('link', { name: 'result.txt:7' }).waitFor();
+    await item('web').getByRole('link').waitFor();
     assert.equal(detailReads, 1);
   } finally {
     await browser.close();

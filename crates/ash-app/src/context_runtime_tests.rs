@@ -1,5 +1,5 @@
 use super::*;
-use ash_core::{Input, InputMode, ModelEvent, ModelRequest, ModelStream};
+use ash_core::{Input, InputMode, ModelEvent, ModelRequest, ModelStream, ToolCallId};
 use std::{path::PathBuf, time::Duration};
 use tokio::sync::Semaphore;
 
@@ -14,8 +14,14 @@ impl ModelClient for RejectOnce {
             .calls
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let (_, output) = request.context.current().unwrap();
+        assert!(request
+            .system
+            .as_deref()
+            .unwrap()
+            .contains("old fixture instructions"));
         let event = match call {
             0 => {
+                assert!(output.is_empty());
                 std::fs::write(&self.path, "new fixture instructions").unwrap();
                 ModelEvent::ToolCall {
                     id: ToolCallId::from_provider("never-run"),
@@ -25,9 +31,8 @@ impl ModelClient for RejectOnce {
             }
             1 => {
                 use ash_core::ModelItem;
-                assert!(matches!(output, [old, rejected, end, changed, reset]
-                    if matches!(old.as_ref(), ModelItem::Context(record) if record.text.contains("old fixture instructions"))
-                    && rejected.tool_call().is_some_and(|tool| tool.result.as_ref().unwrap_err() == engine::TOOL_CONTEXT_CHANGED)
+                assert!(matches!(output, [rejected, end, changed, reset]
+                    if rejected.tool_call().is_some_and(|tool| tool.result.as_ref().unwrap_err() == engine::TOOL_CONTEXT_CHANGED)
                     && matches!(end.as_ref(), ModelItem::ResponseEnd)
                     && matches!(changed.as_ref(), ModelItem::Context(record) if record.text.contains("new fixture instructions"))
                     && matches!(reset.as_ref(), ModelItem::ContinuationReset)));

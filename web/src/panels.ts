@@ -62,7 +62,6 @@ export function createWorkspace(sessionId: () => string | null, directory?: stri
       const target = spec.kind === 'diff' ? spec.target.directory : spec.directory;
       if (directory === undefined || target !== directory) return;
     }
-    if (spec.kind === 'web' && directory === undefined) return;
     if (spec.kind === 'web') {
       try {
         if (!['http:', 'https:'].includes(new URL(spec.url).protocol)) return;

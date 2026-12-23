@@ -9,21 +9,23 @@ use std::{
 
 pub struct Instructions {
     global_directory: Option<PathBuf>,
+    follow_links: bool,
 }
+
 impl Instructions {
     pub fn new(global_directory: Option<PathBuf>) -> Self {
-        Self { global_directory }
+        Self {
+            global_directory,
+            follow_links: true,
+        }
     }
 
-    /// Read the registered project's own instruction file, without global rules.
-    pub async fn workspace(directory: PathBuf) -> Result<ContextUpdate, AshError> {
-        let files = tokio::task::spawn_blocking(move || read_file(&directory, false))
-            .await
-            .map_err(|error| AshError::Config(error.into()))?
-            .map_err(|error| AshError::Config(error.into()))?;
-        Ok(ContextUpdate::Instructions {
-            files: files.into_iter().collect(),
-        })
+    /// Only the registered project's own AGENTS.md, without following symlinks.
+    pub fn workspace() -> Self {
+        Self {
+            global_directory: None,
+            follow_links: false,
+        }
     }
 }
 
@@ -32,16 +34,14 @@ impl Extension for Instructions {
     fn id(&self) -> &str {
         "instructions"
     }
-    async fn before_tools(
-        &self,
-        context: &PrepareContext<'_>,
-    ) -> Result<Option<PrepareOutput>, AshError> {
-        self.prepare(context).await.map(Some)
+    fn revalidate_before_tools(&self) -> bool {
+        true
     }
 
     async fn prepare(&self, context: &PrepareContext<'_>) -> Result<PrepareOutput, AshError> {
         let cwd = context.working_directory.to_path_buf();
         let global = self.global_directory.clone();
+        let follow_links = self.follow_links;
         let files = tokio::task::spawn_blocking(move || {
             let directories = global
                 .as_deref()
@@ -50,7 +50,7 @@ impl Extension for Instructions {
                 .chain(std::iter::once(cwd.as_path()));
             let mut files = Vec::new();
             for directory in directories {
-                files.extend(read(directory)?);
+                files.extend(read_file(directory, follow_links)?);
             }
             Ok::<_, AshError>(files)
         })
@@ -72,10 +72,6 @@ struct InstructionReadError {
 }
 
 const MAX_INSTRUCTION_BYTES: usize = 64 * 1024;
-
-fn read(directory: &Path) -> std::io::Result<Option<InstructionFile>> {
-    read_file(directory, true)
-}
 
 fn read_file(directory: &Path, follow_links: bool) -> std::io::Result<Option<InstructionFile>> {
     let path = directory.join("AGENTS.md");
@@ -148,6 +144,25 @@ fn read_file(directory: &Path, follow_links: bool) -> std::io::Result<Option<Ins
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn workspace_instructions_reject_linked_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let other = directory.path().join("other.md");
+        std::fs::write(&other, "linked rules").unwrap();
+        std::os::unix::fs::symlink(other, directory.path().join("AGENTS.md")).unwrap();
+        let result = Instructions::workspace()
+            .prepare(&PrepareContext {
+                session_id: ash_core::SessionId::new(),
+                turn_id: ash_core::TurnId::new(),
+                working_directory: directory.path(),
+                cancellation: &ash_core::CancellationToken::new(),
+                boundary: ash_core::PrepareBoundary::Start,
+            })
+            .await;
+        assert!(result.is_err());
+    }
 
     #[tokio::test]
     async fn model_requests_observe_external_edits_and_removal() {
@@ -226,7 +241,7 @@ mod tests {
         let prefix = "x".repeat(MAX_INSTRUCTION_BYTES - 1);
         std::fs::write(temp.path().join("AGENTS.md"), format!("{prefix}é")).unwrap();
 
-        let file = read(temp.path()).unwrap().unwrap();
+        let file = read_file(temp.path(), true).unwrap().unwrap();
         assert_eq!(
             file.body,
             format!("{prefix}\n[truncated at 64 KiB; read the file for remaining instructions]")
@@ -254,7 +269,7 @@ mod tests {
             .unwrap();
         let directory = temp.path().to_path_buf();
         let (send, receive) = mpsc::channel();
-        let worker = std::thread::spawn(move || send.send(read(&directory)).unwrap());
+        let worker = std::thread::spawn(move || send.send(read_file(&directory, true)).unwrap());
         let result = receive.recv_timeout(Duration::from_secs(1));
         // Release a blocked reader even if this regression returns.
         drop(writer);
@@ -271,7 +286,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("AGENTS.md");
         std::fs::create_dir(&path).unwrap();
-        let error = read(temp.path()).unwrap_err();
+        let error = read_file(temp.path(), true).unwrap_err();
         assert!(error.to_string().contains(path.to_str().unwrap()));
         let contextual = error
             .get_ref()

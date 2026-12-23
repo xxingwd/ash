@@ -50,8 +50,9 @@ async fn web_opens_item_catalog_on_a_new_directory_and_after_restart() {
                 .await
                 .unwrap();
             for (id, method, params) in [
-                (1, "initialize", json!({"protocol_version":24})),
-                (2, "watch/open", json!({"kind":"catalog"})),
+                (1, "initialize", json!({"protocol_version":25})),
+                (2, "model/defaults", json!({})),
+                (3, "watch/open", json!({"kind":"catalog"})),
             ] {
                 let call = json!({"jsonrpc":"2.0","method":method,"id":id,"params":params});
                 socket.send(call.to_string().into()).await.unwrap();
@@ -60,8 +61,9 @@ async fn web_opens_item_catalog_on_a_new_directory_and_after_restart() {
                 assert_eq!(reply["id"], id);
                 let result = reply.get("result").unwrap_or_else(|| panic!("{reply}"));
                 if method == "initialize" {
-                    assert_eq!(result["protocol_version"], 24);
-                    assert_ne!(result["host_resources"], true);
+                    assert_eq!(result["protocol_version"], 25);
+                } else if method == "model/defaults" {
+                    assert_eq!(result["model"], "test/model");
                 } else {
                     assert!(result["watch_id"].is_string());
                     assert_eq!(result["sessions"], json!([]));

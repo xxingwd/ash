@@ -407,8 +407,12 @@ async fn a_full_mailbox_closes_only_its_watch() {
     let watch_id = opening.snapshot().watch_id;
     let mut slow = opening.start_after_snapshot();
     let mut fast = publication.open(scope).unwrap().start_after_snapshot();
-    for index in 0..=MAILBOX_BATCHES {
-        publication.commit(Commit::Tail(index % 2 == 1));
+    let text = "a".repeat(MAX_PAYLOAD_BYTES);
+    for index in 0..MAILBOX_BATCHES {
+        publication.deliver(vec![Event::MessageEnded(Message {
+            item: message(3 + index as u64, &text).into(),
+            source: MessageSource::Assistant { incomplete: false },
+        })]);
         assert_eq!(batch(&mut fast).await.seq, index as u64 + 1);
     }
     assert_eq!(
@@ -455,10 +459,11 @@ async fn rejects_other_scopes_and_releases_a_watch_without_stopping_execution() 
 }
 
 #[test]
-fn publication_limits_combined_bytes_even_when_each_message_fits() {
-    let (publication, _) = fixture(None);
+fn oversized_delivery_closes_the_watch_without_rejecting_the_commit() {
+    let (mut publication, scope) = fixture(None);
+    let _watch = publication.open(scope).unwrap();
     let chunk = "a".repeat(MAX_TEXT_BYTES);
-    let events = (0..=MAX_PAYLOAD_BYTES / MAX_TEXT_BYTES)
+    let events = (0..=MAILBOX_BYTES / MAX_TEXT_BYTES)
         .map(|i| {
             Event::MessageEnded(Message {
                 item: message(3 + i as u64, &chunk).into(),
@@ -466,21 +471,20 @@ fn publication_limits_combined_bytes_even_when_each_message_fits() {
             })
         })
         .collect();
-    assert!(matches!(
-        Publication::build(publication.state.clone(), events),
-        Err(AppError::PayloadTooLarge)
-    ));
+    let plan = Publication::build(publication.state.clone(), events).unwrap();
+    publication.publish(plan);
+    assert!(publication.watches.is_empty());
 }
 
 #[tokio::test]
-async fn oversized_batch_is_rejected_without_advancing_the_head() {
+async fn invalid_batch_is_rejected_without_advancing_the_head() {
     let id = ExecutionId(Uuid::new_v4());
     let (mut publication, scope) = fixture(Some(id));
     let mut watch = publication.open(scope).unwrap().start_after_snapshot();
-    let items = vec![message(3, "oversized"); MAX_RECORDS + 1];
+    let items = vec![message(3, "unreserved")];
     assert!(matches!(
         publication.plan_commit(settle(id, None, items)),
-        Err(AppError::PayloadTooLarge)
+        Err(AppError::Conflict)
     ));
     assert_pending(&mut watch).await;
     assert_eq!(
@@ -756,11 +760,11 @@ async fn interleaved_live_outputs_settle_in_position_order() {
 }
 
 #[tokio::test]
-async fn pending_output_limit_leaves_room_for_error_and_close() {
+async fn many_pending_outputs_can_close_with_an_error() {
     let execution_id = ExecutionId(Uuid::new_v4());
     let (mut owner, scope) = fixture(Some(execution_id));
     let mut output = Vec::new();
-    for at in 3..3 + MAX_PENDING_OUTPUTS as u64 {
+    for at in 3..103 {
         let live = Reasoning {
             id: ItemId::new(),
             position: position(at),
@@ -777,20 +781,6 @@ async fn pending_output_limit_leaves_room_for_error_and_close() {
             incomplete: true,
         }));
     }
-    let overflow = Reasoning {
-        id: ItemId::new(),
-        position: position(3 + MAX_PENDING_OUTPUTS as u64),
-        break_before: false,
-        preview: "overflow".into(),
-        elapsed_seconds: 0,
-    };
-    assert!(matches!(
-        owner.plan_commit(Commit::ReserveReasoning {
-            execution_id,
-            live: overflow.clone()
-        }),
-        Err(AppError::PayloadTooLarge)
-    ));
     let mut watch = owner.open(scope).unwrap().start_after_snapshot();
     owner.commit(Commit::Execution {
         id: execution_id,
@@ -800,20 +790,20 @@ async fn pending_output_limit_leaves_room_for_error_and_close() {
             elapsed_ms: None,
             finish: Finish::Failed(ErrorItem {
                 id: ItemId::new(),
-                position: overflow.position,
+                position: position(103),
                 break_before: false,
                 error: ErrorInfo::ExecutionFailed,
             }),
         },
     });
-    assert!(batch(&mut watch).await.events.len() <= MAX_RECORDS);
+    assert!(batch(&mut watch).await.events.len() > 100);
 }
 
 #[tokio::test]
-async fn rejected_growth_preserves_the_draft_and_watch_sequence() {
+async fn long_assistant_text_can_grow_beyond_the_queue_preview_size() {
     let execution = ExecutionId(Uuid::new_v4());
     let (mut publication, scope) = fixture(Some(execution));
-    let prefix = "a".repeat(MAX_TEXT_BYTES - 1);
+    let prefix = "a".repeat(MAX_PAYLOAD_BYTES);
     let item = message(3, &prefix);
     let id = item.id;
     publication
@@ -823,20 +813,20 @@ async fn rejected_growth_preserves_the_draft_and_watch_sequence() {
         )
         .unwrap();
     let mut watch = publication.open(scope).unwrap().start_after_snapshot();
-    let append = |delta: &str| LiveUpdate::Delta {
-        item_id: id,
-        from_bytes: prefix.len(),
-        delta: delta.into(),
-    };
-    assert_eq!(
-        publication.publish_live(execution, append("中")),
-        Err(AppError::PayloadTooLarge)
-    );
-    publication.publish_live(execution, append("b")).unwrap();
+    publication
+        .publish_live(
+            execution,
+            LiveUpdate::Delta {
+                item_id: id,
+                from_bytes: prefix.len(),
+                delta: "中".into(),
+            },
+        )
+        .unwrap();
     assert_eq!(batch(&mut watch).await.seq, 1);
     assert_eq!(
         publication.live_message(id).unwrap().item.text.text.len(),
-        MAX_TEXT_BYTES
+        prefix.len() + "中".len()
     );
 }
 
@@ -865,6 +855,7 @@ async fn response_settles_output_then_clears_retry_before_adding_context() {
     });
     let mut watch = owner.open(scope).unwrap().start_after_snapshot();
     let context = ContextItem {
+        changes: BTreeSet::from([ContextChange::InstructionsUpdated]),
         id: ItemId::new(),
         position: position(4),
         break_before: false,

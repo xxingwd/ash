@@ -31,7 +31,6 @@ const message = (id, position, text, user = false) => ({
   kind: 'message',
   source: { kind: user ? 'user' : 'assistant' },
   content: [{ kind: 'text', text, truncated: false }],
-  reply_to: null,
   submission: user
     ? {
         original_branch_id: 'branch',
@@ -76,7 +75,7 @@ await test('standard session keeps completed copy actions and selected text duri
         const reply = (result) => socket.send(JSON.stringify({ jsonrpc: '2.0', id: call.id, result }));
         switch (call.method) {
           case 'initialize':
-            return reply({ instance_id: 'fixture', protocol_version: 24 });
+            return reply({ instance_id: 'fixture', protocol_version: 25 });
           case 'model/list':
             return reply({
               current: session.model,
@@ -122,6 +121,9 @@ await test('standard session keeps completed copy actions and selected text duri
             });
           case 'session/history':
             return reply({ items: initial, more: false, through: '2' });
+          case 'session/input':
+            assert.deepEqual(call.params, { ...scope, anchor_item_id: 'next' });
+            return reply({ content: [{ kind: 'text', text: 'Next question' }] });
           case 'session/copyTarget':
             assert.deepEqual(call.params, { ...scope, anchor_item_id: 'answer' });
             return reply({ item_id: 'answer', index: 0 });
@@ -195,8 +197,18 @@ await test('standard session keeps completed copy actions and selected text duri
     const regenerate = page.getByRole('button', { name: '重新生成', exact: true });
     assert.equal(await regenerate.count(), 1);
     assert.ok(await regenerate.isDisabled());
-    assert.ok(await page.getByRole('button', { name: '撤回到输入框' }).first().isDisabled());
+    const next = page.locator('[data-item="next"]');
+    await next.hover();
+    await next.getByRole('button', { name: '撤回输入' }).click();
+    await next.waitFor({ state: 'detached' });
+    await page.waitForFunction(() => document.activeElement === document.querySelector('.composer textarea'));
+    assert.equal(await input.inputValue(), 'Next question\n\nKeep the draft');
+    assert.ok(await input.evaluate((node) => node.selectionStart === node.value.length));
+    assert.equal(await page.locator('.composer .notice').count(), 0);
+    assert.equal(await text.count(), 0);
+    assert.ok(await old.evaluate((node) => node.isConnected));
     await input.fill('');
+    await text.waitFor();
     assert.ok(await regenerate.isEnabled());
     assert.deepEqual(watches, [{ kind: 'catalog' }, { kind: 'session', ...scope }]);
     assert.deepEqual(errors, []);

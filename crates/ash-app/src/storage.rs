@@ -8,7 +8,8 @@ mod bot_delete;
 pub(crate) mod bot_management;
 pub(crate) mod catalog;
 pub(crate) mod collaboration;
-mod flat_preview;
+pub(crate) mod database;
+use database::LockedDirectory;
 mod members;
 mod schedule_runs;
 mod schedules;
@@ -110,10 +111,32 @@ fn project(row: &Row<'_>) -> rusqlite::Result<Project> {
         archived: row.get("archived")?,
     })
 }
+// A session/start receipt points directly to the original input, even after
+// a fork. Only untitled sessions need this bounded preview lookup.
+macro_rules! session_title {
+    ($row:literal) => {
+        concat!(
+            "coalesce(", $row, ".title, (
+                SELECT substr(trim(part.value ->> '$.text', char(9,10,11,12,13,32)), 1, 100)
+                FROM session_starts st JOIN items i ON i.id=st.input_item_id AND i.session_id=st.session_id
+                JOIN json_each(i.preview,'$.content') part
+                WHERE st.session_id=", $row, ".id AND i.visibility='public'
+                  AND i.preview ->> '$.source'='user'
+                  AND trim(part.value ->> '$.text', char(9,10,11,12,13,32))<>''
+                LIMIT 1
+            ))"
+        )
+    };
+}
+use session_title;
+
 // Keep the projection and decoder together. Resolving each column by name
 // scans the statement metadata for every field of every catalog row.
-const SESSION_FIELDS: &str = "s.id, s.project_id, s.parent_id, s.root_id, s.selected_branch_id,
-    s.name, s.title, s.config, s.origin, s.archived, s.revision, s.created_at, s.updated_at";
+const SESSION_FIELDS: &str = concat!(
+    "s.id, s.project_id, s.parent_id, s.root_id, s.selected_branch_id, s.name, ",
+    session_title!("s"),
+    ", s.config, s.origin, s.archived, s.revision, s.created_at, s.updated_at"
+);
 
 fn session(row: &Row<'_>) -> rusqlite::Result<Session> {
     Ok(Session {
@@ -156,17 +179,16 @@ pub(crate) struct StopCompletion {
 #[derive(Clone)]
 enum Database {
     File {
-        directory: Arc<RwLock<Option<ash_migrate::LockedDirectory>>>,
-        preview_root: Option<PathBuf>,
+        directory: Arc<RwLock<Option<LockedDirectory>>>,
     },
     #[cfg(any(test, feature = "session-test-fixture"))]
-    Memory,
+    Memory(Arc<tempfile::TempDir>),
 }
 
 // Keep the directory locked until the SQLite snapshot closes, including on cancellation.
 struct Reader {
     connection: Connection,
-    _directory: tokio::sync::OwnedRwLockReadGuard<Option<ash_migrate::LockedDirectory>>,
+    _directory: tokio::sync::OwnedRwLockReadGuard<Option<LockedDirectory>>,
 }
 
 impl Database {
@@ -175,13 +197,10 @@ impl Database {
     }
 
     fn reader(&self) -> Result<Reader> {
-        let (directory, preview) = match self {
-            Self::File {
-                directory,
-                preview_root,
-            } => (directory, preview_root.is_some()),
+        let directory = match self {
+            Self::File { directory } => directory,
             #[cfg(any(test, feature = "session-test-fixture"))]
-            Self::Memory => return Err(AppError::StorageUnavailable.into()),
+            Self::Memory(_) => return Err(AppError::StorageUnavailable.into()),
         };
         // Only shutdown takes the exclusive guard.
         let access = directory
@@ -189,11 +208,7 @@ impl Database {
             .try_read_owned()
             .map_err(|_| AppError::StorageUnavailable)?;
         let directory = access.as_ref().ok_or(AppError::StorageUnavailable)?;
-        let connection = if preview {
-            flat_preview::open_reader(directory)?
-        } else {
-            directory.open_read_only().map_err(db)?
-        };
+        let connection = directory.open_read_only().map_err(db)?;
         connection.busy_timeout(BUSY_TIMEOUT).map_err(db)?;
         connection.execute_batch("BEGIN").map_err(db)?;
         Ok(Reader {
@@ -202,19 +217,15 @@ impl Database {
         })
     }
 
-    fn workspace_root(&self) -> Result<Option<PathBuf>> {
+    fn workspace_root(&self) -> Result<PathBuf> {
         match self {
-            Self::File {
-                preview_root: Some(path),
-                ..
-            } => Ok(Some(path.clone())),
             Self::File { directory, .. } => {
                 let access = directory.blocking_read();
                 let lock = access.as_ref().ok_or(AppError::StorageUnavailable)?;
-                Ok(Some(lock.path().to_owned()))
+                Ok(lock.path().to_owned())
             }
             #[cfg(any(test, feature = "session-test-fixture"))]
-            Self::Memory => Ok(None),
+            Self::Memory(root) => Ok(root.path().to_owned()),
         }
     }
 }
@@ -240,21 +251,14 @@ const LISTED_PROJECTS_SQL: &str = "SELECT p.* FROM projects p WHERE (
 )";
 impl Store {
     pub(crate) async fn open_item(directory: PathBuf) -> Result<Self> {
-        Self::open_worker(None, move || {
-            let lock = ash_migrate::LockedDirectory::acquire(&directory).map_err(db)?;
-            let connection = lock.open_item_database().map_err(|error| {
+        let open = move || -> Result<_> {
+            let lock = LockedDirectory::acquire(&directory).map_err(db)?;
+            let connection = lock.open_database().map_err(|error| {
                 AshError::Config(format!("could not open Item database: {error}").into())
             })?;
             configure_writer(&connection)?;
             Ok((connection, lock))
-        })
-        .await
-    }
-
-    async fn open_worker(
-        preview_root: Option<PathBuf>,
-        open: impl FnOnce() -> Result<(Connection, ash_migrate::LockedDirectory)> + Send + 'static,
-    ) -> Result<Self> {
+        };
         let directory = Arc::new(RwLock::new(None));
         let owner = directory.clone();
         let (sender, receiver) = mpsc::channel::<Job>(128);
@@ -285,13 +289,7 @@ impl Store {
             })
             .map_err(AshError::Io)?;
         result.await.map_err(|_| AppError::StorageUnavailable)??;
-        Ok(Self::from_worker(
-            sender,
-            Database::File {
-                directory,
-                preview_root,
-            },
-        ))
+        Ok(Self::from_worker(sender, Database::File { directory }))
     }
 
     fn from_worker(sender: mpsc::Sender<Job>, database: Database) -> Self {
@@ -312,9 +310,17 @@ impl Store {
             model_save: Default::default(),
         }
     }
-    #[cfg(any(test, feature = "session-test-fixture"))]
+    #[cfg(test)]
     pub(crate) fn in_memory_fixture(
+        connection: Connection,
+    ) -> (Self, std::thread::JoinHandle<Connection>) {
+        Self::in_memory(connection, tempfile::tempdir().unwrap())
+    }
+
+    #[cfg(any(test, feature = "session-test-fixture"))]
+    pub(crate) fn in_memory(
         mut connection: Connection,
+        directory: tempfile::TempDir,
     ) -> (Self, std::thread::JoinHandle<Connection>) {
         let (sender, receiver) = mpsc::channel(8);
         let worker = std::thread::spawn(move || {
@@ -323,7 +329,10 @@ impl Store {
             }
             connection
         });
-        (Self::from_worker(sender, Database::Memory), worker)
+        (
+            Self::from_worker(sender, Database::Memory(Arc::new(directory))),
+            worker,
+        )
     }
 
     /// Keep authorization and data in the same committed snapshot.

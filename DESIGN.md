@@ -1,14 +1,12 @@
 # Ash architecture
 
-The default App uses schema 48 and RPC 24. The [Item session design](docs/flat-session-design.md) describes the current storage and execution model. See [PROTOCOL.md](PROTOCOL.md) for the wire contract, [MIGRATING.md](MIGRATING.md) for offline upgrades and [the cleanup record](docs/flat-session-cleanup.md) for removed APIs.
+The default App uses schema 50 and RPC 25. The [Item session design](docs/flat-session-design.md) describes the current storage and execution model. See [PROTOCOL.md](PROTOCOL.md) for the wire contract and [the data-directory cutover](MIGRATING.md) for the fresh-database requirement.
 
 App owns one Runtime. The SQLite writer serializes Item admission, completion and publication. Each active execution has a cancellation token and a task. The host waits for committed settlement before acknowledging a stop. Profile selection uses the durable AgentConfig and process-local capabilities supplied by the host.
 
 Rust hosts use `App` to submit input, read history and watch a session. Only the writer can stage a commit or publish a change. A claim moves queued input into history, and output settlement confirms a previously reserved item. Each history page follows the selected branch’s inherited cuts. Within each visible span, the reader resolves the first item’s predecessor and scans the intervening close marks once.
 
-## Historical design for schema 47
-
-The following notes describe the retired Turn implementation and its original constraints.
+## Runtime model
 
 One host owns a data directory. The Store serializes commits; Runtime claims, runs and retires
 execution tasks. SQLite is the sole authority for queue and admission; wake hints carry only target identities. There is no
@@ -16,17 +14,14 @@ dual write, second queue or parallel execution lifecycle. Sessions have no resid
 and model context exist while a conversation or compaction Turn executes. The engine SDK's MessageId
 and Part are execution-local projections at the boundary, not durable Message entities.
 
-Schema 27 is frozen as an offline source; `ash-migrate` privately decodes its historical Message/Part
-facts only for explicit scripts and conversion. Conversion preserves original input identity,
-provenance and operation fingerprints, with deterministic collision mappings rather than aliases.
-Startup rejects older schemas without rewriting them. Offline migration requires a stopped host. Trusted Rust App
+Trusted Rust App
 export can access complete durable facts; public RPC exposes filtered, bounded projections instead.
 
 ## Boundaries
 
 | Crate | Responsibility |
 | --- | --- |
-| ash-core | Turn, Item, Branch, typed IDs, model/tool contracts and errors |
+| ash-core | Item, Branch, engine IDs, model/tool contracts and errors |
 | ash-protocol | Provider request translation and streaming parsers |
 | ash-tools | Cancellable filesystem, shell, search and web tools |
 | ash-agent | Agent configuration, prompts, skills, MCP and execution loop |
@@ -102,18 +97,17 @@ directory to file/search/shell tools, PromptContext, Instructions, Skills, MCP a
 Missing or redirected canonical directories fail, with no owner-project fallback. Copy preserves
 only the reference; Stop/Delete remain scoped by root and never delete user resource directories.
 
-The Store holds the data directory lock from the read-only version probe through shutdown. Startup accepts only schema 47 or a fresh database; it refuses older and newer formats before recovery or modification. New databases use the current schema directly. Existing databases on supported older schemas require a stopped, explicit offline migration; runtime never migrates them.
-Earlier schema 26 added Goal facts and schema 25 Bot-owned markers/grants.
-Older migrations remain versioned and are applied offline. RPC 21 retains typed Goal continuation origin
-and finite-grant methods; workspace_id remains separate from project_id without changing durable
-Session or Scope shapes.
+The Store holds the data-directory lock from the read-only probe through shutdown. A missing or empty
+database is initialized directly from `storage/schema.sql` at schema 50. An existing database must
+match schema 50 exactly before recovery or modification. Any other version or layout fails with the
+original file unchanged. There is no migration entry point or historical schema handling.
 Managed Git resources, repository-generation validation and automatic resource collection remain
 unimplemented. See [Workspaces](docs/workspaces.md) for the D03 audit and remaining ENV boundaries.
 
 New Bots use a stable data/bots/<id>/workspace registered as an internal Project, with ownership
 marked rather than a second durable cwd. Bot configuration contains name, model intent, skill/MCP
 selection, extra Project grants and enablement, not arbitrary Profile text. An empty extra list grants
-nothing beyond self. Existing Bot directories and bindings do not move during offline conversion;
+nothing beyond self. Existing Bot directories and bindings stay attached to their current resources;
 custom constraints that cannot be expressed are rejected. Increasing the old coordinator's local-tool
 capabilities requires explicit policy acceptance. Internal owners are hidden from business navigation
 unless independently referenced by a non-Bot root/Copy.
@@ -128,7 +122,7 @@ SQLite transaction to reclaim only an empty, retired owned workspace with no own
 grant or live terminal references. It refuses symlink components and observed directory identity
 changes, never removes files or parent folders, and retains metadata on failure for retry. This is
 not Git resource leasing or recursive artifact disposal. See [cleanup](docs/bot-workspace-cleanup.md),
-[Bots](docs/bots.md) and [migration](MIGRATING.md).
+[Bots](docs/bots.md).
 
 ## Progression and admission
 
@@ -327,8 +321,9 @@ state from one committed snapshot and submit writes directly to Store. Runtime o
 active waits, promotion, compaction startup, and lifecycle. A small
 Extension contract returns a complete typed section snapshot and optional replacement tool candidates.
 Runner observes all sources at Start and before each model request; source modules own any resource
-caches and invalidation. Optional before-tools consistency checks preserve the narrower instruction
-check without treating a date change as a reason to reject a tool batch. Runner validates source
+caches and invalidation. Instructions, Skills and MCP opt into another `prepare` at ToolBatch
+through `revalidate_before_tools`. The environment skips this boundary, so a date change alone
+cannot reject a tool batch. Runner validates source
 ownership, duplicate names, Profile and skill capabilities, folds/diffs against confirmed Context,
 commits through the existing
 Committer, then replaces the validated execution state. No polling, plugin loader or general lifecycle registry
@@ -385,17 +380,19 @@ tool schemas are never silently discarded. This is separate from history/request
 Context is an Item on the current Turn, never a separate queued input. Typed categories are
 Instructions, SkillCatalog, ActiveSkill, McpCatalog and Environment; extensible Section values use
 (source, key) identity. Environment records cwd, date, UTC offset, OS and architecture as observed
-facts, not a live browser/host lookup during replay. Categories replace complete values; omission
-preserves state and an explicit empty value revokes it (Section uses None, while Some("") is an
-explicit empty body). Core/Profile sections stay fixed inside a window; source ownership is validated
+facts. A complete source observation revokes omitted revocable sections. Skipping an observation
+preserves the source's state. Section uses None for revocation and Some("") for an empty body. Core/Profile sections stay fixed inside a window; source ownership is validated
 before confirmation. A changed fixed definition may start a new execution window by confirming a
 new ContextBaseline; reset_baseline invalidates old continuations and calibration without rewriting
 historical Items. Within an execution, changed Core/Profile observations are rejected. Unchanged
 typed definitions retain the old frozen bytes, not today's rendering. Providers share one model-text projection and preserve Item order. One renderer
 assembles initial and post-compaction system prefixes in Core, Profile, Environment, Instructions,
-Collaboration, Skills, MCP and then custom-source order. Dynamic changes append frozen Context records;
-provider adapters do not separately assemble prompts. Instructions use only the global configuration
-and current working directory; tool targets never change that scope or trigger another rule read.
+Collaboration, Skills, MCP and then custom-source order. Dynamic changes append frozen Context records.
+Each public batch stores a nonempty set of change kinds for history and live publication. Web
+renders only those kinds, keeping paths, plugin identifiers and prompt text private. Provider
+adapters share the assembled prompt. The default App installs Instructions alongside Skills and MCP.
+It reads only the registered project's AGENTS.md at execution start, before model requests and
+before tool batches. Tool targets never change the scope. The SDK can also configure global rules.
 ResponseEnd preserves model-response boundaries without introducing model text. ContinuationReset
 clears earlier private continuations across history and current output during replay, while retaining
 the reset boundary; neither marker has a public Item preview or model-text representation.
@@ -548,16 +545,16 @@ Saving a default validates the catalog reference without mutating existing ordin
 child uses its configured child default or ordinary fallback, never its parent's current model.
 The existing explicit CLI model selection behavior remains unchanged.
 
-Bots persist a separate nullable `model_override` in schema 22. Null follows the ordinary default at
+Bots persist a separate nullable `model_override`. Null follows the ordinary default at
 each subsequent execution preparation, while explicit configuration remains independent. The Session
 config holds the resolved model; the original Bot creation spec remains an immutable retry identity,
-not the source of current follow intent. Old Bots migrate their actual model to an explicit override.
+not the source of current follow intent. A Bot with an explicit model stores that choice as an override.
 Generic session model changes on a Bot also set that override in the same transaction. Active runs
 retain their prepared Models/session snapshot, and changes reuse continuation invalidation boundaries.
 When a configured model later disappears, execution preparation retains the existing ordinary-default
 fallback without silently converting the child/Bot choice into follow mode. New invalid choices are
 rejected. Model defaults do not broadcast project changes; consumers explicitly refresh the catalog
-and defaults. See [protocol v12](PROTOCOL.md) and [offline migration](MIGRATING.md).
+and defaults. See [PROTOCOL.md](PROTOCOL.md).
 
 ## Standalone in-memory execution
 
@@ -590,12 +587,11 @@ Typed browser recovery lives in one IndexedDB `ash-recovery` / `recovery` store 
 lightweight preferences remain in localStorage. Updates compare persisted revisions, with tombstones
 preventing stale writers from recreating cleared records. Required transactions finish before new RPCs;
 creation transfers, send confirmation/draft cleanup and branch-result draft/acknowledgement each commit
-atomically. Legacy recovery sources are removed only after successful migration and never override a
-current record. Unknown outcomes retain their original identities, and reconnect does not replay an
+atomically. Recovery records use one current format and never override a current record. Unknown outcomes retain their original identities, and reconnect does not replay an
 offline queue. Closing a tab is only a best-effort flush; local storage is not a server backup.
 New-project model selection belongs to its recoverable draft, not the global default. First creation
 freezes the chosen local-or-global model in the retry identity; existing sessions keep their own model.
-See [Web storage](web/README.md) and [migration boundaries](MIGRATING.md) for failure and upgrade rules.
+See [Web storage](web/README.md) for failure rules.
 
 Workspace panels receive explicit targets and keep passive state with their owning view. Components
 and resource requests load on first display; leaving the view releases mounted effects and scopes.

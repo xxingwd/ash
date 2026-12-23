@@ -3,13 +3,13 @@
 Ash 是 Rust 编写的 coding agent：支持 Anthropic Messages、OpenAI Chat Completions 和
 Responses 的流式模型接口，文件/shell 工具、持久会话、直属子 Agent 协作，以及内嵌 Web 界面。
 
-Ash 使用 SQLite、单 Runtime 和 WebSocket JSON-RPC 24。Session 管理配置和分支，Branch 共享有序的 Item 前缀。执行期间按需装配 Agent。目前提供 Web 与非交互 CLI。
+Ash 使用 SQLite、单 Runtime 和 WebSocket JSON-RPC 25。Session 管理配置和分支，Branch 共享有序的 Item 前缀。执行期间按需装配 Agent。目前提供 Web 与非交互 CLI。
 
-新库直接创建 schema 48。旧库须停服后显式离线预检、备份并迁移，支持范围见 [MIGRATING.md](MIGRATING.md)。
+新目录直接创建 schema 50。旧库不支持升级，请按[切换说明](MIGRATING.md)使用新数据目录。
 
 ## Bots 与草稿
 
-Web 的 **Bots** 入口管理助手配置与主会话。外部消息通道已经退役。迁移前请核对[旧渠道数据的处理范围](MIGRATING.md)。
+Web 的 **Bots** 入口管理助手配置与主会话。外部消息通道已经退役。
 
 Web 草稿和待确认操作存于 IndexedDB，保留精确重试身份，存储失败不发送新请求；多标签页
 冲突明确提示，不覆盖其他页的新草稿。浏览器存储不是永久备份，升级边界见 [MIGRATING](MIGRATING.md)。
@@ -128,6 +128,7 @@ Web 通过“打开项目”登记已有服务器目录。登记是服务端持�
 页面断开不取消任务；后台断开后，前台重连以新快照同步，不自动发草稿或恢复停止的队列。
 开发使用 task dev，生产构建预览使用 task preview，详见 [web/README.md](web/README.md)。
 
+`ash web` 直接提供模型与扩展配置、工作区文件、Git 和终端，所有能访问服务的客户端均可使用。
 Web 域名访问无需额外配置；反向代理须保留浏览器的 Host 和 Origin，以通过原有同源检查。
 同源检查不是身份认证，也不能防止 DNS rebinding。Web 默认监听所有网卡，局域网或公网访问
 仍需通过防火墙、受认证的反向代理或其他外部访问控制限制。不要把文件、命令和终端能力
@@ -139,12 +140,12 @@ Web 域名访问无需额外配置；反向代理须保留浏览器的 Host 和 
 
 Web 使用 `watch/open` 订阅目录和会话，重连后重新读取快照。向上阅读时通过 `session/history` 按固定上界补页，展开详情时再读取工具参数、结果和附件。
 
-启动前先检查数据库版本和结构。重启后的恢复只使用已持久化的事实。数据迁移、备份及失败处理见[迁移指南](MIGRATING.md)。
+启动前先检查数据库版本和结构。重启后的恢复只使用已持久化的事实。版本要求见[切换说明](MIGRATING.md)。
 
 ## 项目规则、角色、Skills 与 MCP
 
-提示词按全局 ~/.agents/AGENTS.md、当前工作目录的 AGENTS.md 顺序装配，不扫描父目录；
-没有用户主目录时跳过全局文件。每次执行使用新的 Agent 和上下文，有界缓存仅复用项目环境/模型等资源。
+默认宿主只读取注册项目根目录的 `AGENTS.md`。首次准备时，项目指令进入私有基线和系统提示词，
+会话里没有加载提示。后续新增、修改或删除才产生上下文更新。
 读取、截断和错误行为见 [AGENTS.md](docs/agents.md)。
 --profile 支持 default、explore、review；角色选择工具，不构成安全隔离。
 
@@ -155,7 +156,7 @@ Shell 使用管道，支持跨轮保留工作目录和变量。输出写入返�
 Ash 不预装 Skill，只从 `~/.agents/skills` 和工作目录的 `.agents/skills` 发现用户安装的技能，同名后者覆盖前者。Skill 的
 SKILL.md 包含 name、description 和可选 tools；名称为不超过 64 字符的小写字母、数字及单连字符，
 并与所在目录同名。按需 skill({"name":"..."}) 加载，--skill 可指定启动技能，模型由 --model 或
-会话、Bot 设置选择。每次执行重新装配环境，AGENTS.md 更新在后续执行生效；Web 可重新加载技能，无需重启宿主。
+会话、Bot 设置选择。Web 可重新加载技能，无需重启宿主。
 发现、加载和安装见 [Skills](docs/skills.md)。
 Web 的扩展设置管理 MCP 服务器和禁用技能；MCP 连接、工具和缓存属于资源边界。
 

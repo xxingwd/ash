@@ -27,6 +27,7 @@ mod storage;
 mod terminal;
 
 pub use storage::catalog::ArchivePage;
+pub use storage::database::SCHEMA_VERSION;
 pub use storage::session;
 
 pub use app::{AgentMessage, App, BotView, ChildReceipt, ChildRequest, ChildSource};

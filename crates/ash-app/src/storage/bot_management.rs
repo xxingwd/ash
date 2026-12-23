@@ -31,8 +31,7 @@ struct Bot {
 
 fn main(c: &Connection, bot: SessionId) -> Result<Option<Bot>> {
     c.query_row(
-        "SELECT enabled,model_override FROM bots WHERE session_id=?1
-           AND NOT EXISTS(SELECT 1 FROM bot_threads WHERE session_id=?1)",
+        "SELECT enabled,model_override FROM bots WHERE session_id=?1",
         [bot.to_string()],
         |r| {
             Ok(Bot {
@@ -171,19 +170,29 @@ impl Store {
         let control = self.control.clone();
         self.writer_call(move |c, owners| {
             let flags = control.read();
-            if flags.shutdown { return Err(AppError::StorageUnavailable.into()); }
+            if flags.shutdown {
+                return Err(AppError::StorageUnavailable.into());
+            }
             let owners = owners.sessions()?;
             let ids = match bot {
                 Some(bot) => vec![bot],
-                None => query(c, "SELECT session_id FROM bots WHERE NOT EXISTS(SELECT 1 FROM bot_threads t WHERE t.session_id=bots.session_id) ORDER BY session_id", [], |r| id(r, "session_id"))?,
+                None => query(
+                    c,
+                    "SELECT session_id FROM bots ORDER BY session_id",
+                    [],
+                    |r| id(r, "session_id"),
+                )?,
             };
-            ids.into_iter().map(|id| {
-                let bot = main(c, id)?.ok_or(AppError::NotFound)?;
-                let session = get_session(c, id)?;
-                let stopping = flags.is_stopping(&session);
-                view(c, owners.active.get(&id), session, bot, stopping)
-            }).collect()
-        }).await
+            ids.into_iter()
+                .map(|id| {
+                    let bot = main(c, id)?.ok_or(AppError::NotFound)?;
+                    let session = get_session(c, id)?;
+                    let stopping = flags.is_stopping(&session);
+                    view(c, owners.active.get(&id), session, bot, stopping)
+                })
+                .collect()
+        })
+        .await
     }
 
     pub(crate) async fn create_bot(
@@ -267,11 +276,10 @@ impl Store {
             let bot = main(&tx, id)?.ok_or(AppError::NotFound)?;
             let session = get_session(&tx, id)?;
             if flags.is_stopping(&session) { return Err(AppError::Busy.into()); }
-            if !session_access::allows_web_bot(&tx, &session, &route, false)?
-                || dispatch::stop_roots(&tx, id)? != [id] {
+            if !session_access::allows_web_bot(&tx, &session, &route, false)? {
                 return Err(AppError::Forbidden.into());
             }
-            let members = session_controls::members(&tx, &[id])?;
+            let members = session_controls::members(&tx, id)?;
             session_controls::load_members(&tx,owners, members.keys().copied())?;
             #[cfg(target_os = "linux")]
             let mut revoked = Vec::new();
@@ -336,7 +344,7 @@ impl Store {
             }
             // Runtime's existing root scope cancels and settles all descendants.
             owners.member_roots.insert(id);
-            if stop { store.track_committed_stop(&mut flags, id, [id]); }
+            if stop { store.track_committed_stop(&mut flags, id); }
             if resume { store.input_changes.ready.notify_one(); }
             store.input_changes.schedules.notify_one();
             catalog.bots_updated();

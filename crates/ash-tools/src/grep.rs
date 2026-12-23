@@ -52,7 +52,7 @@ pub fn tool(working_dir: Arc<Workspace>) -> Result<Arc<dyn Tool>, ToolError> {
     define_tool_with_options(
         "grep",
         "Search file contents with a regular expression. Optionally filters files by glob and returns at most 100 matching lines.",
-        ash_core::ToolOptions { preview: crate::search_preview, ..Default::default() },
+        ash_core::ToolOptions::with_preview(|input| crate::search_preview(input, input["include"].as_str())),
         move |ctx, args: GrepArgs| {
             let root = Arc::clone(&working_dir);
             let deadline = ctx.require_deadline();

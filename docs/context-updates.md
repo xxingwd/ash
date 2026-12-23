@@ -13,7 +13,7 @@ Extension trait 返回 PrepareOutput，Runner 是唯一协调者。Runtime 不�
 
 App 在单一装配点显式提供扩展来源列表。`with_prompt_context` 只设置 cwd；Agent 将环境、固定
 Core/Profile 配置也适配为相同的 section contribution，不通过另一条 system 拼接路径注入。
-全局规则目录只由 Instructions 持有。`Skill::prepare` 从同一份已发现目录
+默认宿主使用 `Instructions::workspace()` 读取项目规则。`Skill::prepare` 从同一份已发现目录
 生成 SkillCatalog、ActiveSkill 和加载器，不再提供提前安装能力的静态 install_skills 路径。
 `Agent` 只保存固定 AgentConfig、基础工具目录、环境快照和来源列表。
 Runner 的 `State` 独占本轮 Capabilities、模型上下文和压缩计划。Capabilities
@@ -46,8 +46,8 @@ Parts 的字节限制、append_current、有效目录 64 KiB、完整投影 8 Mi
 ## 观察与替换
 
 PrepareBoundary 只有 Start、ModelRequest、ToolBatch。执行开始和每个模型请求前观察全部来源；
-工具执行前的一致性检查通过 Extension 的可选 before-tools hook 保留，Instructions 检查全局和
-当前 cwd 规则，不将普通日期变化当作拒绝工具批次的理由。没有轮询、文件 watcher、通用事件
+工具批次前只对 `revalidate_before_tools()` 返回 `true` 的来源再次调用 `prepare`。
+Instructions 复查项目规则，Skills 和 MCP 按修订号刷新，普通日期变化不会触发工具批次拒绝。没有轮询、文件 watcher、通用事件
 总线或每会话常驻 Agent。
 
 PrepareOutput 是 `sections: Vec<ContextUpdate>` 与可选 `tools: ToolContribution`。每个来源返回
@@ -128,12 +128,12 @@ ModelRequest 与显式 ToolBatch 观察仍拒绝固定值改变；压缩不能�
 
 ## 唯一事实与模型投影
 
-宿主首次准备时将有效值保存为内部 `PartBody::ContextBaseline { values, system }`。
-values 是 `ContextRecord { update, text }` 数组，text 为确认时冻结的模型段落正文，system 是窗口
-完整冻结前缀。后续变化以 `PartBody::Context { update: ContextRecord }` 按时间追加到当前执行的
+宿主首次准备时将有效值保存为内部 `ItemBody::ContextBaseline { values, system }`。
+values 是 `ContextRecord { update, text, model_text }` 数组，text 为确认时冻结的模型段落正文，system 是窗口
+完整冻结前缀。后续变化以 `ItemBody::Context { update: ContextRecord }` 按时间追加到当前执行的
 Message，保留已有请求前缀。二者均经 Committer 持久化，不增加 context Message、队列输入或
-独立上下文日志。Baseline 不进入公开 DTO；公开 Context 仅通过类型化 update 发布语义值，
-不暴露冻结正文或 system。模型不能流式生成这些宿主 Part。
+独立上下文日志。Baseline 不进入公开 DTO。公开 Context 按批保存去重后的变化类型，Web 据此显示中文简介。
+项目指令更新和移除使用不同类型。自定义扩展只显示“扩展上下文已更新”，不公开来源名、键、路径或正文。模型不能流式生成这些宿主 Part。
 
 统一 renderer 按 Core、Profile、Environment、Instructions、Collaboration、Skills、MCP 和
 自定义来源排序，把初始有效段落放入 system。运行中变化只追加 Context；正常 skill 加载依然
@@ -152,10 +152,10 @@ reset 标记；两者均不生成模型正文、不进入公开过程计数，�
 保留原文。转义只用于模型文本，不修改存储值、工具参数或实际文件路径。这里不引入 XML parser，
 正文仍可能包含标签，程序身份与事实始终由 Rust 类型和宿主 Part 决定。
 
-AGENTS.md 读取复用有界、可报错的普通文件读取；开始读取全局和当前工作目录两份规则。
-工具目标不会触发额外来源读取，也不会改变规则范围。若两份规则变化，整批工具以“未执行”结果
-与新 Context 一起确认，让模型重新决定后再执行。路径不是权限校验，绝对路径、目录外工具
-访问及符号链接语义保留。
+默认宿主通过与其他扩展相同的准备流程读取项目根目录的 AGENTS.md。首次有效指令随私有
+基线进入 system，已建立基线后新增、修改或删除才追加 Context。工具目标不改变规则范围。
+工具批次前若发现规则变化，整批工具以“未执行”结果与新 Context 一起确认，让模型重新决定。
+文件范围与错误语义见 [AGENTS.md](agents.md)。
 
 ## 资源与恢复
 

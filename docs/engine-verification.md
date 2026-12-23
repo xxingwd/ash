@@ -61,15 +61,14 @@ permit/deadline同刻就绪、关闭许可池、无额度/payload前置拒绝、
 
 ## 工具批次、MCP 目标与结果边界
 
-`execute_tool_batches` 保持按原 Parts 顺序分成每批 8 项；批内并发，整批结束后才进入下一批。结果仍写回原 Part 槽位。执行前检查本响应重复 tool id，避免重复效果。
+同一响应内的工具并发执行，结果写回原 Part 槽位。执行前检查本响应内重复的调用 ID，避免重复执行。
+`execute_tool` 通过 `Capabilities::execution_tool` 解析目标和参数，按目标的超时策略执行。
+`ToolContext::run` 负责取消和超时。确认前校验能力效果，文本头尾共享截断预算，保留 UTF-8 边界和附件。
 
-`execute_tool` 先通过 `Capabilities::execution_tool` 解析真实目标和参数，再取得该目标的 timeout／permit 策略；不是使用 `mcp_call` 包装器的策略。`ToolContext::run` 将等待工具许可及实际执行都放入同一取消／deadline 范围。结果在确认前截断并校验能力效果；文本头尾共享预算，UTF-8 边界和附件保留。
-
-已有证据：
-
-- `mcp_calls_apply_the_target_timeout_policy`、`mcp_calls_apply_the_target_permit_policy`：真实 MCP 目标的 deadline 有无及关闭许可池时的策略差异。
-- `tool_batches_preserve_part_order_and_wait_at_original_chunk_boundaries`：原批次边界、并发及回写顺序。
-- `tool_batches_finish_cancelled_calls_including_later_chunks`、`duplicate_tool_ids_fail_before_executing_effects`：取消后续批次及重复 id 的效果边界。
+- `mcp_calls_apply_the_target_timeout_policy` 验证 MCP 目标的超时策略。
+- `all_tools_run_concurrently_and_preserve_part_order` 验证 20 个调用可以同时启动，结果按原序写回。
+- `large_tool_batch_runs_once_and_replays_all_arguments_and_results` 验证 70 个调用的确认、长参数和结果回放。
+- `tool_batches_finish_all_cancelled_calls` 和 `duplicate_tool_ids_fail_before_executing_effects` 验证取消和重复调用的处理。
 - `shares_head_and_tail_budget_across_text_blocks_in_original_order`、`aligns_shared_head_and_tail_boundaries_to_utf8`、`limits_text_after_images_without_losing_the_image`：共享截断预算、UTF-8 和图片保留。
 - `tool_images_use_content_bytes_and_reject_oversized_results_before_confirmation`：附件按实际内容字节准入。
 

@@ -4,11 +4,16 @@ import type {
   SessionBatch,
   SessionHistory,
   SessionItem,
+  SessionMessage,
   LiveMessage,
   SessionScope,
   SessionSnapshot,
   SessionState,
 } from './session-wire';
+
+export function agentSourceSessionId(source: SessionMessage['source'] | null): string | null {
+  return source?.kind === 'agent' || source?.kind === 'agent_finished' ? source.session_id : null;
+}
 
 type ItemValue = { kind: 'committed'; item: SessionItem } | { kind: 'live' | 'recovering'; item: LiveItem };
 type Changes = Map<string, ItemValue | null>;
@@ -288,10 +293,10 @@ export function createSessionState(scope: SessionScope) {
           case 'tool.progress': {
             const previous = current(event.item_id);
             if (previous?.kind !== 'live' || previous.item.kind !== 'tool') return reopen();
-            const { phase, preview, resource, waiting_for_agent } = event;
+            const { phase, preview } = event;
             changes.set(event.item_id, {
               kind: 'live',
-              item: { ...previous.item, phase, preview, resource, waiting_for_agent },
+              item: { ...previous.item, phase, preview },
             });
             break;
           }

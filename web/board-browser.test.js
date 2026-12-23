@@ -62,7 +62,7 @@ await test(
           const resolve = (result) => socket.send(JSON.stringify({ jsonrpc: '2.0', id, result }));
           switch (method) {
             case 'initialize':
-              return resolve({ instance_id: 'board-fixture', protocol_version: 24 });
+              return resolve({ instance_id: 'board-fixture', protocol_version: 25 });
             case 'model/list':
               return resolve({ current: session.model, choices: [] });
             case 'session/read':
@@ -149,7 +149,7 @@ await test(
       const rail = page.locator('.right-rail');
       await rail.getByRole('tab', { name: '信息' }).click();
       await rail.getByText('会话概览').waitFor();
-      assert.equal(await rail.getByRole('tab').count(), 2);
+      assert.equal(await rail.getByRole('tab').count(), 4);
       const heading = page
         .locator('.board-project-heading')
         .filter({ hasText: 'Fixture project' })

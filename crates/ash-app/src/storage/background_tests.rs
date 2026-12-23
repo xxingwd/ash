@@ -1,6 +1,6 @@
 use super::*;
 use crate::session_publication::{Delivery, Event, SessionStatus};
-use ash_core::{AshError, ModelClient, ModelRequest, ModelStream, ProtocolError};
+use ash_core::{AshError, ModelClient, ModelRequest, ModelStream, ProtocolError, SessionId};
 use std::time::Duration;
 use tokio::sync::oneshot;
 

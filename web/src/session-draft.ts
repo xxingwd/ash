@@ -23,16 +23,16 @@ export function inputError(input: Input): string | undefined {
 
 export const draftPayload = (draft: DraftInput) =>
   draft.original ?? messageInput(draft.text, draft.attachments);
-export const canRestoreInput = (draft: DraftInput) =>
-  !draft.text && !draft.attachments.length && !draft.pending && !draft.original && !draft.edit;
+const hasContent = (draft: DraftInput) => !!draft.text || !!draft.attachments.length || !!draft.original;
+export const canRestoreInput = (draft: DraftInput) => !hasContent(draft) && !draft.pending && !draft.edit;
 
 export function restoreInput(draft: DraftInput, receipt: InputWithdrawal): DraftInput {
   const { message, attachments } = composerFromInput(receipt.input);
   return {
     ...draft,
-    text: message,
-    attachments,
-    original: receipt.input,
+    text: [message, draft.text].filter(Boolean).join('\n\n'),
+    attachments: [...attachments, ...draft.attachments],
+    original: canRestoreInput(draft) ? receipt.input : undefined,
     mode: receipt.mode,
     withdrawal: undefined,
   };
@@ -57,20 +57,17 @@ export function createDraft(key: string) {
   let retired = false;
   async function save(value: DraftInput, afterCommit = false) {
     if (retired) return false;
+    if (value.edit && !hasContent(value)) {
+      value = { ...value, edit: undefined };
+      setSendError('');
+    }
     if (!afterCommit) setInput(value);
     const next = writes
       .catch(() => {})
       .then(async () => {
         const owner = await record;
         const empty =
-          !value.text &&
-          !value.attachments.length &&
-          !value.model &&
-          value.mode === 'followup' &&
-          !value.pending &&
-          !value.original &&
-          !value.edit &&
-          !value.withdrawal;
+          canRestoreInput(value) && !value.model && value.mode === 'followup' && !value.withdrawal;
         if (!empty || owner.value !== null) await writeRecovery(owner, empty ? null : value);
       });
     writes = next;

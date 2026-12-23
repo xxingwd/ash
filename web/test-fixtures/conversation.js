@@ -57,7 +57,6 @@ export async function mockTextConversation(
         preview: tool.preview,
         phase: 'finished',
         resource: tool.resource ?? null,
-        waiting_for_agent: false,
       },
       { input: tool.input, result: { kind: 'output', text: tool.output } },
     );
@@ -66,7 +65,6 @@ export async function mockTextConversation(
     kind: 'message',
     source: { kind: 'assistant' },
     content: [{ kind: 'text', text, truncated: false }],
-    reply_to: null,
     submission: null,
   };
   append(answer);
@@ -85,7 +83,7 @@ export async function mockTextConversation(
       const reply = (result) => socket.send(JSON.stringify({ jsonrpc: '2.0', id: call.id, result }));
       switch (call.method) {
         case 'initialize':
-          return reply({ instance_id: 'fixture', protocol_version: 24, host_resources: true });
+          return reply({ instance_id: 'fixture', protocol_version: 25 });
         case 'model/list':
           return reply({
             current: session.model,

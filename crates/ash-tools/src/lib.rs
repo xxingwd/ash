@@ -35,15 +35,13 @@ pub fn tools(working_dir: impl Into<PathBuf>) -> Result<Vec<Arc<dyn Tool>>, Tool
     ])
 }
 
-fn search_preview(input: &serde_json::Value) -> ash_core::ToolPreview {
-    let description = ["pattern", "path", "include"]
-        .into_iter()
-        .filter_map(|key| input[key].as_str())
-        .filter(|text| !text.is_empty() && *text != ".")
-        .map(|text| text.chars().take(160).collect::<String>())
-        .collect::<Vec<_>>()
-        .join(" · ");
-    ash_core::ToolPreview::text(&description)
+fn search_preview(input: &serde_json::Value, include: Option<&str>) -> ash_core::ToolPreview {
+    let path = input["path"].as_str().filter(|path| *path != ".");
+    ash_core::ToolPreview::join(
+        [input["pattern"].as_str(), path, include]
+            .into_iter()
+            .flatten(),
+    )
 }
 
 #[cfg(test)]
@@ -64,6 +62,46 @@ mod tests {
             names,
             ["read", "glob", "grep", "bash", "edit", "write", "webfetch"]
         );
+    }
+
+    #[test]
+    fn previews_show_the_requested_work_without_file_contents_or_execution_options() {
+        use serde_json::json;
+        let tools = tools(".").unwrap();
+        for (name, input, expected) in [
+            (
+                "read",
+                json!({"path":"a.rs","offset":8,"limit":3}),
+                "a.rs:8–10",
+            ),
+            ("read", json!({"path":"a.rs","offset":8}), "a.rs:8"),
+            ("read", json!({"path":"a.rs","limit":3}), "a.rs:1–3"),
+            ("write", json!({"path":"a.rs","content":"private"}), "a.rs"),
+            (
+                "edit",
+                json!({"path":"a.rs","edits":[{"oldText":"old","newText":"new"}]}),
+                "a.rs",
+            ),
+            ("glob", json!({"pattern":"*.rs","path":"src"}), "*.rs · src"),
+            (
+                "grep",
+                json!({"pattern":".","path":".","include":"*.rs"}),
+                ". · *.rs",
+            ),
+            (
+                "bash",
+                json!({"command":"cargo test","cwd":"/tmp","timeout":9}),
+                "cargo test",
+            ),
+            (
+                "webfetch",
+                json!({"url":"https://example.org","timeout":8}),
+                "https://example.org",
+            ),
+        ] {
+            let tool = tools.iter().find(|tool| tool.name() == name).unwrap();
+            assert_eq!(tool.preview(&input).summary(), expected, "{name}");
+        }
     }
 
     #[test]

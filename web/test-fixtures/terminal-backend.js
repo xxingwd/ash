@@ -15,20 +15,22 @@ try {
   const context = await browser.newContext({ serviceWorkers: 'block', reducedMotion: 'reduce' });
   context.setDefaultTimeout(5000);
   const page = await context.newPage();
+  await page.addInitScript(() => {
+    window.WebSocket = class extends WebSocket {
+      constructor(...args) {
+        super(...args);
+        if (new URL(this.url).pathname === '/rpc') window.rpcSocket = this;
+      }
+    };
+  });
   const received = [];
   const sockets = [];
   const errors = [];
-  const unavailableSettings = new Set([
-    '/api/settings/models',
-    '/api/settings/extensions',
-    '/api/settings/skills',
-  ]);
   page.on('pageerror', (error) => errors.push(error.message));
   page.on('response', (response) => {
     if (response.status() < 400) return;
     const path = new URL(response.url()).pathname;
-    if (response.status() !== 503 || !unavailableSettings.has(path))
-      errors.push(`${response.status()} ${path}`);
+    errors.push(`${response.status()} ${path}`);
   });
   page.on('websocket', (socket) => {
     socket.on('socketerror', (error) => errors.push(`${new URL(socket.url()).pathname}: ${error}`));
@@ -49,7 +51,6 @@ try {
     assert.ok(check(), message);
   };
   const output = () => Buffer.concat(received).toString('utf8');
-  await context.addCookies([{ name: 'terminal_fixture', value: 'authorized', url: origin }]);
   await page.setViewportSize({ width: 1440, height: 960 });
   await page.goto(`${origin}/sessions/${session}`);
   const composer = page.locator('.composer textarea');
@@ -68,6 +69,13 @@ try {
   await page.keyboard.type("printf '%s%s\\n' 'FLAT_' 'PTY_OK'");
   await page.keyboard.press('Enter');
   await until(() => output().includes('FLAT_PTY_OK'), 'PTY executes the input and emits the result');
+  const reconnect = page.waitForEvent('websocket', (socket) => new URL(socket.url()).pathname === '/rpc');
+  await page.evaluate(() => window.rpcSocket.close());
+  const rpc = await reconnect;
+  await rpc.waitForEvent('framesent', ({ payload }) => JSON.parse(payload).method === 'terminal/list');
+  assert.ok(await original.evaluate((node) => node.isConnected));
+  assert.equal(sockets.length, 1);
+  assert.equal(sockets[0].closed, false);
   const initial = sockets[0].sizes.at(-1);
   assert.ok(initial);
   await page.setViewportSize({ width: 1024, height: 768 });

@@ -132,7 +132,7 @@ pub fn tool(working_dir: Arc<Workspace>) -> Result<Arc<dyn Tool>, ToolError> {
     define_tool_with_options(
         "read",
         "Read a regular text file or image; directories, devices, and FIFOs are rejected. Text is truncated to 2000 lines or 50KB; use offset and limit to continue. Images are resized to 2000px / 5MB. Supported images: jpg, png, gif, webp, and bmp.",
-        ash_core::ToolOptions { preview, ..Default::default() },
+        ash_core::ToolOptions::with_preview(preview),
         move |ctx, args: ReadArgs| {
             let working_dir = Arc::clone(&working_dir);
             let deadline = ctx.require_deadline();
@@ -209,16 +209,30 @@ fn image_media_type(path: &Path) -> Option<&'static str> {
 
 fn preview(input: &serde_json::Value) -> ash_core::ToolPreview {
     let path = input["path"].as_str().unwrap_or_default();
-    let mut preview = ash_core::ToolPreview::text(path);
-    if !path.is_empty() {
-        preview.resource = Some(ash_core::ToolResource::File {
-            path: path.into(),
-            line: input["offset"].as_u64(),
-            limit: input["limit"].as_u64(),
-            read: true,
-        });
+    if path.is_empty() {
+        return ash_core::ToolPreview::default();
     }
-    preview
+    let line = input["offset"].as_u64().filter(|&n| n > 0);
+    let limit = input["limit"].as_u64().filter(|&n| n > 0);
+    let description = match (line, limit) {
+        (_, Some(count)) => {
+            let start = line.unwrap_or(1);
+            let end = start.saturating_add(count - 1);
+            ash_core::ToolPreview::with_suffix(path, &format!(":{start}–{end}"))
+        }
+        (Some(start), None) => ash_core::ToolPreview::with_suffix(path, &format!(":{start}")),
+        (None, None) => ash_core::ToolPreview::text(path).description,
+    };
+    ash_core::ToolPreview {
+        description,
+        resource: Some(ash_core::ToolResource::File {
+            path: path.into(),
+            line,
+            limit,
+            read: true,
+        }),
+        ..Default::default()
+    }
 }
 
 #[cfg(test)]

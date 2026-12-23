@@ -4,7 +4,6 @@ mod model_discovery;
 #[cfg(unix)]
 mod terminal;
 
-use super::fixture_router as router;
 use super::*;
 use ash_core::{ModelClient, ModelEvent, ModelRequest, ModelStream, ProtocolError, StopReason};
 use axum::{
@@ -71,11 +70,9 @@ async fn negotiates_gzip_for_large_static_assets() {
     let text = "const value = 'compressible';\n".repeat(200);
     std::fs::write(dist.path().join("index.html"), "small entry").unwrap();
     std::fs::write(dist.path().join("main.js"), &text).unwrap();
-    let assets = assets::WebAssets::load(dist.path()).unwrap();
-    let routes = with_assets(Router::new(), assets);
     let (app, _) = App::session_fixture(Arc::new(TestModel)).await.unwrap();
     let app = Arc::new(app);
-    let routes = finish_model_router(routes, app.clone(), CancellationToken::new()).unwrap();
+    let routes = model_router(app.clone(), dist.path(), CancellationToken::new()).unwrap();
     for (path, encoding, compressed) in [
         ("/main.js", "br, gzip", true),
         ("/main.js", "gzip;q=0", false),
@@ -112,7 +109,7 @@ async fn negotiates_gzip_for_large_static_assets() {
 }
 
 #[tokio::test]
-async fn model_router_serves_normal_index_without_host_settings_or_workspace_access() {
+async fn model_router_serves_the_normal_index_and_profiles() {
     use serde_json::Value;
 
     let dist = tempfile::tempdir().unwrap();
@@ -140,76 +137,25 @@ async fn model_router_serves_normal_index_without_host_settings_or_workspace_acc
         .as_array()
         .unwrap()
         .is_empty());
-    for (path, write) in [
-        ("/api/settings/models", "PUT"),
-        ("/api/settings/extensions", "PUT"),
-        ("/api/settings/skills", "POST"),
-    ] {
-        let settings = request(&routes, "GET", path, Value::Null).await;
-        assert_eq!(settings.status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert!(json(settings).await["error"]
-            .as_str()
-            .unwrap()
-            .contains("unavailable"));
-        assert_eq!(
-            request(&routes, write, path, Value::Null).await.status(),
-            StatusCode::METHOD_NOT_ALLOWED
-        );
-    }
-    for path in [
-        "/api/settings/models/discover",
-        "/api/settings/skills/reload",
-    ] {
-        assert_eq!(
-            request(&routes, "POST", path, Value::Null).await.status(),
-            StatusCode::METHOD_NOT_ALLOWED
-        );
-    }
-    for path in ["/api/workspace/tree", "/assets/missing.js"] {
-        assert_eq!(
-            request(&routes, "GET", path, Value::Null).await.status(),
-            StatusCode::NOT_FOUND
-        );
-    }
+    assert_eq!(
+        request(&routes, "GET", "/assets/missing.js", Value::Null)
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
     app.shutdown().await.unwrap();
 }
 
 #[tokio::test]
-async fn authenticated_model_router_guards_host_routes_and_websocket() {
+async fn workspace_access_requires_same_origin() {
     let directory = tempfile::tempdir().unwrap();
-    let dist = tempfile::tempdir().unwrap();
-    std::fs::write(dist.path().join("index.html"), "normal entry").unwrap();
     std::fs::write(directory.path().join("readme.txt"), "fixture contents").unwrap();
     let (app, _) = App::session_fixture(Arc::new(TestModel)).await.unwrap();
     app.create_project(directory.path().into(), Some("fixture".into()))
         .await
         .unwrap();
     let app = Arc::new(app);
-    let routes = authenticated_model_router(
-        app.clone(),
-        dist.path(),
-        CancellationToken::new(),
-        |headers| {
-            headers
-                .get(header::AUTHORIZATION)
-                .is_some_and(|value| value == "Bearer isolated-test")
-        },
-    )
-    .unwrap();
-
-    for (method, path) in [
-        ("GET", "/rpc"),
-        ("GET", "/api/workspace/tree"),
-        ("PUT", "/api/settings/models"),
-        ("GET", "/"),
-    ] {
-        assert_eq!(
-            request(&routes, method, path, serde_json::Value::Null)
-                .await
-                .status(),
-            StatusCode::UNAUTHORIZED
-        );
-    }
+    let routes = router(app.clone());
     let mut url = reqwest::Url::parse("http://fixture.test/api/workspace/tree").unwrap();
     url.query_pairs_mut()
         .append_pair("directory", directory.path().to_str().unwrap());
@@ -218,7 +164,6 @@ async fn authenticated_model_router_guards_host_routes_and_websocket() {
         .oneshot(
             Request::builder()
                 .uri(url.as_str())
-                .header(header::AUTHORIZATION, "Bearer isolated-test")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -231,7 +176,6 @@ async fn authenticated_model_router_guards_host_routes_and_websocket() {
         .oneshot(
             Request::builder()
                 .uri(url.as_str())
-                .header(header::AUTHORIZATION, "Bearer isolated-test")
                 .header(header::ORIGIN, "https://outside.example")
                 .header(header::HOST, "fixture.test")
                 .body(Body::empty())
@@ -245,34 +189,14 @@ async fn authenticated_model_router_guards_host_routes_and_websocket() {
 
 #[cfg(feature = "embedded-ui")]
 #[tokio::test]
-async fn embedded_operator_serves_the_same_authenticated_ui_and_catalog() {
+async fn embedded_router_serves_the_ui_and_catalog() {
     use serde_json::json;
-    use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Error};
 
     let (app, project) = App::session_fixture(Arc::new(TestModel)).await.unwrap();
     let app = Arc::new(app);
-    let credentials = "Bearer embedded-fixture";
-    let routes =
-        authenticated_embedded_model_router(app.clone(), CancellationToken::new(), move |h| {
-            h.get(header::AUTHORIZATION)
-                .is_some_and(|value| value == credentials)
-        })
-        .unwrap();
-    let authorized = |path: &str| {
-        Request::builder()
-            .uri(path)
-            .header(header::AUTHORIZATION, credentials)
-            .body(Body::empty())
-            .unwrap()
-    };
-    assert_eq!(
-        request(&routes, "GET", "/sessions/example", json!(null))
-            .await
-            .status(),
-        StatusCode::UNAUTHORIZED
-    );
+    let routes = router(app.clone());
     for path in ["/", "/sessions/example"] {
-        let page = routes.clone().oneshot(authorized(path)).await.unwrap();
+        let page = request(&routes, "GET", path, Value::Null).await;
         assert_eq!(page.status(), StatusCode::OK);
         assert_eq!(page.headers()[header::CACHE_CONTROL], "no-cache");
         let body = to_bytes(page.into_body(), 128 * 1024).await.unwrap();
@@ -283,11 +207,7 @@ async fn embedded_operator_serves_the_same_authenticated_ui_and_catalog() {
         .find(|(path, _, _)| path.starts_with("/assets/") && path.ends_with(".js"))
         .unwrap()
         .0;
-    let chunk = routes
-        .clone()
-        .oneshot(authorized(chunk_path))
-        .await
-        .unwrap();
+    let chunk = request(&routes, "GET", chunk_path, Value::Null).await;
     assert_eq!(chunk.status(), StatusCode::OK);
     assert_eq!(
         chunk.headers()[header::CACHE_CONTROL],
@@ -298,15 +218,8 @@ async fn embedded_operator_serves_the_same_authenticated_ui_and_catalog() {
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
     let url = format!("ws://{address}/rpc");
-    assert!(matches!(tokio_tungstenite::connect_async(&url).await,
-        Err(Error::Http(response)) if response.status() == StatusCode::UNAUTHORIZED));
-    let mut request = url.into_client_request().unwrap();
-    request
-        .headers_mut()
-        .insert(header::AUTHORIZATION, credentials.parse().unwrap());
-    let (mut socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
-    let init = rpc_page(&mut socket, "initialize", json!({"protocol_version":24})).await;
-    assert_eq!(init["host_resources"], true);
+    let (mut socket, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+    rpc_page(&mut socket, "initialize", json!({"protocol_version":25})).await;
     let catalog = rpc_page(&mut socket, "watch/open", json!({"kind":"catalog"})).await;
     assert_eq!(catalog["projects"][0]["id"], json!(project));
     socket.close(None).await.unwrap();
@@ -316,62 +229,26 @@ async fn embedded_operator_serves_the_same_authenticated_ui_and_catalog() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn terminal_rpc_requires_an_authenticated_host() {
-    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-
+async fn terminal_rpc_lists_the_registered_project() {
     let directory = tempfile::tempdir().unwrap();
-    std::fs::write(directory.path().join("index.html"), "normal entry").unwrap();
-    let (app, _) = App::session_fixture(Arc::new(TestModel)).await.unwrap();
+    let app = embedded(directory.path()).await;
     let project = app
-        .create_project(directory.path().into(), Some("fixture".into()))
+        .registered_workspace(directory.path().to_owned())
         .await
         .unwrap();
-    let app = Arc::new(app);
-    let shutdown = CancellationToken::new();
-    let regular = model_router(app.clone(), directory.path(), shutdown.clone()).unwrap();
-    let operator =
-        authenticated_model_router(app.clone(), directory.path(), shutdown.clone(), |headers| {
-            headers
-                .get(header::AUTHORIZATION)
-                .is_some_and(|value| value == "Bearer isolated-test")
-        })
-        .unwrap();
-    for (routes, trusted) in [(regular, false), (operator, true)] {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
-        let mut request = format!("ws://{address}/rpc").into_client_request().unwrap();
-        if trusted {
-            request.headers_mut().insert(
-                header::AUTHORIZATION,
-                "Bearer isolated-test".parse().unwrap(),
-            );
-        }
-        let (mut socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
-        let init = rpc_page(
+    let (mut socket, server) = rpc_server(app.clone()).await;
+    rpc_page(&mut socket, "initialize", object!({"protocol_version":25})).await;
+    assert_eq!(
+        rpc_page(
             &mut socket,
-            "initialize",
-            serde_json::json!({"protocol_version":24}),
+            "terminal/list",
+            object!({"project_id":project.id})
         )
-        .await;
-        let project = serde_json::json!({"project_id":project.id});
-        if trusted {
-            assert_eq!(init["host_resources"], true);
-            assert_eq!(
-                rpc_page(&mut socket, "terminal/list", project).await,
-                serde_json::json!([])
-            );
-        } else {
-            assert!(init.get("host_resources").is_none());
-            send_rpc(&mut socket, "terminal", "terminal/list", project).await;
-            assert_eq!(
-                response(&mut socket, "terminal").await["error"]["code"],
-                -32601
-            );
-        }
-        socket.close(None).await.unwrap();
-        server.abort();
-    }
+        .await,
+        object!([])
+    );
+    socket.close(None).await.unwrap();
+    server.abort();
     app.shutdown().await.unwrap();
 }
 
@@ -598,7 +475,7 @@ async fn workspace_git_diff_distinguishes_staged_deleted_and_new_files() {
     let nested = directory.path().join("nested");
     std::fs::create_dir(&nested).unwrap();
     std::fs::write(nested.join("untracked.txt"), "nested new\n").unwrap();
-    let nested_router = super::fixture_router(embedded(&nested).await);
+    let nested_router = super::router(embedded(&nested).await);
     let status = json(
         request(
             &nested_router,
@@ -627,7 +504,7 @@ async fn workspace_git_diff_distinguishes_staged_deleted_and_new_files() {
         .unwrap()
         .contains("+working"));
     let external_project = tempfile::tempdir().unwrap();
-    let independent = super::fixture_router(embedded(external_project.path()).await);
+    let independent = super::router(embedded(external_project.path()).await);
     let status = json(
         request(
             &independent,
@@ -1115,7 +992,7 @@ async fn rpc_only_compresses_large_replies_when_negotiated() {
     let app = Arc::new(app);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ws://{}/rpc", listener.local_addr().unwrap());
-    let routes = super::router(app.clone()).unwrap();
+    let routes = router(app.clone());
     let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
     for negotiate in [false, true] {
         let mut request = url.as_str().into_client_request().unwrap();
@@ -1137,8 +1014,8 @@ async fn rpc_only_compresses_large_replies_when_negotiated() {
             assert!(value.contains("client_no_context_takeover"));
         }
         // Tungstenite only accepts plain frames. A small reply must still decode.
-        let init = rpc_page(&mut socket, "initialize", object!({"protocol_version":24})).await;
-        assert_eq!(init["protocol_version"], 24);
+        let init = rpc_page(&mut socket, "initialize", object!({"protocol_version":25})).await;
+        assert_eq!(init["protocol_version"], 25);
         // The echoed request ID puts this reply over the compression threshold.
         send_rpc(&mut socket, &"x".repeat(2048), "model/list", object!({})).await;
         let MaybeTlsStream::Plain(stream) = socket.get_ref() else {
@@ -1160,12 +1037,7 @@ async fn rpc_server(app: Arc<App>) -> (Socket, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
-        axum::serve(
-            listener,
-            finish_model_router(public_routes(), app, CancellationToken::new()).unwrap(),
-        )
-        .await
-        .unwrap();
+        axum::serve(listener, router(app)).await.unwrap();
     });
     let (socket, _) = tokio_tungstenite::connect_async(format!("ws://{address}/rpc"))
         .await
@@ -1181,26 +1053,8 @@ async fn rpc_page(socket: &mut Socket, method: &str, params: Value) -> Value {
 }
 
 async fn item_fixture(dir: &std::path::Path) -> (Arc<App>, ash_core::ProjectId) {
-    let models = ash_app::Models::from_config(
-        serde_json::from_value(object!({
-            "providers":{"test":{"models":{"model":{"protocol":"openai","context_window":8192}}}}
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-    let app = Arc::new(
-        App::start_flat_preview(
-            dir.join("preview"),
-            "test/model".into(),
-            Arc::new(TestModel),
-            8192,
-            Arc::new(models),
-            false,
-        )
-        .await
-        .unwrap(),
-    );
-    let project = app.create_project(dir.to_owned(), None).await.unwrap();
+    let app = embedded(dir).await;
+    let project = app.projects().await.unwrap().pop().unwrap();
     (app, project.id)
 }
 #[tokio::test]
@@ -1217,7 +1071,7 @@ async fn jsonrpc_parse_errors_batches_and_notifications_obey_standard_envelopes(
         &mut socket,
         "init",
         "initialize",
-        object!({ "protocol_version":24}),
+        object!({ "protocol_version":25}),
     )
     .await;
     response(&mut socket, "init").await;
@@ -1417,12 +1271,12 @@ async fn websocket_initializes_with_a_same_host_https_origin() {
         &mut socket,
         "init",
         "initialize",
-        object!({"protocol_version": 24}),
+        object!({"protocol_version": 25}),
     )
     .await;
     assert_eq!(
         response(&mut socket, "init").await["result"]["protocol_version"],
-        24
+        25
     );
     socket.close(None).await.unwrap();
     server.abort();
@@ -1523,11 +1377,11 @@ async fn profile_catalog_lists_builtin_definitions_and_does_not_accept_writes() 
 }
 
 #[tokio::test]
-async fn protocol_twenty_three_rejects_mismatched_versions_and_retired_methods() {
+async fn initialize_rejects_mismatched_versions_and_retired_methods() {
     let directory = tempfile::tempdir().unwrap();
     let (app, project) = item_fixture(directory.path()).await;
     let (mut socket, server) = rpc_server(app.clone()).await;
-    for version in [0, 20, 21, 22, 23, 25] {
+    for version in [0, 20, 21, 22, 23, 24, 26] {
         send_rpc(
             &mut socket,
             "old",
@@ -1541,12 +1395,12 @@ async fn protocol_twenty_three_rejects_mismatched_versions_and_retired_methods()
         &mut socket,
         "new",
         "initialize",
-        object!({"protocol_version":24}),
+        object!({"protocol_version":25}),
     )
     .await;
     assert_eq!(
         response(&mut socket, "new").await["result"]["protocol_version"],
-        24
+        25
     );
     let external = ash_core::SessionId::new();
     send_rpc(
@@ -1597,7 +1451,7 @@ async fn session_start_returns_stable_receipt_and_rejects_changed_input() {
         &mut socket,
         "init",
         "initialize",
-        object!({"protocol_version":24}),
+        object!({"protocol_version":25}),
     )
     .await;
     assert!(response(&mut socket, "init").await.get("error").is_none());
@@ -1645,7 +1499,7 @@ async fn history_distinguishes_an_empty_snapshot_from_the_current_head() {
         &mut socket,
         "init",
         "initialize",
-        object!({"protocol_version":24}),
+        object!({"protocol_version":25}),
     )
     .await;
     assert!(response(&mut socket, "init").await.get("error").is_none());

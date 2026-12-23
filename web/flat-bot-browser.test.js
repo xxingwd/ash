@@ -82,7 +82,7 @@ await test('the real Bot route reuses the rail and information panel with flat B
         const reply = (result) => socket.send(JSON.stringify({ jsonrpc: '2.0', id: call.id, result }));
         switch (call.method) {
           case 'initialize':
-            return reply({ instance_id: 'bot-fixture', protocol_version: 24 });
+            return reply({ instance_id: 'bot-fixture', protocol_version: 25 });
           case 'model/list':
             return reply({ current: session.model, choices: [] });
           case 'session/read':

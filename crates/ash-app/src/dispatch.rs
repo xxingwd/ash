@@ -2,7 +2,7 @@
 
 use super::Runtime;
 use crate::{
-    execution::{self, ExecutionRequest, WorkspaceContext},
+    execution::{self, ExecutionRequest},
     session_publication::{BranchScope, ExecutionId},
     storage::Result,
     Session,
@@ -31,11 +31,10 @@ pub(super) struct ActiveExecution {
 #[derive(Clone)]
 pub(crate) struct RuntimeModel {
     pub route: Arc<str>,
+    #[cfg(any(test, feature = "session-test-fixture"))]
     pub injected: Option<(Arc<dyn ModelClient>, usize)>,
-    pub models: Arc<crate::Models>,
     pub tool: Option<Arc<dyn ash_core::Tool>>,
     pub tools: crate::HostTools,
-    pub workspace_context: crate::execution::WorkspaceContext,
 }
 
 impl RuntimeModel {
@@ -44,18 +43,11 @@ impl RuntimeModel {
         catalog: &crate::models::SharedCatalog,
         route: &str,
     ) -> Result<(Arc<dyn ModelClient>, usize)> {
+        #[cfg(any(test, feature = "session-test-fixture"))]
         if let Some((client, context_window)) = &self.injected {
             if route == self.route.as_ref() {
                 return Ok((client.clone(), *context_window));
             }
-            self.models
-                .prepare(route)
-                .map_err(|error| AshError::Config(error.into()))?;
-            let window = self
-                .models
-                .context_window(route)
-                .map_err(|error| AshError::Config(error.into()))?;
-            return Ok((client.clone(), window));
         }
         let models = catalog.read().models.clone();
         let prepared = models
@@ -172,14 +164,6 @@ impl Runtime {
         } else {
             None
         };
-        let workspace_context = if ordinary
-            || (session.parent_id.is_some()
-                && matches!(self.model.workspace_context, WorkspaceContext::Configured))
-        {
-            self.model.workspace_context
-        } else {
-            WorkspaceContext::Disabled
-        };
         let host_tools = if self.model.tools.enabled() {
             let model = &self.model;
             let tools = if bot {
@@ -193,36 +177,20 @@ impl Runtime {
         } else {
             None
         };
-        let configured_sources = if matches!(workspace_context, WorkspaceContext::Configured) {
-            let directory = workspace.directory;
-            let builtins = self.resources.has_builtin_extensions();
-            let (prompt, tools) = tokio::task::spawn_blocking(move || -> Result<_> {
-                let prompt = ash_agent::PromptContext::load(&directory)?;
-                let tools = if builtins {
-                    ash_tools::tools(directory)?
-                } else {
-                    Vec::new()
-                };
-                Ok((prompt, tools))
-            })
-            .await
-            .map_err(|error| AshError::Config(error.into()))??;
-            Some(self.resources.item_sources(
-                config.profile.as_ref(),
-                prompt,
-                tools,
-                #[cfg(target_os = "linux")]
-                &self.store,
-            ))
+        let configured_sources = if !bot || session.parent_id.is_some() {
+            Some(
+                self.resources
+                    .item_sources(
+                        config.profile.as_ref(),
+                        workspace.directory,
+                        #[cfg(target_os = "linux")]
+                        &self.store,
+                    )
+                    .await?,
+            )
         } else {
             None
         };
-        let workspace_context =
-            if configured_sources.is_some() && !self.resources.has_builtin_extensions() {
-                WorkspaceContext::Disabled
-            } else {
-                workspace_context
-            };
         let control = self.store.control.clone();
         let snapshot = session.clone();
         let admitted = execution::admit(&self.store, scope, move |c, repo| {
@@ -268,7 +236,6 @@ impl Runtime {
                 .resources
                 .has_builtin_extensions()
                 .then(|| self.catalog.clone()),
-            workspace_context,
             configured_sources,
             context_window,
             limits: self.limits.clone(),
@@ -299,6 +266,7 @@ impl Runtime {
         dispatch: &Dispatch,
     ) -> Result<bool> {
         let input = dispatch.input;
+        let context_window = dispatch.context_window;
         let scope = BranchScope {
             session_id: session.id,
             branch_id: session.selected_branch_id,
@@ -314,7 +282,7 @@ impl Runtime {
                     return Err(AppError::Busy.into());
                 }
                 crate::storage::session_access::revalidate(c, &snapshot, &route)?;
-                owner.start_auto_compaction(c, scope, snapshot.config.model, input)
+                owner.start_auto_compaction(c, scope, snapshot.config.model, input, context_window)
             })
             .await?;
         if let Some(request) = request {

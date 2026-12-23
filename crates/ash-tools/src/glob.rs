@@ -20,10 +20,7 @@ pub fn tool(working_dir: Arc<Workspace>) -> Result<Arc<dyn Tool>, ToolError> {
     define_tool_with_options(
         "glob",
         "Find files by glob pattern. Respects ignore files and returns at most 100 paths.",
-        ash_core::ToolOptions {
-            preview: crate::search_preview,
-            ..Default::default()
-        },
+        ash_core::ToolOptions::with_preview(|input| crate::search_preview(input, None)),
         move |ctx, args: GlobArgs| {
             let root = Arc::clone(&working_dir);
             let deadline = ctx.require_deadline();

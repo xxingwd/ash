@@ -1,3 +1,4 @@
+import { sessionLabel } from '../store';
 import { Show } from 'solid-js';
 import type { PaneId } from '../pane-state';
 import { paneDomId } from '../pane-state';
@@ -11,6 +12,11 @@ import { openCommandPalette, openProjectDialog } from '../overlays';
 
 export function SessionPane(props: { paneId: PaneId; workspace: SessionWorkspace; bots?: boolean }) {
   const workspace = props.workspace;
+  const title = () => {
+    const session = workspace.session();
+    if (session) return sessionLabel(session);
+    return workspace.project() ? '新会话' : '工作区';
+  };
   const domId = (name: string) => paneDomId(props.paneId, name);
   return (
     <div
@@ -25,11 +31,7 @@ export function SessionPane(props: { paneId: PaneId; workspace: SessionWorkspace
         sidePanel={workspace.sidePanel()}
         project={workspace.project()?.name || workspace.project()?.directory}
         directory={workspace.project()?.directory}
-        title={
-          workspace.session()?.title ||
-          workspace.session()?.name ||
-          (workspace.project() ? '新会话' : '工作区')
-        }
+        title={title()}
         projectId={domId('session-project')}
         titleId={domId('session-title')}
       />

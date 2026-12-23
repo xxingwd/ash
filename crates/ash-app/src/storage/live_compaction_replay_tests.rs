@@ -8,7 +8,7 @@ use serde_json::json;
 fn live_compaction_replays_exact_provider_tailed_cut_and_its_copy() {
     let mut c = Connection::open_in_memory().unwrap();
     c.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
-    ash_migrate::initialize_flat_preview(&c).unwrap();
+    crate::storage::database::initialize(&c).unwrap();
     let scope = BranchScope {
         session_id: SessionId::from(Uuid::from_u128(1)),
         branch_id: BranchId::from(Uuid::from_u128(2)),
@@ -58,6 +58,7 @@ fn live_compaction_replays_exact_provider_tailed_cut_and_its_copy() {
             item(11),
             ToolCallId::from_provider("exact-call"),
             "add".into(),
+            "".into(),
         )
         .unwrap();
     owner
@@ -67,7 +68,10 @@ fn live_compaction_replays_exact_provider_tailed_cut_and_its_copy() {
         .confirm_tool_response(
             &mut c,
             execution,
-            &[(item(11), Ok(ToolOutput::from("covered tool output")))],
+            &[CompletedTool::success(
+                item(11),
+                ToolOutput::from("covered tool output"),
+            )],
             Some(ProviderResponse {
                 usage_delta: Default::default(),
                 id: item(12),

@@ -335,7 +335,7 @@ mod due_tests {
     ) {
         let mut c = Connection::open_in_memory().unwrap();
         c.pragma_update(None, "foreign_keys", true).unwrap();
-        ash_migrate::initialize_flat_preview(&c).unwrap();
+        crate::storage::database::initialize(&c).unwrap();
         let project = ProjectId::new();
         let bot = SessionId::new();
         let config = ash_agent::AgentConfig::new(

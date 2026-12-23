@@ -34,7 +34,7 @@ pub fn tool() -> Result<Arc<dyn Tool>, ToolError> {
     define_tool_with_options(
         "webfetch",
         "Fetch an HTTP or HTTPS URL. Private and loopback targets are refused; configured proxies are trusted. HTML is converted to Markdown; recognized search pages omit navigation while preserving results, snippets, and reference links. Markdown and other textual responses are returned as text. Responses are limited to 5MB.",
-        ash_core::ToolOptions { preview, ..Default::default() },
+        ash_core::ToolOptions::with_preview(preview),
         move |ctx, args: WebFetchArgs| {
             let deadline = ctx.require_deadline();
             let cancellation = ctx.cancellation;

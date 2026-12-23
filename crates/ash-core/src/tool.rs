@@ -180,10 +180,6 @@ pub trait Tool: Send + Sync {
     fn timeout(&self) -> ToolTimeout {
         ToolTimeout::Default
     }
-    /// Collaboration tools opt out; every other tool occupies one tool permit.
-    fn acquires_tool_permit(&self) -> bool {
-        true
-    }
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: self.name().to_string(),
@@ -235,6 +231,15 @@ pub struct ToolOptions {
     pub timeout: ToolTimeout,
     pub preview: fn(&serde_json::Value) -> crate::ToolPreview,
 }
+impl ToolOptions {
+    pub fn with_preview(preview: fn(&serde_json::Value) -> crate::ToolPreview) -> Self {
+        Self {
+            preview,
+            ..Self::default()
+        }
+    }
+}
+
 impl Default for ToolOptions {
     fn default() -> Self {
         Self {

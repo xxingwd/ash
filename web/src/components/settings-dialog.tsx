@@ -154,9 +154,7 @@ export function SettingsDialog(props: {
                         <ShortcutsList />
                       </Show>
                       <Show when={section.id === 'models'}>
-                        <Show when={props.rpc.hostResources()} fallback={<UnavailableSettings />}>
-                          <ModelsSettings rpc={props.rpc} refreshModels={props.refreshModels} />
-                        </Show>
+                        <ModelsSettings rpc={props.rpc} refreshModels={props.refreshModels} />
                       </Show>
                       <Show when={section.id === 'profiles'}>
                         <ProfilesSettings active={settingsTab() === 'profiles'} />
@@ -170,9 +168,7 @@ export function SettingsDialog(props: {
                         />
                       </Show>
                       <Show when={section.id === 'extensions'}>
-                        <Show when={props.rpc.hostResources()} fallback={<UnavailableSettings />}>
-                          <ExtensionsSettings footerMount={footer()} directory={props.directory} />
-                        </Show>
+                        <ExtensionsSettings footerMount={footer()} directory={props.directory} />
                       </Show>
                     </Tabs.Content>
                   )}
@@ -185,10 +181,6 @@ export function SettingsDialog(props: {
       </Dialog.Portal>
     </Dialog.Root>
   );
-}
-
-function UnavailableSettings() {
-  return <p class="settings-empty">此预览不提供服务器配置。请通过已认证的设置入口管理。</p>;
 }
 
 function AppearanceSettings() {

@@ -234,7 +234,7 @@ fn verify_sequential_batches(items: &[Arc<ModelItem>]) {
         &ModelItem::Input(Arc::new(ash_core::Input::user("between batches")))
     );
     let success = items[6].tool_call().unwrap();
-    assert_eq!(success.id.as_str(), "sum-5");
+    assert_eq!(success.id.as_str(), "sum-1");
     assert_eq!(success.result.as_ref().unwrap().text, result(5));
     let failed = items[7].tool_call().unwrap();
     assert_eq!(failed.id.as_str(), "sum-6");
@@ -257,9 +257,9 @@ impl ModelClient for SequentialModel {
             assert!(request.context.history().is_empty());
             match current.len() {
                 0 => (1..=4).map(|slot| call_event(slot, args(slot))).collect(),
-                6 if self.duplicate => vec![call_event(5, args(5)), call_event(1, args(1))],
+                6 if self.duplicate => vec![call_event(5, args(5)), call_event(5, args(1))],
                 6 => vec![
-                    call_event(5, args(5)),
+                    call_event(1, args(5)),
                     call_event(6, json!({"a":"wrong","b":17})),
                 ],
                 9 => {
@@ -296,7 +296,9 @@ impl ModelClient for SequentialModel {
 async fn wait_tool_ends(out: &mut mpsc::Receiver<Outbound>) -> (Vec<Value>, bool) {
     loop {
         let frame = frame(out).await;
-        let events = frame["params"]["events"].as_array().unwrap();
+        let events = frame["params"]["events"]
+            .as_array()
+            .unwrap_or_else(|| panic!("unexpected notification {frame}"));
         let ended: Vec<_> = events
             .iter()
             .filter(|event| event["type"] == "tool.ended")
@@ -369,7 +371,7 @@ async fn run_sequential_batch_journey(duplicate: bool) {
                 .map(|item| (&item["call_id"], &item["phase"]))
                 .collect::<Vec<_>>(),
             [
-                (&json!("sum-5"), &json!("finished")),
+                (&json!("sum-1"), &json!("finished")),
                 (&json!("sum-6"), &json!("failed"))
             ]
         );
@@ -409,6 +411,103 @@ async fn four_parallel_calls_then_second_batch_and_injected_input_replay_in_orde
 }
 
 #[tokio::test]
-async fn duplicate_provider_identity_in_later_batch_prevents_all_its_calls() {
+async fn duplicate_provider_identity_within_a_batch_prevents_all_its_calls() {
     run_sequential_batch_journey(true).await;
+}
+
+const MANY_CALLS: usize = 70;
+
+struct ManyCalls;
+
+fn large_args(slot: usize) -> Value {
+    let label = if slot < 2 {
+        "x".repeat(50 * 1024)
+    } else {
+        slot.to_string()
+    };
+    json!({"a":slot,"b":17,"label":label})
+}
+
+fn check_many_calls(items: &[Arc<ModelItem>]) {
+    for (slot, item) in items[..MANY_CALLS].iter().enumerate() {
+        let call = item.tool_call().unwrap();
+        let args = large_args(slot);
+        assert_eq!(call.id.as_str(), format!("sum-{slot}"));
+        assert_eq!(call.arguments, args);
+        assert_eq!(
+            call.result.as_ref().unwrap().text,
+            format!("{}: {}", slot + 17, args["label"].as_str().unwrap())
+        );
+    }
+    assert_eq!(items[MANY_CALLS].as_ref(), &ModelItem::ResponseEnd);
+}
+
+impl ModelClient for ManyCalls {
+    fn stream(&self, request: ModelRequest) -> Result<ModelStream, ProtocolError> {
+        let (input, current) = request.context.current().unwrap();
+        let events = if input == &mixed_input() && current.is_empty() {
+            (0..MANY_CALLS)
+                .map(|slot| call_event(slot as u64, large_args(slot)))
+                .collect()
+        } else if input == &mixed_input() {
+            check_many_calls(current);
+            vec![ModelEvent::Text("done".into())]
+        } else {
+            let [(_, prior)] = request.context.history() else {
+                panic!("missing previous calls")
+            };
+            check_many_calls(prior);
+            vec![ModelEvent::Text("replayed".into())]
+        };
+        Ok(Box::pin(stream::iter(
+            events
+                .into_iter()
+                .chain([ModelEvent::Stop(StopReason::EndTurn)])
+                .map(Ok),
+        )))
+    }
+}
+
+#[tokio::test]
+async fn large_tool_batch_runs_once_and_replays_all_arguments_and_results() {
+    let gate = Arc::new(Semaphore::new(MANY_CALLS + 1));
+    let (app, project) = App::arithmetic_fixture(Arc::new(ManyCalls), gate.clone())
+        .await
+        .unwrap();
+    let scope = app
+        .create_session(SessionId::new(), project, None)
+        .await
+        .unwrap();
+    let app = Arc::new(app);
+    let (watch, mut out) = connection(app.clone());
+    initialize(&watch, &mut out).await;
+    request(&watch, json!({"jsonrpc":"2.0","id":1,"method":"watch/open","params":{"kind":"session","session_id":scope.session_id,"branch_id":scope.branch_id}})).await;
+    frame(&mut out).await;
+    for (input, answer) in [
+        (mixed_input(), "done"),
+        (ash_core::Input::user("recall"), "replayed"),
+    ] {
+        app.send(
+            scope.branch_id,
+            ItemId::new(),
+            input,
+            ash_core::InputMode::Followup,
+        )
+        .await
+        .unwrap();
+        if answer == "done" {
+            let (ended, failed) = wait_tool_ends(&mut out).await;
+            assert!(!failed);
+            assert_eq!(ended.len(), MANY_CALLS);
+            assert!(ended.iter().all(|item| item["phase"] == "finished"));
+        }
+        assert_eq!(
+            next_item_event(&mut out, "message.ended").await["item"]["content"][0]["text"],
+            answer
+        );
+        app.drain(scope.session_id).await.unwrap();
+    }
+    assert_eq!(gate.available_permits(), 1);
+    watch.closed.cancel();
+    app.shutdown().await.unwrap();
 }

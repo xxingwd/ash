@@ -76,7 +76,7 @@ try {
       const reply = (result) => socket.send(JSON.stringify({ jsonrpc: '2.0', id, result }));
       switch (method) {
         case 'initialize':
-          return reply({ protocol_version: 24, instance_id: 'overlay-fixture', host_resources: true });
+          return reply({ protocol_version: 25, instance_id: 'overlay-fixture' });
         case 'model/list':
           return reply({ current: session.model, choices: [] });
         case 'model/defaults':

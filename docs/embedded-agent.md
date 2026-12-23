@@ -31,7 +31,6 @@ async fn execute(model: Arc<dyn ModelClient>) -> Result<(), Box<dyn std::error::
     let context = ModelContext::default().with_current(Input::from("inspect the input"), vec![]);
     let limits = Limits {
         models: Arc::new(Semaphore::new(1)),
-        tools: Arc::new(Semaphore::new(1)),
     };
     let request = memory::RunRequest::new(context, CancellationToken::new(), limits);
     let agent = Agent::new(ModelId::new("configured-route"), vec![]);
@@ -74,7 +73,7 @@ SessionId／TurnId，也可使用 `RunRequest::new` 分配；这些身份无需 
 - 确认、取消或失败撤销临时尾部；结束前再发布空尾部的最终快照和最终 confirmed 数／usage，然后
   关闭观察。消费者应把每个 temporary 快照当作替换，而不是累计追加或确认凭据。
 - `handle.cancel()` 取消本次运行，不反向取消传入的父 token；父 token 取消会传播到运行。
-  取消不回滚已发生的文件或网络效果。工具／模型许可沿现有执行器边界释放。
+  取消不回滚已发生的文件或网络效果。模型许可在调用结束后释放。
 - 丢弃 observer 不改变执行。丢弃 handle 请求取消，单个 supervisor 继续排空确认并等待工具清理；
   需要显式等待释放时用 `discard().await`。`wait(&mut self)` 的等待 future 可取消，保留句柄稍后再等，
   但完成后的 JoinHandle 不可重复 poll。
@@ -115,7 +114,7 @@ Stage 的无回复故障作为 sticky typed host error 保留，不能被随后�
 App，不进入内存观察接口。
 
 临时完整候选有 8 MiB 限额，观察预览另有更小限额。完整已确认 Parts 累积在内存直到最终返回，不能
-宣称整个运行恒定内存；调用者控制上下文容量和共享并发。窗口估计、累计 usage、并发许可不混同。
+宣称整个运行恒定内存；调用者控制上下文容量和模型并发。窗口估计、累计 usage、并发许可不混同。
 这一最小版本不提供执行累计费用硬上限，也不把未知 Provider 用量补成零。
 
 ## 当前不提供

@@ -2,22 +2,11 @@
 use super::*;
 use ash_core::{BudgetCheckpoint, Continuation, ProviderData};
 
-const MAX_PROVIDER_BYTES: usize = 32 * 1024;
-const MAX_BUDGET_BYTES: usize = 1024;
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ProviderAtom {
     pub after: usize,
     pub data: ProviderData,
-}
-
-impl ProviderAtom {
-    pub(crate) const MAX_COUNT: usize = 8;
-
-    /// Validate the opaque side of a response before running any of its tools.
-    pub(crate) fn check_batch(atoms: &[Self], public_atoms: usize) -> Result<()> {
-        encode_atoms(atoms, public_atoms).map(|_| ())
-    }
 }
 
 pub(crate) struct ProviderResponse {
@@ -39,39 +28,22 @@ pub(super) struct Boundary {
     ends_response: bool,
 }
 
-fn payload(atoms: &[ProviderAtom], public_atoms: usize) -> Result<()> {
-    // Public atoms are bounded by the writer and the selected-row scan, not
-    // by the number of tool calls in the response.
-    if atoms.len() > ProviderAtom::MAX_COUNT {
-        return Err(AppError::PayloadTooLarge.into());
-    }
-    let mut previous = 0;
-    for atom in atoms {
-        if atom.after < previous
-            || atom.after > public_atoms
-            || [&atom.data.route, &atom.data.protocol, &atom.data.model]
-                .iter()
-                .any(|name| name.is_empty() || name.len() > 256)
-            || atom
-                .data
-                .tools_hash
-                .as_ref()
-                .is_some_and(|hash| hash.len() > 256)
-        {
-            return Err(AppError::Forbidden.into());
+impl ProviderAtom {
+    pub(crate) fn check_batch(atoms: &[Self], public_atoms: usize) -> Result<()> {
+        let mut previous = 0;
+        for atom in atoms {
+            if atom.after < previous
+                || atom.after > public_atoms
+                || [&atom.data.route, &atom.data.protocol, &atom.data.model]
+                    .iter()
+                    .any(|name| name.is_empty())
+            {
+                return Err(AppError::Forbidden.into());
+            }
+            previous = atom.after;
         }
-        previous = atom.after;
+        Ok(())
     }
-    Ok(())
-}
-
-fn encode_atoms(atoms: &[ProviderAtom], public_atoms: usize) -> Result<String> {
-    payload(atoms, public_atoms)?;
-    let encoded = super::super::encode(&atoms)?;
-    if encoded.len() > MAX_PROVIDER_BYTES {
-        return Err(AppError::PayloadTooLarge.into());
-    }
-    Ok(encoded)
 }
 
 pub(super) fn write(
@@ -87,7 +59,8 @@ pub(super) fn write(
     {
         return Err(AppError::Conflict.into());
     }
-    let encoded = encode_atoms(&response.atoms, public_atoms)?;
+    ProviderAtom::check_batch(&response.atoms, public_atoms)?;
+    let encoded = super::super::encode(&response.atoms)?;
     let budget = response
         .budget
         .as_ref()
@@ -164,13 +137,8 @@ pub(super) struct Replay {
 }
 
 fn check_budget(raw: Option<&str>, ends_response: bool) -> Result<()> {
-    if let Some(raw) = raw {
-        if !ends_response {
-            return Err(AppError::Forbidden.into());
-        }
-        if raw.len() > MAX_BUDGET_BYTES {
-            return Err(AppError::PayloadTooLarge.into());
-        }
+    if raw.is_some() && !ends_response {
+        return Err(AppError::Forbidden.into());
     }
     Ok(())
 }
@@ -197,13 +165,10 @@ pub(super) fn read(
     } else {
         field(4)?
     };
-    if body.len() > 256 || encoded.len() > MAX_PROVIDER_BYTES {
-        return Err(AppError::PayloadTooLarge.into());
-    }
     let boundary: Boundary = serde_json::from_str(body).map_err(|_| AppError::Forbidden)?;
     let atoms: Vec<ProviderAtom> =
         serde_json::from_str(encoded).map_err(|_| AppError::Forbidden)?;
-    payload(&atoms, boundary.public_atoms)?;
+    ProviderAtom::check_batch(&atoms, boundary.public_atoms)?;
     if boundary.execution != execution
         || boundary.consumed != consumed
         || (!boundary.ends_response

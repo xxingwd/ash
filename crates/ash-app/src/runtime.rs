@@ -75,7 +75,6 @@ impl Runtime {
             tasks: JoinSet::new(),
             limits: engine::Limits {
                 models: Arc::new(Semaphore::new(8)),
-                tools: Arc::new(Semaphore::new(16)),
             },
             shutting_down: false,
             shutdown_reply: None,
@@ -229,10 +228,9 @@ impl Runtime {
         origin: Option<(crate::session_publication::ExecutionId, ItemId)>,
     ) -> Result<uuid::Uuid> {
         let route = self.model.route.clone();
-        let saturated = self.background.admission()?;
         let task = self
             .store
-            .admit_background(scope, route, title, saturated, origin)
+            .admit_background(scope, route, title, origin)
             .await?;
         let control = self.store.control.clone();
         let guarded: BackgroundWork = Box::new(move |token| {

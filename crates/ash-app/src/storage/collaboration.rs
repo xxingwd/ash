@@ -63,8 +63,7 @@ pub(super) fn allows_managed_root(
     dispatch: bool,
 ) -> Result<bool> {
     Ok(session_access::allowed(c, root)?
-        || (session_access::allows_web_bot(c, root, route, dispatch)?
-            && dispatch::stop_roots(c, root.id)? == [root.id]))
+        || session_access::allows_web_bot(c, root, route, dispatch)?)
 }
 
 pub(super) fn managed_root(c: &Connection, root: SessionId) -> Result<bool> {
@@ -79,31 +78,26 @@ pub(super) fn managed_root(c: &Connection, root: SessionId) -> Result<bool> {
     .map_err(db)
 }
 
-pub(super) fn member_config(session: &Session, imported: bool) -> bool {
+pub(super) fn member_config(session: &Session) -> bool {
     session.parent_id.is_none()
-        || imported
         || session.config == ash_agent::AgentConfig::new(session.config.model.clone(), None, None)
 }
 
-fn child_creation(c: &Connection, session: &Session, include_imported: bool) -> Result<bool> {
+pub(super) fn attached_member(c: &Connection, session: &Session) -> Result<bool> {
     if session.archived
+        || !member_config(session)
         || session.parent_id != Some(session.root_id)
         || session.id == session.root_id
     {
         return Ok(false);
     }
-    let standard = member_config(session, false);
     c.query_row(
         "SELECT NOT EXISTS(SELECT 1 FROM bots WHERE session_id=?1)
-         AND ((?3 AND EXISTS(SELECT 1 FROM flat_agent_creations WHERE child_id=?1 AND parent_id=?2))
-           OR (?4 AND EXISTS(SELECT 1 FROM imported_agent_creations WHERE child_id=?1 AND parent_id=?2)))",
-        params![session.id.to_string(), session.root_id.to_string(), standard, include_imported],
+         AND EXISTS(SELECT 1 FROM flat_agent_creations WHERE child_id=?1 AND parent_id=?2)",
+        params![session.id.to_string(), session.root_id.to_string()],
         |row| row.get(0),
-    ).map_err(db)
-}
-
-pub(super) fn attached_member(c: &Connection, session: &Session) -> Result<bool> {
-    child_creation(c, session, true)
+    )
+    .map_err(db)
 }
 
 /// The root's read authorization is distinct from a child's ability to dispatch:
@@ -119,7 +113,7 @@ pub(super) fn visible_member(c: &Connection, session: &Session, route: &str) -> 
 pub(super) fn live_child(c: &Connection, parent: &Session, child: &Session) -> Result<bool> {
     Ok(parent.id == child.root_id
         && parent.project_id == child.project_id
-        && child_creation(c, child, false)?)
+        && attached_member(c, child)?)
 }
 
 pub(super) fn eligible_child(

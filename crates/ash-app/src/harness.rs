@@ -109,16 +109,28 @@ impl Resources {
         self.builtins.is_some()
     }
 
-    pub(crate) fn item_sources(
+    pub(crate) async fn item_sources(
         &self,
         profile: Option<&Profile>,
-        prompt: ash_agent::PromptContext,
-        mut tools: Vec<Arc<dyn Tool>>,
+        directory: std::path::PathBuf,
         #[cfg(target_os = "linux")] store: &crate::storage::Store,
-    ) -> crate::execution::ConfiguredSources {
-        use crate::extensions::Revalidate;
+    ) -> crate::storage::Result<crate::execution::ConfiguredSources> {
+        let builtins = self.has_builtin_extensions();
+        let (prompt, mut tools) =
+            tokio::task::spawn_blocking(move || -> crate::storage::Result<_> {
+                let prompt = ash_agent::PromptContext::load(&directory)?;
+                let tools = if builtins {
+                    ash_tools::tools(directory)?
+                } else {
+                    Vec::new()
+                };
+                Ok((prompt, tools))
+            })
+            .await
+            .map_err(|error| ash_core::AshError::Config(error.into()))??;
         let mut extensions: Vec<Arc<dyn Extension>> = Vec::new();
         if let Some(builtins) = &self.builtins {
+            extensions.push(Arc::new(ash_agent::Instructions::workspace()));
             #[cfg(target_os = "linux")]
             if profile.and_then(Profile::tools).is_none_or(|names| {
                 names
@@ -133,16 +145,16 @@ impl Resources {
                     ),
                 ));
             }
-            extensions.push(Arc::new(Revalidate(builtins.skills.with_profile(profile))));
-            extensions.push(Arc::new(Revalidate(builtins.mcp.with_profile(profile))));
+            extensions.push(Arc::new(builtins.skills.with_profile(profile)));
+            extensions.push(Arc::new(builtins.mcp.with_profile(profile)));
         }
         extensions.extend(self.extensions.iter().cloned());
         tools.extend(self.tools.iter().cloned());
-        crate::execution::ConfiguredSources {
+        Ok(crate::execution::ConfiguredSources {
             prompt,
             extensions,
             tools,
-        }
+        })
     }
 
     pub fn refresh_skills(&self) {

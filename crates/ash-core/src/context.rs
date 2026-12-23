@@ -536,13 +536,9 @@ pub trait Extension: Send + Sync {
 
     async fn prepare(&self, context: &PrepareContext<'_>) -> Result<PrepareOutput, AshError>;
 
-    /// Optional execution-time consistency check. `None` means unobserved,
-    /// not revocation; request preparation always uses the full snapshot above.
-    async fn before_tools(
-        &self,
-        _: &PrepareContext<'_>,
-    ) -> Result<Option<PrepareOutput>, AshError> {
-        Ok(None)
+    /// Opt into another full observation at ToolBatch before any tool runs.
+    fn revalidate_before_tools(&self) -> bool {
+        false
     }
 }
 
@@ -568,7 +564,7 @@ mod tests {
     }
 
     #[test]
-    fn retired_agent_context_requires_offline_migration() {
+    fn rejects_retired_agent_context() {
         let error =
             serde_json::from_str::<ContextUpdate>(r#"{"kind":"agents","agents":[]}"#).unwrap_err();
         assert!(error.to_string().contains("unknown variant `agents`"));

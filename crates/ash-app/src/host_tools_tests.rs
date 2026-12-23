@@ -130,6 +130,7 @@ async fn host_tools_delegate_send_and_run_registered_background_work() {
             )
             .await
             .unwrap();
+        assert_eq!(page.tool_previews(), ["Worker · child prompt", "test_job"]);
         assert!(page.items.iter().any(|item| matches!(item,
             crate::session::HistoryItem::Message(message)
             if matches!(message.source, crate::session_publication::MessageSource::Agent { .. })

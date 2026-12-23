@@ -4,7 +4,7 @@ import { Button } from '@kobalte/core/button';
 import { createMemo, createSignal, For, Show, type Accessor } from 'solid-js';
 import { boardCardStatus, filterAgents, type BoardFilters as Filters, type BoardSession } from '../board';
 import { boardFilters, boardStatus, boardStatuses, saveBoardFilters } from '../pane-state';
-import { projectName, visibleSessionIds } from '../store';
+import { projectName, sessionLabel, visibleSessionIds } from '../store';
 import type { SessionWorkspace } from '../session-workspace';
 import type { SessionSummary } from '../session-wire';
 import { boardPath, boardProjectPath } from '../navigation';
@@ -336,7 +336,7 @@ function AgentCard(props: {
   return (
     <Show when={props.row()}>
       {(view) => {
-        const name = () => view().title || view().name || '新会话';
+        const name = () => sessionLabel(view());
         const status = createMemo(() => boardCardStatus(view()));
         const label = () =>
           status().kind === 'running' && view().current_step?.body.kind === 'summary'

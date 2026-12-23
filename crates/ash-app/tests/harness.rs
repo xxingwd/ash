@@ -47,7 +47,7 @@ impl ModelClient for RecordingModel {
     }
 }
 
-struct Notes(&'static str);
+struct Notes(Option<&'static str>);
 
 #[async_trait::async_trait]
 impl Extension for Notes {
@@ -57,12 +57,19 @@ impl Extension for Notes {
 
     async fn prepare(&self, _: &PrepareContext<'_>) -> Result<PrepareOutput, AshError> {
         Ok(PrepareOutput {
-            sections: vec![ContextUpdate::Section {
-                source: self.id().into(),
-                key: "task".into(),
-                text: Some(self.0.into()),
-            }],
-            tools: None,
+            sections: self
+                .0
+                .into_iter()
+                .map(|text| ContextUpdate::Section {
+                    source: self.id().into(),
+                    key: "task".into(),
+                    text: Some(text.into()),
+                })
+                .collect(),
+            tools: Some(ash_core::ToolContribution {
+                tools: tools(),
+                policy: ash_core::ToolPolicy::Selected,
+            }),
         })
     }
 }
@@ -228,37 +235,68 @@ async fn missing_reinjected_tools_fail_without_model_io_or_input_replay() {
 }
 
 #[tokio::test]
-async fn item_host_rejects_unsupported_extension_sections_before_model_io() {
+async fn extension_tools_and_sections_survive_restart_changes_and_revocation() {
+    use ash_app::session_publication::ExecutionResult;
     let directory = tempfile::tempdir().unwrap();
     let model = Arc::new(RecordingModel::default());
-    let app = App::open_with_harness(
-        config(&directory.path().join("data")),
-        models(model.clone()),
-        Harness::custom(vec![], vec![Arc::new(Notes("custom instructions"))]),
-    )
-    .await
-    .unwrap();
-    let project = app
-        .create_project(directory.path().into(), None)
+    let session = SessionId::new();
+    for (index, note) in [
+        Some("initial rules"),
+        Some("new rules"),
+        Some("new rules"),
+        None,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let app = App::open_with_harness(
+            config(&directory.path().join("data")),
+            models(model.clone()),
+            Harness::custom(vec![], vec![Arc::new(Notes(note))]),
+        )
         .await
         .unwrap();
-    let session = SessionId::new();
-    app.start_session(
-        session,
-        project.id,
-        "fixture/model".into(),
-        ItemId::new(),
-        "test".into(),
-    )
-    .await
-    .unwrap();
-    app.drain(session).await.unwrap();
-    assert!(matches!(
-        app.read_session(session).await.unwrap().last_result,
-        Some(ash_app::session_publication::ExecutionResult::Failed(_))
-    ));
-    assert!(model.0.lock().unwrap().is_empty());
-    app.shutdown().await.unwrap();
+        if index == 0 {
+            let project = app
+                .create_project(directory.path().into(), None)
+                .await
+                .unwrap();
+            app.create_session_with_config(session, project.id, definition("reviewer", "alpha"))
+                .await
+                .unwrap();
+        }
+        assert_eq!(run_task(&app, session).await, ExecutionResult::Done);
+        let calls = std::mem::take(&mut *model.0.lock().unwrap());
+        assert_eq!(calls.len(), 2);
+        for call in calls {
+            assert_eq!(call.tools.len(), 1);
+            assert_eq!(call.tools[0].name, "alpha");
+            assert!(call.system.as_deref().unwrap().contains("initial rules"));
+            let changes = call
+                .context
+                .current()
+                .unwrap()
+                .1
+                .iter()
+                .filter_map(|item| match item.as_ref() {
+                    ModelItem::Context(record) if record.source() == "consumer-notes" => {
+                        Some(record)
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(changes.len(), usize::from(matches!(index, 1 | 3)));
+            let effective = call.context.effective_context();
+            let current = effective
+                .iter()
+                .find(|record| record.source() == "consumer-notes")
+                .unwrap();
+            assert!(
+                matches!(&current.update, ContextUpdate::Section {text, ..} if text.as_deref() == note)
+            );
+        }
+        app.shutdown().await.unwrap();
+    }
 }
 
 #[tokio::test]

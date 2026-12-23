@@ -205,36 +205,6 @@ Resume 误启动的 queued“继续”。期间刚到、尚未被宿主接受的
 进程内，升级、正常重开和历史读取均不恢复续跑资格。当前 RPC20 明确拒绝 RPC19 及更早客户端，
 前后端必须一起升级。
 
-### 历史 schema26／27 与当前升级路径
-
-schema26 首次新增 Goal 表。历史 schema27 保持该关系表不变，因新增
-`InputOrigin::Goal {revision}` payload 而提高旧 Message／Part 读者的兼容门槛；这是历史记录，
-不是当前的在线来源类型。旧 schema 必须停服并显式离线迁移；启动不会自动迁移。
-
-停止使用明确目标目录的全部 Ash 宿主及外部 SQLite 客户端后，旧库须按
-[迁移指南](../MIGRATING.md)的官方链逐级到 schema27。以下仅展示历史 25→26→27 步骤；
-**完成这些脚本后仍不能直接用当前 App 打开**：
-
-```sh
-python3 scripts/migrate-schema26.py --data-dir /explicit/stopped/data
-python3 scripts/migrate-schema26.py --data-dir /explicit/stopped/data --apply
-python3 scripts/migrate-schema27.py --data-dir /explicit/stopped/data
-python3 scripts/migrate-schema27.py --data-dir /explicit/stopped/data --apply
-```
-
-到达受支持的 schema27 后，再执行正式 27→28→35→40→41→42→43→44→45 预检及显式应用：
-
-```sh
-cargo run -p ash-migrate --locked -- --data-dir /explicit/stopped/data
-cargo run -p ash-migrate --locked -- --data-dir /explicit/stopped/data --apply --backup /explicit/new-backup.sqlite3
-```
-
-`--apply` 必须同时指定 `--backup`；备份须为不存在的新文件，父目录须已存在，没有默认数据
-目录。历史脚本沿用锁、0600 备份、事务／外键／完整性检查；正式离线迁移将冻结解码的旧
-事实转换为目标库、完整回读校验后原子替换，不是保留旧表的在线双写。未知 DDL、无法证明的
-身份／引用拒绝，不能只改版本号。停机、备份、失败状态与恢复边界以[迁移指南](../MIGRATING.md)
-为准；迁移本身不运行 recovery 或授予执行权，之后正常启动才处理遗留 Running／Sending。
-
 ### 确定性示例与回归范围
 
 示例只用临时数据和确定性模型，明确 Activate 后零调用、显式输入后才执行一次，用已确认
@@ -254,5 +224,5 @@ tombstone、全部状态及正文／进度，引用与 Turn／Item 身份映射�
 保留 Invocation，未确认工具不能被补造成已确认 Item 或变为完成证据。Completed 仍受原根／
 直属子控制域和精确 Item 内容、Selection、Slice 边界校验，不拓宽历史引用。
 
-转换预检的计数与目标存读核验本身不授予执行权，也不能代替正式 apply／完整验收；现行迁移
-入口见[迁移指南](../MIGRATING.md)，事实与历史阶段说明见[Turn／Item 模型](turn-model.md)。
+转换预检的计数与目标存读核验本身不授予执行权，也不能代替正式 apply／完整验收；当前切换
+要求见[切换说明](../MIGRATING.md)，事实与历史阶段说明见[Turn／Item 模型](turn-model.md)。

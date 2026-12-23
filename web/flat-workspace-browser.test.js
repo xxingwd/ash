@@ -51,7 +51,7 @@ await test('the Web entry keeps navigation and settings on the catalog and sessi
         const reply = (result) => socket.send(JSON.stringify({ jsonrpc: '2.0', id: call.id, result }));
         switch (call.method) {
           case 'initialize':
-            return reply({ instance_id: 'fixture', protocol_version: 24 });
+            return reply({ instance_id: 'fixture', protocol_version: 25 });
           case 'model/list':
             return reply({
               current: session.model,
@@ -180,7 +180,6 @@ await test('the Web entry keeps navigation and settings on the catalog and sessi
     ]);
     const report = {
       id: 'report',
-      reply_to: null,
       mode: 'inject',
       source: {
         kind: 'agent_finished',
@@ -250,7 +249,7 @@ await test('navigation restores each surface and reconnects without replaying wr
         const reply = (result) => socket.send(JSON.stringify({ jsonrpc: '2.0', id: call.id, result }));
         switch (call.method) {
           case 'initialize':
-            return reply({ instance_id: 'fixture', protocol_version: 24 });
+            return reply({ instance_id: 'fixture', protocol_version: 25 });
           case 'model/list':
             return reply({ current: session.model, choices: [] });
           case 'session/read':

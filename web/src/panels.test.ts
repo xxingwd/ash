@@ -19,7 +19,7 @@ const file = (path = '/project/a.md', line?: number) => ({
 });
 
 describe('panel instances', () => {
-  it('keeps the fixed information tab for a project draft without opening legacy resource tabs', () => {
+  it('keeps the fixed information tab while the project directory is unavailable', () => {
     let session: string | null = null;
     const rail = createWorkspace(() => session);
     const info = rail.find('info');
@@ -31,16 +31,13 @@ describe('panel instances', () => {
     expect(rail.find('info')).toBe(info);
     expect(info?.spec).toMatchObject({ sessionId: 'created' });
   });
-  it('exposes resource tabs and previews only for the authorized workspace', () => {
-    const limited = createWorkspace(() => 'session');
-    const trusted = createWorkspace(() => 'session', '/project');
-    expect(limited.panels().map(({ id }) => id)).toEqual(['info']);
-    expect(trusted.panels().map(({ id }) => id)).toEqual(['info', 'files', 'git']);
-    expect(inspect(limited, file())).toBeUndefined();
-    expect(inspect(limited, { kind: 'url', url: 'https://example.invalid' })).toBeUndefined();
-    expect(limited.open({ kind: 'agent', sessionId: 'other', name: 'Other' })).toBeDefined();
-    expect(inspect(trusted, { ...file(), directory: '/other' })).toBeUndefined();
-    expect(inspect(trusted, file())).toBeDefined();
+  it('opens web and agent tabs without a directory and binds file actions to the current project', () => {
+    const panel = createWorkspace(() => 'session');
+    expect(inspect(panel, file())).toBeUndefined();
+    expect(inspect(panel, { kind: 'url', url: 'https://example.invalid' })).toBeDefined();
+    expect(panel.open({ kind: 'agent', sessionId: 'other', name: 'Other' })).toBeDefined();
+    expect(inspect(workspace, { ...file(), directory: '/other' })).toBeUndefined();
+    expect(inspect(workspace, file())).toBeDefined();
   });
   it('keeps fixed panels open and opens links as independent browsers', async () => {
     const id = inspect(workspace, file())!;

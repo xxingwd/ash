@@ -1,5 +1,14 @@
 import { Button } from '@kobalte/core/button';
-import { createEffect, createSignal, on, onCleanup, onMount, Show, type Accessor } from 'solid-js';
+import {
+  createEffect,
+  createMemo,
+  createSignal,
+  on,
+  onCleanup,
+  onMount,
+  Show,
+  type Accessor,
+} from 'solid-js';
 import { composerImageType, readComposerFile, type ComposerAttachment } from '../composer-input';
 import {
   canRestoreInput,
@@ -38,6 +47,7 @@ import { ScrollArea } from './scroll-area';
 import { ModelPicker } from './model-select';
 import { MessageStatusLine } from './message-status';
 import { createClock } from '../clock';
+import { motionOptions } from '../motion';
 import { formatDuration } from '../format';
 import { DraftWelcome } from './workspace-welcome';
 
@@ -266,7 +276,8 @@ export function Conversation(props: Props) {
     !historyBusy() &&
     !withdrawal() &&
     !readingFiles() &&
-    canRestoreInput(input()) &&
+    !input().pending &&
+    !input().edit &&
     !state()?.queue.total &&
     !!state()?.tail_closed;
   async function historyAction<T>(method: string, run: (current: () => boolean) => Promise<T>) {
@@ -283,13 +294,34 @@ export function Conversation(props: Props) {
       setControl(undefined);
     }
   }
+  let draftReturn: Animation | undefined;
+  onCleanup(() => draftReturn?.cancel());
+  function focusDraft() {
+    if (!inputField) return;
+    inputField.focus({ preventScroll: true });
+    const end = inputField.value.length;
+    inputField.setSelectionRange(end, end);
+    const form = inputField.form;
+    if (!form) return;
+    draftReturn?.cancel();
+    const timing = motionOptions(form);
+    if (timing.duration)
+      draftReturn = form.animate(
+        [
+          { boxShadow: 'inset 0 0 0 1px color-mix(in srgb, var(--text) 35%, transparent)' },
+          { boxShadow: 'inset 0 0 0 1px transparent' },
+        ],
+        { ...timing, id: 'draft-return' },
+      );
+  }
+  const canRegenerate = () => canEditHistory() && canRestoreInput(input());
   const historyActions = {
     async edit(item: string, regenerate = false) {
-      if (!canEditHistory()) return;
+      if (regenerate ? !canRegenerate() : !canEditHistory()) return;
       const restored = await historyAction('session/input', (current) =>
         editHistory(rpc, draft, state, current, item, regenerate),
       );
-      if (restored) inputField?.focus();
+      if (restored) focusDraft();
     },
     async copy(item: string) {
       const session = state()?.session;
@@ -302,12 +334,19 @@ export function Conversation(props: Props) {
     get canEdit() {
       return canEditHistory();
     },
+    get canRegenerate() {
+      return canRegenerate();
+    },
     get busy() {
       return historyBusy();
     },
   };
 
   const mayWithdraw = () => writable() && ready() && !sending() && !control() && !withdrawing();
+  const canReturnToDraft = () => editable() && !readingFiles() && canRestoreInput(input());
+  async function returnToDraft(receipt: InputWithdrawal) {
+    if ((await save(restoreInput(input(), receipt))) && alive) focusDraft();
+  }
   async function withdraw(item: string) {
     const current = state();
     const saved = withdrawal();
@@ -321,12 +360,8 @@ export function Conversation(props: Props) {
         session_id: current.session.id,
         input_item_id: item,
       });
-      const latest = input();
-      await save(
-        canRestoreInput(latest) && !readingFiles()
-          ? restoreInput(latest, receipt)
-          : { ...latest, withdrawal: { item, receipt } },
-      );
+      if (canReturnToDraft()) await returnToDraft(receipt);
+      else await save({ ...input(), withdrawal: { item, receipt } });
     } catch (error) {
       if (error instanceof RpcError && error.kind !== 'OutcomeUnknown')
         await save({ ...input(), withdrawal: undefined });
@@ -336,6 +371,19 @@ export function Conversation(props: Props) {
     }
   }
 
+  // Preview the cut locally until session/fork commits the new branch.
+  const editAnchor = createMemo(() => {
+    const { edit, pending } = input();
+    const cut = pending?.request.kind === 'fork' ? pending.request : edit;
+    return cut && cut.expected_head === state()?.history_head ? cut.anchor_item_id : undefined;
+  });
+  const visibleRows = createMemo(() => {
+    const rows = binding?.rows() ?? [];
+    const anchor = editAnchor();
+    if (!anchor) return rows;
+    const index = rows.findIndex((row) => row.id === anchor);
+    return rows.slice(0, Math.max(0, index));
+  });
   const reading = draft.transcriptReading;
   const [historyLoading, setHistoryLoading] = createSignal(false);
   const [historyError, setHistoryError] = createSignal('');
@@ -422,7 +470,7 @@ export function Conversation(props: Props) {
     ),
   );
   createEffect(() => {
-    binding?.rows();
+    visibleRows();
     binding?.canLoadOlder();
     initialHistoryLoaded();
     scheduleReading();
@@ -533,7 +581,7 @@ export function Conversation(props: Props) {
           <Show when={binding}>
             {(reader) => (
               <SessionTranscript
-                rows={reader().rows}
+                rows={visibleRows}
                 copy={reader()}
                 actions={!props.bot && state()?.session.parent_id === null ? historyActions : undefined}
                 coverage={reader().coverage}
@@ -562,14 +610,8 @@ export function Conversation(props: Props) {
                 tool={reader().tool}
                 sessionId={props.session()!.id}
                 directory={props.project()?.directory}
-                hostResources={rpc.hostResources()}
                 inputReading={draft.inputReading}
                 agentName={agentName}
-                isDirectChild={(id) =>
-                  state()?.members.some(
-                    (member) => member.id === id && member.parent_id === props.session()?.id,
-                  ) ?? false
-                }
               />
             )}
           </Show>
@@ -588,7 +630,7 @@ export function Conversation(props: Props) {
           />
         )}
       </Show>
-      <Show when={withdrawal()}>
+      <Show when={!withdrawing() && withdrawal()}>
         {(pending) => (
           <div class="notice" role="status">
             <Show
@@ -600,18 +642,13 @@ export function Conversation(props: Props) {
               }
             >
               {(receipt) => (
-                <>
-                  已保留撤回的消息。现有草稿清空后可以恢复。
-                  <Button
-                    disabled={!editable() || readingFiles() || withdrawing() || !canRestoreInput(input())}
-                    onClick={() => {
-                      if (editable() && !readingFiles() && !withdrawing() && canRestoreInput(input()))
-                        void save(restoreInput(input(), receipt()));
-                    }}
-                  >
-                    恢复到草稿
-                  </Button>
-                </>
+                <Button
+                  class="text-button"
+                  disabled={!canReturnToDraft()}
+                  onClick={() => void returnToDraft(receipt())}
+                >
+                  恢复到草稿
+                </Button>
               )}
             </Show>
           </div>
@@ -636,29 +673,6 @@ export function Conversation(props: Props) {
         onChange={(text) => {
           if (editable()) void save({ ...input(), text, original: undefined });
         }}
-        inputNotice={
-          <>
-            <Show when={input().edit && !input().pending}>
-              <p class="notice">
-                发送后将从这里继续，后续对话将被替换。{' '}
-                <Button
-                  type="button"
-                  class="text-button"
-                  disabled={!editable() || readingFiles()}
-                  onClick={() => {
-                    setSendError('');
-                    void save({ text: '', attachments: [], mode: 'followup', withdrawal: withdrawal() });
-                  }}
-                >
-                  取消编辑
-                </Button>
-              </p>
-            </Show>
-            <Show when={input().original && !input().edit}>
-              <p class="notice">已恢复撤回的消息。不编辑内容即可按原顺序重新发送。</p>
-            </Show>
-          </>
-        }
         attachments={{
           scope: draft,
           items: input().attachments,

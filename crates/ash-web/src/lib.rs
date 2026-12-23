@@ -12,11 +12,9 @@ mod tests;
 mod workspace;
 use anyhow::Context;
 use ash_app::{App, Project};
-#[cfg(test)]
-use axum::routing::post;
 use axum::{
     extract::Request,
-    http::{header, HeaderMap, StatusCode, Uri},
+    http::{header, StatusCode, Uri},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, MethodRouter},
@@ -112,146 +110,44 @@ impl IntoResponse for ApiError {
 struct ErrorResponse {
     error: String,
 }
-pub fn router(app: Arc<App>) -> anyhow::Result<Router> {
-    finish_model_router(
-        public_routes().fallback_service(assets::service(assets::asset)),
-        app,
-        CancellationToken::new(),
-    )
-}
-
-#[cfg(test)]
-fn fixture_router(app: Arc<App>) -> Router {
+/// Full Web UI. Restrict remote access at the deployment boundary.
+pub fn router(app: Arc<App>) -> Router {
     router_with_state(WebState::new(app, CancellationToken::new()))
 }
-/// Build an isolated router around an already-constructed flat App and an
-/// explicit normal Web build directory containing `index.html`. This starts no
-/// listener or background service and is not used by production startup.
-#[doc(hidden)]
+
+fn router_with_state(state: WebState) -> Router {
+    routes(state, assets::service(assets::asset))
+}
+
+/// Serve the same API with a Web build from an explicit directory.
 pub fn model_router(
     app: Arc<App>,
     dist: &Path,
     shutdown: CancellationToken,
 ) -> anyhow::Result<Router> {
-    let assets = assets::WebAssets::load(dist)?;
-    finish_model_router(with_assets(public_routes(), assets), app, shutdown)
-}
-
-fn public_routes() -> Router<WebState> {
-    model_routes(get(rpc::upgrade))
-        .route(
-            "/api/settings/models",
-            get(|| async {
-                ApiError::Unavailable("model settings are unavailable on the flat host".into())
-            }),
-        )
-        .route(
-            "/api/settings/extensions",
-            get(|| async {
-                ApiError::Unavailable("extension settings are unavailable on the flat host".into())
-            }),
-        )
-        .route(
-            "/api/settings/skills",
-            get(|| async {
-                ApiError::Unavailable("skill settings are unavailable on the flat host".into())
-            }),
-        )
-}
-
-/// Build the flat operator UI with host settings and workspace routes enabled.
-/// `authorize` must authenticate an operator on every request, including the
-/// WebSocket upgrade. It must not accept unverified metadata from a client.
-/// The default LAN preview does not use this constructor.
-pub fn authenticated_model_router(
-    app: Arc<App>,
-    dist: &Path,
-    shutdown: CancellationToken,
-    authorize: impl Fn(&HeaderMap) -> bool + Clone + Send + Sync + 'static,
-) -> anyhow::Result<Router> {
-    let assets = assets::WebAssets::load(dist)?;
-    finish_operator_router(
-        with_assets(operator_routes(), assets),
-        app,
-        shutdown,
-        authorize,
-    )
-}
-
-/// Serve the embedded operator UI and Item protocol under the same authorization.
-#[cfg(feature = "embedded-ui")]
-pub fn authenticated_embedded_model_router(
-    app: Arc<App>,
-    shutdown: CancellationToken,
-    authorize: impl Fn(&HeaderMap) -> bool + Clone + Send + Sync + 'static,
-) -> anyhow::Result<Router> {
-    finish_operator_router(
-        operator_routes().fallback_service(assets::service(assets::asset)),
-        app,
-        shutdown,
-        authorize,
-    )
-}
-
-fn operator_routes() -> Router<WebState> {
-    workspace::routes(settings::routes(model_routes(get(
-        rpc::upgrade_with_trusted_settings,
-    ))))
-    .route("/api/workspace/terminal", get(terminal::upgrade))
-}
-
-fn finish_operator_router(
-    router: Router<WebState>,
-    app: Arc<App>,
-    shutdown: CancellationToken,
-    authorize: impl Fn(&HeaderMap) -> bool + Clone + Send + Sync + 'static,
-) -> anyhow::Result<Router> {
-    Ok(
-        finish_model_router(router, app, shutdown)?.layer(middleware::from_fn(
-            move |request: Request, next: Next| {
-                let allowed = authorize(request.headers());
-                async move {
-                    if !allowed {
-                        return StatusCode::UNAUTHORIZED.into_response();
-                    }
-                    next.run(request).await
-                }
-            },
-        )),
-    )
-}
-
-fn model_routes(rpc: MethodRouter<WebState>) -> Router<WebState> {
-    bot_schedule_routes(bots::flat::routes(base_routes(rpc)))
-        .route("/api/profiles", get(settings::profiles))
-}
-
-fn with_assets(router: Router<WebState>, assets: assets::WebAssets) -> Router<WebState> {
-    let assets = Arc::new(assets);
-    router.fallback_service(assets::service(move |uri: Uri| {
+    let assets = Arc::new(assets::WebAssets::load(dist)?);
+    let files = assets::service(move |uri: Uri| {
         let assets = assets.clone();
         async move { assets.response(uri) }
-    }))
+    });
+    Ok(routes(WebState::new(app, shutdown), files))
 }
 
-fn finish_model_router(
-    router: Router<WebState>,
-    app: Arc<App>,
-    shutdown: CancellationToken,
-) -> anyhow::Result<Router> {
-    Ok(router
-        .layer(middleware::from_fn(same_origin))
-        .with_state(WebState::new(app, shutdown)))
-}
-
-fn base_routes(rpc: MethodRouter<WebState>) -> Router<WebState> {
-    Router::new()
+fn routes(state: WebState, files: MethodRouter) -> Router {
+    let router = Router::new()
         .route(
             "/api/health",
             get(|| async { Json(serde_json::json!({"status":"ok"})) }),
         )
-        .route("/rpc", rpc)
+        .route("/rpc", get(rpc::upgrade))
         .route("/api/session/attachment", get(attachments::read))
+        .route("/api/profiles", get(settings::profiles))
+        .route("/api/workspace/terminal", get(terminal::upgrade));
+    let router = bot_schedule_routes(bots::flat::routes(router));
+    workspace::routes(settings::routes(router))
+        .fallback_service(files)
+        .layer(middleware::from_fn(same_origin))
+        .with_state(state)
 }
 
 fn bot_schedule_routes(router: Router<WebState>) -> Router<WebState> {
@@ -274,36 +170,6 @@ fn bot_schedule_routes(router: Router<WebState>) -> Router<WebState> {
         )
 }
 
-#[cfg(test)]
-fn router_with_state(state: WebState) -> Router {
-    model_routes(get(rpc::upgrade))
-        .route(
-            "/api/settings/models",
-            get(settings::models).put(settings::save_models),
-        )
-        .route("/api/settings/models/discover", post(settings::discover))
-        .route(
-            "/api/settings/extensions",
-            get(settings::extensions).put(settings::save_extensions),
-        )
-        .route(
-            "/api/settings/skills",
-            get(settings::skills).post(settings::install_skills),
-        )
-        .route("/api/settings/skills/reload", post(settings::reload_skills))
-        .route("/api/workspace/tree", get(workspace::tree))
-        .route("/api/workspace/path", get(workspace::path_info))
-        .route("/api/workspace/file", get(workspace::file))
-        .route("/api/workspace/git", get(workspace::git_status))
-        .route("/api/workspace/git/log", get(workspace::git_log))
-        .route("/api/workspace/git/commit", get(workspace::git_commit))
-        .route("/api/workspace/git/diff", get(workspace::git_diff))
-        .route("/api/workspace/edit-diff", post(workspace::edit_diff))
-        .route("/api/workspace/terminal", get(terminal::upgrade))
-        .fallback_service(assets::service(assets::asset))
-        .layer(middleware::from_fn(same_origin))
-        .with_state(state)
-}
 async fn same_origin(request: Request, next: Next) -> Response {
     let headers = request.headers();
     let cross_site = headers
@@ -347,11 +213,7 @@ pub async fn serve(app: Arc<App>, listener: TcpListener) -> anyhow::Result<()> {
         }
     });
     let shutdown = CancellationToken::new();
-    let router = finish_model_router(
-        public_routes().fallback_service(assets::service(assets::asset)),
-        app,
-        shutdown.clone(),
-    )?;
+    let router = router_with_state(WebState::new(app, shutdown.clone()));
     let graceful = shutdown.clone();
     let served = axum::serve(listener, router)
         .with_graceful_shutdown(async move {

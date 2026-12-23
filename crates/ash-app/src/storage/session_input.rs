@@ -4,15 +4,17 @@ use super::*;
 use crate::session_publication::validate_content;
 
 pub(crate) fn validate_user_input(input: &Input) -> Result<()> {
-    validate_input_size(input, MAX_INPUT_BYTES).map(drop)
+    validate_input_size(input).map(drop)
 }
 
-pub(super) fn validate_input_size(input: &Input, limit: usize) -> Result<usize> {
+pub(super) fn validate_input_size(input: &Input) -> Result<usize> {
     if input.is_empty() {
         return Err(AshError::Config("input must not be empty".into()));
     }
     let bytes = model_history::input_payload(input);
-    if input.content.len() > crate::session_publication::MAX_CONTENT_SLOTS || bytes > limit {
+    if input.content.len() > crate::session_publication::MAX_CONTENT_SLOTS
+        || bytes > MAX_INPUT_BYTES
+    {
         return Err(AppError::PayloadTooLarge.into());
     }
     input.content.iter().try_for_each(Content::validate)?;
@@ -109,9 +111,20 @@ impl PendingInput<'_> {
             }
         }
         if update_time {
+            let title = match self.source {
+                InputSource::User => self
+                    .input
+                    .title()
+                    .map(|text| text.chars().take(100).collect::<String>()),
+                _ => None,
+            };
             tx.execute(
-                "UPDATE sessions SET updated_at=max(updated_at,?2) WHERE id=?1",
-                params![scope.session_id.to_string(), submitted],
+                concat!(
+                    "UPDATE sessions AS s SET updated_at=max(updated_at,?2), title=coalesce(",
+                    crate::storage::session_title!("s"),
+                    ",?3) WHERE id=?1"
+                ),
+                params![scope.session_id.to_string(), submitted, title],
             )
             .map_err(db)?;
         }
@@ -168,7 +181,7 @@ pub(super) fn replay_input(
                     id::<ash_core::SessionId>(r, "session_id")?,
                     id::<BranchId>(r, "branch_id")?,
                     r.get::<_, String>("kind")?,
-                    model_history::text_body(r, 3, MAX_INPUT_BYTES),
+                    model_history::text_body(r, 3),
                 ))
             },
         )

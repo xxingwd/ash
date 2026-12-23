@@ -62,7 +62,7 @@ impl Fixture {
     fn new() -> Self {
         let mut db = Connection::open_in_memory().unwrap();
         db.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
-        ash_migrate::initialize_flat_preview(&db).unwrap();
+        crate::storage::database::initialize(&db).unwrap();
         let project = ProjectId::from(Uuid::from_u128(1));
         let source = SessionId::from(Uuid::from_u128(2));
         let writer = BranchId::from(Uuid::from_u128(3));

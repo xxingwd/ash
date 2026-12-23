@@ -304,7 +304,7 @@ async fn candidate_enforces_selected_ownership_exact_cuts_and_shared_positions()
             assert!(matches!(result, Err(SqliteFailure(error, _)) if error.code == ErrorCode::ConstraintViolation), "expected a constraint rejection, got {result:?}");
         };
         assert_eq!(c.pragma_query_value(None, "foreign_keys", |r| r.get::<_, u32>(0)).map_err(db)?, 1);
-        ash_migrate::verify_flat_preview(c).unwrap();
+        crate::storage::database::verify_layout(c).unwrap();
         assert!(!c.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name IN ('turns','runs'))", [], |row| row.get::<_, bool>(0)).map_err(db)?);
         assert_eq!(c.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r.get::<_, u32>(0)).map_err(db)?, 0);
         let (a, a_branch, b, b_branch) = (first.session_id.to_string(), first.branch_id.to_string(), second.session_id.to_string(), second.branch_id.to_string());

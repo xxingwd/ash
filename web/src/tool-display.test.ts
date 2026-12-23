@@ -1,5 +1,12 @@
 import { describe, expect, it } from 'vite-plus/test';
-import { displayPath, displayToolName, displayUrl, toolResourceText, toolResult } from './tool-display';
+import {
+  displayPath,
+  displayToolName,
+  displayUrl,
+  toolDescription,
+  toolResourceText,
+  toolResult,
+} from './tool-display';
 
 describe('tool item results', () => {
   it('unwraps successful output instead of displaying the Result envelope', () => {
@@ -45,6 +52,15 @@ describe('tool display names', () => {
     ['mcp__fixture__query', 'Mcp Fixture Query'],
     ['', ''],
   ])('formats %j as %j', (name, label) => expect(displayToolName(name)).toBe(label));
+});
+
+it('formats tool summaries without treating shell commands as paths or repeating the tool name', () => {
+  expect(toolDescription({ name: 'read', preview: '/project/src/main.rs' }, '/project')).toBe('src/main.rs');
+  expect(toolDescription({ name: 'bash', preview: '/project/test.sh -v' }, '/project')).toBe(
+    '/project/test.sh -v',
+  );
+  expect(toolDescription({ name: 'skill', preview: 'frontend-review' })).toBe('frontend-review');
+  expect(toolDescription({ name: 'read', preview: 'read' })).toBe('');
 });
 
 describe('tool path labels', () => {

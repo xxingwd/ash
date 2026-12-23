@@ -2,16 +2,9 @@
 
 use crate::storage::Result;
 use ash_core::{AppError, AshError, CancellationToken, SessionId};
-use std::{
-    collections::{HashMap, HashSet},
-    future::Future,
-    pin::Pin,
-};
+use std::{collections::HashMap, future::Future, pin::Pin};
 use tokio::task::{Id, JoinSet};
 use uuid::Uuid;
-
-const MAX_ACTIVE: usize = 16;
-const MAX_PER_ROOT: usize = 4;
 
 /// Trusted in-process work. Cancellation is cooperative: the future must
 /// retire anything it owns before returning, including after cancellation.
@@ -57,34 +50,10 @@ pub(crate) struct BackgroundTasks {
 }
 
 impl BackgroundTasks {
-    pub(crate) fn check_start(&self, task: BackgroundTask) -> Result<()> {
+    pub(crate) fn start(&mut self, task: BackgroundTask, work: BackgroundWork) -> Result<()> {
         if self.active.values().any(|active| active.task.id == task.id) {
             return Err(AppError::Conflict.into());
         }
-        if self.admission()?.contains(&task.root) {
-            return Err(AppError::Overloaded.into());
-        }
-        Ok(())
-    }
-
-    /// Capacity decisions include completed jobs not yet joined by Runtime.
-    /// Runtime holds the same admission turn through publication and spawn.
-    pub(crate) fn admission(&self) -> Result<HashSet<SessionId>> {
-        if self.active.len() >= MAX_ACTIVE {
-            return Err(AppError::Busy.into());
-        }
-        let mut counts = HashMap::new();
-        for active in self.active.values() {
-            *counts.entry(active.task.root).or_insert(0) += 1;
-        }
-        Ok(counts
-            .into_iter()
-            .filter_map(|(root, count)| (count >= MAX_PER_ROOT).then_some(root))
-            .collect())
-    }
-
-    pub(crate) fn start(&mut self, task: BackgroundTask, work: BackgroundWork) -> Result<()> {
-        self.check_start(task)?;
         let cancellation = CancellationToken::new();
         let run_cancel = cancellation.clone();
         let handle = self.jobs.spawn(async move {
@@ -256,41 +225,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn active_capacity_is_bounded_per_root_and_globally_until_join() {
+    async fn jobs_share_a_root_and_cancel_together() {
         let mut tasks = BackgroundTasks::default();
         let root = SessionId::new();
-        for index in 0..MAX_ACTIVE {
-            if index == MAX_PER_ROOT {
-                assert_eq!(tasks.admission().unwrap(), HashSet::from([root]));
-                assert!(matches!(
-                    tasks.check_start(task(SessionId::new(), root)),
-                    Err(AshError::App(AppError::Overloaded))
-                ));
-            }
-            let r = if index < MAX_PER_ROOT {
-                root
-            } else {
-                SessionId::new()
-            };
-            let job = task(SessionId::new(), r);
+        for _ in 0..20 {
+            let job = task(SessionId::new(), root);
             tasks.start(job, waiting()).unwrap();
             assert!(matches!(
-                tasks.check_start(job),
+                tasks.start(job, waiting()),
                 Err(AshError::App(AppError::Conflict))
             ));
         }
-        let extra = task(SessionId::new(), SessionId::new());
-        tasks.cancel_all();
-        assert!(matches!(
-            tasks.admission(),
-            Err(AshError::App(AppError::Busy))
-        ));
-        assert_eq!(
-            tasks.join().await.unwrap().unwrap().outcome,
-            BackgroundOutcome::Cancelled
-        );
-        tasks.check_start(extra).unwrap();
-        while tasks.join().await.unwrap().is_some() {}
+        tasks.cancel_scope(root);
+        for _ in 0..20 {
+            assert_eq!(
+                tasks.join().await.unwrap().unwrap().outcome,
+                BackgroundOutcome::Cancelled
+            );
+        }
         assert!(tasks.is_empty());
     }
 

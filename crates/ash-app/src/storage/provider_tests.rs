@@ -50,7 +50,7 @@ impl ModelClient for FakeProvider {
 fn fixture() -> (Connection, BranchScope) {
     let mut c = Connection::open_in_memory().unwrap();
     c.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
-    ash_migrate::initialize_flat_preview(&c).unwrap();
+    crate::storage::database::initialize(&c).unwrap();
     let scope = BranchScope {
         session_id: SessionId::from(Uuid::from_u128(1)),
         branch_id: BranchId::from(Uuid::from_u128(2)),
@@ -287,12 +287,10 @@ async fn provider_replays_exact_private_atom_to_fake_provider_but_not_the_copy()
                 tool: None,
                 host_tools: None,
                 child_models: None,
-                workspace_context: crate::execution::WorkspaceContext::Disabled,
                 configured_sources: None,
                 context_window: ash_agent::DEFAULT_MAX_CONTEXT_TOKENS,
                 limits: Limits {
                     models: Arc::new(Semaphore::new(1)),
-                    tools: Arc::new(Semaphore::new(1)),
                 },
             },
             admitted,
@@ -347,6 +345,8 @@ async fn provider_replays_exact_private_atom_to_fake_provider_but_not_the_copy()
     worker.join().unwrap();
 }
 
+const LEADING_ATOMS: usize = 9;
+
 struct MixedProvider {
     reasoning: Option<&'static str>,
 }
@@ -368,7 +368,7 @@ impl ModelClient for MixedProvider {
                     tools_hash: None,
                     protocol: "fixture".into(),
                     model: "wire-fixture".into(),
-                    data: serde_json::json!({"marker": PRIVATE, "order": order}),
+                    data: serde_json::json!({"marker": PRIVATE, "order": order, "value": "p".repeat(4096)}),
                 })
             };
             let tool = |id| ModelEvent::ToolCall {
@@ -376,16 +376,19 @@ impl ModelClient for MixedProvider {
                 name: "count_effect".into(),
                 arguments: "{}".into(),
             };
-            let mut events = vec![opaque(0)];
+            let mut events = (0..LEADING_ATOMS).map(opaque).collect::<Vec<_>>();
             if let Some(reasoning) = self.reasoning {
-                events.extend([ModelEvent::Reasoning(reasoning.into()), opaque(1)]);
+                events.extend([
+                    ModelEvent::Reasoning(reasoning.into()),
+                    opaque(LEADING_ATOMS),
+                ]);
             }
-            let offset = usize::from(self.reasoning.is_some());
+            let offset = LEADING_ATOMS + usize::from(self.reasoning.is_some());
             events.extend([
                 tool("call-1"),
-                opaque(1 + offset),
+                opaque(offset),
                 tool("call-2"),
-                opaque(2 + offset),
+                opaque(1 + offset),
             ]);
             events
         } else {
@@ -398,16 +401,16 @@ impl ModelClient for MixedProvider {
 }
 
 fn assert_mixed_batch(items: &[Arc<ModelItem>], reasoning: Option<&str>) {
-    let [first, rest @ ..] = items else {
-        panic!("missing leading provider atom")
-    };
-    assert_private_atom(first, 0);
+    let (leading, rest) = items.split_at(LEADING_ATOMS);
+    for (order, atom) in leading.iter().enumerate() {
+        assert_private_atom(atom, order);
+    }
     let tools = if let Some(reasoning) = reasoning {
         let [thought, after_reasoning, tools @ ..] = rest else {
             panic!("missing reasoning and its private trailer")
         };
         assert!(matches!(thought.as_ref(), ModelItem::Thought { text, .. } if text == reasoning));
-        assert_private_atom(after_reasoning, 1);
+        assert_private_atom(after_reasoning, LEADING_ATOMS);
         tools
     } else {
         rest
@@ -415,13 +418,18 @@ fn assert_mixed_batch(items: &[Arc<ModelItem>], reasoning: Option<&str>) {
     let [one, middle, two, last, end] = tools else {
         panic!("wrong mixed tool shape")
     };
-    let offset = usize::from(reasoning.is_some());
-    assert_private_atom(middle, 1 + offset);
-    assert_private_atom(last, 2 + offset);
+    let offset = LEADING_ATOMS + usize::from(reasoning.is_some());
+    assert_private_atom(middle, offset);
+    assert_private_atom(last, 1 + offset);
     for (id, item) in [("call-1", one), ("call-2", two)] {
         let call = item.tool_call().unwrap();
         assert_eq!(call.id.as_str(), id);
-        assert_eq!(call.result.as_ref().unwrap().text, "counted once");
+        let result = call.result.as_ref().unwrap();
+        assert_eq!(result.text, "counted once");
+        assert_eq!(
+            result.attachments,
+            [ash_core::Content::Text("attachment".into())]
+        );
     }
     assert_eq!(end.as_ref(), &ModelItem::ResponseEnd);
 }
@@ -455,7 +463,11 @@ async fn mixed_batch_journey(reasoning: Option<&'static str>) {
             let effects = effects.clone();
             async move {
                 effects.fetch_add(1, Ordering::Relaxed);
-                Ok("counted once".to_owned())
+                Ok(ash_core::ToolOutput {
+                    text: "counted once".into(),
+                    attachments: vec![ash_core::Content::Text("attachment".into())],
+                    ..Default::default()
+                })
             }
         }
     })
@@ -489,12 +501,10 @@ async fn mixed_batch_journey(reasoning: Option<&'static str>) {
                 tool: Some(tool.clone()),
                 host_tools: None,
                 child_models: None,
-                workspace_context: crate::execution::WorkspaceContext::Disabled,
                 configured_sources: None,
                 context_window: ash_agent::DEFAULT_MAX_CONTEXT_TOKENS,
                 limits: Limits {
                     models: Arc::new(Semaphore::new(1)),
-                    tools: Arc::new(Semaphore::new(1)),
                 },
             },
             admitted,
@@ -760,12 +770,10 @@ async fn provider_interleaves_text_thoughts_and_tools_in_live_history_then_repla
                 tool: Some(tool.clone()),
                 host_tools: None,
                 child_models: None,
-                workspace_context: crate::execution::WorkspaceContext::Disabled,
                 configured_sources: None,
                 context_window: ash_agent::DEFAULT_MAX_CONTEXT_TOKENS,
                 limits: Limits {
                     models: Arc::new(Semaphore::new(1)),
-                    tools: Arc::new(Semaphore::new(1)),
                 },
             },
             admitted,

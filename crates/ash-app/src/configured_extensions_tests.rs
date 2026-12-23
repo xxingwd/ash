@@ -102,15 +102,12 @@ async fn fixture(home: &Path) {
     let (first_done, first_replied) = tokio::sync::oneshot::channel();
     let provider = tokio::spawn(serve_model(listener, first_done));
     let mut first_replied = Some(first_replied);
-    let app = App::start_flat_host(
-        AppConfig {
-            data_dir: data,
-            model: Some("fixture/text".into()),
-            profile: "default".into(),
-            skill: None,
-        },
-        false,
-    )
+    let app = App::load(AppConfig {
+        data_dir: data,
+        model: Some("fixture/text".into()),
+        profile: "default".into(),
+        skill: None,
+    })
     .await
     .unwrap();
     let project = app.create_project(workspace, None).await.unwrap();
@@ -153,6 +150,31 @@ async fn fixture(home: &Path) {
             );
         }
     }
+    let page = app
+        .history(
+            scope,
+            crate::session::HistoryRead {
+                cut: crate::session::HistoryCut::Head,
+                direction: crate::session::HistoryDirection::Recent,
+                limit: 30,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(page.tool_previews(), [SKILL, MCP_TOOL, MCP_TOOL]);
+    use crate::session_publication::ContextChange;
+    let changes = page
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            crate::session::HistoryItem::Context(item) => Some(item.changes.clone()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        changes,
+        [[ContextChange::SkillsUpdated, ContextChange::McpUpdated].into()]
+    );
     let requests = timeout(Duration::from_secs(3), provider)
         .await
         .expect("configured host did not complete the scripted provider exchange")

@@ -2,8 +2,10 @@ use super::*;
 use ash_core::{ContextRecord, ContextUpdate, InstructionFile, ModelItem};
 
 const MODEL_ONLY: &str = "WORKSPACE_MODEL_ONLY";
+const UPDATED: &str = "UPDATED_WORKSPACE_MODEL_ONLY";
 
 struct WorkspaceModel {
+    path: std::path::PathBuf,
     expected: ContextRecord,
     gate: Option<Arc<Semaphore>>,
 }
@@ -11,15 +13,15 @@ impl ModelClient for WorkspaceModel {
     fn stream(&self, request: ModelRequest) -> Result<ModelStream, ProtocolError> {
         let (input, output) = request.context.current().unwrap();
         let expected = &self.expected;
-        assert_eq!(
-            request.context.context_updates(),
-            std::slice::from_ref(expected)
-        );
-        assert_eq!(request.context.baseline(), Some([].as_slice()));
-        assert!(!request.context.system().unwrap().contains(MODEL_ONLY));
+        assert!(request.system.as_deref().unwrap().contains(MODEL_ONLY));
         let answer = match input.text().as_str() {
-            "observe workspace" => {
+            "initialize workspace" => {
                 assert!(request.context.history().is_empty());
+                assert!(output.is_empty());
+                std::fs::write(&self.path, UPDATED).unwrap();
+                "Workspace initialized."
+            }
+            "observe workspace" => {
                 assert!(
                     matches!(output, [update] if update.as_ref() == &ModelItem::Context(expected.clone()))
                 );
@@ -30,8 +32,8 @@ impl ModelClient for WorkspaceModel {
                     output.is_empty(),
                     "unchanged observation must not emit another update"
                 );
-                let [(input, history)] = request.context.history() else {
-                    panic!("one completed exchange expected")
+                let [_, (input, history)] = request.context.history() else {
+                    panic!("two completed exchanges expected")
                 };
                 assert_eq!(input.text(), "observe workspace");
                 assert_eq!(
@@ -81,11 +83,15 @@ async fn workspace_fixture(
     let expected = ContextRecord::new(ContextUpdate::Instructions {
         files: vec![InstructionFile {
             path: path.display().to_string(),
-            body: MODEL_ONLY.into(),
+            body: UPDATED.into(),
         }],
     });
-    let (app, unused) =
-        App::workspace_instructions_fixture(Arc::new(WorkspaceModel { expected, gate })).await?;
+    let (app, unused) = App::workspace_instructions_fixture(Arc::new(WorkspaceModel {
+        path,
+        expected,
+        gate,
+    }))
+    .await?;
     let project = app
         .create_project(directory.path().to_path_buf(), None)
         .await?;
@@ -134,7 +140,7 @@ async fn exchange(
 }
 
 #[tokio::test]
-async fn trusted_context_adds_one_item_and_replays_the_frozen_update() {
+async fn only_changed_workspace_instructions_publish_an_item_and_replay_it() {
     let (app, project, _directory) = workspace_fixture(None).await.unwrap();
     let scope = app
         .create_session(SessionId::new(), project, None)
@@ -147,9 +153,20 @@ async fn trusted_context_adds_one_item_and_replays_the_frozen_update() {
     initialize(&reader, &mut replies).await;
     request(&watch, json!({"jsonrpc":"2.0","id":1,"method":"watch/open","params":{"kind":"session","session_id":scope.session_id,"branch_id":scope.branch_id}})).await;
     assert_eq!(frame(&mut out).await["result"]["live_items"], json!([]));
-    let first = exchange(&reader, &mut replies, &mut out, scope, "observe workspace").await;
-    let items: Vec<_> = first
+    let initial = exchange(
+        &reader,
+        &mut replies,
+        &mut out,
+        scope,
+        "initialize workspace",
+    )
+    .await;
+    app.drain(scope.session_id).await.unwrap();
+    assert!(!initial.iter().any(|event| event["type"] == "context.added"));
+    let changed = exchange(&reader, &mut replies, &mut out, scope, "observe workspace").await;
+    let items: Vec<_> = initial
         .iter()
+        .chain(&changed)
         .filter(|event| {
             matches!(
                 event["type"].as_str(),
@@ -162,30 +179,33 @@ async fn trusted_context_adds_one_item_and_replays_the_frozen_update() {
             .iter()
             .map(|event| event["type"].as_str().unwrap())
             .collect::<Vec<_>>(),
-        ["message.added", "context.added", "message.ended"]
+        [
+            "message.added",
+            "message.ended",
+            "message.added",
+            "context.added",
+            "message.ended"
+        ]
     );
-    let update = &items[1]["item"];
+    let update = &items[3]["item"];
     assert_eq!(
         *update,
-        json!({"id":update["id"],"position":update["position"],"kind":"context","text":"Workspace label updated"})
+        json!({"id":update["id"],"position":update["position"],"kind":"context","text":"项目指令已更新"})
     );
     assert!(update["id"].as_str().unwrap().parse::<ItemId>().is_ok());
     app.drain(scope.session_id).await.unwrap();
-    let second = exchange(&reader, &mut replies, &mut out, scope, "reuse workspace").await;
-    assert!(!second.iter().any(|event| event["type"]
+    let unchanged = exchange(&reader, &mut replies, &mut out, scope, "reuse workspace").await;
+    assert!(!unchanged.iter().any(|event| event["type"]
         .as_str()
         .is_some_and(|kind| kind.starts_with("context."))));
     app.drain(scope.session_id).await.unwrap();
-    for (through, expected) in [
-        (&items[0]["item"]["position"], 1),
-        (&update["position"], 2),
-        (&items[2]["item"]["position"], 3),
-    ] {
+    for (index, event) in items.iter().enumerate() {
+        let through = &event["item"]["position"];
         request(&reader, json!({"jsonrpc":"2.0","id":3,"method":"session/history","params":{"session_id":scope.session_id,"branch_id":scope.branch_id,"through":through}})).await;
         let page = frame(&mut replies).await;
         assert!(!page.to_string().contains(MODEL_ONLY));
         let history = page["result"]["items"].as_array().unwrap();
-        assert_eq!(history.len(), expected);
+        assert_eq!(history.len(), index + 1);
         for (saved, event) in history.iter().zip(&items) {
             assert_eq!(*saved, event["item"]);
         }
@@ -206,8 +226,7 @@ async fn trusted_context_adds_one_item_and_replays_the_frozen_update() {
 
 #[tokio::test]
 #[ignore = "requires cached Node, Vite/Solid dependencies, and Playwright Chromium"]
-async fn chromium_context_is_public_once_and_survives_real_backend_reconnect() -> anyhow::Result<()>
-{
+async fn chromium_only_shows_changed_context_across_reconnect() -> anyhow::Result<()> {
     use super::browser_tests::{run_browser, BrowserGates};
 
     let answer = Arc::new(Semaphore::new(0));
@@ -229,16 +248,16 @@ impl ModelClient for InboxContextModel {
             assert_eq!(items[1].as_ref(), &ModelItem::Context(self.0.clone()));
         };
         let response = match input.text().as_str() {
-            "start" if output.len() == 1 => ModelEvent::ToolCall {
+            "start" if output.is_empty() => ModelEvent::ToolCall {
                 id: ash_core::ToolCallId::from_provider("workspace-sum"),
                 name: "add".into(),
                 arguments: r#"{"a":1,"b":2}"#.into(),
             },
             "start" => {
-                assert!(output[1].tool_call().unwrap().result.is_ok());
-                assert_eq!(output[2].as_ref(), &ModelItem::ResponseEnd);
-                assert_eq!(output.len(), 5);
-                matches_tail(&output[3..]);
+                assert!(output[0].tool_call().unwrap().result.is_ok());
+                assert_eq!(output[1].as_ref(), &ModelItem::ResponseEnd);
+                assert_eq!(output.len(), 4);
+                matches_tail(&output[2..]);
                 ModelEvent::Text("Used supplement and update".into())
             }
             "recall" => {
@@ -247,9 +266,9 @@ impl ModelClient for InboxContextModel {
                     panic!("one confirmed exchange expected");
                 };
                 assert_eq!(prior.text(), "start");
-                matches_tail(&items[3..5]);
+                matches_tail(&items[2..4]);
                 assert_eq!(
-                    items[5].as_ref(),
+                    items[4].as_ref(),
                     &ModelItem::Text("Used supplement and update".into())
                 );
                 ModelEvent::Text("Replayed supplement and update".into())
@@ -337,7 +356,7 @@ async fn observed_inbox_update_is_ordered_with_its_receipt_without_leaking_works
             break update["item"].clone();
         }
     };
-    assert_eq!(update["text"], "Workspace label updated");
+    assert_eq!(update["text"], "项目指令已更新");
     let answer = next_item_event(&mut out, "message.ended").await;
     assert_eq!(
         answer["item"]["content"][0]["text"],

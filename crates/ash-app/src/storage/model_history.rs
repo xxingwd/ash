@@ -2,14 +2,13 @@
 //! Neither the public history head, the preview, nor the active consumption
 //! counter can substitute for the saved path and per-input acceptance marks.
 use super::{
-    db, id, integer, load_input, load_slots, position, reasoning_body, span, AgentReference,
-    BranchId, BranchScope, Connection, Cut, ExecutionId, InputSlot, InputSource, Position, Result,
-    Span, TextBody,
+    db, id, integer, load_input, load_slots, position, reasoning_body, span, BranchId, BranchScope,
+    Connection, Cut, ExecutionId, InputSlot, InputSource, Position, Result, Span, TextBody,
 };
-use crate::session_publication::MAX_TOOL_BATCH;
-use ash_core::ToolCallId;
-use ash_core::{AppError, Content, Input, ItemId, ModelContext, ModelItem, MAX_INPUT_BYTES};
-use rusqlite::{params, OptionalExtension};
+use ash_core::{
+    AppError, Content, Input, ItemId, ModelContext, ModelItem, ToolCallId, MAX_INPUT_BYTES,
+};
+use rusqlite::params;
 use std::{collections::HashSet, sync::Arc};
 use uuid::Uuid;
 
@@ -17,17 +16,11 @@ use uuid::Uuid;
 #[path = "live_compaction_replay_tests.rs"]
 mod live_compaction_tests;
 
-pub(super) const MAX_PREFIX_BYTES: usize = 128 * 1024;
-// Large inputs have a separate replay allowance. Small inputs still share
-// the ordinary prefix budget with baseline, tool and output records.
-const MAX_SHARED_INPUT_BYTES: usize = 64 * 1024;
-const MAX_REPLAY_INPUT_BYTES: usize = 2 * MAX_INPUT_BYTES;
 // Allow one full input's sixfold JSON expansion plus a bounded envelope.
 // The provider may require compaction before sending a larger replay prefix.
 pub(crate) const MAX_PROVIDER_REQUEST_BYTES: usize = 7 * MAX_INPUT_BYTES;
-// Include up to one execution's output in addition to the bounded replay inputs.
+// Replay and execution share the same context budget.
 pub(crate) const MAX_EXECUTION_CONTEXT_BYTES: usize = 3 * MAX_INPUT_BYTES;
-const MAX_ROWS: usize = 2048;
 
 pub(super) fn content_payload(content: &Content) -> usize {
     match content {
@@ -40,13 +33,13 @@ pub(super) fn input_payload(input: &Input) -> usize {
     input.content.iter().map(content_payload).sum()
 }
 
-pub(super) fn text_body(row: &rusqlite::Row<'_>, column: usize, limit: usize) -> Result<TextBody> {
+pub(super) fn text_body(row: &rusqlite::Row<'_>, column: usize) -> Result<TextBody> {
     // Limit allocation before decoding. JSON may escape every byte using six bytes.
     let body = row
         .get_ref(column)
         .and_then(|v| Ok(v.as_str()?))
         .map_err(db)?;
-    if body.len() > 6 * limit + 16 * 1024 {
+    if body.len() > 6 * MAX_INPUT_BYTES + 16 * 1024 {
         return Err(AppError::PayloadTooLarge.into());
     }
     serde_json::from_str(body).map_err(|_| AppError::Forbidden.into())
@@ -92,7 +85,7 @@ fn project_bytes(
         return Err(AppError::Forbidden.into());
     }
     projected.finish(None)?;
-    projected.add_input_bytes(bytes)?;
+    projected.add_bytes(bytes)?;
     Ok(projected.context)
 }
 
@@ -213,18 +206,12 @@ fn scan(c: &Connection, scope: BranchScope, head: Option<Cut>) -> Result<Project
             checkpoint = Some(found);
             break;
         }
-        // Each complete span contributes at least one row. An older checkpoint
-        // cannot shrink the suffix already collected.
-        if ranges.len() == MAX_ROWS {
-            return Err(AppError::PayloadTooLarge.into());
-        }
         ranges.push((current_span.owner, current_span.first, cut));
         at = current_span.parent;
     }
     let mut projection = Projection::from_checkpoint(checkpoint, unknown_effect)?;
     let mut compact_mark = None;
     let mut confirmed_edge = None;
-    let mut count = 0;
     let mut route = None;
     let mut query = c
         .prepare(
@@ -246,10 +233,6 @@ fn scan(c: &Connection, scope: BranchScope, head: Option<Cut>) -> Result<Project
             .map_err(db)?;
         let mut previous = None;
         while let Some(row) = rows.next().map_err(db)? {
-            count += 1;
-            if count > MAX_ROWS {
-                return Err(AppError::PayloadTooLarge.into());
-            }
             let at = position(row, "position")
                 .map_err(db)?
                 .ok_or(AppError::Conflict)?;
@@ -335,13 +318,7 @@ fn scan(c: &Connection, scope: BranchScope, head: Option<Cut>) -> Result<Project
                     projection.compactable = false;
                 }
                 ("public", "message") => {
-                    let body = text_body(
-                        row,
-                        3,
-                        MAX_INPUT_BYTES
-                            .min(MAX_REPLAY_INPUT_BYTES - projection.input_bytes)
-                            .max(MAX_PREFIX_BYTES),
-                    )?;
+                    let body = text_body(row, 3)?;
                     projection.message(owner, at, id(row, "id").map_err(db)?, body)?;
                 }
                 ("public", "reasoning") => {
@@ -582,38 +559,7 @@ fn checkpoint_in_span(
         } => (text, covered, through, values, system),
         _ => return Ok(None),
     };
-    let mut close_position = summary.get().checked_add(1).ok_or(AppError::Conflict)?;
-    if close_position <= cut.position.get() {
-        let companion = c
-            .query_row(
-                "SELECT body FROM items WHERE session_id=?1 AND branch_id=?2 AND position=?3
-             AND kind='summary_baseline' AND visibility='private'",
-                params![
-                    scope.session_id.to_string(),
-                    owner.to_string(),
-                    integer(close_position)?
-                ],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()
-            .map_err(db)?;
-        if let Some(companion) = companion {
-            #[derive(serde::Deserialize)]
-            #[serde(deny_unknown_fields)]
-            struct Baseline {
-                values: Vec<ash_core::ContextRecord>,
-                system: String,
-            }
-            if companion.len() > super::context::MAX_CONTEXT_BODY_BYTES {
-                return Err(AppError::PayloadTooLarge.into());
-            }
-            let companion: Baseline = serde_json::from_str(&companion).map_err(db)?;
-            if companion.values != values || companion.system != system {
-                return Err(AppError::Forbidden.into());
-            }
-            close_position = close_position.checked_add(1).ok_or(AppError::Conflict)?;
-        }
-    }
+    let close_position = summary.get().checked_add(1).ok_or(AppError::Conflict)?;
     if close_position > cut.position.get() {
         return Err(AppError::Conflict.into());
     }
@@ -633,7 +579,7 @@ fn checkpoint_in_span(
     {
         first
     } else if parent == Some(covered) && summary == first {
-        // A closed exchange and an imported compaction may occupy neighboring
+        // A closed exchange and its compaction may occupy neighboring
         // spans. Only its exact owning parent cut is an eligible checkpoint.
         let covered_span = span(c, scope, covered)?;
         if covered_span.owner != owner {
@@ -683,13 +629,7 @@ struct StoredInput {
 // Only model requests need a sender label. Receipts and public Items retain the original content.
 fn sender_label(source: InputSource) -> Option<Content> {
     Some(Content::Text(match source {
-        InputSource::Agent { source } => {
-            let sender = match source {
-                AgentReference::Item { target } => target.session_id,
-                AgentReference::Invocation { target } => target.session_id,
-            };
-            format!("[agent session_id={sender}]")
-        }
+        InputSource::Agent { source } => format!("[agent session_id={}]", source.session_id),
         InputSource::AgentFinished { report } => format!(
             "[agent_finished session_id={} execution_id={}]",
             report.session_id, report.execution_id.0
@@ -712,7 +652,6 @@ struct Projection {
     pending_context: Vec<(BranchId, super::context::Body)>,
     supplemental: Vec<(Position, StoredInput)>,
     bytes: usize,
-    input_bytes: usize,
     // Eligibility follows the latest completed response; a later clean exchange
     // can make earlier failed or incomplete exchanges compactable again.
     compactable: bool,
@@ -731,7 +670,6 @@ impl Projection {
             pending_context: Vec::new(),
             supplemental: Vec::new(),
             bytes: 0,
-            input_bytes: 0,
             compactable: true,
             closed: None,
             public_head: None,
@@ -773,11 +711,10 @@ struct Exchange {
     response_start: usize,
     incomplete: bool,
     batch: Option<ReplayBatch>,
-    tool_call_ids: HashSet<ToolCallId>,
 }
 struct ReplayBatch {
     count: usize,
-    next: usize,
+    ids: HashSet<ToolCallId>,
 }
 
 impl Exchange {
@@ -829,7 +766,7 @@ impl Projection {
                 || exchange
                     .batch
                     .as_ref()
-                    .is_some_and(|batch| batch.next != batch.count)
+                    .is_some_and(|batch| batch.ids.len() != batch.count)
             {
                 return Err(AppError::Forbidden.into());
             }
@@ -892,8 +829,7 @@ impl Projection {
         {
             return Err(AppError::Forbidden.into());
         }
-        // The cut covers every current model atom, but the active identity,
-        // consumed cut, and call IDs remain part of the exchange audit.
+        // Compaction preserves the active execution and its consumed cut.
         let bytes = text.len();
         context.compact_execution(count, text)?;
         self.context = context.without_current();
@@ -942,19 +878,8 @@ impl Projection {
 
     fn add_bytes(&mut self, bytes: usize) -> Result<()> {
         self.bytes = self.bytes.saturating_add(bytes);
-        if self.bytes > MAX_PREFIX_BYTES {
+        if self.bytes > MAX_EXECUTION_CONTEXT_BYTES {
             return Err(AppError::PayloadTooLarge.into());
-        }
-        Ok(())
-    }
-
-    fn add_input_bytes(&mut self, bytes: usize) -> Result<()> {
-        self.input_bytes = self.input_bytes.saturating_add(bytes);
-        if self.input_bytes > MAX_REPLAY_INPUT_BYTES {
-            return Err(AppError::PayloadTooLarge.into());
-        }
-        if bytes <= MAX_SHARED_INPUT_BYTES {
-            self.add_bytes(bytes)?;
         }
         Ok(())
     }
@@ -966,9 +891,6 @@ impl Projection {
             .get_ref("tool_attachments")
             .and_then(|value| Ok(value.as_str()?))
             .map_err(db)?;
-        if slots.len() > 6 * MAX_PREFIX_BYTES {
-            return Err(AppError::PayloadTooLarge.into());
-        }
         let slots =
             serde_json::from_str::<Vec<InputSlot>>(slots).map_err(|_| AppError::Forbidden)?;
         if !slots.is_empty() {
@@ -978,29 +900,27 @@ impl Projection {
                 c,
                 item,
                 slots,
-                (MAX_REPLAY_INPUT_BYTES - self.input_bytes).min(MAX_INPUT_BYTES),
+                MAX_EXECUTION_CONTEXT_BYTES.saturating_sub(self.bytes),
             )?;
-            self.add_input_bytes(result.attachments.iter().map(content_payload).sum())?;
+            self.add_bytes(result.attachments.iter().map(content_payload).sum())?;
         }
         let exchange = self
             .exchange
             .as_mut()
             .filter(|e| e.owner == owner)
             .ok_or(AppError::Forbidden)?;
-        if !(1..=MAX_TOOL_BATCH).contains(&member.count)
-            || !exchange.tool_call_ids.insert(call.id.clone())
+        let batch = exchange.batch.get_or_insert_with(|| ReplayBatch {
+            count: member.count,
+            ids: HashSet::new(),
+        });
+        if member.count != batch.count
+            || member.index != batch.ids.len()
+            || member.index >= batch.count
+            || !batch.ids.insert(call.id.clone())
         {
             return Err(AppError::Forbidden.into());
         }
-        let batch = exchange.batch.get_or_insert(ReplayBatch {
-            count: member.count,
-            next: 0,
-        });
-        if member.count != batch.count || member.index != batch.next || batch.next >= batch.count {
-            return Err(AppError::Forbidden.into());
-        }
         exchange.output.push(Arc::new(ModelItem::ToolCall(call)));
-        batch.next += 1;
         Ok(())
     }
 
@@ -1082,7 +1002,6 @@ impl Projection {
         if self.exchange.is_some()
             || *branch != owner
             || body.claimed_position() != Some(*claimed)
-            || count >= super::context::MAX_INITIAL_CONTEXT_ITEMS
             || claimed.get().checked_add(count + 1) != Some(at.get())
             || body.effect.is_baseline() != private
             || (private && (count != 0 || self.context.baseline().is_some()))
@@ -1181,7 +1100,6 @@ impl Projection {
             response_start,
             incomplete: false,
             batch: None,
-            tool_call_ids: HashSet::new(),
         });
         Ok(())
     }
@@ -1220,10 +1138,10 @@ impl Projection {
     }
 
     fn replay_input(&mut self, c: &Connection, stored: StoredInput) -> Result<Input> {
-        let remaining = MAX_REPLAY_INPUT_BYTES - self.input_bytes;
+        let remaining = MAX_EXECUTION_CONTEXT_BYTES.saturating_sub(self.bytes);
         let input = load_input(c, stored.id, stored.slots, remaining.min(MAX_INPUT_BYTES))?;
         let input = model_input(stored.source, input);
-        self.add_input_bytes(input_payload(&input))?;
+        self.add_bytes(input_payload(&input))?;
         Ok(input)
     }
 
@@ -1316,6 +1234,7 @@ fn ordered_replay_does_not_invent_a_response_end_at_a_fixed_cut() {
                 id(n),
                 ToolCallId::from_provider(format!("fixture-{n}")),
                 "add".into(),
+                "".into(),
             )
             .unwrap();
         owner
@@ -1329,7 +1248,7 @@ fn ordered_replay_does_not_invent_a_response_end_at_a_fixed_cut() {
         } else {
             ToolOutput::from("fixture result")
         };
-        results.push((id(n), Ok(output)));
+        results.push(super::CompletedTool::success(id(n), output));
     }
     let (end, through) = owner
         .confirm_response(

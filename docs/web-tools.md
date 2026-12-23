@@ -27,15 +27,28 @@
 
 ## 各工具预览
 
-- **Read**：工作目录内的路径缩短为相对路径，目录外保持绝对路径。有合法行范围时跟在路径后；只有 `limit` 时从第 1 行算起。
-- **Write**：显示缩短后的路径，规则与 Read、Edit 相同。点击内容块打开文件，不打开 diff。
-- **Edit**：显示缩短后的路径，以及本次替换实际增删的行数。路径和行数作为一段摘要，整体在行尾渐隐；共享上下文不计行数。点击内容块打开这些替换片段，不读取完整工作区 diff。行数不是独立点击目标。
-- **Webfetch**：显示保留分隔符和 ASCII 转义、解码 UTF-8 文本后的 URL。点击内容块打开原始 URL。
-- **Bash**：等宽字体显示命令。`cwd` 不在标题中。
-- **Grep、Glob**：等宽字体按一条命令显示。Grep 依次是 pattern、缩短后的 path、include；Glob 是 pattern 和 path。缺的项不占位，合成一行，顶到行尾才淡出。
-- **Agent**：与普通工具一样，在工具名后同一行展示发送的 message，超出时在行尾渐隐；不提取主题，也不在工具行展示子会话状态。点击工具标题展开原始输入和输出。
-- **Message、Agent Status、Wait Agent、Remove Agent**：使用通用参数预览和输入／输出，不提供专用展开界面。参数按 `key: value` 显示，没有参数时只显示工具名。
-- **Skill、MCP 及其他**：按参数顺序显示 `key: value`，各项用 ` · ` 连接。字符串保留原文，其他值使用 JSON。
+在 Flat 会话中，每个工具选择自己的摘要字段。Agent 调用 `Tool::preview` 生成初始摘要，成功后由 `finish_preview` 补充执行结果。App 将最终短说明写入现有的 `preview` 字段。Web 的执行过程标题与工具行共用该字段，展开详情才请求完整输入和输出。
+
+| 工具 | 一行摘要 | 实现文件 |
+| --- | --- | --- |
+| `read` | 路径和请求行范围，如 `src/main.rs:8–10`。仅指定起点时显示行号，仅指定数量时从第 1 行算起 | `ash-tools/src/read.rs` |
+| `write` | 文件路径，写入内容留在详情中 | `ash-tools/src/write.rs` |
+| `edit` | 文件路径。成功且有实际统计时追加增删行数，如 `src/main.rs · +3 −1` | `ash-tools/src/edit.rs` |
+| `glob` | 匹配模式、搜索路径 | `ash-tools/src/glob.rs` |
+| `grep` | 正则、搜索路径、文件过滤模式。当前目录可以省略，正则 `.` 原样保留 | `ash-tools/src/grep.rs` |
+| `bash` | 命令文本 | `ash-tools/src/bash.rs` |
+| `webfetch` | 请求 URL | `ash-tools/src/webfetch.rs` |
+| `skill` | 技能名 | `ash-agent/src/skill.rs` |
+| `mcp_search` | 搜索词。空查询只显示工具名 | `ash-agent/src/mcp_discovery.rs` |
+| `mcp_call` | 目标 MCP 工具全名，嵌套参数留在详情中 | `ash-agent/src/mcp_discovery.rs` |
+| `spawn_agent` | 子 Agent 名称、任务 | `ash-app/src/host_tools.rs` |
+| `send_message`、`followup_task` | 消息正文 | `ash-app/src/host_tools.rs` |
+| `wait_agent`、`interrupt_agent` | 目标会话 ID | `ash-app/src/host_tools.rs` |
+| `query_workspace_agents` | 工作区 ID | `ash-app/src/host_tools.rs` |
+| `start_background_task` | 注册的作业名 | `ash-app/src/host_tools.rs` |
+| `list_agents`、`list_workspaces` | 只显示工具名 | `ash-app/src/host_tools.rs` |
+
+多项摘要用 ` · ` 连接，最多显示 160 个字符。未定义专用预览的扩展使用 `ToolPreview::generic`。文件和网页的打开目标取自成功操作返回的资源凭据，摘要仅用于显示。
 
 ## 过程折叠
 

@@ -58,8 +58,7 @@ pub(in crate::storage) const FIELDS: &str = "
     s.usage, s.started_at, s.last_result,
     (SELECT count(*) FROM queue q WHERE q.session_id=s.id AND q.branch_id=b.id) AS queued,
     (SELECT count(*) FROM sessions child WHERE child.root_id=s.id AND child.parent_id=s.id AND NOT child.archived
-        AND (EXISTS(SELECT 1 FROM flat_agent_creations a WHERE a.child_id=child.id AND a.parent_id=s.id)
-          OR EXISTS(SELECT 1 FROM imported_agent_creations a WHERE a.child_id=child.id AND a.parent_id=s.id))) AS child_count,
+        AND EXISTS(SELECT 1 FROM flat_agent_creations a WHERE a.child_id=child.id AND a.parent_id=s.id)) AS child_count,
     CASE WHEN b.head_span_id IS NOT NULL THEN (
         WITH RECURSIVE path(span, last, reply) AS (
             SELECT b.head_span_id, b.head_position, NULL
@@ -166,7 +165,7 @@ pub(in crate::storage) fn member<'a>(
     flags: &LiveControl,
 ) -> Result<Option<Arc<SessionSummary>>> {
     let session = session(row).map_err(db)?;
-    if !collaboration::member_config(&session, row.get("imported").map_err(db)?) {
+    if !collaboration::member_config(&session) {
         return Ok(None);
     }
     let live = latest(session.id);

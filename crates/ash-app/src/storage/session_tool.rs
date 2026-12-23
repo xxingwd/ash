@@ -5,8 +5,6 @@ use crate::session_publication::{ConfirmedTool, ToolEndPhase, ToolItem};
 use ash_core::{ToolCallId, ToolOutput, ToolResource};
 use serde_json::Value;
 
-pub(crate) const MAX_TOOL_PAYLOAD_BYTES: usize = 16 * 1024;
-
 pub(super) struct ToolDraft {
     item: ToolItem,
     input: Option<Value>,
@@ -79,21 +77,21 @@ impl SessionOwner {
         execution: ExecutionId,
         id: ItemId,
         call_id: ToolCallId,
-        name: String,
+        name: Arc<str>,
+        preview: Arc<str>,
     ) -> Result<()> {
         self.check_streaming(execution)?;
         let item = write_session(c, &mut self.publication, |tx, scope| {
             let position = reserve_output(tx, scope, &active_branch(tx, scope, execution)?, id)?;
             tx.execute("INSERT INTO items(id,session_id,branch_id,kind,visibility,body) VALUES (?1,?2,?3,'tool','private','null')",
                 params![id.to_string(), scope.session_id.to_string(), scope.branch_id.to_string()]).map_err(db)?;
-            let name: Arc<str> = name.into();
             let item = ToolItem {
                 id,
                 position,
                 break_before: false,
                 call_id,
-                preview: name.clone(),
                 name,
+                preview,
             };
             Ok(WriteDecision::Commit {
                 value: item.clone(),
@@ -132,7 +130,7 @@ impl SessionOwner {
         &mut self,
         c: &mut Connection,
         execution: ExecutionId,
-        results: &[(ItemId, ToolResult)],
+        results: &[CompletedTool],
     ) -> Result<()> {
         self.confirm_response(c, execution, results, test_response())
             .map(drop)
@@ -143,7 +141,7 @@ impl SessionOwner {
         &mut self,
         c: &mut Connection,
         execution: ExecutionId,
-        results: &[(ItemId, ToolResult)],
+        results: &[CompletedTool],
         provider: Option<ProviderResponse>,
     ) -> Result<(Cut, Position)> {
         let (cut, through) = self.confirm_response(
@@ -167,7 +165,22 @@ impl SessionOwner {
     }
 }
 
-pub(crate) type ToolResult = std::result::Result<ToolOutput, String>;
+pub(crate) struct CompletedTool {
+    pub id: ItemId,
+    pub preview: Arc<str>,
+    pub result: std::result::Result<ToolOutput, String>,
+}
+
+#[cfg(test)]
+impl CompletedTool {
+    pub(crate) fn success(id: ItemId, output: ToolOutput) -> Self {
+        Self {
+            id,
+            preview: "".into(),
+            result: Ok(output),
+        }
+    }
+}
 
 pub(super) fn confirm_at(
     tx: &Transaction<'_>,
@@ -175,12 +188,12 @@ pub(super) fn confirm_at(
     branch: &mut Branch,
     tool: &ToolDraft,
     member: BatchMember,
-    result: &ToolResult,
+    completed: &CompletedTool,
 ) -> Result<ConfirmedTool> {
     if tool.input.is_none() {
         return Err(AppError::Conflict.into());
     }
-    let (phase, result, resource, attachments) = match result {
+    let (phase, result, resource, attachments) = match &completed.result {
         Ok(output) => (
             ToolEndPhase::Finished,
             ToolDetailResult::Output {
@@ -204,7 +217,7 @@ pub(super) fn confirm_at(
         branch,
         tool,
         member,
-        (phase, result, resource),
+        (phase, result, resource, &completed.preview),
         attachments,
     )
 }
@@ -217,7 +230,7 @@ pub(super) fn reject_at(
     member: BatchMember,
     input: &Value,
 ) -> Result<ConfirmedTool> {
-    if draft.input.is_some() || super::super::encode(input)?.len() > MAX_TOOL_PAYLOAD_BYTES {
+    if draft.input.is_some() {
         return Err(AppError::Conflict.into());
     }
     let rejected = ToolDraft {
@@ -236,6 +249,7 @@ pub(super) fn reject_at(
                 message: ash_agent::engine::TOOL_CONTEXT_CHANGED.into(),
             },
             None,
+            &draft.item.preview,
         ),
         &[],
     )
@@ -260,7 +274,7 @@ pub(super) fn abandon_at(
         branch,
         tool,
         member,
-        (phase, ToolDetailResult::Unknown, None),
+        (phase, ToolDetailResult::Unknown, None, &tool.item.preview),
         &[],
     )
 }
@@ -299,10 +313,18 @@ fn persist(
     branch: &mut Branch,
     tool: &ToolDraft,
     member: BatchMember,
-    (phase, result, resource): (ToolEndPhase, ToolDetailResult, Option<ToolResource>),
+    (phase, result, resource, description): (
+        ToolEndPhase,
+        ToolDetailResult,
+        Option<ToolResource>,
+        &Arc<str>,
+    ),
     attachments: &[Content],
 ) -> Result<ConfirmedTool> {
-    let item = &tool.item;
+    let item = ToolItem {
+        preview: description.clone(),
+        ..tool.item.clone()
+    };
     let at = item.position;
     if at >= branch.next_position || branch.head.is_some_and(|head| at <= head.position) {
         return Err(AppError::Conflict.into());
@@ -336,7 +358,7 @@ fn persist(
     insert_images(tx, item.id, attachments)?;
     set_history_head(tx, scope, branch, span, at)?;
     Ok(ConfirmedTool {
-        item: item.clone(),
+        item,
         resource,
         phase,
     })
@@ -370,18 +392,7 @@ fn read_body(row: &Row<'_>, column: usize) -> Result<Body> {
         .get_ref(column)
         .and_then(|value| Ok(value.as_str()?))
         .map_err(db)?;
-    if body.len() > 12 * MAX_TOOL_PAYLOAD_BYTES + 512 {
-        return Err(AppError::PayloadTooLarge.into());
-    }
     serde_json::from_str(body).map_err(|_| AppError::Forbidden.into())
-}
-
-pub(crate) fn valid_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 64
-        && name
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
 }
 
 pub(super) fn replay_call(
@@ -408,12 +419,7 @@ pub(super) fn replay_call(
     };
     let mut input = ash_core::ByteCount(0);
     serde_json::to_writer(&mut input, &arguments).map_err(|_| AppError::Forbidden)?;
-    if !valid_name(&name)
-        || call_id.as_str().is_empty()
-        || call_id.as_str().len() > 96
-        || input.0 > MAX_TOOL_PAYLOAD_BYTES
-        || result_bytes > MAX_TOOL_PAYLOAD_BYTES
-    {
+    if name.is_empty() || call_id.as_str().is_empty() {
         return Err(AppError::Forbidden.into());
     }
     let bytes = input.0 + result_bytes + name.len() + call_id.as_str().len();

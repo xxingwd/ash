@@ -7,7 +7,8 @@ use std::{
 };
 
 use ash_core::{
-    define_tool, ContextUpdate, Tool, ToolContribution, ToolError, ToolOutput, ToolPolicy,
+    define_tool_with_options, ContextUpdate, Tool, ToolContribution, ToolError, ToolOptions,
+    ToolOutput, ToolPolicy, ToolPreview,
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -230,9 +231,10 @@ fn tool_with_active(
 ) -> Result<Arc<dyn Tool>, ToolError> {
     let active_name = active_skill.map(str::to_owned);
     let skills = Arc::new(skills);
-    let tool = define_tool(
+    let tool = define_tool_with_options(
         SKILL_TOOL_NAME,
         "Load a specialized skill when its description matches the task. The name must match the current skill catalog.",
+        ToolOptions::with_preview(|input| ToolPreview::fields(input, &["name"])),
         move |_ctx, args: SkillArgs| {
             let skills = Arc::clone(&skills);
             let already_active = active_name.as_deref() == Some(args.name.as_str());
@@ -451,6 +453,12 @@ mod tests {
             .iter()
             .all(|record| !record.text.contains("specialized rules")));
         assert_eq!(tools[0].name(), SKILL_TOOL_NAME);
+        assert_eq!(
+            tools[0]
+                .preview(&serde_json::json!({"name": "example"}))
+                .description,
+            "example"
+        );
         let (context, tools) = prepared_skills(vec![skill.clone()], Some(&skill.name));
         let prompt = context
             .iter()

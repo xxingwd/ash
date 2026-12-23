@@ -60,7 +60,7 @@ try {
       send(data) {
         const { id, method, params } = JSON.parse(data);
         let result;
-        if (method === 'initialize') result = { instance_id: 'benchmark', protocol_version: 24 };
+        if (method === 'initialize') result = { instance_id: 'benchmark', protocol_version: 25 };
         else if (method === 'model/list') result = { current: 'fixture/test', choices: [] };
         else if (method === 'watch/open' && params.kind === 'catalog')
           result = { watch_id: 'c', seq: '0', projects: [project], sessions, bots: [] };

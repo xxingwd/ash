@@ -9,6 +9,6 @@
 - 明确结束、shell 退出和正常关停会回收 PTY。归档项目、停止 Agent、切换 Tab 不会停止 Web 终端。正常重启不恢复活 shell 或历史画面；不录制键盘、不重放命令。关闭本地 SSH 不代表远端进程全都结束。
 - [AI 管道命令会话](ai-processes.md)是独立模块：没有 Web PTY 接管、共享权限或通用后台列表。
 
-迁移前请结束旧 tmux 终端。新版没有旧终端导入、双栈或自动清理，详见[迁移指南](../MIGRATING.md#native-project-terminals-replace-tmux)。
+迁移前请结束旧 tmux 终端。新版没有旧终端导入、双栈或自动清理，详见[切换说明](../MIGRATING.md)。
 
 验证入口：`cargo test -p ash-web --test terminal_protocol`、`node web/terminal.test.js` 和独立临时 App 的 `terminal-persistence.test.js`。不要对真实用户服务或数据库运行写入测试。

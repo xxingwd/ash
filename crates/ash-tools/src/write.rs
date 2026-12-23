@@ -18,7 +18,7 @@ pub fn tool(working_dir: Arc<Workspace>) -> Result<Arc<dyn Tool>, ToolError> {
     define_tool_with_options(
         "write",
         "Write complete content to a file. Creates missing parent directories and overwrites an existing file; use edit for local changes.",
-        ash_core::ToolOptions { preview, ..Default::default() },
+        ash_core::ToolOptions::with_preview(preview),
         move |ctx, args: WriteArgs| {
             let working_dir = Arc::clone(&working_dir);
             let deadline = ctx.require_deadline();
@@ -66,8 +66,8 @@ fn preview(input: &serde_json::Value) -> ash_core::ToolPreview {
     if !path.is_empty() {
         preview.resource = Some(ash_core::ToolResource::File {
             path: path.into(),
-            line: input["offset"].as_u64(),
-            limit: input["limit"].as_u64(),
+            line: None,
+            limit: None,
             read: false,
         });
     }

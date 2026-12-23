@@ -155,7 +155,6 @@ async fn run(profile: Profile, source: Arc<dyn Extension>, model: Arc<ScriptedMo
         CancellationToken::new(),
         Limits {
             models: Arc::new(Semaphore::new(1)),
-            tools: Arc::new(Semaphore::new(1)),
         },
     );
     let (mut handle, observer) = memory::run(model, agent, request).unwrap();

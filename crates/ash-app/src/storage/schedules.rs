@@ -64,10 +64,13 @@ pub(super) fn schedule(c: &Connection, bot: SessionId, id: Uuid) -> Result<BotSc
 }
 
 fn require_bot(c: &Connection, bot: SessionId) -> Result<()> {
-    let present: bool = c.query_row(
-        "SELECT EXISTS(SELECT 1 FROM bots WHERE session_id=?1 AND NOT EXISTS(SELECT 1 FROM bot_threads WHERE session_id=?1))",
-        [bot.to_string()], |r| r.get(0),
-    ).map_err(db)?;
+    let present: bool = c
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM bots WHERE session_id=?1)",
+            [bot.to_string()],
+            |r| r.get(0),
+        )
+        .map_err(db)?;
     if !present {
         return Err(AppError::NotFound.into());
     }
@@ -199,8 +202,7 @@ const ELIGIBLE: &str = "FROM bot_schedules bs JOIN bots b ON b.session_id=bs.bot
     JOIN sessions s ON s.id=bs.bot_id JOIN projects p ON p.id=s.project_id
     WHERE b.enabled AND NOT s.archived AND NOT p.archived AND s.dispatch_state<>'paused'
     AND json_extract(bs.config,'$.enabled')=1 AND (?1 OR json_extract(bs.config,'$.action.kind')='prompt')
-    AND NOT EXISTS(SELECT 1 FROM bot_schedule_runs r WHERE r.schedule_id=bs.id AND r.finished_at IS NULL)
-    AND NOT EXISTS(SELECT 1 FROM bot_threads t WHERE t.session_id=bs.bot_id)";
+    AND NOT EXISTS(SELECT 1 FROM bot_schedule_runs r WHERE r.schedule_id=bs.id AND r.finished_at IS NULL)";
 
 pub(super) fn due_in(
     c: &Connection,

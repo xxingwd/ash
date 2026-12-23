@@ -615,7 +615,6 @@ fn confirmation_runner(
             cancellation: CancellationToken::new(),
             limits: Limits {
                 models: Arc::new(Semaphore::new(1)),
-                tools: Arc::new(Semaphore::new(1)),
             },
             usage: Usage::default(),
             stats: ModelCallStats::default(),
@@ -1304,7 +1303,6 @@ async fn recorded_execution(
             cancellation: CancellationToken::new(),
             limits: Limits {
                 models: Arc::new(Semaphore::new(1)),
-                tools: Arc::new(Semaphore::new(1)),
             },
         },
     ));
@@ -1605,7 +1603,6 @@ async fn manual_and_automatic_compaction_publish_the_same_block_lifecycle() {
                     cancellation: cancellation.clone(),
                     limits: Limits {
                         models: Arc::new(Semaphore::new(1)),
-                        tools: Arc::new(Semaphore::new(1)),
                     },
                 },
             ));
@@ -1752,7 +1749,6 @@ async fn rejected_summary_commit_never_starts_the_validated_request() {
             cancellation: CancellationToken::new(),
             limits: Limits {
                 models: Arc::new(Semaphore::new(1)),
-                tools: Arc::new(Semaphore::new(1)),
             },
         },
     ));
@@ -2263,7 +2259,6 @@ fn execution(
             cancellation: CancellationToken::new(),
             limits: Limits {
                 models: Arc::new(Semaphore::new(1)),
-                tools: Arc::new(Semaphore::new(1)),
             },
         },
     ));
@@ -2299,7 +2294,6 @@ fn batch_runner(
             cancellation,
             limits: Limits {
                 models: Arc::new(Semaphore::new(1)),
-                tools: Arc::new(Semaphore::new(8)),
             },
             usage: Usage::default(),
             stats: ModelCallStats::default(),
@@ -2310,7 +2304,6 @@ fn batch_runner(
 
 struct McpPolicyProbe {
     timeout: ToolTimeout,
-    permit: bool,
 }
 
 #[async_trait::async_trait]
@@ -2327,9 +2320,6 @@ impl ash_core::Tool for McpPolicyProbe {
     fn timeout(&self) -> ToolTimeout {
         self.timeout
     }
-    fn acquires_tool_permit(&self) -> bool {
-        self.permit
-    }
     async fn execute(
         &self,
         context: ToolContext,
@@ -2340,11 +2330,7 @@ impl ash_core::Tool for McpPolicyProbe {
     }
 }
 
-fn mcp_policy_runner(
-    model: &dyn ModelClient,
-    timeout: ToolTimeout,
-    permit: bool,
-) -> (Runner<'_>, TestReceiver) {
+fn mcp_policy_runner(model: &dyn ModelClient, timeout: ToolTimeout) -> (Runner<'_>, TestReceiver) {
     let ordinary =
         ash_core::define_tool("ordinary", "ordinary", |_, (): ()| async { Ok("ordinary") })
             .unwrap();
@@ -2357,7 +2343,7 @@ fn mcp_policy_runner(
             vec![(
                 "mcp".into(),
                 ash_core::ToolContribution {
-                    tools: vec![Arc::new(McpPolicyProbe { timeout, permit })],
+                    tools: vec![Arc::new(McpPolicyProbe { timeout })],
                     policy: ash_core::ToolPolicy::Mcp,
                 },
             )],
@@ -2377,7 +2363,7 @@ async fn mcp_calls_apply_the_target_timeout_policy() {
         (ToolTimeout::Disabled, "true"),
         (ToolTimeout::Default, "false"),
     ] {
-        let (runner, _receiver) = mcp_policy_runner(&model, timeout, true);
+        let (runner, _receiver) = mcp_policy_runner(&model, timeout);
         let output = runner
             .execute_tool(
                 &runner.state.capabilities,
@@ -2388,31 +2374,6 @@ async fn mcp_calls_apply_the_target_timeout_policy() {
             .await
             .unwrap();
         assert_eq!(output.text, expected);
-    }
-}
-
-#[tokio::test]
-async fn mcp_calls_apply_the_target_permit_policy() {
-    let model = Fake {
-        calls: Arc::new(AtomicUsize::new(0)),
-        duplicate: false,
-    };
-    for permit in [false, true] {
-        let (runner, _receiver) = mcp_policy_runner(&model, ToolTimeout::Default, permit);
-        runner.limits.tools.close();
-        let result = runner
-            .execute_tool(
-                &runner.state.capabilities,
-                PartId::new(),
-                crate::mcp_discovery::CALL,
-                serde_json::json!({"name": "remote_policy", "arguments": {"value": 42}}),
-            )
-            .await;
-        if permit {
-            assert!(matches!(result, Err(ToolError::Cancelled)));
-        } else {
-            assert_eq!(result.unwrap().text, "false");
-        }
     }
 }
 
@@ -2456,36 +2417,14 @@ async fn tool_leaves_non_preparing_parts_unchanged_without_events() {
 }
 
 #[tokio::test]
-async fn tool_batches_preserve_part_order_and_wait_at_original_chunk_boundaries() {
-    let running = Arc::new(AtomicUsize::new(0));
-    let maximum = Arc::new(AtomicUsize::new(0));
-    let completed = Arc::new(AtomicUsize::new(0));
-    let barrier = Arc::new(tokio::sync::Barrier::new(6));
-    let tool = ash_core::define_tool("effect", "effect", {
-        let running = running.clone();
-        let maximum = maximum.clone();
-        let completed = completed.clone();
-        move |_, index: usize| {
-            let running = running.clone();
-            let maximum = maximum.clone();
-            let completed = completed.clone();
-            let barrier = barrier.clone();
-            async move {
-                maximum.fetch_max(running.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
-                if index < 8 {
-                    barrier.wait().await;
-                } else {
-                    assert_eq!(completed.load(Ordering::SeqCst), 6);
-                }
-                for _ in 0..17 - index {
-                    tokio::task::yield_now().await;
-                }
-                if index < 8 {
-                    completed.fetch_add(1, Ordering::SeqCst);
-                }
-                running.fetch_sub(1, Ordering::SeqCst);
-                Ok::<_, ToolError>(index.to_string())
-            }
+async fn all_tools_run_concurrently_and_preserve_part_order() {
+    const CALLS: usize = 20;
+    let barrier = Arc::new(tokio::sync::Barrier::new(CALLS));
+    let tool = ash_core::define_tool("effect", "effect", move |_, index: usize| {
+        let barrier = barrier.clone();
+        async move {
+            barrier.wait().await;
+            Ok::<_, ToolError>(index.to_string())
         }
     })
     .unwrap();
@@ -2494,7 +2433,7 @@ async fn tool_batches_preserve_part_order_and_wait_at_original_chunk_boundaries(
         duplicate: false,
     };
     let (runner, _receiver) = batch_runner(&model, tool, CancellationToken::new());
-    let mut parts = (0..17)
+    let mut parts = (0..CALLS + 2)
         .map(|index| {
             if matches!(index, 0 | 7) {
                 Part::text(format!("text {index}"))
@@ -2516,8 +2455,7 @@ async fn tool_batches_preserve_part_order_and_wait_at_original_chunk_boundaries(
         runner.execute_tool_batches(&runner.state.capabilities, &mut parts),
     )
     .await
-    .expect("tools in the first chunk run concurrently");
-    assert_eq!(maximum.load(Ordering::SeqCst), 8);
+    .expect("all tools reach the barrier together");
     for (index, (part, original)) in parts.iter().zip(&original).enumerate() {
         assert_eq!(part.id, original.id);
         if matches!(index, 0 | 7) {
@@ -2532,7 +2470,7 @@ async fn tool_batches_preserve_part_order_and_wait_at_original_chunk_boundaries(
 }
 
 #[tokio::test]
-async fn tool_batches_finish_cancelled_calls_including_later_chunks() {
+async fn tool_batches_finish_all_cancelled_calls() {
     let effects = Arc::new(AtomicUsize::new(0));
     let tool = ash_core::define_tool("effect", "effect", {
         let effects = effects.clone();
@@ -2565,7 +2503,7 @@ async fn tool_batches_finish_cancelled_calls_including_later_chunks() {
         runner.execute_tool_batches(&runner.state.capabilities, &mut parts),
     )
     .await
-    .expect("cancellation finishes all batches");
+    .expect("cancellation finishes all calls");
     assert_eq!(effects.load(Ordering::SeqCst), 1);
     assert!(parts.iter().all(|part| matches!(&part.body,
         PartBody::Output(ash_core::ItemBody::Tool { progress: ToolProgress::Finished { result: Err(error), .. }, .. })
@@ -2668,7 +2606,6 @@ async fn prepared_execution(
             cancellation: CancellationToken::new(),
             limits: Limits {
                 models: Arc::new(Semaphore::new(1)),
-                tools: Arc::new(Semaphore::new(1)),
             },
         },
     ));
@@ -2971,7 +2908,6 @@ async fn first_model_projection_requires_one_host_acknowledgement_before_streami
                 cancellation: cancellation.clone(),
                 limits: Limits {
                     models: Arc::new(Semaphore::new(1)),
-                    tools: Arc::new(Semaphore::new(1)),
                 },
             },
         );
@@ -3074,7 +3010,6 @@ async fn prequeued_supplements_are_confirmed_after_initial_acceptance_and_enter_
             cancellation: CancellationToken::new(),
             limits: Limits {
                 models: Arc::new(Semaphore::new(1)),
-                tools: Arc::new(Semaphore::new(1)),
             },
         },
     );

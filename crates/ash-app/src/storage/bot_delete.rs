@@ -40,8 +40,7 @@ impl Store {
                     .optional().map_err(db)?.ok_or(AppError::NotFound)?;
                 let session = get_session(&tx, id)?;
                 if session.revision != expected_revision { return Err(AppError::Conflict.into()); }
-                let unsupported: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM bot_threads WHERE session_id=?1 OR owner_id=?1)
-                    OR EXISTS(SELECT 1 FROM bots b JOIN sessions s ON s.id=b.session_id WHERE s.root_id=?1 AND s.id<>?1)
+                let unsupported: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM bots b JOIN sessions s ON s.id=b.session_id WHERE s.root_id=?1 AND s.id<>?1)
                     OR NOT EXISTS(SELECT 1 FROM bot_workspaces WHERE bot_id=?1 AND project_id=?2)",
                     params![key, session.project_id.to_string()], |r| r.get(0)).map_err(db)?;
                 if unsupported || session.parent_id.is_some() || session.root_id != id
@@ -49,7 +48,7 @@ impl Store {
                     || !collaboration::managed_root(&tx, id)? {
                     return Err(AppError::Forbidden.into());
                 }
-                let members = session_controls::members(&tx, &[id])?;
+                let members = session_controls::members(&tx, id)?;
                 affected.extend(members.keys().copied().filter(|member| *member != id));
                 if enabled { return Err(AppError::Busy.into()); }
                 for (&member, &executing) in &members {

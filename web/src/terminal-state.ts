@@ -56,7 +56,6 @@ export function bindTerminalProject(project: string | undefined, rpc?: RpcClient
     setTerminalOpen(open);
     setTerminalFocus(0);
   });
-  if (project && open && rpc?.connected) void refreshTerminals().catch(report);
 }
 export async function refreshTerminals() {
   const project = terminalProject();

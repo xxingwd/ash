@@ -281,18 +281,24 @@ async function mixedJourney() {
 
 async function historyJourney() {
   const button = (name) => page.getByRole('button', { name, exact: true });
-  const edit = button('撤回到输入框');
+  const edit = button('撤回输入');
   const input = page.getByRole('textbox', { name: '向 Ash 发送消息' });
   const users = page.locator('[data-user-section]');
   const last = () => users.last().getAttribute('data-user-section');
   await page.getByText('you said hello', { exact: true }).first().waitFor();
+  const sidebar = page.locator('[data-sidebar-projects]');
+  await sidebar.getByText('hello from RPC', { exact: true }).waitFor();
+  await page.locator('.conversation-header').getByText('hello from RPC', { exact: true }).waitFor();
   const initial = await last();
   await users.first().hover();
   await edit.first().click();
-  await button('取消编辑').waitFor();
+  await users.first().waitFor({ state: 'detached' });
   assert.match(await input.inputValue(), /hello from RPC/);
   await page.getByRole('img', { name: '待发送图片' }).waitFor();
-  await button('取消编辑').click();
+  assert.equal(await page.locator('.composer .notice').count(), 0);
+  await input.fill('');
+  await button('移除图片').click();
+  await users.nth(1).waitFor();
   assert.equal(await input.inputValue(), '');
   assert.equal(await last(), initial);
   assert.equal(
@@ -301,7 +307,7 @@ async function historyJourney() {
   );
   await users.last().hover();
   await edit.last().click();
-  await button('取消编辑').waitFor();
+  await users.nth(1).waitFor({ state: 'detached' });
   assert.equal(await input.inputValue(), 'what did I ask?');
   await button('发送消息').click();
   const changed = async (id) => {

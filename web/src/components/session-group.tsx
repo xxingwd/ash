@@ -3,7 +3,7 @@ import { createSignal, Show, type JSX } from 'solid-js';
 import { readPreference, writePreference } from '../preferences';
 import { Icon } from './icon';
 
-export function SessionCounts(props: { unread: number; running: number }) {
+function SessionCounts(props: { unread: number; running: number }) {
   return (
     <span class="session-counts">
       <Show when={props.unread}>
@@ -49,7 +49,9 @@ export function SessionGroup(props: {
         {props.icon}
         <span>{props.title}</span>
         <Icon name="chevron" class="group-chevron" />
-        <SessionCounts unread={props.unread ?? 0} running={props.running ?? 0} />
+        <Show when={props.unread || props.running}>
+          <SessionCounts unread={props.unread ?? 0} running={props.running ?? 0} />
+        </Show>
       </Collapsible.Trigger>
       {props.action}
     </>

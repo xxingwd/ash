@@ -9,7 +9,7 @@ fn scope(session: u128, branch: u128) -> BranchScope {
 }
 
 #[test]
-fn idle_agent_delivery_counts_the_sender_before_granting_dispatch() {
+fn idle_agent_delivery_accepts_history_beyond_the_old_prefix_limit() {
     let (mut c, parent, child) = fixture();
     let mut owner = SessionOwner::load(&mut c, parent).unwrap();
     let item = ItemId::new();
@@ -35,25 +35,24 @@ fn idle_agent_delivery_counts_the_sender_before_granting_dispatch() {
 
     owner.validate_text_prefix(&c, parent, "ok").unwrap();
     let tx = c.transaction().unwrap();
-    assert!(matches!(
-        owner.stage_agent_message(
+    owner
+        .stage_agent_message(
             &tx,
             parent,
             ItemId::new(),
             &Input::user("ok"),
             crate::ChildSource {
                 scope: child,
-                item: ItemId::new()
+                item: ItemId::new(),
             },
-            InputMode::Steer
-        ),
-        Err(AshError::App(AppError::PayloadTooLarge))
-    ));
+            InputMode::Steer,
+        )
+        .unwrap();
     assert_eq!(
         queue(&tx, parent, &branch(&tx, parent).unwrap())
             .unwrap()
             .total,
-        0
+        1
     );
 }
 
@@ -157,7 +156,7 @@ fn session(tx: &Transaction<'_>, target: BranchScope, project: &str, parent: Opt
 fn fixture() -> (Connection, BranchScope, BranchScope) {
     let mut c = Connection::open_in_memory().unwrap();
     c.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
-    ash_migrate::initialize_flat_preview(&c).unwrap();
+    crate::storage::database::initialize(&c).unwrap();
     let parent = scope(1, 2);
     let child = scope(3, 4);
     let project = Uuid::from_u128(5).to_string();

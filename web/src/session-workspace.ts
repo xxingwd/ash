@@ -253,7 +253,6 @@ export function connectWorkspace(
     return projects().find((row) => row.id === id) ?? (session && lookupBotProject?.(session.root_id));
   };
   const resourceDirectory = createMemo(() => {
-    if (!rpc.hostResources() || rpc.instanceId !== instance()) return;
     const target = project();
     if (target && !target.archived) return target.directory;
   });

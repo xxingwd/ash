@@ -36,6 +36,19 @@ pub struct HistoryPage {
     pub more: bool,
 }
 
+#[cfg(test)]
+impl HistoryPage {
+    pub(crate) fn tool_previews(&self) -> Vec<&str> {
+        self.items
+            .iter()
+            .filter_map(|item| match item {
+                HistoryItem::Tool(tool) => Some(tool.item.preview.as_ref()),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HistoryItem {
     Message(Message),
@@ -93,8 +106,7 @@ impl HistoryItem {
                 Ok(reasoning.item.preview.len() + 256)
             }
             Self::Reasoning(_) => Err(AppError::PayloadTooLarge.into()),
-            Self::Summary(_) => Ok(256),
-            Self::Context(item) => Ok(256 + item.text().len()),
+            Self::Summary(_) | Self::Context(_) => Ok(256),
             Self::Tool(tool) => Ok(tool.item.name.len()
                 + tool.item.call_id.as_str().len()
                 + tool.item.preview.len()
@@ -239,10 +251,7 @@ pub(in crate::storage) fn attachment(
     item: ItemId,
     index: u64,
 ) -> Result<Attachment> {
-    let index = usize::try_from(index)
-        .ok()
-        .filter(|i| *i < crate::session_publication::MAX_CONTENT_SLOTS)
-        .ok_or(AppError::NotFound)?;
+    let index = u32::try_from(index).map_err(|_| AppError::NotFound)? as usize;
     let selected = branch(c, scope)?;
     let key = item.to_string();
     let session = scope.session_id.to_string();
@@ -384,10 +393,7 @@ pub(in crate::storage) fn history(
             }
             let item = item_row(row).map_err(db)?;
             used += item.read_bytes()?;
-            if used > BYTES {
-                if page.items.is_empty() {
-                    return Err(AppError::PayloadTooLarge.into());
-                }
+            if used > BYTES && !page.items.is_empty() {
                 more = true;
                 break;
             }

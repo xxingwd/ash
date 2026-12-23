@@ -2,7 +2,7 @@ import { createSignal, onCleanup, Show } from 'solid-js';
 import type { bindSession } from '../session-client';
 import type { TranscriptRow } from '../session-state';
 import { createDetail } from '../session-detail';
-import { displayToolName, toolResourceText } from '../tool-display';
+import { displayToolName, toolDescription, toolResourceText } from '../tool-display';
 import { editsOf, inspect } from '../inspector';
 import { useWorkspace } from '../workspace-context';
 import { Spinner } from './icon';
@@ -23,7 +23,6 @@ export function ToolCall(props: {
   reader: Reader;
   expanded?: Set<string>;
   directory?: string;
-  hostResources?: boolean;
 }) {
   const workspace = useWorkspace();
   const [inspectionError, setInspectionError] = createSignal('');
@@ -34,8 +33,9 @@ export function ToolCall(props: {
   const [open, setOpen] = createSignal(props.expanded?.has(props.row.id) ?? false);
   const detail = createDetail(props.row, props.reader, open);
   const item = () => tool(props.row);
+  const description = () => toolDescription(item(), props.directory);
   const resource = () => {
-    if (!props.hostResources || !workspace() || props.row.value().kind !== 'committed') return;
+    if (!workspace() || props.row.value().kind !== 'committed') return;
     const current = item();
     if (current.phase !== 'finished') return;
     const value = current.resource;
@@ -107,11 +107,11 @@ export function ToolCall(props: {
           else props.expanded?.delete(props.row.id);
         }}
         label={displayToolName(item().name)}
-        ariaLabel={resource() ? undefined : `${displayToolName(item().name)} ${item().preview}`.trim()}
+        ariaLabel={resource() ? undefined : `${displayToolName(item().name)} ${description()}`.trim()}
         header={(trigger) => (
           <ToolRow
             name={trigger}
-            description={resource() ? undefined : item().preview}
+            description={resource() ? undefined : description()}
             active={item().phase === 'running' || item().phase === 'preparing'}
           >
             <Show when={resource()}>
@@ -119,7 +119,11 @@ export function ToolCall(props: {
                 <ToolResourceAction
                   resource={value()}
                   directory={props.directory}
-                  label={toolResourceText(value(), props.directory)}
+                  label={
+                    value().kind === 'edit' && description()
+                      ? description()
+                      : toolResourceText(value(), props.directory)
+                  }
                   activate={activate}
                 />
               )}

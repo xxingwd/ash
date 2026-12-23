@@ -3,12 +3,10 @@
 
 use crate::{
     session::{
-        ClaimedInput, Cut, ExecutionOutcome, LiveCompactionCompletion, ProviderAtom,
-        ProviderResponse, ReasoningProgress, SessionOwner, MAX_TOOL_PAYLOAD_BYTES,
+        ClaimedInput, CompletedTool, Cut, ExecutionOutcome, LiveCompactionCompletion, ProviderAtom,
+        ProviderResponse, ReasoningProgress, SessionOwner,
     },
-    session_publication::{
-        BranchScope, ErrorInfo, ExecutionId, Position, RetryState, MAX_TOOL_BATCH,
-    },
+    session_publication::{BranchScope, ErrorInfo, ExecutionId, Position, RetryState},
     storage::{Result, Store},
 };
 use ash_agent::{
@@ -17,30 +15,11 @@ use ash_agent::{
 };
 use ash_core::{
     AppError, AshError, CancellationToken, Input, ItemBody, ItemId, ItemSummary, MessageKind,
-    ModelClient, ModelContext, Part, PartBody, ProtocolError, SessionId, StopReason, ToolCallId,
-    ToolProgress, TurnCursor, TurnId, TurnResult,
+    ModelClient, ModelContext, Part, PartBody, ProtocolError, SessionId, StopReason, ToolProgress,
+    TurnCursor, TurnId, TurnResult,
 };
 use rusqlite::Connection;
-use std::{collections::HashSet, sync::Arc};
-
-const MAX_WORKSPACE_INSTRUCTION_PATH_BYTES: usize = 4 * 1024;
-pub(crate) const MAX_WORKSPACE_INSTRUCTION_BODY_BYTES: usize = 16 * 1024;
-
-#[derive(Clone, Copy)]
-pub(crate) enum WorkspaceContext {
-    Disabled,
-    #[cfg(any(test, feature = "session-test-fixture"))]
-    Snapshot,
-    Configured,
-    #[cfg(any(test, feature = "session-test-fixture"))]
-    LiveFixture,
-}
-
-impl WorkspaceContext {
-    fn enabled(self) -> bool {
-        !matches!(self, Self::Disabled)
-    }
-}
+use std::sync::Arc;
 
 pub(crate) struct ConfiguredSources {
     pub tools: Vec<Arc<dyn ash_core::Tool>>,
@@ -55,7 +34,6 @@ pub(crate) struct ExecutionRequest {
     pub tool: Option<Arc<dyn ash_core::Tool>>,
     pub host_tools: Option<(crate::HostTools, crate::host_tools::Endpoint)>,
     pub child_models: Option<crate::models::SharedCatalog>,
-    pub workspace_context: WorkspaceContext,
     pub configured_sources: Option<ConfiguredSources>,
     pub context_window: usize,
     pub limits: engine::Limits,
@@ -110,7 +88,6 @@ pub(crate) async fn run(
         tool,
         host_tools,
         child_models,
-        workspace_context,
         configured_sources,
         context_window,
         limits,
@@ -161,50 +138,18 @@ pub(crate) async fn run(
             }
         }
     }
-    if let Some(sources) = &configured_sources {
-        tools.extend(sources.tools.iter().cloned());
-    }
-    let tool_names = tools.iter().map(|tool| tool.name().to_owned()).collect();
     let has_baseline = prefix.baseline().is_some();
-    let has_role = config.profile.is_some();
-    let mut agent = Agent::from_config(config, tools);
-    let dynamic_tools = configured_sources.is_some();
-    let mut extensions = if let Some(sources) = configured_sources {
-        agent = agent.with_prompt_context(sources.prompt);
-        sources.extensions
+    let agent = if let Some(sources) = configured_sources {
+        tools.extend(sources.tools);
+        Agent::from_config(config, tools)
+            .with_prompt_context(sources.prompt)
+            .with_extensions(sources.extensions)
     } else {
-        Vec::new()
+        Agent::from_config(config, tools)
     };
-    if workspace_context.enabled() {
-        let source = match workspace_source(&store, scope, has_baseline, workspace_context).await {
-            Ok(source) => source,
-            Err(error) => {
-                let finish = if requested_stop.is_cancelled() {
-                    ExecutionOutcome::Cancelled
-                } else {
-                    tracing::debug!(?error, "could not observe flat workspace instructions");
-                    ExecutionOutcome::Failed(ErrorInfo::ExecutionFailed)
-                };
-                let finish = store
-                    .finish_execution(
-                        scope,
-                        execution,
-                        finish,
-                        Default::default(),
-                        false,
-                        requested_stop,
-                    )
-                    .await?;
-                return Ok((execution, finish));
-            }
-        };
-        extensions.push(Arc::new(source));
-    }
     let run = engine::run_with_failure(
         model,
-        agent
-            .with_extensions(extensions)
-            .with_max_context_tokens(context_window),
+        agent.with_max_context_tokens(context_window),
         engine::ExecutionContext {
             model: prefix.with_current(input, vec![]),
             compaction: None,
@@ -235,11 +180,7 @@ pub(crate) async fn run(
         cancellation,
         requested_stop,
         output: Vec::new(),
-        tool_call_ids: HashSet::new(),
-        tool_names,
-        dynamic_tools,
         unsupported: false,
-        accepts_context: workspace_context.enabled() || dynamic_tools || has_role,
         has_baseline,
         accepted_input: false,
         staged: None,
@@ -255,7 +196,9 @@ pub(crate) async fn run(
         ExecutionOutcome::Failed(ErrorInfo::ExecutionFailed)
     } else {
         match report.outcome.result {
-            TurnResult::Stopped(StopReason::EndTurn) => ExecutionOutcome::Done,
+            TurnResult::Stopped(StopReason::EndTurn) | TurnResult::Yielded => {
+                ExecutionOutcome::Done
+            }
             TurnResult::Stopped(StopReason::MaxTokens) => ExecutionOutcome::MaxTokens,
             TurnResult::Cancelled => ExecutionOutcome::Cancelled,
             TurnResult::Truncated | TurnResult::Interrupted => {
@@ -264,7 +207,7 @@ pub(crate) async fn run(
             TurnResult::Failed(_) => {
                 ExecutionOutcome::Failed(public_failure(report.error.as_ref()))
             }
-            TurnResult::Stopped(StopReason::Other(_)) | TurnResult::Yielded => {
+            TurnResult::Stopped(StopReason::Other(_)) => {
                 ExecutionOutcome::Failed(ErrorInfo::ExecutionFailed)
             }
         }
@@ -297,11 +240,7 @@ struct Host {
     cancellation: CancellationToken,
     requested_stop: CancellationToken,
     output: Vec<Part>,
-    tool_call_ids: HashSet<ToolCallId>,
-    tool_names: HashSet<String>,
-    dynamic_tools: bool,
     unsupported: bool,
-    accepts_context: bool,
     has_baseline: bool,
     accepted_input: bool,
     staged: Option<Arc<[Part]>>,
@@ -432,8 +371,8 @@ impl Host {
         Ok(())
     }
 
-    fn tool_count(&self) -> usize {
-        self.output.iter().filter(|part| is_tool(part)).count()
+    fn has_tools(&self) -> bool {
+        self.output.iter().any(is_tool)
     }
 
     fn has_private_output(&self) -> bool {
@@ -451,7 +390,7 @@ impl Host {
 
     async fn apply(&mut self, change: PartChange) -> Result<()> {
         match change {
-            PartChange::Clear if self.tool_count() != 0 || self.has_private_output() => {
+            PartChange::Clear if self.has_tools() || self.has_private_output() => {
                 // Retrying an exposed call is outside this fixture's contract.
                 self.reject_output();
                 Ok(())
@@ -485,13 +424,7 @@ impl Host {
                 Ok(())
             }
             PartChange::Put(part) if part.provider.is_some() => {
-                if self
-                    .output
-                    .iter()
-                    .filter(|part| part.provider.is_some())
-                    .count()
-                    == ProviderAtom::MAX_COUNT
-                    || !matches!(part.body.output(), Some(ItemBody::Reasoning { text, elapsed_seconds: 0 }) if text.is_empty())
+                if !matches!(part.body.output(), Some(ItemBody::Reasoning { text, elapsed_seconds: 0 }) if text.is_empty())
                 {
                     self.reject_output();
                 } else {
@@ -508,14 +441,8 @@ impl Host {
                 };
                 let text = text.clone();
                 let id = item_id(&part);
-                let result = self
-                    .edit(move |c, repo, execution| repo.start_reasoning(c, execution, id, text))
-                    .await;
-                if matches!(result, Err(AshError::App(AppError::PayloadTooLarge))) {
-                    self.reject_output();
-                    return Ok(());
-                }
-                result?;
+                self.edit(move |c, repo, execution| repo.start_reasoning(c, execution, id, text))
+                    .await?;
                 self.output.push(*part);
                 Ok(())
             }
@@ -575,16 +502,10 @@ impl Host {
         let id = item_id(part);
         let delta = text.clone();
         if matches!(part.body.output(), Some(ItemBody::Reasoning { .. })) {
-            let result = self
-                .edit(move |_, repo, execution| {
-                    repo.progress_reasoning(execution, id, ReasoningProgress::Append(&delta))
-                })
-                .await;
-            if matches!(result, Err(AshError::App(AppError::PayloadTooLarge))) {
-                self.reject_output();
-                return Ok(());
-            }
-            result?;
+            self.edit(move |_, repo, execution| {
+                repo.progress_reasoning(execution, id, ReasoningProgress::Append(&delta))
+            })
+            .await?;
         } else {
             let from = assistant_text(part).ok_or(AppError::Conflict)?.len();
             self.edit(move |_, repo, execution| {
@@ -604,28 +525,26 @@ impl Host {
         let Some(ItemBody::Tool {
             call_id,
             name,
-            progress: ToolProgress::Preparing { input_text },
-            ..
+            preview,
+            progress: ToolProgress::Preparing { .. },
         }) = part.body.output()
         else {
             return Err(AppError::Conflict.into());
         };
-        // The engine resolves dynamically prepared names against its current capabilities.
-        if (!self.dynamic_tools && !self.tool_names.contains(name))
-            || !crate::session::valid_tool_name(name)
-            || self.tool_count() >= MAX_TOOL_BATCH
-            || call_id.as_str().is_empty()
-            || call_id.as_str().len() > 96
-            || input_text.len() > MAX_TOOL_PAYLOAD_BYTES
-            || serde_json::from_str::<serde_json::Value>(input_text).is_err()
-            || !self.tool_call_ids.insert(call_id.clone())
-        {
+        if name.is_empty() || call_id.as_str().is_empty() || self.output.iter().any(|part| {
+            matches!(part.body.output(), Some(ItemBody::Tool { call_id: previous, .. }) if previous == call_id)
+        }) {
             self.reject_output();
             return Ok(());
         }
-        let (id, call_id, name) = (item_id(&part), call_id.clone(), name.clone());
-        self.edit(move |c, repo, execution| repo.start_tool(c, execution, id, call_id, name))
-            .await?;
+        let id = item_id(&part);
+        let call_id = call_id.clone();
+        let name = Arc::from(name.as_str());
+        let description = preview.summary().into();
+        self.edit(move |c, repo, execution| {
+            repo.start_tool(c, execution, id, call_id, name, description)
+        })
+        .await?;
         self.output.push(part);
         Ok(())
     }
@@ -654,44 +573,13 @@ impl Host {
             return Err(AppError::Conflict.into());
         }
         match (old, progress) {
-            (ToolProgress::Preparing { input_text }, ToolProgress::Running { input })
-                if serde_json::from_str::<serde_json::Value>(input_text)
-                    .as_ref()
-                    .is_ok_and(|original| original == input) =>
-            {
+            (ToolProgress::Preparing { .. }, ToolProgress::Running { input }) => {
                 let (id, input) = (item_id(&part), input.clone());
                 self.edit(move |_, repo, execution| repo.run_tool(execution, id, input))
                     .await?;
             }
-            (
-                ToolProgress::Running { input: original },
-                ToolProgress::Finished { input, result },
-            ) if original == input => {
-                if !result.as_ref().map_or_else(
-                    |error| error.len() <= MAX_TOOL_PAYLOAD_BYTES,
-                    |output| {
-                        output.text.len() <= MAX_TOOL_PAYLOAD_BYTES
-                            && output.attachments.is_empty()
-                            && (output.changes.is_none()
-                                || matches!(
-                                    output.receipt.as_deref(),
-                                    Some(ash_core::ToolResource::Edit { .. })
-                                ))
-                            && (output.effects.is_empty()
-                                || (self.dynamic_tools
-                                    && name == ash_agent::SKILL_TOOL_NAME
-                                    && matches!(
-                                        output.effects.as_slice(),
-                                        [ash_core::ToolEffect::SkillLoaded { .. }]
-                                    )
-                                    && output.byte_len() <= MAX_TOOL_PAYLOAD_BYTES))
-                            && output.control == ash_core::LoopControl::Continue
-                    },
-                ) {
-                    self.reject_output();
-                    return Ok(());
-                }
-            }
+            (ToolProgress::Running { input: original }, ToolProgress::Finished { input, .. })
+                if original == input => {}
             _ => return Err(AppError::Conflict.into()),
         }
         self.output[saved_index] = part;
@@ -707,7 +595,7 @@ impl Host {
         check_cancel(&self.cancellation)?;
         // A confirmed tool batch is part of the existing prepared context;
         // only an unresolved proposal or provider-dependent tail vetoes retry.
-        if self.tool_count() != 0 || self.has_private_output() || self.staged.is_some() {
+        if self.has_tools() || self.has_private_output() || self.staged.is_some() {
             return Ok(false);
         }
         let retry = RetryState {
@@ -755,10 +643,6 @@ impl Host {
                 let context = if updates.is_empty() {
                     None
                 } else {
-                    if !self.accepts_context {
-                        self.reject_output();
-                        return Err(AshError::Cancelled);
-                    }
                     Some(update_batch(updates).ok_or_else(|| {
                         self.reject_output();
                         AshError::Cancelled
@@ -783,7 +667,7 @@ impl Host {
             self.commit_initial_context(&parts).await?;
             return Ok(parts);
         }
-        if self.accepted_input && self.accepts_context && (has_context || self.output.is_empty()) {
+        if self.accepted_input && (has_context || self.output.is_empty()) {
             if self.output.is_empty() && self.inbox_part.is_none() {
                 if let Some(update) = update_batch(&parts) {
                     self.edit(move |c, owner, execution| {
@@ -806,7 +690,7 @@ impl Host {
     }
 
     async fn commit_initial_context(&mut self, parts: &[Part]) -> Result<()> {
-        use crate::storage::session::context::{Effect, MAX_CONTEXT_BODY_BYTES, MAX_RECORDS};
+        use crate::storage::session::context::Effect;
 
         if self.accepted_input
             || !self.output.is_empty()
@@ -816,17 +700,6 @@ impl Host {
             return Err(AshError::Cancelled);
         }
         let first = parts.first().ok_or(AppError::Conflict)?;
-        if parts.len() > MAX_RECORDS
-            || matches!(first.body.output(), Some(ItemBody::ContextBaseline { values, .. }) if values.len() > MAX_RECORDS)
-            || parts
-                .iter()
-                .map(Part::byte_len)
-                .fold(0, usize::saturating_add)
-                > MAX_CONTEXT_BODY_BYTES
-        {
-            self.reject_output();
-            return Err(AshError::Cancelled);
-        }
         let id = item_id(first);
         let effect = match (first.body.output(), parts) {
             (Some(ItemBody::ContextBaseline { values, system }), [_])
@@ -838,15 +711,13 @@ impl Host {
                 self.has_baseline = true;
                 return Ok(());
             }
-            (Some(ItemBody::ContextBaseline { values, system }), [_])
-                if !self.has_baseline && self.accepts_context =>
-            {
+            (Some(ItemBody::ContextBaseline { values, system }), [_]) if !self.has_baseline => {
                 Effect::Baseline {
                     values: values.clone(),
                     system: system.clone(),
                 }
             }
-            (Some(ItemBody::Context { .. }), _) if self.accepts_context => {
+            (Some(ItemBody::Context { .. }), _) => {
                 let Some(updates) = context_updates(parts) else {
                     self.reject_output();
                     return Err(AshError::Cancelled);
@@ -918,12 +789,15 @@ impl Host {
             .split_at_checked(self.output.len())
             .ok_or(AppError::Conflict)?;
         if output != self.output {
-            if self
-                .output
-                .iter()
-                .filter(|part| is_tool(part))
-                .any(|part| tool_result(part).is_none())
-            {
+            if self.output.iter().any(|part| {
+                matches!(
+                    part.body.output(),
+                    Some(ItemBody::Tool {
+                        progress: ToolProgress::Preparing { .. } | ToolProgress::Running { .. },
+                        ..
+                    })
+                )
+            }) {
                 // At a length limit the engine may discard an unexecuted proposal.
                 self.reject_output();
                 return Err(AshError::Cancelled);
@@ -947,12 +821,8 @@ impl Host {
         let results = output
             .iter()
             .filter(|part| is_tool(part))
-            .map(|part| {
-                tool_result(part)
-                    .map(|result| (item_id(part), result.clone()))
-                    .ok_or(AppError::Conflict)
-            })
-            .collect::<std::result::Result<Vec<_>, _>>()?;
+            .map(finished_tool)
+            .collect::<std::result::Result<Vec<_>, AppError>>()?;
         let tool_boundary = !results.is_empty() && ends_response && !reset;
         let (atoms, _) = response_atoms(output);
         let budget = match boundary.body.output() {
@@ -1090,14 +960,20 @@ fn is_tool(part: &Part) -> bool {
     matches!(part.body.output(), Some(ItemBody::Tool { .. }))
 }
 
-fn tool_result(part: &Part) -> Option<&std::result::Result<ash_core::ToolOutput, String>> {
-    match part.body.output() {
-        Some(ItemBody::Tool {
-            progress: ToolProgress::Finished { result, .. },
-            ..
-        }) => Some(result),
-        _ => None,
-    }
+fn finished_tool(part: &Part) -> std::result::Result<CompletedTool, AppError> {
+    let Some(ItemBody::Tool {
+        preview,
+        progress: ToolProgress::Finished { result, .. },
+        ..
+    }) = part.body.output()
+    else {
+        return Err(AppError::Conflict);
+    };
+    Ok(CompletedTool {
+        id: item_id(part),
+        preview: preview.summary().into(),
+        result: result.clone(),
+    })
 }
 
 fn response_atoms(output: &[Part]) -> (Vec<ProviderAtom>, usize) {
@@ -1146,15 +1022,7 @@ fn acknowledge<T>(reply: tokio::sync::oneshot::Sender<Result<T>>, result: Result
 }
 
 fn assistant_text(part: &Part) -> Option<&str> {
-    if part.provider.is_some()
-        || !matches!(
-            part.body.output(),
-            Some(ItemBody::Message {
-                source: ash_core::MessageSource::Assistant,
-                ..
-            })
-        )
-    {
+    if part.provider.is_some() {
         return None;
     }
     part.body.text()
@@ -1210,16 +1078,6 @@ fn rejected_tools(saved: &[Part], confirmed: &[Part]) -> Result<Vec<(ItemId, ser
 }
 
 fn context_updates(parts: &[Part]) -> Option<Vec<ash_core::ContextRecord>> {
-    use crate::storage::session::context::{MAX_CONTEXT_BODY_BYTES, MAX_RECORDS};
-    if parts.len() > MAX_RECORDS
-        || parts
-            .iter()
-            .map(Part::byte_len)
-            .fold(0, usize::saturating_add)
-            > MAX_CONTEXT_BODY_BYTES
-    {
-        return None;
-    }
     parts
         .iter()
         .map(|part| match part.body.output() {
@@ -1231,101 +1089,6 @@ fn context_updates(parts: &[Part]) -> Option<Vec<ash_core::ContextRecord>> {
 
 fn item_id(part: &Part) -> ItemId {
     ItemId::from(uuid::Uuid::from(part.id))
-}
-
-struct WorkspaceSource {
-    update: ash_core::ContextUpdate,
-    has_baseline: bool,
-    #[cfg(any(test, feature = "session-test-fixture"))]
-    live_directory: Option<std::path::PathBuf>,
-}
-
-async fn workspace_source(
-    store: &Store,
-    scope: BranchScope,
-    has_baseline: bool,
-    _mode: WorkspaceContext,
-) -> Result<WorkspaceSource> {
-    let directory = store
-        .with_session(scope, move |c, _| {
-            let directory = c
-                .query_row(
-                    "SELECT p.directory FROM sessions s
-             JOIN session_workspaces sw ON sw.session_id=s.id JOIN projects p ON p.id=sw.project_id
-             WHERE s.id=?1 AND s.selected_branch_id=?2 AND p.archived=0",
-                    [scope.session_id.to_string(), scope.branch_id.to_string()],
-                    |row| row.get::<_, String>(0),
-                )
-                .map_err(crate::storage::db)?;
-            Ok(std::path::PathBuf::from(directory))
-        })
-        .await?;
-    let update = read_workspace_instructions(directory.clone()).await?;
-    Ok(WorkspaceSource {
-        update,
-        has_baseline,
-        #[cfg(any(test, feature = "session-test-fixture"))]
-        live_directory: matches!(_mode, WorkspaceContext::LiveFixture).then_some(directory),
-    })
-}
-
-async fn read_workspace_instructions(
-    directory: std::path::PathBuf,
-) -> Result<ash_core::ContextUpdate> {
-    let update = ash_agent::Instructions::workspace(directory).await?;
-    if let ash_core::ContextUpdate::Instructions { files } = &update {
-        if files.iter().any(|file| {
-            file.path.len() > MAX_WORKSPACE_INSTRUCTION_PATH_BYTES
-                || file.body.len() > MAX_WORKSPACE_INSTRUCTION_BODY_BYTES
-        }) {
-            return Err(AppError::PayloadTooLarge.into());
-        }
-    }
-    Ok(update)
-}
-
-#[async_trait::async_trait]
-impl ash_core::Extension for WorkspaceSource {
-    fn id(&self) -> &str {
-        self.update.source()
-    }
-
-    #[cfg(any(test, feature = "session-test-fixture"))]
-    async fn before_tools(
-        &self,
-        context: &ash_core::PrepareContext<'_>,
-    ) -> Result<Option<ash_core::PrepareOutput>> {
-        if self.live_directory.is_some() {
-            self.prepare(context).await.map(Some)
-        } else {
-            Ok(None)
-        }
-    }
-
-    async fn prepare(
-        &self,
-        context: &ash_core::PrepareContext<'_>,
-    ) -> Result<ash_core::PrepareOutput> {
-        // A fresh empty baseline is private; the observation itself must be a
-        // Context Item before input acceptance, not hidden in that baseline.
-        let sections =
-            if !self.has_baseline && matches!(context.boundary, ash_core::PrepareBoundary::Start) {
-                vec![]
-            } else {
-                #[cfg(any(test, feature = "session-test-fixture"))]
-                if let Some(directory) = &self.live_directory {
-                    return Ok(ash_core::PrepareOutput {
-                        sections: vec![read_workspace_instructions(directory.clone()).await?],
-                        tools: None,
-                    });
-                }
-                vec![self.update.clone()]
-            };
-        Ok(ash_core::PrepareOutput {
-            sections,
-            tools: None,
-        })
-    }
 }
 
 #[cfg(test)]

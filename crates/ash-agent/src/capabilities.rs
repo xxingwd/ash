@@ -349,7 +349,8 @@ impl Capabilities {
     pub(crate) fn preview(&self, name: &str, input: &serde_json::Value) -> ToolPreview {
         match self.model_entries.iter().find(|tool| tool.name() == name) {
             Some(ModelTool::Direct(tool)) => tool.preview(input),
-            Some(ModelTool::McpCall { .. }) | None => ToolPreview::generic(input),
+            Some(ModelTool::McpCall { .. }) => crate::mcp_discovery::call_preview(input),
+            None => ToolPreview::generic(input),
         }
         .bounded()
     }
@@ -469,7 +470,7 @@ mod tests {
     }
 
     #[test]
-    fn mcp_call_finishes_the_generic_preview_without_an_executor() {
+    fn mcp_previews_identify_the_search_and_target_without_exposing_arguments() {
         let agent = Agent::new(ModelId::new("test"), vec![]);
         let mut capabilities = Capabilities::new(&agent);
         capabilities
@@ -485,8 +486,16 @@ mod tests {
                 &EffectiveContext::default(),
             )
             .unwrap();
-        let input = serde_json::json!({"name":"remote","arguments":{}});
+        let query = serde_json::json!({"query": "find files"});
+        assert_eq!(
+            capabilities
+                .preview(crate::mcp_discovery::SEARCH, &query)
+                .description,
+            "find files"
+        );
+        let input = serde_json::json!({"name":"remote","arguments":{"query":"detail only"}});
         let mut preview = capabilities.preview(crate::mcp_discovery::CALL, &input);
+        assert_eq!(preview.description, "remote");
         let output = ToolOutput {
             changes: Some(ash_core::LineChanges {
                 additions: 3,

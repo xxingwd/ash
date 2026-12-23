@@ -25,9 +25,10 @@ use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 use yawc::{Frame, HttpWebSocket, IncomingUpgrade, OpCode, Options};
 
-const PROTOCOL_VERSION: u64 = 24;
+const PROTOCOL_VERSION: u64 = 25;
 const MAX_BATCH_CALLS: usize = 32;
 const MAX_IN_FLIGHT_REQUESTS: usize = 16;
+const OUTBOUND_CAPACITY: usize = 128;
 const MAX_OUTBOUND_FRAME: usize = 32 * 1024 * 1024;
 // A submitted byte may become six ASCII bytes (`\u0000`) in transit.
 const MAX_FLAT_INPUT_FRAME: usize = 6 * ash_core::MAX_INPUT_BYTES + 16 * 1024;
@@ -69,7 +70,6 @@ use watch_registry::WatchRegistry;
 
 struct Connection {
     app: Arc<App>,
-    trusted_host: bool,
     initialized: AtomicBool,
     watches: WatchRegistry,
     sender: RpcSender,
@@ -105,17 +105,6 @@ fn encode(
     Ok((text, permit))
 }
 pub(super) async fn upgrade(State(state): State<WebState>, ws: IncomingUpgrade) -> Response {
-    upgrade_for(ws, state, false)
-}
-
-pub(super) async fn upgrade_with_trusted_settings(
-    State(state): State<WebState>,
-    ws: IncomingUpgrade,
-) -> Response {
-    upgrade_for(ws, state, true)
-}
-
-fn upgrade_for(ws: IncomingUpgrade, state: WebState, trusted_host: bool) -> Response {
     // yawc uses exclusive limits for both frame and reassembled, inflated payloads.
     let limit = MAX_FLAT_INPUT_FRAME + 1;
     let options = Options::default()
@@ -134,21 +123,20 @@ fn upgrade_for(ws: IncomingUpgrade, state: WebState, trusted_host: bool) -> Resp
     };
     tokio::spawn(async move {
         match upgrade.await {
-            Ok(socket) => serve(socket, state, trusted_host).await,
+            Ok(socket) => serve(socket, state).await,
             Err(error) => tracing::debug!(%error, "RPC WebSocket upgrade failed"),
         }
     });
     response.into_response()
 }
 
-async fn serve(socket: HttpWebSocket, state: WebState, trusted_host: bool) {
-    let (out, mut outgoing) = mpsc::channel(128);
+async fn serve(socket: HttpWebSocket, state: WebState) {
+    let (out, mut outgoing) = mpsc::channel(OUTBOUND_CAPACITY);
     let bytes = Arc::new(Semaphore::new(64 * 1024 * 1024));
     let (terminal, mut terminal_receiver) = mpsc::channel(1);
     let closed = state.shutdown.child_token();
     let connection = Arc::new(Connection {
         app: state.app,
-        trusted_host,
         initialized: AtomicBool::new(false),
         watches: WatchRegistry::default(),
         sender: RpcSender { out, bytes },
@@ -401,62 +389,21 @@ async fn respond(c: &Arc<Connection>, calls: Vec<Call>, batch: bool) {
 
 type RpcWatch = (session_transport::Opening, OwnedSemaphorePermit);
 
-async fn terminal_call(app: &App, method: &str, params: Params) -> Result<Value, Error> {
-    match method {
-        "terminal/list" => {
-            let p: ProjectParam = parse(params)?;
-            value(
-                app.terminals(p.project_id)
-                    .await
-                    .map_err(business)?
-                    .into_iter()
-                    .map(dto::Terminal::from)
-                    .collect::<Vec<_>>(),
-            )
-        }
-        "terminal/create" => {
-            let p: TerminalParam = parse(params)?;
-            value(dto::Terminal::from(
-                app.create_terminal(p.project_id, p.terminal_id)
-                    .await
-                    .map_err(business)?,
-            ))
-        }
-        "terminal/stop" => {
-            let p: TerminalParam = parse(params)?;
-            app.stop_terminal(p.project_id, p.terminal_id)
-                .await
-                .map_err(business)?;
-            Ok(Value::Null)
-        }
-        _ => Err(Error::method_not_found()),
-    }
-}
-
 async fn session_call(
     c: &Connection,
     method: &str,
     params: Params,
-    trusted_host: bool,
 ) -> Result<(Value, Option<RpcWatch>), Error> {
     if method == "watch/close" {
         let p: WatchClose = parse(params)?;
         c.watches.close(&p.watch_id).await;
         return Ok((Value::Null, None));
     }
-    if trusted_host
-        && matches!(
-            method,
-            "terminal/list" | "terminal/create" | "terminal/stop"
-        )
-    {
-        return Ok((terminal_call(&c.app, method, params).await?, None));
-    }
     let permit = (method == "watch/open")
         .then(|| c.watches.reserve())
         .transpose()
         .map_err(|error| business(error.into()))?;
-    let (result, opening) = session_transport::handle(&c.app, method, params, trusted_host).await?;
+    let (result, opening) = session_transport::handle(&c.app, method, params).await?;
     Ok((result, opening.zip(permit)))
 }
 
@@ -468,7 +415,7 @@ async fn handle_call(c: &Connection, call: Call) -> Option<(Output, Option<RpcWa
             } else if !c.initialized.load(Ordering::Acquire) {
                 (Err(Error::invalid_request()), None)
             } else {
-                match session_call(c, &call.method, call.params, c.trusted_host).await {
+                match session_call(c, &call.method, call.params).await {
                     Ok((value, watch)) => (Ok(value), watch),
                     Err(error) => (Err(error), None),
                 }
@@ -575,10 +522,5 @@ fn initialize_connection(c: &Connection, params: Params) -> RpcResult {
         return Err(Error::invalid_params("unsupported protocol version"));
     }
     c.initialized.store(true, Ordering::Release);
-    let mut result =
-        json!({"protocol_version":PROTOCOL_VERSION,"instance_id":c.app.instance_id().to_string()});
-    if c.trusted_host {
-        result["host_resources"] = json!(true);
-    }
-    Ok(result)
+    Ok(json!({"protocol_version":PROTOCOL_VERSION,"instance_id":c.app.instance_id().to_string()}))
 }

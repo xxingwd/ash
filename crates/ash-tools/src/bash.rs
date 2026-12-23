@@ -14,10 +14,6 @@ use tokio::process::{Child, Command};
 use crate::path::Workspace;
 use crate::truncate::{self, LimitKind, DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES};
 
-fn preview(input: &serde_json::Value) -> ash_core::ToolPreview {
-    ash_core::ToolPreview::text(input["command"].as_str().unwrap_or_default())
-}
-
 #[cfg(test)]
 use std::path::Path;
 
@@ -35,7 +31,7 @@ pub fn tool(working_dir: Arc<Workspace>) -> Result<Arc<dyn Tool>, ToolError> {
     define_tool_with_options(
         "bash",
         "Execute a bash command. Each call starts in the current directory. Pass `cwd` only to run in a different directory; do not change directories inside the command. Returns stdout and stderr. Output keeps the last 2000 lines or 50KB; truncated output is saved to a temporary file.",
-        ash_core::ToolOptions { preview, ..Default::default() },
+        ash_core::ToolOptions::with_preview(|input| ash_core::ToolPreview::fields(input, &["command"])),
         move |ctx, args: BashArgs| {
             let working_dir = Arc::clone(&working_dir);
             let deadline = ctx.require_deadline();

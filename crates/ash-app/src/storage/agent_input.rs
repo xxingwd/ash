@@ -1,15 +1,11 @@
 //! Trusted agent messages and execution reports.
 use super::*;
-use crate::session_publication::AgentItemReference;
 
 fn source(scope: BranchScope, item: ItemId) -> InputSource {
     InputSource::Agent {
-        source: AgentReference::Item {
-            target: AgentItemReference {
-                session_id: scope.session_id,
-                item_id: item,
-                content_index: None,
-            },
+        source: AgentReference {
+            session_id: scope.session_id,
+            item_id: item,
         },
     }
 }
@@ -66,7 +62,7 @@ pub(crate) fn enqueue_agent(
 }
 
 fn validate_agent_input(input: &Input) -> Result<usize> {
-    let bytes = validate_input_size(input, model_history::MAX_PREFIX_BYTES)?;
+    let bytes = validate_input_size(input)?;
     if input
         .content
         .iter()

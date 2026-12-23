@@ -210,7 +210,6 @@ async fn preparation_token_and_encoded_payload_failures_never_start_the_adapter(
         assert_eq!(model.preparations.load(Ordering::SeqCst), 1);
         assert_eq!(model.attempts.load(Ordering::SeqCst), 0);
         assert_eq!(runner.limits.models.available_permits(), 1);
-        assert_eq!(runner.limits.tools.available_permits(), 1);
         assert_eq!(runner.usage, Usage::default());
     }
 }

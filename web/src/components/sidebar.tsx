@@ -26,11 +26,11 @@ import {
   createDroppable,
   useDragDropContext,
 } from '@thisbeyond/solid-dnd';
-import { projectName, visibleSessionIds } from '../store';
+import { projectName, sessionLabel, visibleSessionIds } from '../store';
 import { boardPath, botsPath } from '../navigation';
 import { createDelayedLoading } from '../delayed-loading';
 import type { Project } from '../protocol';
-import { SessionCounts, SessionGroup } from './session-group';
+import { SessionGroup } from './session-group';
 import { Icon } from './icon';
 import { SessionStatus } from './session-status';
 import { IconButton } from './icon-button';
@@ -50,7 +50,7 @@ type SidebarSession = {
   status: 'idle' | 'running' | 'stopping';
 };
 
-type ProjectSession = Pick<SidebarSession, 'id' | 'project_id' | 'status'>;
+type ProjectSession = Pick<SidebarSession, 'id' | 'project_id'>;
 export type SidebarDirectory = {
   projects: Accessor<readonly Project[]>;
   catalog: Accessor<{ roots: readonly ProjectSession[]; children: ReadonlyMap<string, readonly string[]> }>;
@@ -235,12 +235,7 @@ function RecentSessions(props: { directory: SidebarDirectory; childrenByParent: 
   );
   return (
     <Show when={sessionIds().length}>
-      <SessionGroup
-        preference="ash.sidebar.recent.collapsed"
-        title="最近"
-        onCollapse={range.reset}
-        unread={sessionIds().filter(props.directory.unread).length}
-      >
+      <SessionGroup preference="ash.sidebar.recent.collapsed" title="最近" onCollapse={range.reset}>
         <div
           ref={(element) => {
             list = element;
@@ -581,10 +576,6 @@ function ProjectGroup(props: {
       >
         <FileIcon directory expanded={expanded()} />
         <span class="project-name">{name()}</span>
-        <SessionCounts
-          unread={sessions().filter(({ id }) => source.unread(id)).length}
-          running={sessions().filter((row) => row.status !== 'idle').length}
-        />
       </Collapsible.Trigger>
       <IconButton
         class="icon-button sidebar-add new-session"
@@ -723,10 +714,6 @@ function DirectorySessionRow(props: {
       </Show>
     </>
   );
-}
-
-function sessionLabel(row: SidebarSession) {
-  return row.title || row.name || '新会话';
 }
 
 function sessionBusy(row: SidebarSession) {

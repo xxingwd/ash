@@ -12,14 +12,14 @@ import {
   type JSX,
 } from 'solid-js';
 import type { bindSession } from '../session-client';
-import type { HistoryCoverage, TranscriptRow } from '../session-state';
+import { agentSourceSessionId, type HistoryCoverage, type TranscriptRow } from '../session-state';
 import { processGroups } from '../process-groups';
 import { IconButton } from './icon-button';
 import { Icon } from './icon';
 import { StepCopyButton } from './copy-button';
 import { ToolCall } from './session-tools';
 import { ExecutionProcess } from './execution-process';
-import { agentSourceSessionId, CollaborationMessage, InputBody, UserMessageBubble } from './input-detail';
+import { CollaborationMessage, InputBody, UserMessageBubble } from './input-detail';
 import { Markdown } from './markdown';
 import { SummaryDisclosure } from './session-summary';
 import { ReasoningDisclosure } from './session-reasoning';
@@ -32,6 +32,7 @@ type HistoryActions = {
   edit: (item: string, regenerate?: boolean) => void;
   copy: (item: string) => void;
   canEdit: boolean;
+  canRegenerate: boolean;
   busy: boolean;
 };
 
@@ -43,7 +44,7 @@ export function SessionTranscript(props: {
   actions?: HistoryActions;
   copy?: Pick<SessionBinding, 'copyAssistant' | 'ready'>;
   message: SessionBinding['message'];
-  input?: SessionBinding['input'];
+  input: SessionBinding['input'];
   reasoning: SessionBinding['reasoning'];
   summary: SessionBinding['summary'];
   coverage: Accessor<HistoryCoverage>;
@@ -53,10 +54,8 @@ export function SessionTranscript(props: {
   tool: SessionBinding['tool'];
   sessionId: string;
   directory?: string;
-  hostResources?: boolean;
   inputReading: Map<string, { top: number }>;
   agentName?: (id: string) => string | undefined;
-  isDirectChild?: (id: string) => boolean;
 }) {
   // A prepend must be visible during anchor restoration. Only defer tail additions.
   const running = createMemo(props.running);
@@ -139,18 +138,12 @@ export function SessionTranscript(props: {
     }
     return keys;
   });
-  const render = (
-    row: TranscriptRow,
-    expanded?: Set<string>,
-    afterContent?: Accessor<boolean>,
-    continuation?: Accessor<boolean>,
-  ) => (
+  const render = (row: TranscriptRow, expanded?: Set<string>, afterContent?: Accessor<boolean>) => (
     <TextRow
       row={row}
       actions={props.actions}
       regenerate={row === view().rows.at(-1) ? latestInput() : undefined}
       afterContent={afterContent}
-      continuation={continuation}
       copy={copy().get(row.id)}
       copyAssistant={props.copy?.copyAssistant}
       message={props.message}
@@ -161,10 +154,8 @@ export function SessionTranscript(props: {
       expanded={expanded}
       sessionId={props.sessionId}
       directory={props.directory}
-      hostResources={props.hostResources}
       inputReading={props.inputReading}
       agentName={props.agentName}
-      isDirectChild={props.isDirectChild}
     />
   );
   return (
@@ -173,17 +164,10 @@ export function SessionTranscript(props: {
         if (key === 'execution-status') return executionStatus;
         const initial = byKey().get(key)!;
         if (initial.kind === 'item')
-          return render(
-            initial.row,
-            undefined,
-            () => layout().entries[0]?.key !== key,
-            () => {
-              const entry = byKey().get(key);
-              return entry?.kind === 'item' && entry.continuation;
-            },
-          );
+          return render(initial.row, undefined, () => layout().entries[0]?.key !== key);
         return (
           <ExecutionProcess
+            directory={props.directory}
             group={() => layout().groups.get(key.slice('process:'.length))!}
             renderItem={render}
             onNearStart={() => {
@@ -202,32 +186,23 @@ function TextRow(props: {
   regenerate?: string;
   row: TranscriptRow;
   afterContent?: Accessor<boolean>;
-  continuation?: Accessor<boolean>;
   copy?: 'local' | 'resolve';
   copyAssistant?: SessionBinding['copyAssistant'];
   message: SessionBinding['message'];
-  input?: SessionBinding['input'];
+  input: SessionBinding['input'];
   reasoning: SessionBinding['reasoning'];
   summary: SessionBinding['summary'];
   tool: SessionBinding['tool'];
   expanded?: Set<string>;
   sessionId: string;
   directory?: string;
-  hostResources?: boolean;
   inputReading: Map<string, { top: number }>;
   agentName?: (id: string) => string | undefined;
-  isDirectChild?: (id: string) => boolean;
 }) {
   const value = props.row.value;
   if (props.row.kind === 'tool')
     return (
-      <ToolCall
-        row={props.row}
-        reader={props.tool}
-        expanded={props.expanded}
-        directory={props.directory}
-        hostResources={props.hostResources}
-      />
+      <ToolCall row={props.row} reader={props.tool} expanded={props.expanded} directory={props.directory} />
     );
   const message = createMemo(() => {
     const { item } = value();
@@ -315,10 +290,15 @@ function TextRow(props: {
             }
           >
             {(submission) => {
-              const [expanded, setExpanded] = createSignal(false);
+              const [expanded, setExpanded] = createSignal(props.expanded?.has(props.row.id) ?? false);
+              const toggle = (open: boolean) => {
+                setExpanded(open);
+                if (open) props.expanded?.add(props.row.id);
+                else props.expanded?.delete(props.row.id);
+              };
               const truncated = () => item().content.some((part) => part.kind === 'text' && part.truncated);
-              const detail = props.input && createDetail(props.row, props.input, expanded);
-              const content = () => (expanded() ? detail?.value() : undefined) ?? item().content;
+              const detail = createDetail(props.row, props.input, () => expanded() && truncated());
+              const content = () => (expanded() ? detail.value() : undefined) ?? item().content;
               const bubble = () => (
                 <UserMessageBubble
                   sessionId={props.sessionId}
@@ -335,12 +315,7 @@ function TextRow(props: {
                 content()
                   .flatMap((part) => (part.kind === 'text' ? [part.text] : []))
                   .join('\n');
-              const sender = () => {
-                if (!props.continuation?.()) return;
-                const id = agentSourceSessionId(item().source);
-                return id && props.isDirectChild?.(id) ? id : undefined;
-              };
-              const [open, setOpen] = createSignal(false);
+              const sender = () => agentSourceSessionId(item().source);
               return (
                 <Show
                   when={item().source.kind === 'user'}
@@ -351,9 +326,9 @@ function TextRow(props: {
                           sender={id()}
                           senderName={() => props.agentName?.(id())}
                           preview={item().content}
-                          hasDetail={false}
-                          open={open()}
-                          setOpen={setOpen}
+                          source={item().source}
+                          open={expanded()}
+                          setOpen={toggle}
                         >
                           <InputBody
                             sessionId={props.sessionId}
@@ -361,6 +336,10 @@ function TextRow(props: {
                             content={content()}
                             reading={props.inputReading}
                           />
+                          <Show when={detail.loading()}>
+                            <span role="status">正在读取…</span>
+                          </Show>
+                          <ReadError text={detail.error()} retry={detail.retry} />
                         </CollaborationMessage>
                       )}
                     </Show>
@@ -376,9 +355,6 @@ function TextRow(props: {
                       user
                       actions={
                         <>
-                          <Show when={(!truncated() || (expanded() && detail?.value())) && userText()}>
-                            <StepCopyButton text={userText()} />
-                          </Show>
                           <Show
                             when={
                               props.row.value().kind === 'committed' &&
@@ -390,7 +366,8 @@ function TextRow(props: {
                             {(actions) => (
                               <IconButton
                                 variant="action"
-                                aria-label="撤回到输入框"
+                                aria-label="撤回输入"
+                                tooltip="撤回编辑"
                                 disabled={!actions().canEdit}
                                 onClick={() => actions().edit(props.row.id)}
                               >
@@ -398,11 +375,14 @@ function TextRow(props: {
                               </IconButton>
                             )}
                           </Show>
+                          <Show when={(!truncated() || (expanded() && detail.value())) && userText()}>
+                            <StepCopyButton text={userText()} />
+                          </Show>
                         </>
                       }
                     >
                       {bubble()}
-                      <Show when={truncated() && detail}>
+                      <Show when={truncated()}>
                         <Button
                           class="text-button"
                           aria-expanded={expanded()}
@@ -411,10 +391,10 @@ function TextRow(props: {
                           {expanded() ? '收起完整消息' : '查看完整消息'}
                         </Button>
                         <Show when={expanded()}>
-                          <Show when={detail?.loading()}>
+                          <Show when={detail.loading()}>
                             <span role="status">正在读取…</span>
                           </Show>
-                          <ReadError text={detail?.error() ?? ''} retry={() => detail?.retry()} />
+                          <ReadError text={detail.error()} retry={detail.retry} />
                         </Show>
                       </Show>
                     </Step>
@@ -485,7 +465,7 @@ function AssistantMessage(props: {
                       <IconButton
                         variant="action"
                         aria-label="重新生成"
-                        disabled={!actions().canEdit}
+                        disabled={!actions().canRegenerate}
                         onClick={() => actions().edit(id(), true)}
                       >
                         <Icon name="refresh" />

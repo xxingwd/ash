@@ -5,7 +5,7 @@ use super::{commit_staged, db, dispatch, id, query, LiveControl, Result, Store};
 use crate::session::START_INPUTS;
 use ash_core::{AppError, AshError, SessionId};
 use rusqlite::{Connection, OptionalExtension};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use super::writer::Sessions;
 
@@ -25,19 +25,15 @@ fn require_root(c: &Connection, root: SessionId) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn members(c: &Connection, roots: &[SessionId]) -> Result<HashMap<SessionId, bool>> {
-    let mut members = HashMap::new();
-    for root in roots {
-        require_root(c, *root)?;
-        let entries = query(
-            c,
-            "SELECT id, execution_id IS NOT NULL AS active FROM sessions WHERE root_id=?1",
-            [root.to_string()],
-            |row| Ok((id::<SessionId>(row, "id")?, row.get::<_, bool>("active")?)),
-        )?;
-        members.extend(entries);
-    }
-    Ok(members)
+pub(super) fn members(c: &Connection, root: SessionId) -> Result<HashMap<SessionId, bool>> {
+    require_root(c, root)?;
+    let mut stmt = c
+        .prepare_cached("SELECT id, execution_id IS NOT NULL FROM sessions WHERE root_id=?1")
+        .map_err(db)?;
+    let rows = stmt
+        .query_map([root.to_string()], |row| Ok((id(row, 0)?, row.get(1)?)))
+        .map_err(db)?;
+    rows.collect::<rusqlite::Result<_>>().map_err(db)
 }
 
 pub(super) fn load_members(
@@ -51,38 +47,36 @@ pub(super) fn load_members(
     Ok(())
 }
 
-pub(super) fn stop_root(
-    c: &mut Connection,
-    owners: &mut Sessions,
-    root: SessionId,
-) -> Result<Vec<SessionId>> {
+pub(super) fn stop_root(c: &mut Connection, owners: &mut Sessions, root: SessionId) -> Result<()> {
     let tx = c.transaction().map_err(db)?;
-    require_root(&tx, root)?;
-    let roots = dispatch::stop_roots(&tx, root)?;
-    let ids: HashSet<_> = members(&tx, &roots)?.into_keys().collect();
-    load_members(&tx, owners, ids.iter().copied())?;
+    let ids = members(&tx, root)?;
+    load_members(&tx, owners, ids.keys().copied())?;
     let staged = (|| {
         dispatch::disable_stopped_bot(&tx, root)?;
         owners
             .active
             .iter()
-            .filter(|(id, _)| ids.contains(id))
+            .filter(|(id, _)| ids.contains_key(id))
             .map(|(id, owner)| Ok((*id, owner.stage_pause(&tx)?)))
             .collect::<Result<HashMap<_, _>>>()
     })();
     match commit_staged(tx, staged) {
         Ok(mut plans) => {
-            for (id, owner) in owners.active.iter_mut().filter(|(id, _)| ids.contains(id)) {
+            for (id, owner) in owners
+                .active
+                .iter_mut()
+                .filter(|(id, _)| ids.contains_key(id))
+            {
                 if let Some(Some(plan)) = plans.remove(id) {
                     owner.publication.publish(plan);
                 }
             }
-            Ok(roots)
+            Ok(())
         }
         Err(error) => {
             if matches!(error, AshError::App(AppError::OutcomeUnknown)) {
                 for (id, owner) in owners.active.iter_mut() {
-                    if ids.contains(id) {
+                    if ids.contains_key(id) {
                         owner.publication.invalidate();
                     }
                 }
@@ -98,7 +92,7 @@ pub(super) fn drain_pending(
     flags: &LiveControl,
     root: SessionId,
 ) -> Result<bool> {
-    let members = members(c, &[root])?;
+    let members = members(c, root)?;
     for id in members.keys() {
         if let Some(owner) = owners.active.get(id) {
             owner.publication.check_valid()?;
@@ -147,7 +141,7 @@ impl Store {
             if !super::session_access::allowed(&tx, &parent)? {
                 return Err(AppError::Forbidden.into());
             }
-            let ids = members(&tx, &[root])?;
+            let ids = members(&tx, root)?;
             load_members(&tx, owners, ids.keys().copied())?;
             let staged = (|| {
                 let mut plans = Vec::new();
@@ -191,9 +185,7 @@ impl Store {
     pub(crate) async fn stop_members(&self, root: SessionId) -> Result<(Vec<SessionId>, bool)> {
         self.writer_call(move |c, owners| {
             let sessions = owners.sessions()?;
-            require_root(c, root)?;
-            let roots = dispatch::stop_roots(c, root)?;
-            let members = members(c, &roots)?;
+            let members = members(c, root)?;
             for id in members.keys() {
                 if let Some(owner) = sessions.active.get(id) {
                     owner.publication.check_valid()?;

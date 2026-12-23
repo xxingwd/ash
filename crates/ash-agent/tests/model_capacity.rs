@@ -46,10 +46,7 @@ fn request(capacity: Arc<Semaphore>) -> RunRequest {
     RunRequest::new(
         ModelContext::default().with_current(Input::user("explicit SDK request"), vec![]),
         CancellationToken::new(),
-        Limits {
-            models: capacity,
-            tools: Arc::new(Semaphore::new(1)),
-        },
+        Limits { models: capacity },
     )
 }
 

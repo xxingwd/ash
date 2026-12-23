@@ -241,7 +241,6 @@ try {
                   id: 'preview-input',
                   kind: 'message',
                   source: { kind: 'user' },
-                  reply_to: null,
                   break_before: true,
                   submission: {
                     original_branch_id: 'branch',
@@ -263,7 +262,6 @@ try {
                   id,
                   kind: 'message',
                   source: { kind: 'assistant' },
-                  reply_to: null,
                   submission: null,
                   content: [{ kind: 'text', text, truncated: false }],
                 })),

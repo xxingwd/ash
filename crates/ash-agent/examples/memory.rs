@@ -57,7 +57,6 @@ fn request(cancellation: CancellationToken) -> memory::RunRequest {
         cancellation,
         Limits {
             models: Arc::new(Semaphore::new(1)),
-            tools: Arc::new(Semaphore::new(1)),
         },
     )
 }

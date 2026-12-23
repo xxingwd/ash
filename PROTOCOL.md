@@ -1,6 +1,6 @@
-# Ash Web 协议 v24
+# Ash Web 协议 v25
 
-客户端与服务端同步升级。请求解码与响应投影见 [RPC](crates/ash-web/src/rpc.rs) 和 [会话处理器](crates/ash-web/src/session_transport.rs)。Web 使用 [Item 类型](web/src/session-wire.ts) 和 [生成的共享类型](web/src/protocol.ts)。历史数据库的升级范围见[迁移指南](MIGRATING.md)。
+客户端与服务端同步升级。请求解码与响应投影见 [RPC](crates/ash-web/src/rpc.rs) 和 [会话处理器](crates/ash-web/src/session_transport.rs)。Web 使用 [Item 类型](web/src/session-wire.ts) 和 [生成的共享类型](web/src/protocol.ts)。数据库版本要求见[切换说明](MIGRATING.md)。
 
 ## 传输和身份
 
@@ -11,10 +11,10 @@
 连接后发送初始化请求。版本不匹配返回 `-32602`，未知方法返回 `-32601`。业务请求使用具名参数和独立的请求 ID。请求 ID 只关联回执，重试身份由业务参数决定。
 
 ```json
-{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocol_version":24}}
+{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocol_version":25}}
 ```
 
-记录返回的 `instance_id` 和 `protocol_version`。只有明确获得 `host_resources` 权限的连接才能使用宿主资源。会话 ID、分支 ID、输入 Item ID 和执行 ID 各自标识不同对象。序号、位置、版本及队列顺序使用十进制字符串，避免损失整数精度。
+记录返回的 `instance_id` 和 `protocol_version`。会话 ID、分支 ID、输入 Item ID 和执行 ID 各自标识不同对象。序号、位置、版本及队列顺序使用十进制字符串，避免损失整数精度。
 
 ## 打开目录和会话
 
@@ -24,6 +24,10 @@
 4. 按 `watch_id` 和 `seq` 应用 `watch.events` 的事件批次。不同观察之间没有统一顺序。观察关闭会收到 `watch.closed`。断线后重新初始化并打开观察，使用新快照补齐历史。离开时调用 `watch/close {watch_id}`。
 
 业务回执和事件可以先后到达。客户端只向当前观察应用事件，取消观察不会取消执行。
+
+消息和队列条目的协作来源为 `{"kind":"agent","session_id":"…","item_id":"…"}`，标识发送方及其来源 Item。完成报告使用 `agent_finished`。消息和队列条目均无 `reply_to`。工具的 `tool.progress` 事件携带 `item_id`、`phase` 和 `preview`，资源回执随已确认的工具 Item 返回。
+
+首次准备的上下文基线没有公开 Item。后续变化通过 `context.added` 发布，历史使用相同的 `kind: "context"` 和 `text`。同批变化合并显示，例如“项目指令已移除，技能已更新”。简介不含指令正文、文件路径或自定义扩展标识，客户端直接展示，不解析文案。
 
 ## 历史和详情
 
@@ -69,7 +73,7 @@
 - 项目操作包括 `project/create`、`project/rename`、`project/remove` 和 `project/reorder`。项目列表随目录观察提供。
 - `session/rename`、`session/setArchived`、`session/delete` 和 `session/setModel` 携带目标及期望版本。`session/archiveBatch` 逐项提供版本。`session/archived` 支持按 `after` 补页。
 - `session/copy {source_session_id, session_id, anchor_item_id?}` 使用独立的目标会话 ID。省略锚点时复制整个会话。传入已结束一轮的末条完整助手回复 ID 时，仅复制当前路径到该回复及其收尾记录，不带后续消息和队列。新会话初始暂停。重试复用同一目标和锚点。
-- `model/list` 提供可选模型。宿主使用 `model/defaults`、`model/setDefault` 和 `model/setChildDefault` 管理默认值。Bot 和定时任务的请求由 [Web 客户端](web/src/bot-management.ts) 定义。
+- `model/list` 提供可选模型。Web 使用 `model/defaults`、`model/setDefault` 和 `model/setChildDefault` 管理默认值。Bot 和定时任务的请求由 [Web 客户端](web/src/bot-management.ts) 定义。
 
 ## 文件预览与原始下载资源
 

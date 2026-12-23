@@ -52,19 +52,16 @@ pub(crate) async fn observe(
     let mut tools = Vec::new();
     for extension in extensions {
         let source = extension.id();
-        let observation = async {
-            if matches!(context.boundary, PrepareBoundary::ToolBatch) {
-                extension.before_tools(context).await
-            } else {
-                extension.prepare(context).await.map(Some)
-            }
-        };
+        if matches!(context.boundary, PrepareBoundary::ToolBatch)
+            && !extension.revalidate_before_tools()
+        {
+            continue;
+        }
         let output = tokio::select! {
             biased;
             () = context.cancellation.cancelled() => return Err(AshError::Cancelled),
-            result = tokio::time::timeout(std::time::Duration::from_secs(30), observation) => result.map_err(|_| AshError::Config("extension preparation timed out".into()))??,
+            result = tokio::time::timeout(std::time::Duration::from_secs(30), extension.prepare(context)) => result.map_err(|_| AshError::Config("extension preparation timed out".into()))??,
         };
-        let Some(output) = output else { continue };
         let mut identities = BTreeSet::new();
         let mut records = Vec::new();
         for mut update in output.sections {

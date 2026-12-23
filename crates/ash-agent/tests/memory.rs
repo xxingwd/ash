@@ -24,7 +24,6 @@ fn request() -> RunRequest {
         CancellationToken::new(),
         Limits {
             models: Arc::new(Semaphore::new(1)),
-            tools: Arc::new(Semaphore::new(1)),
         },
     )
 }
@@ -234,7 +233,6 @@ async fn cancel_waits_for_tool_cleanup_and_keeps_confirmed_cancelled_tool_fact()
     let started = Arc::new(Notify::new());
     let dropped = Arc::new(AtomicUsize::new(0));
     let request = request();
-    let tools = request.limits.tools.clone();
     let (mut handle, _) = memory::run(
         Arc::new(Roundtrip(AtomicUsize::new(0))),
         Agent::new(
@@ -252,7 +250,6 @@ async fn cancel_waits_for_tool_cleanup_and_keeps_confirmed_cancelled_tool_fact()
     let result = wait(&mut handle).await;
     assert_eq!(result.outcome.result, TurnResult::Cancelled);
     assert_eq!(dropped.load(Ordering::SeqCst), 1);
-    assert_eq!(tools.available_permits(), 1);
     assert!(result.parts.iter().any(|part| matches!(
         &part.body,
         PartBody::Output(ash_core::ItemBody::Tool {

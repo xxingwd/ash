@@ -47,7 +47,7 @@ fn message(
                 Ok((
                     id::<BranchId>(r, "branch_id")?,
                     position(r, "position")?,
-                    model_history::text_body(r, 2, MAX_INPUT_BYTES),
+                    model_history::text_body(r, 2),
                 ))
             },
         )

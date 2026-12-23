@@ -28,7 +28,7 @@ impl Fixture {
 
     fn initialize(mut c: Connection) -> Self {
         c.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
-        ash_migrate::initialize_flat_preview(&c).unwrap();
+        crate::storage::database::initialize(&c).unwrap();
         let scope = BranchScope {
             session_id: SessionId::from(Uuid::from_u128(1)),
             branch_id: BranchId::from(Uuid::from_u128(2)),
@@ -273,6 +273,18 @@ fn private_initial_baseline_and_batched_updates_survive_restart_and_compaction()
             Effect::updates(vec![edited.clone(), cwd.clone()]),
         )
         .unwrap();
+    let preview: String = fixture
+        .c
+        .query_row(
+            "SELECT preview FROM items WHERE kind='context' AND visibility='public'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&preview).unwrap(),
+        json!(["instructions_updated", "skills_updated"])
+    );
     fixture.accept(execution, input);
     assert!(matches!(
         fixture.context(execution, input, cwd.clone()),
@@ -283,7 +295,7 @@ fn private_initial_baseline_and_batched_updates_survive_restart_and_compaction()
     let scope = fixture.scope;
     drop(fixture);
     let mut c = Connection::open(&path).unwrap();
-    ash_migrate::verify_flat_preview(&c).unwrap();
+    crate::storage::database::verify_layout(&c).unwrap();
     let owner = SessionOwner::recover(&mut c, scope).unwrap();
     let mut fixture = Fixture { c, scope, owner };
     let replayed = fixture.replay(fixture.selected_cut().0);
@@ -307,25 +319,16 @@ fn private_initial_baseline_and_batched_updates_survive_restart_and_compaction()
 }
 
 #[test]
-fn initial_context_cannot_commit_an_unreplayable_acceptance() {
+fn large_initial_context_survives_acceptance_and_replay() {
     let mut fixture = Fixture::new();
-    let (execution, input, _) = fixture.claim("too much context");
-    let record = fixture_skill(&"x".repeat(64 * 1024));
-    fixture.context(execution, input, record).unwrap();
-    let before = fixture.selected_cut();
-    assert!(matches!(
-        fixture
-            .owner
-            .accept_engine_input(&mut fixture.c, execution, input),
-        Err(AshError::App(AppError::PayloadTooLarge))
-    ));
-    assert!(fixture.selected_cut() == before);
-    fixture
-        .owner
-        .finish(&mut fixture.c, execution, ExecutionOutcome::Cancelled)
-        .unwrap();
+    let (execution, input, _) = fixture.claim("large context");
+    let record = fixture_skill(&"x".repeat(600 * 1024));
+    fixture.context(execution, input, record.clone()).unwrap();
+    fixture.accept(execution, input);
+    fixture.answer(execution, "answer");
+    fixture.close(execution);
     let (_, _, prefix) = fixture.claim("next");
-    assert!(prefix.context_updates().is_empty());
+    assert_eq!(prefix.context_updates(), vec![record]);
 }
 
 #[test]
@@ -373,13 +376,14 @@ fn compaction_rebases_trusted_context_and_uses_complete_tool_results() {
                 item,
                 ToolCallId::from_provider(format!("call-{a}")),
                 "add".into(),
+                "".into(),
             )
             .unwrap();
         fixture
             .owner
             .run_tool(execution, item, json!({"a": a, "b": b}))
             .unwrap();
-        (item, Ok(ToolOutput::from(output.to_owned())))
+        CompletedTool::success(item, ToolOutput::from(output.to_owned()))
     });
     fixture
         .owner
@@ -739,13 +743,14 @@ fn compaction_rejects_a_closed_tool_batch_with_a_missing_member() {
                 item,
                 ToolCallId::from_provider(format!("call-{a}")),
                 "add".into(),
+                "".into(),
             )
             .unwrap();
         fixture
             .owner
             .run_tool(execution, item, json!({"a": a, "b": b}))
             .unwrap();
-        (item, Ok(ToolOutput::from(output.to_owned())))
+        CompletedTool::success(item, ToolOutput::from(output.to_owned()))
     });
     fixture
         .owner
@@ -758,7 +763,7 @@ fn compaction_rejects_a_closed_tool_batch_with_a_missing_member() {
     assert_eq!(
         fixture
             .c
-            .execute("DELETE FROM items WHERE id=?1", [results[1].0.to_string()])
+            .execute("DELETE FROM items WHERE id=?1", [results[1].id.to_string()])
             .unwrap(),
         1
     );
@@ -792,6 +797,7 @@ fn live_boundary(fixture: &mut Fixture) -> (ExecutionId, Cut, Position) {
             id,
             ToolCallId::from_provider("live-tool"),
             "add".into(),
+            "".into(),
         )
         .unwrap();
     fixture
@@ -803,7 +809,7 @@ fn live_boundary(fixture: &mut Fixture) -> (ExecutionId, Cut, Position) {
         .confirm_tools(
             &mut fixture.c,
             execution,
-            &[(id, Ok(ToolOutput::from("3".to_owned())))],
+            &[CompletedTool::success(id, ToolOutput::from("3"))],
         )
         .unwrap();
     let (cut, through) = fixture.selected_cut();
@@ -922,7 +928,7 @@ fn inbox_context_reset_is_ordered_after_the_receipt_and_survives_restart() {
     let scope = fixture.scope;
     drop(fixture);
     let mut c = Connection::open(&path).unwrap();
-    ash_migrate::verify_flat_preview(&c).unwrap();
+    crate::storage::database::verify_layout(&c).unwrap();
     let owner = SessionOwner::recover(&mut c, scope).unwrap();
     let mut fixture = Fixture { c, scope, owner };
     let replay = fixture.replay(fixture.selected_cut().0);
@@ -961,6 +967,7 @@ fn rejected_response_rolls_back_as_a_batch_and_replays_after_restart() {
                 id,
                 ToolCallId::from_provider(format!("never-run-{index}")),
                 "add".into(),
+                "".into(),
             )
             .unwrap();
     }
@@ -969,9 +976,9 @@ fn rejected_response_rolls_back_as_a_batch_and_replays_after_restart() {
         (ids[1], json!({"a":3,"b":4})),
     ];
     let before = fixture.selected_cut();
-    let oversized = UpdateBatch {
+    let duplicate = UpdateBatch {
         id: ItemId::new(),
-        records: vec![fixture_skill(&"x".repeat(64 * 1024))],
+        records: vec![fixture_skill("first"), fixture_skill("duplicate")],
         reset_continuation: true,
     };
     assert!(matches!(
@@ -980,9 +987,9 @@ fn rejected_response_rolls_back_as_a_batch_and_replays_after_restart() {
             execution,
             &proposed,
             test_response(),
-            oversized
+            duplicate
         ),
-        Err(AshError::App(AppError::PayloadTooLarge))
+        Err(AshError::App(AppError::Forbidden))
     ));
     assert!(fixture.selected_cut() == before);
     assert_eq!(fixture.c.query_row("SELECT count(*) FROM items WHERE kind='provider_response' OR (kind='tool' AND visibility='public')", [], |row| row.get::<_, i64>(0)).unwrap(), 0);
@@ -1007,7 +1014,7 @@ fn rejected_response_rolls_back_as_a_batch_and_replays_after_restart() {
     let scope = fixture.scope;
     drop(fixture);
     let mut c = Connection::open(&path).unwrap();
-    ash_migrate::verify_flat_preview(&c).unwrap();
+    crate::storage::database::verify_layout(&c).unwrap();
     let owner = SessionOwner::recover(&mut c, scope).unwrap();
     let fixture = Fixture { c, scope, owner };
     let replay = fixture.replay(fixture.selected_cut().0);
@@ -1093,14 +1100,11 @@ fn unreplayable_inbox_context_does_not_commit_the_receipt_or_dequeue_input() {
         &[inbox],
         Some(super::context::UpdateBatch {
             id: ItemId::new(),
-            records: vec![fixture_skill(&"x".repeat(64 * 1024))],
+            records: vec![fixture_skill("first"), fixture_skill("duplicate")],
             reset_continuation: false,
         }),
     );
-    assert!(matches!(
-        commit,
-        Err(AshError::App(AppError::PayloadTooLarge))
-    ));
+    assert!(matches!(commit, Err(AshError::App(AppError::Forbidden))));
     assert!(fixture.selected_cut() == before);
     let marks: i64 = fixture
         .c

@@ -1,13 +1,7 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test';
-import { forgetReadings, readingFor } from './pane-state';
+import { describe, expect, it } from 'vite-plus/test';
 import { boardCardStatus, filterAgents } from './board';
 import { boardStatus } from './pane-state';
 import type { SessionSummary } from './session-wire';
-
-beforeEach(() => {
-  vi.stubGlobal('localStorage', { getItem: () => null, removeItem: vi.fn() });
-});
-afterEach(() => vi.unstubAllGlobals());
 
 function session(id: string, extra: Partial<SessionSummary> = {}): SessionSummary {
   return {
@@ -33,21 +27,6 @@ function session(id: string, extra: Partial<SessionSummary> = {}): SessionSummar
   };
 }
 
-describe('pane reading', () => {
-  afterEach(() => forgetReadings('s'));
-  it('keeps scroll and expansion independent for one session opened twice', () => {
-    const primary = readingFor('primary', 's');
-    const preview = readingFor('preview', 's');
-    primary.scrollTop = 12;
-    primary.following = false;
-    primary.expanded.add('tool');
-    preview.scrollTop = 40;
-    expect(readingFor('primary', 's')).toBe(primary);
-    expect(preview.following).toBe(true);
-    expect(preview.expanded.has('tool')).toBe(false);
-    expect(primary.scrollTop).toBe(12);
-  });
-});
 describe('board card status', () => {
   it.each([
     [null, 'idle', '空闲', 'queue'],

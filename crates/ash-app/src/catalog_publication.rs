@@ -125,7 +125,7 @@ impl CatalogPublication {
 
     pub(crate) fn subscribe(&mut self) -> Result<Watch<CatalogEvent>> {
         self.check_valid()?;
-        register(&mut self.watches)
+        register(&mut self.watches, MAILBOX_BATCHES)
     }
 
     pub(crate) fn seed(&mut self, snapshot: &CatalogSnapshot) {
@@ -292,7 +292,7 @@ impl CatalogPublication {
             } else {
                 let events: Arc<[CatalogEvent]> = events.into();
                 self.watches
-                    .retain(|&id, mailbox| mailbox.send(id, &events));
+                    .retain(|&id, mailbox| mailbox.send(id, &events, 1));
             }
         }
     }

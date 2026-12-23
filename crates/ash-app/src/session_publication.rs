@@ -7,11 +7,11 @@
 use crate::MessageContentView;
 use ash_core::{AppError, BranchId, InputMode, ItemId, QueueOrder, SessionId, Submission};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     num::NonZeroU64,
     sync::Arc,
 };
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, watch, OwnedSemaphorePermit, Semaphore};
 use uuid::Uuid;
 
 #[path = "catalog_publication.rs"]
@@ -21,15 +21,14 @@ pub use catalog::{CatalogEvent, CatalogSnapshot, OpeningCatalog};
 
 type Result<T> = std::result::Result<T, AppError>;
 
-// Count and byte limits together bound the mailbox without serializing payloads.
+// A session watch charges queued bytes, so bursts of small updates can share capacity.
 // These are retained-data budgets, not encoded wire size limits.
 const MAX_WATCHES: usize = 64;
 const MAILBOX_BATCHES: usize = 16;
 const MAX_PAYLOAD_BYTES: usize = 512 * 1024;
+const MAILBOX_BYTES: usize = MAILBOX_BATCHES * MAX_PAYLOAD_BYTES;
 pub(crate) const MAX_TEXT_BYTES: usize = 64 * 1024;
 const MAX_RECORDS: usize = 64;
-// A terminal publication may add queue, error, execution, session and tail events.
-pub(crate) const MAX_PENDING_OUTPUTS: usize = MAX_RECORDS - 5;
 const CLOSURE_RESERVE_BYTES: usize = 64 * 1024;
 const RECORD_BYTES: usize = 256;
 
@@ -52,18 +51,6 @@ pub struct WatchId(pub Uuid);
 pub struct Text {
     pub text: Arc<String>,
     pub truncated: bool,
-}
-
-impl Text {
-    pub(crate) fn validate(&self) -> Result<()> {
-        if self.text.len() > MAX_TEXT_BYTES {
-            return Err(AppError::PayloadTooLarge);
-        }
-        if self.text.is_empty() {
-            return Err(AppError::Conflict);
-        }
-        Ok(())
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -97,11 +84,6 @@ pub struct ConfirmedReasoning {
     pub item: Reasoning,
     pub incomplete: bool,
 }
-
-// Four calls bound a batch to 128 KiB of raw arguments/results at 16 KiB
-// each; public previews and the accumulated replay prefix have separate caps.
-pub(crate) const MAX_TOOL_BATCH: usize = 4;
-pub(crate) const MAX_TOOL_PREVIEW_BYTES: usize = 160;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ToolItem {
@@ -149,18 +131,47 @@ pub enum SummaryPhase {
     Cancelled,
 }
 
-/// A confirmed observation with a fixed public description, not a prompt body.
+/// Public changes deliberately omit file paths, plugin keys and prompt text.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextChange {
+    InstructionsUpdated,
+    InstructionsRemoved,
+    SkillsUpdated,
+    McpUpdated,
+    EnvironmentUpdated,
+    TerminalUpdated,
+    ExtensionUpdated,
+}
+
+impl From<&ash_core::ContextUpdate> for ContextChange {
+    fn from(update: &ash_core::ContextUpdate) -> Self {
+        use ash_core::ContextUpdate;
+        match update {
+            ContextUpdate::Instructions { files } if files.is_empty() => Self::InstructionsRemoved,
+            ContextUpdate::Instructions { .. } => Self::InstructionsUpdated,
+            ContextUpdate::SkillCatalog { .. } | ContextUpdate::ActiveSkill { .. } => {
+                Self::SkillsUpdated
+            }
+            ContextUpdate::McpCatalog { .. } => Self::McpUpdated,
+            ContextUpdate::Environment { .. } => Self::EnvironmentUpdated,
+            ContextUpdate::Section { source, .. } => match source.as_str() {
+                "skills" => Self::SkillsUpdated,
+                "agent_terminal" => Self::TerminalUpdated,
+                _ => Self::ExtensionUpdated,
+            },
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ContextItem {
     pub id: ItemId,
     pub position: Position,
     pub break_before: bool,
-}
-
-impl ContextItem {
-    pub const fn text(&self) -> &'static str {
-        "Workspace label updated"
-    }
+    pub changes: BTreeSet<ContextChange>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -185,27 +196,9 @@ impl SummaryItem {
 /// Exact provenance from a trusted same-root sender, never a reply target.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct AgentItemReference {
+pub struct AgentReference {
     pub session_id: SessionId,
     pub item_id: ItemId,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub content_index: Option<u64>,
-}
-
-/// Historical call identity, not a tool receipt or an invocation grant.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct AgentInvocationReference {
-    pub session_id: SessionId,
-    pub execution_id: ExecutionId,
-    pub tool_item_id: ItemId,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum AgentReference {
-    Item { target: AgentItemReference },
-    Invocation { target: AgentInvocationReference },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -352,12 +345,9 @@ pub(crate) fn validate_content(content: &[MessageContentView]) -> Result<()> {
     if content.len() > MAX_CONTENT_SLOTS {
         return Err(AppError::PayloadTooLarge);
     }
-    let mut text_bytes = 0usize;
     for (index, slot) in content.iter().enumerate() {
         match slot {
-            MessageContentView::Text { text, .. } => {
-                text_bytes = text_bytes.saturating_add(text.len())
-            }
+            MessageContentView::Text { .. } => {}
             MessageContentView::Image {
                 content_index,
                 media_type,
@@ -367,9 +357,6 @@ pub(crate) fn validate_content(content: &[MessageContentView]) -> Result<()> {
                 && alt.is_none() => {}
             _ => return Err(AppError::Conflict),
         }
-    }
-    if text_bytes > MAX_TEXT_BYTES {
-        return Err(AppError::PayloadTooLarge);
     }
     Ok(())
 }
@@ -623,7 +610,6 @@ impl Event {
                             MessageSource::Assistant { .. } => 0,
                         }
                 }
-                Self::ContextAdded(item) => item.text().len(),
                 Self::ReasoningStarted(item) | Self::ReasoningProgress(item) => item.preview.len(),
                 Self::ReasoningEnded(item) => item.item.preview.len(),
                 Self::ToolStarted(tool) | Self::ToolProgress(tool) => tool_bytes(&tool.item),
@@ -847,28 +833,9 @@ impl State {
         }
     }
 
-    fn check_size(&self, growth: usize) -> Result<()> {
-        if self.live.len() + self.reasoning.len() + self.tools.len() > MAX_PENDING_OUTPUTS
-            || self.held_input_ids.len() > MAX_RECORDS
-            || self.queue.bytes()
-                + growth
-                + self.held_input_ids.len() * RECORD_BYTES
-                + self.retry.map_or(0, |value| value.error.public().1.len())
-                + self
-                    .tools
-                    .iter()
-                    .map(|tool| RECORD_BYTES + tool_bytes(&tool.item))
-                    .sum::<usize>()
-                + self
-                    .reasoning
-                    .values()
-                    .map(|r| RECORD_BYTES + r.preview.len())
-                    .sum::<usize>()
-                + self
-                    .live
-                    .values()
-                    .map(|live| 2 * RECORD_BYTES + live.item.text.text.len())
-                    .sum::<usize>()
+    fn check_queue_size(&self) -> Result<()> {
+        if self.held_input_ids.len() > MAX_RECORDS
+            || self.queue.bytes() + self.held_input_ids.len() * RECORD_BYTES
                 > MAX_PAYLOAD_BYTES - CLOSURE_RESERVE_BYTES
         {
             return Err(AppError::PayloadTooLarge);
@@ -907,9 +874,9 @@ impl State {
     }
 
     fn start_message(&mut self, live: LiveMessage) -> Result<()> {
-        live.item.text.validate()?;
         let position = live.item.position;
         if self.execution_id.is_none()
+            || live.item.text.text.is_empty()
             || self.summary_item.is_some()
             || live.open && live.item.text.truncated
             || self
@@ -971,9 +938,6 @@ impl State {
                 let text = &mut live.item.text.text;
                 if !live.open || from_bytes != text.len() || delta.is_empty() {
                     return Err(AppError::Conflict);
-                }
-                if from_bytes.saturating_add(delta.len()) > MAX_TEXT_BYTES {
-                    return Err(AppError::PayloadTooLarge);
                 }
                 Arc::make_mut(text).push_str(&delta);
                 Event::MessageDelta {
@@ -1149,13 +1113,9 @@ impl State {
                         .latest_live_position()
                         .is_some_and(|last| last >= item.position)
                     || self.summary_item.is_some()
-                    || self.tools.iter().any(|tool| {
-                        tool.item.position >= item.position || tool.item.call_id == item.call_id
-                    })
                     || self.history_head >= Some(item.position)
                     || self.queue_contains(item.id)
                     || self.live_position(item.id).is_some()
-                    || tool_bytes(&item) > MAX_TOOL_PREVIEW_BYTES
                 {
                     return Err(AppError::Conflict);
                 }
@@ -1300,9 +1260,6 @@ impl State {
         items: Vec<ConfirmedOutput>,
         events: &mut Vec<Event>,
     ) -> Result<()> {
-        if items.len() > MAX_RECORDS {
-            return Err(AppError::PayloadTooLarge);
-        }
         for item in items {
             match item {
                 ConfirmedOutput::Message(message) => {
@@ -1334,7 +1291,12 @@ impl State {
                 }
                 ConfirmedOutput::Tool(tool) => {
                     let live = self.tools.first().ok_or(AppError::Conflict)?;
-                    if live.item != tool.item
+                    // Finishing a call can enrich its summary with facts from the result.
+                    if live.item.id != tool.item.id
+                        || live.item.position != tool.item.position
+                        || live.item.call_id != tool.item.call_id
+                        || live.item.name != tool.item.name
+                        || live.item.break_before != tool.item.break_before
                         || (tool.phase == ToolEndPhase::Finished
                             && live.phase != ActiveToolPhase::Running)
                     {
@@ -1446,16 +1408,9 @@ pub(crate) struct Publication {
     events: Vec<Event>,
 }
 
-fn oversized(events: &[Event]) -> bool {
-    events.len() > MAX_RECORDS || events.iter().map(Event::bytes).sum::<usize>() > MAX_PAYLOAD_BYTES
-}
-
 impl Publication {
     fn build(state: State, events: Vec<Event>) -> Result<Self> {
-        state.check_size(0)?;
-        if oversized(&events) {
-            return Err(AppError::PayloadTooLarge);
-        }
+        state.check_queue_size()?;
         Ok(Self { state, events })
     }
 }
@@ -1476,9 +1431,6 @@ pub(crate) struct SessionPublication {
 impl SessionPublication {
     pub fn new(scope: BranchScope, seed: Baseline) -> Result<Self> {
         seed.queue.validate(scope.branch_id)?;
-        if seed.live_items.len() > MAX_RECORDS {
-            return Err(AppError::PayloadTooLarge);
-        }
         if (seed.execution_id.is_none()
             && (!seed.held_input_ids.is_empty() || seed.retry.is_some()))
             || seed.live_summary.is_some()
@@ -1504,7 +1456,7 @@ impl SessionPublication {
         for item in seed.live_items {
             state.start_message(item)?;
         }
-        state.check_size(0)?;
+        state.check_queue_size()?;
         Ok(Self {
             scope,
             state,
@@ -1546,7 +1498,7 @@ impl SessionPublication {
 
     /// Register and capture the snapshot in the same writer job that validated the branch.
     pub(crate) fn open_current(&mut self) -> Result<OpeningWatch> {
-        let stream = register(&mut self.watches)?;
+        let stream = register(&mut self.watches, MAILBOX_BYTES)?;
         Ok(OpeningWatch {
             snapshot: Snapshot {
                 watch_id: stream.watch_id,
@@ -1595,10 +1547,7 @@ impl SessionPublication {
             return Err(AppError::Conflict);
         }
         let mut events = Vec::new();
-        if let LiveUpdate::Delta { ref delta, .. } = update {
-            // A delta plus the optional tail event fits the batch budget. Check
-            // retained bytes before mutating the draft shared with snapshots.
-            self.state.check_size(delta.len())?;
+        if matches!(update, LiveUpdate::Delta { .. }) {
             self.state.apply_live(update, &mut events)?;
             self.emit(events);
         } else {
@@ -1651,10 +1600,15 @@ impl SessionPublication {
                 self.pending.extend(events);
             }
         } else {
-            let events = events.into();
-            self.watches
-                .retain(|&id, mailbox| mailbox.send(id, &events));
+            self.deliver(events);
         }
+    }
+
+    fn deliver(&mut self, events: Vec<Event>) {
+        let bytes = events.iter().map(Event::bytes).sum();
+        let events = events.into();
+        self.watches
+            .retain(|&id, mailbox| mailbox.send(id, &events, bytes));
     }
 
     pub(crate) fn retain_live(&mut self) -> bool {
@@ -1725,9 +1679,7 @@ impl SessionPublication {
             }
         });
         self.tasks = tasks.into();
-        let events = Arc::from([Event::TasksUpdated(self.tasks.clone())]);
-        self.watches
-            .retain(|&id, mailbox| mailbox.send(id, &events));
+        self.deliver(vec![Event::TasksUpdated(self.tasks.clone())]);
     }
 
     pub(crate) fn observed_root(&self) -> Option<SessionId> {
@@ -1783,13 +1735,7 @@ impl SessionPublication {
         if !self.valid || events.is_empty() {
             return;
         }
-        if oversized(&events) {
-            close_all(&mut self.watches, CloseReason::Overloaded);
-        } else {
-            let events: Arc<[Event]> = events.into();
-            self.watches
-                .retain(|&id, mailbox| mailbox.send(id, &events));
-        }
+        self.deliver(events);
     }
 
     pub(crate) fn deleted(&mut self) {
@@ -1884,44 +1830,44 @@ pub enum Delivery<E = Event> {
 }
 
 struct Mailbox<E> {
-    sender: mpsc::Sender<Batch<E>>,
+    sender: mpsc::UnboundedSender<(Batch<E>, OwnedSemaphorePermit)>,
+    capacity: Arc<Semaphore>,
     close: watch::Sender<Option<CloseReason>>,
     seq: u64,
 }
 
 impl<E> Mailbox<E> {
-    fn send(&mut self, watch_id: WatchId, events: &Arc<[E]>) -> bool {
-        if let Some(seq) = self.seq.checked_add(1) {
-            match self.sender.try_send(Batch {
-                watch_id,
-                seq,
-                events: events.clone(),
-            }) {
-                Ok(()) => {
-                    self.seq = seq;
-                    return true;
-                }
-                Err(mpsc::error::TrySendError::Closed(_)) => return false,
-                Err(mpsc::error::TrySendError::Full(_)) => {}
-            }
-        }
-        self.close.send_replace(Some(CloseReason::Overloaded));
-        false
+    fn send(&mut self, watch_id: WatchId, events: &Arc<[E]>, cost: usize) -> bool {
+        let permit = u32::try_from(cost)
+            .ok()
+            .and_then(|cost| self.capacity.clone().try_acquire_many_owned(cost).ok());
+        let Some((seq, permit)) = self.seq.checked_add(1).zip(permit) else {
+            self.close.send_replace(Some(CloseReason::Overloaded));
+            return false;
+        };
+        self.seq = seq;
+        let batch = Batch {
+            watch_id,
+            seq,
+            events: events.clone(),
+        };
+        self.sender.send((batch, permit)).is_ok()
     }
 }
 
-fn register<E>(watches: &mut HashMap<WatchId, Mailbox<E>>) -> Result<Watch<E>> {
+fn register<E>(watches: &mut HashMap<WatchId, Mailbox<E>>, capacity: usize) -> Result<Watch<E>> {
     watches.retain(|_, mailbox| !mailbox.sender.is_closed());
     if watches.len() == MAX_WATCHES {
         return Err(AppError::Overloaded);
     }
     let watch_id = WatchId(Uuid::new_v4());
-    let (sender, receiver) = mpsc::channel(MAILBOX_BATCHES);
+    let (sender, receiver) = mpsc::unbounded_channel();
     let (close, closed) = watch::channel(None);
     watches.insert(
         watch_id,
         Mailbox {
             sender,
+            capacity: Arc::new(Semaphore::new(capacity)),
             close,
             seq: 0,
         },
@@ -1943,7 +1889,7 @@ fn close_all<E>(watches: &mut HashMap<WatchId, Mailbox<E>>, reason: CloseReason)
 
 pub struct Watch<E = Event> {
     watch_id: WatchId,
-    receiver: mpsc::Receiver<Batch<E>>,
+    receiver: mpsc::UnboundedReceiver<(Batch<E>, OwnedSemaphorePermit)>,
     closed: watch::Receiver<Option<CloseReason>>,
     done: bool,
     on_drop: Option<Box<dyn FnOnce() + Send + Sync>>,
@@ -1977,7 +1923,7 @@ impl<E> Watch<E> {
                 changed = self.closed.changed() => {
                     if changed.is_err() { return None; }
                 }
-                batch = self.receiver.recv() => return batch.map(Delivery::Batch),
+                batch = self.receiver.recv() => return batch.map(|(batch, _)| Delivery::Batch(batch)),
             }
         }
         None

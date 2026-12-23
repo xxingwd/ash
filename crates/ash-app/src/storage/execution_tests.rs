@@ -61,7 +61,7 @@ enum End {
 fn engine_fixture() -> (Connection, BranchScope) {
     let mut c = Connection::open_in_memory().unwrap();
     c.pragma_update(None, "foreign_keys", true).unwrap();
-    ash_migrate::initialize_flat_preview(&c).unwrap();
+    crate::storage::database::initialize(&c).unwrap();
     let project = ash_core::ProjectId::new();
     let session = crate::storage::configured_root(
         SessionId::new(),
@@ -114,7 +114,6 @@ async fn journey(end: End) {
             tool: None,
             host_tools: None,
             child_models: None,
-            workspace_context: crate::execution::WorkspaceContext::Disabled,
             configured_sources: None,
             context_window: ash_agent::DEFAULT_MAX_CONTEXT_TOKENS,
             root_id: selected.session_id,
@@ -122,7 +121,6 @@ async fn journey(end: End) {
             config: ash_agent::AgentConfig::new(ModelId::new("fixture"), None, None),
             limits: Limits {
                 models: Arc::new(Semaphore::new(1)),
-                tools: Arc::new(Semaphore::new(1)),
             },
         },
         admitted,
@@ -520,7 +518,6 @@ async fn built_in_edit_publishes_and_persists_the_resolved_target() {
             tool: Some(tool),
             host_tools: None,
             child_models: None,
-            workspace_context: crate::execution::WorkspaceContext::Disabled,
             configured_sources: None,
             context_window: ash_agent::DEFAULT_MAX_CONTEXT_TOKENS,
             root_id: scope.session_id,
@@ -528,7 +525,6 @@ async fn built_in_edit_publishes_and_persists_the_resolved_target() {
             config: ash_agent::AgentConfig::new(ModelId::new("fixture"), None, None),
             limits: Limits {
                 models: Arc::new(Semaphore::new(1)),
-                tools: Arc::new(Semaphore::new(1)),
             },
         },
         admitted,

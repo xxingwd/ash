@@ -25,7 +25,7 @@
     "test:large-message": "node large-message.test.js",
     "test:git-history": "node git-history.test.js",
     "test:scroll-area": "node scroll-area.test.js",
-    "test:motion": "node motion.test.js && node conversation-scroll.test.js && node detail-motion.test.js && node queue.test.js && node pinned-agent-browser.test.js && node drawer-motion.test.js && npm run test:motion-feedback",
+    "test:motion": "node motion.test.js && node detail-motion.test.js && node queue.test.js && node pinned-agent-browser.test.js && node drawer-motion.test.js && npm run test:motion-feedback",
     "test:motion-feedback": "node copy-feedback.test.js && node flat-composer-browser.test.js && node panel-tab-motion.test.js",
     "test:select": "node select.test.js",
     "test:fonts": "node fonts.test.js",

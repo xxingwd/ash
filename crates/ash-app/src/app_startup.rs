@@ -1,18 +1,10 @@
 use crate::{
     runtime::dispatch::RuntimeModel, storage::Store, App, AppConfig, Harness, HostTools, Models,
 };
-use ash_core::{AshError, ModelClient};
-use std::{path::PathBuf, sync::Arc};
+use ash_core::AshError;
+use std::sync::Arc;
 
 impl App {
-    /// Open a configuration-backed flat host. The caller is responsible for
-    /// exposing its operator capabilities only to authenticated operators.
-    pub async fn start_flat_host(config: AppConfig, resume: bool) -> Result<Self, AshError> {
-        let models = load_models(&config).await?;
-        let store = Store::open_flat_configured(config.data_dir.clone(), resume).await?;
-        Self::start_configured_item(store, config, models, Harness::default(), None).await
-    }
-
     /// Load configuration and start the native Item host in its data directory.
     /// The caller must authenticate operator access before exposing host capabilities remotely.
     pub async fn load(config: AppConfig) -> Result<Self, AshError> {
@@ -33,30 +25,19 @@ impl App {
     ) -> Result<Self, AshError> {
         let bash = crate::schedules::bash_path()?;
         let store = Store::open_item(config.data_dir.clone()).await?;
-        Self::start_configured_item(store, config, models, harness, Some(bash)).await
-    }
-
-    async fn start_configured_item(
-        store: Store,
-        config: AppConfig,
-        models: Arc<Models>,
-        harness: Harness,
-        schedule_bash: Option<PathBuf>,
-    ) -> Result<Self, AshError> {
         let catalog = Self::select_model(&store, &config, models).await?;
         let route: Arc<str> = catalog.selected.as_str().into();
         store.initialize_host(route.clone()).await?;
         let model = RuntimeModel {
             route,
+            #[cfg(any(test, feature = "session-test-fixture"))]
             injected: None,
-            models: catalog.models.clone(),
             tool: None,
             tools: if harness.builtins {
                 HostTools::default().with_collaboration()
             } else {
                 HostTools::default()
             },
-            workspace_context: crate::execution::WorkspaceContext::Configured,
         };
         Ok(Self::start(
             store,
@@ -64,51 +45,8 @@ impl App {
             catalog,
             harness,
             model,
-            schedule_bash,
+            Some(bash),
         ))
-    }
-
-    /// Start an isolated preview with a caller-resolved model and private data directory.
-    /// Explicit resume only accepts the same flat preview schema.
-    #[doc(hidden)]
-    pub async fn start_flat_preview(
-        data_dir: PathBuf,
-        route: String,
-        client: Arc<dyn ModelClient>,
-        context_window: usize,
-        models: Arc<Models>,
-        resume: bool,
-    ) -> Result<Self, AshError> {
-        if route.trim().is_empty() {
-            return Err(AshError::Config(
-                "Flat preview requires a model route".into(),
-            ));
-        }
-        if context_window == 0 {
-            return Err(AshError::Config(
-                "Flat preview requires a positive context window".into(),
-            ));
-        }
-        let store = Store::open_flat_preview(data_dir.clone(), resume).await?;
-        Self::start_injected(
-            store,
-            AppConfig {
-                data_dir,
-                model: Some(route.clone()),
-                profile: "flat-preview".into(),
-                skill: None,
-            },
-            RuntimeModel {
-                route: route.into(),
-                injected: Some((client, context_window)),
-                models,
-                tool: None,
-                tools: HostTools::default().with_collaboration(),
-                // Injected previews have no host instruction or extension grant.
-                workspace_context: crate::execution::WorkspaceContext::Disabled,
-            },
-        )
-        .await
     }
 }
 
@@ -123,16 +61,21 @@ pub(super) async fn load_models(config: &AppConfig) -> Result<Arc<Models>, AshEr
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::database::{verify_layout, DatabaseError, LockedDirectory};
     use crate::{BotConfiguration, BotProfile, CreateBot};
+    use ash_core::ModelClient;
     use ash_core::{ModelRequest, ModelStream, ProtocolError, SessionId};
     use rusqlite::{Connection, OpenFlags};
-    use std::{fs, io::ErrorKind, path::Path};
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+    };
 
     struct UnusedModel;
 
     impl ModelClient for UnusedModel {
         fn stream(&self, _: ModelRequest) -> Result<ModelStream, ProtocolError> {
-            panic!("preview startup and project creation must not contact a model");
+            panic!("startup and project creation must not contact a model");
         }
     }
 
@@ -143,17 +86,12 @@ mod tests {
     }
 
     async fn start(path: PathBuf) -> Result<App, AshError> {
-        open(path, false).await
-    }
-
-    async fn open(path: PathBuf, resume: bool) -> Result<App, AshError> {
-        App::start_flat_preview(
-            path,
-            "fixture/text".into(),
-            Arc::new(UnusedModel),
-            ash_agent::DEFAULT_MAX_CONTEXT_TOKENS,
-            Arc::default(),
-            resume,
+        App::open(
+            AppConfig {
+                data_dir: path,
+                ..Default::default()
+            },
+            item_fixture_models(),
         )
         .await
     }
@@ -200,15 +138,14 @@ mod tests {
             scope.branch_id
         );
         assert!(matches!(
-            ash_migrate::LockedDirectory::acquire(&path),
-            Err(ash_migrate::InspectionError::InUse)
+            LockedDirectory::acquire(&path),
+            Err(DatabaseError::InUse)
         ));
-        assert!(!path.join(ash_migrate::FLAT_PREVIEW_DATABASE).exists());
         app.shutdown().await.unwrap();
         let db =
             Connection::open_with_flags(path.join("ash.sqlite3"), OpenFlags::SQLITE_OPEN_READ_ONLY)
                 .unwrap();
-        ash_migrate::verify_item_schema(&db).unwrap();
+        verify_layout(&db).unwrap();
         drop(db);
         fs::write(
             path.join("model.yaml"),
@@ -222,22 +159,36 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn item_host_refuses_preview_files_instead_of_starting_an_empty_database() {
-        let dir = tempfile::tempdir().unwrap();
-        let preview = dir.path().join(ash_migrate::FLAT_PREVIEW_DATABASE);
-        let db = Connection::open(&preview).unwrap();
-        ash_migrate::initialize_flat_preview(&db).unwrap();
-        drop(db);
-        let before = fs::read(&preview).unwrap();
-        let error = Store::open_item(dir.path().to_owned()).await.err().unwrap();
-        assert!(error.to_string().contains("contains a flat preview"));
-        assert!(!dir.path().join("ash.sqlite3").exists());
-        assert_eq!(fs::read(&preview).unwrap(), before);
-        let native = dir.path().join("ash.sqlite3");
-        fs::rename(preview, &native).unwrap();
-        let error = Store::open_item(dir.path().to_owned()).await.err().unwrap();
-        assert!(error.to_string().contains("unsupported database schema 13"));
-        assert_eq!(fs::read(native).unwrap(), before);
+    async fn refuses_incompatible_databases_before_recovery_without_rewriting_them() {
+        for version in [
+            0,
+            13,
+            47,
+            48,
+            49,
+            crate::SCHEMA_VERSION,
+            crate::SCHEMA_VERSION + 1,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("ash.sqlite3");
+            let db = Connection::open(&path).unwrap();
+            crate::storage::database::initialize(&db).unwrap();
+            db.pragma_update(None, "user_version", version).unwrap();
+            if version == crate::SCHEMA_VERSION {
+                db.execute("DROP TRIGGER sessions_no_reuse", []).unwrap();
+            }
+            drop(db);
+            let before = fs::read(&path).unwrap();
+            let error = start(dir.path().to_owned()).await.err().unwrap();
+            let reason = match version {
+                0 => "unversioned".to_owned(),
+                crate::SCHEMA_VERSION => "layout".to_owned(),
+                _ => format!("unsupported database schema {version}"),
+            };
+            assert!(error.to_string().contains(&reason), "{error}");
+            assert_eq!(fs::read(&path).unwrap(), before);
+            assert!(!dir.path().join("ash.sqlite3-wal").exists());
+        }
     }
 
     #[tokio::test]
@@ -348,7 +299,11 @@ mod tests {
         impl ModelClient for Reply {
             fn stream(&self, request: ModelRequest) -> Result<ModelStream, ProtocolError> {
                 assert_eq!(request.model.as_str(), self.0);
-                assert!(request.context.context_updates().is_empty());
+                assert!(request
+                    .context
+                    .context_updates()
+                    .iter()
+                    .all(|record| !record.text.contains("Private fixture instructions")));
                 let response = self.0;
                 let gate = self.1.clone();
                 Ok(Box::pin(
@@ -376,13 +331,14 @@ mod tests {
         })).unwrap()).unwrap()
             .with_client("fixture/old", Arc::new(Reply("old", None))).unwrap()
             .with_client("fixture/new", Arc::new(Reply("new", Some(gate.clone())))).unwrap());
-        let app = App::start_flat_preview(
-            parent.path().join("data"),
-            "fixture/old".into(),
-            models.clone(),
-            models.context_window("fixture/old").unwrap(),
+        let app = App::open_with_harness(
+            AppConfig {
+                data_dir: parent.path().join("data"),
+                model: Some("fixture/old".into()),
+                ..Default::default()
+            },
             models,
-            false,
+            Harness::custom(vec![], vec![]),
         )
         .await
         .unwrap();
@@ -481,18 +437,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn flat_preview_creates_a_private_candidate_database_and_keeps_committed_data() {
+    async fn concurrent_open_has_one_writer_and_preserves_committed_data() {
         let parent = fixture_parent();
         let data = parent.path().join("data");
         let workspace = parent.path().join("workspace");
         fs::create_dir(&workspace).unwrap();
         let (first, second) = tokio::join!(start(data.clone()), start(data.clone()));
         let app = match (first, second) {
-            (Ok(app), Err(AshError::Io(error))) | (Err(AshError::Io(error)), Ok(app)) => {
-                assert_eq!(error.kind(), ErrorKind::AlreadyExists);
-                app
-            }
-            _ => panic!("exactly one writer must create the preview directory"),
+            (Ok(app), Err(_)) | (Err(_), Ok(app)) => app,
+            _ => panic!("exactly one writer must acquire the directory"),
         };
         assert!(app
             .store
@@ -503,7 +456,7 @@ mod tests {
             .await
             .unwrap());
         let project = app
-            .create_project(workspace, Some("Preview".into()))
+            .create_project(workspace, Some("Project".into()))
             .await
             .unwrap();
         let bot_id = SessionId::new();
@@ -511,7 +464,7 @@ mod tests {
             .create_bot(CreateBot {
                 id: bot_id,
                 config: BotConfiguration {
-                    name: "Persistent preview bot".into(),
+                    name: "Persistent bot".into(),
                     model: None,
                     profile: BotProfile::builtin().unwrap(),
                     allowed_projects: vec![project.id],
@@ -520,16 +473,21 @@ mod tests {
             })
             .await
             .unwrap();
-        let expected_bot_directory = data.join("bots").join(bot_id.to_string()).join("workspace");
+        let expected_bot_directory = data
+            .canonicalize()
+            .unwrap()
+            .join("bots")
+            .join(bot_id.to_string())
+            .join("workspace");
         assert_eq!(bot.workspace.directory, expected_bot_directory);
         assert!(expected_bot_directory.is_dir());
         assert_eq!(
             app.bot(bot_id).await.unwrap().configuration.name,
-            "Persistent preview bot"
+            "Persistent bot"
         );
         app.shutdown().await.unwrap();
 
-        let database = data.join("flat-preview.sqlite3");
+        let database = data.join("ash.sqlite3");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -548,75 +506,18 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(name, "Preview");
-        ash_migrate::verify_flat_preview(&persisted).unwrap();
+        assert_eq!(name, "Project");
+        verify_layout(&persisted).unwrap();
         drop(persisted);
-        let resumed = open(data.clone(), true).await.unwrap();
+        let resumed = start(data.clone()).await.unwrap();
         assert!(
-            open(data, true).await.is_err(),
+            start(data).await.is_err(),
             "a second writer cannot resume the same directory"
         );
         assert_eq!(
             resumed.bot(bot_id).await.unwrap().configuration.name,
-            "Persistent preview bot"
+            "Persistent bot"
         );
         resumed.shutdown().await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn flat_preview_resume_rejects_an_incompatible_database_without_rewriting_it() {
-        let parent = fixture_parent();
-        let data = parent.path().join("data");
-        fs::create_dir(&data).unwrap();
-        let database = data.join("flat-preview.sqlite3");
-        let conn = Connection::open(&database).unwrap();
-        conn.execute_batch("CREATE TABLE unrelated (id INTEGER);")
-            .unwrap();
-        drop(conn);
-        let original = fs::read(&database).unwrap();
-        assert!(matches!(open(data, true).await, Err(AshError::Config(_))));
-        assert_eq!(fs::read(&database).unwrap(), original);
-    }
-
-    #[tokio::test]
-    async fn flat_preview_never_reuses_existing_paths_or_creates_parents() {
-        let parent = fixture_parent();
-        let dir = parent.path().join("existing-dir");
-        fs::create_dir(&dir).unwrap();
-        let file = parent.path().join("existing-file");
-        fs::write(&file, "original").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::symlink;
-            let link = parent.path().join("link");
-            let dangling = parent.path().join("dangling");
-            let missing = parent.path().join("missing-target");
-            symlink(&dir, &link).unwrap();
-            symlink(&missing, &dangling).unwrap();
-            assert!(
-                matches!(start(link).await, Err(AshError::Io(error)) if error.kind() == ErrorKind::AlreadyExists)
-            );
-            assert!(
-                matches!(start(dangling).await, Err(AshError::Io(error)) if error.kind() == ErrorKind::AlreadyExists)
-            );
-            assert!(!missing.exists());
-        }
-        assert!(
-            matches!(start(dir.clone()).await, Err(AshError::Io(error)) if error.kind() == ErrorKind::AlreadyExists)
-        );
-        assert!(
-            matches!(start(file.clone()).await, Err(AshError::Io(error)) if error.kind() == ErrorKind::AlreadyExists)
-        );
-        let missing_parent = parent.path().join("missing-parent");
-        assert!(
-            matches!(start(missing_parent.join("data")).await, Err(AshError::Io(error)) if error.kind() == ErrorKind::NotFound)
-        );
-        assert!(matches!(
-            start(PathBuf::from("relative-preview")).await,
-            Err(AshError::Config(_))
-        ));
-        assert_eq!(fs::read_dir(dir).unwrap().count(), 0);
-        assert_eq!(fs::read_to_string(file).unwrap(), "original");
-        assert!(!missing_parent.exists());
     }
 }

@@ -7,7 +7,6 @@ members = [
     "crates/ash-agent",
     "crates/ash-cli",
     "crates/ash-app",
-    "crates/ash-migrate",
     "crates/ash-web",
 ]
 
@@ -19,7 +18,6 @@ license = "MIT"
 [workspace.dependencies]
 # Internal
 ash-app = { path = "crates/ash-app" }
-ash-migrate = { path = "crates/ash-migrate" }
 ash-core = { path = "crates/ash-core" }
 ash-protocol = { path = "crates/ash-protocol" }
 ash-tools = { path = "crates/ash-tools" }
@@ -62,7 +60,7 @@ tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 
 # Infrastructure
-rusqlite = { version = "0.38", features = ["bundled", "backup"] }
+rusqlite = { version = "0.38", features = ["bundled"] }
 ts-rs = { version = "12", features = ["serde-json-impl", "uuid-impl"] }
 uuid = { version = "1.24.0", features = ["v4", "v5", "serde"] }
 chrono = { version = "0.4.45", features = ["serde"] }

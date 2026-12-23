@@ -49,9 +49,10 @@ fn has_project_archives(c: &Connection, project: ProjectId) -> Result<bool> {
 fn archived_page(c: &Connection, after: i64) -> Result<ArchivePage> {
     // Limit scanned rows, including hidden and unarchived ones. Only the numeric
     // scan position crosses the page boundary, never a hidden session ID.
+    let title = super::session_title!("r");
     let mut stmt = c
         .prepare_cached(&format!(
-            "SELECT r.rowid, r.id, r.project_id, r.title, r.name, r.revision,
+            "SELECT r.rowid, r.id, r.project_id, {title} AS title, r.name, r.revision,
             CASE WHEN {ARCHIVED_ROOT} AND {ORDINARY} THEN {MANAGED} ELSE 0 END AS visible
          FROM sessions r {ROOT_JOINS}
          WHERE r.rowid > ?1 ORDER BY r.rowid LIMIT ?2"
@@ -124,16 +125,13 @@ fn rows<'a>(
     #[cfg(test)]
     let started = std::time::Instant::now();
     let mut stmt=c.prepare_cached(&format!("SELECT {SESSION_FIELDS}, {FIELDS},
-        bot.session_id IS NOT NULL AS is_bot,
-        imported.child_id IS NOT NULL AS imported
+        bot.session_id IS NOT NULL AS is_bot
         FROM sessions s
         JOIN branches b ON b.session_id=s.id AND b.id=s.selected_branch_id
         JOIN sessions r ON r.id=s.root_id AND r.project_id=s.project_id
         {ROOT_JOINS}
-        LEFT JOIN imported_agent_creations imported ON imported.child_id=s.id AND imported.parent_id=r.id
         WHERE {filter} AND NOT s.archived AND NOT r.archived AND r.parent_id IS NULL AND r.root_id=r.id
-          AND ((s.id=r.id AND bw.bot_id=r.id AND bot.session_id=r.id
-                AND NOT EXISTS(SELECT 1 FROM bot_threads WHERE session_id=r.id))
+          AND ((s.id=r.id AND bw.bot_id=r.id AND bot.session_id=r.id)
             OR ({ORDINARY} AND NOT p.archived AND w.project_id=p.id AND {MANAGED}
                 AND (s.id=r.id OR NOT EXISTS(SELECT 1 FROM bots WHERE session_id=s.id))))")).map_err(db)?;
     let mut query = stmt.query(rusqlite::params_from_iter(value)).map_err(db)?;
@@ -422,7 +420,7 @@ fn stage_archive(
         return Ok(None);
     }
     if archived
-        && session_controls::members(tx, &[id])?
+        && session_controls::members(tx, id)?
             .into_iter()
             .any(|(member, active)| {
                 active || flags.is_stopping_scope(member, id) || has_running_tasks(member)
@@ -805,7 +803,7 @@ impl super::Store {
                     if root.revision != expected {
                         return Err(AppError::Conflict.into());
                     }
-                    let members = session_controls::members(&tx, &[id])?;
+                    let members = session_controls::members(&tx, id)?;
                     affected.extend(members.keys().copied().filter(|member| *member != id));
                     for (&member, &active) in &members {
                         if member != id && bots::bot_enabled(&tx, member)?.is_some() {
@@ -960,6 +958,78 @@ mod tests {
         fn stream(&self, _: ModelRequest) -> std::result::Result<ModelStream, ProtocolError> {
             panic!("the catalog test never starts a model")
         }
+    }
+
+    #[tokio::test]
+    async fn start_publishes_the_first_input_title_and_preserves_renames() {
+        use ash_core::{Input, InputMode, ItemId, ModelEvent, StopReason};
+
+        struct Done;
+        impl ModelClient for Done {
+            fn stream(&self, _: ModelRequest) -> std::result::Result<ModelStream, ProtocolError> {
+                Ok(Box::pin(futures::stream::iter([Ok(ModelEvent::Stop(
+                    StopReason::EndTurn,
+                ))])))
+            }
+        }
+        let (app, project) = crate::App::session_fixture(Arc::new(Done)).await.unwrap();
+        let mut catalog = app.open_catalog().await.unwrap().start_after_snapshot();
+        let id = SessionId::new();
+        let title = "会".repeat(100);
+        let branch = app
+            .start_session(
+                id,
+                project,
+                "fixture/text".into(),
+                ItemId::new(),
+                Input::user(format!("  {title}多余  ")),
+            )
+            .await
+            .unwrap();
+        let Some(Delivery::Batch(batch)) = catalog.recv().await else {
+            panic!("missing first catalog publication");
+        };
+        assert!(batch.events.iter().any(|event| matches!(event,
+            CatalogEvent::SessionsUpdated { sessions, .. }
+            if sessions.iter().any(|row| row.session.id == id && row.session.title.as_ref() == Some(&title)))));
+        app.drain(id).await.unwrap();
+        // A start receipt also identifies the first text when no title was stored.
+        app.store
+            .call(move |db| {
+                db.execute(
+                    "UPDATE sessions SET title=NULL WHERE id=?1",
+                    [id.to_string()],
+                )
+                .unwrap();
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            app.open_catalog().await.unwrap().snapshot().sessions[0]
+                .session
+                .title
+                .as_ref(),
+            Some(&title)
+        );
+        app.send(branch, ItemId::new(), "追问".into(), InputMode::Followup)
+            .await
+            .unwrap();
+        app.drain(id).await.unwrap();
+        let row = app.read_session(id).await.unwrap();
+        assert_eq!(row.session.title.as_ref(), Some(&title));
+        app.rename_session(id, "自定义".into(), row.session.revision)
+            .await
+            .unwrap();
+        app.send(branch, ItemId::new(), "下一条".into(), InputMode::Followup)
+            .await
+            .unwrap();
+        app.drain(id).await.unwrap();
+        assert_eq!(
+            app.read_session(id).await.unwrap().session.title.as_deref(),
+            Some("自定义")
+        );
+        app.shutdown().await.unwrap();
     }
 
     #[tokio::test]

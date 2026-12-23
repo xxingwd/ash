@@ -2,11 +2,10 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { launchBrowser } from './test-fixtures/browser.js';
 
-await test('flat project and board resource tabs require the current server capability', async () => {
+await test('flat project and board resource tabs load resources for the selected project', async () => {
   const { browser, page, serve } = await launchBrowser('src/main.tsx');
   try {
     const project = { id: 'project', directory: '/fixture', name: 'Fixture project', archived: false };
-    let authorized = false;
     let socket;
     const requests = [];
     const cursor = `${'a'.repeat(40)}:50`;
@@ -32,7 +31,7 @@ await test('flat project and board resource tabs require the current server capa
         const reply = (result) => current.send(JSON.stringify({ jsonrpc: '2.0', id: call.id, result }));
         switch (call.method) {
           case 'initialize':
-            return reply({ instance_id: 'fixture', protocol_version: 24, host_resources: authorized });
+            return reply({ instance_id: 'fixture', protocol_version: 25 });
           case 'model/list':
             return reply({ choices: [], current: '' });
           case 'watch/open':
@@ -46,7 +45,6 @@ await test('flat project and board resource tabs require the current server capa
       });
     });
     await page.route('https://flat.test/api/workspace/**', (route) => {
-      assert.equal(authorized, true);
       const url = new URL(route.request().url());
       assert.equal(url.searchParams.get('directory'), project.directory);
       requests.push(url.pathname);
@@ -93,11 +91,7 @@ await test('flat project and board resource tabs require the current server capa
     const debug = page.getByRole('tab', { name: '调试', exact: true });
     await page.goto('https://flat.test/');
     await info.waitFor();
-    assert.equal(await files.count(), 0);
-    assert.equal(await git.count(), 0);
     assert.deepEqual(requests, []);
-    authorized = true;
-    await page.goto('https://flat.test/');
     await files.click();
     await page.getByRole('treeitem', { name: 'notes.txt' }).click();
     await page.getByText('isolated file preview', { exact: true }).waitFor();
@@ -125,9 +119,17 @@ await test('flat project and board resource tabs require the current server capa
     await files.waitFor();
     await git.waitFor();
     assert.equal(await debug.count(), 0);
+    await files.click();
+    await page.getByRole('treeitem', { name: 'notes.txt' }).click();
+    const preview = page.getByText('isolated file preview', { exact: true });
+    const original = await preview.elementHandle();
+    const reads = requests.length;
+    project.name = 'Reconnected project';
     await socket.close();
-    await files.waitFor({ state: 'detached' });
-    await git.waitFor({ state: 'detached' });
+    await page.getByText(project.name, { exact: true }).first().waitFor();
+    await preview.waitFor();
+    assert.ok(await preview.evaluate((node, before) => node === before, original));
+    assert.equal(requests.length, reads);
   } finally {
     await browser.close();
   }

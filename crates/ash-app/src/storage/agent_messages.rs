@@ -60,8 +60,7 @@ impl Store {
                         .query_row(
                             "SELECT EXISTS(SELECT 1 FROM items
                         WHERE id=?1 AND session_id=?2 AND branch_id=?3)
-                        AND NOT EXISTS(SELECT 1 FROM flat_agent_creations WHERE input_item_id=?4)
-                        AND NOT EXISTS(SELECT 1 FROM imported_agent_creations WHERE input_item_id=?4)",
+                        AND NOT EXISTS(SELECT 1 FROM flat_agent_creations WHERE input_item_id=?4)",
                             params![
                                 source.item.to_string(),
                                 source.scope.session_id.to_string(),
@@ -74,9 +73,7 @@ impl Store {
                     if !matches {
                         return Err(AppError::Conflict.into());
                     }
-                    owners.load(&tx,target)?
-                        .publication
-                        .check_valid()?;
+                    owners.load(&tx, target)?.publication.check_valid()?;
                     return Ok(None);
                 }
                 let sender = get_session(&tx, source.scope.session_id)?;
@@ -97,19 +94,14 @@ impl Store {
                 {
                     return Err(AppError::Busy.into());
                 }
-                let source_owner=owners.load(&tx,source.scope)?;
+                let source_owner = owners.load(&tx, source.scope)?;
                 source_owner.publication.check_valid()?;
                 source_owner.check_scope(source.scope)?;
                 session::require_consumed_source(&tx, source.scope, source.item)?;
-                owners.load(&tx,target)?
-                    .stage_agent_message(
-                        &tx,
-                        target,
-                        input_item,
-                        &input,
-                        source,
-                        mode,
-                    ).map(Some)
+                owners
+                    .load(&tx, target)?
+                    .stage_agent_message(&tx, target, input_item, &input, source, mode)
+                    .map(Some)
             })();
             let publication = commit_staged(tx, staged).inspect_err(|error| {
                 if matches!(error, AshError::App(AppError::OutcomeUnknown)) {
@@ -119,12 +111,15 @@ impl Store {
                 }
             })?;
             if let Some((publication, should_wake)) = publication {
-                owners.active
+                owners
+                    .active
                     .get_mut(&target.session_id)
                     .ok_or(AppError::StorageUnavailable)?
                     .publication
                     .publish(publication);
-                if should_wake { wake.ready.notify_one(); }
+                if should_wake {
+                    wake.ready.notify_one();
+                }
             }
             Ok(())
         })

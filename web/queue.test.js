@@ -30,7 +30,6 @@ await test('queue paging ignores stale revisions and withdrawal preserves a sepa
     const entries = Array.from({ length: 21 }, (_, i) => ({
       id: `pending-${i}`,
       source: { kind: 'user' },
-      reply_to: null,
       mode: 'followup',
       submission: {
         original_branch_id: scope.branch_id,
@@ -78,7 +77,7 @@ await test('queue paging ignores stale revisions and withdrawal preserves a sepa
         const reply = (result) => socket.send(JSON.stringify({ jsonrpc: '2.0', id: call.id, result }));
         switch (call.method) {
           case 'initialize':
-            return reply({ protocol_version: 24, instance_id: 'queue-fixture' });
+            return reply({ protocol_version: 25, instance_id: 'queue-fixture' });
           case 'watch/open':
             assert.deepEqual(call.params, { kind: 'session', ...scope });
             return reply({
@@ -165,6 +164,7 @@ await test('queue paging ignores stale revisions and withdrawal preserves a sepa
     assert.ok(await node.evaluate((n) => n.isConnected));
     await first.getByRole('button', { name: '撤回排队消息' }).click();
     const finish = await withdrawal.promise;
+    assert.equal(await page.getByRole('button', { name: '确认上次撤回' }).count(), 0);
     notify(
       { type: 'queue.updated', queue: current('9007199254740994', entries.slice(1)) },
       { type: 'session.updated', session: { ...session, queued: 20 }, revision: '2' },
@@ -181,6 +181,8 @@ await test('queue paging ignores stale revisions and withdrawal preserves a sepa
       () => document.querySelector('textarea').value === 'Queued 0\nFull original text',
     );
     await page.getByRole('button', { name: '移除 notes.txt' }).waitFor();
+    await page.waitForFunction(() => document.activeElement === document.querySelector('.composer textarea'));
+    assert.equal(await page.locator('.composer .notice').count(), 0);
     await input.press('Enter');
     await page.waitForFunction(() => document.querySelector('textarea').value === '');
     assert.equal(requests.filter((r) => r.method === 'session/withdraw').length, 1);

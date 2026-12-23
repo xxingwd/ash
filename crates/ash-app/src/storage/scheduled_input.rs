@@ -50,7 +50,7 @@ impl SessionOwner {
             return Err(AppError::Conflict.into());
         }
         let input = Input::user(text);
-        validate_input_size(&input, model_history::MAX_PREFIX_BYTES)?;
+        validate_input_size(&input)?;
         let source = InputSource::ScheduledTask {
             schedule_id,
             scheduled_at,

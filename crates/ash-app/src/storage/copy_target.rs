@@ -125,7 +125,7 @@ impl Span {
         let TextBody::Assistant {
             text,
             incomplete: false,
-        } = model_history::text_body(row, 1, model_history::MAX_PREFIX_BYTES)?
+        } = model_history::text_body(row, 1)?
         else {
             return Err(db("invalid flat copy candidate"));
         };
@@ -212,7 +212,7 @@ pub(super) fn message_detail(row: &rusqlite::Row<'_>) -> Result<Option<MessageDe
         .map_err(db)?;
     // JSON can use six bytes for one escaped byte. Use the Store's existing
     // message body budget before decoding the preview as well as the body.
-    if raw.len() > 6 * model_history::MAX_PREFIX_BYTES {
+    if raw.len() > 6 * MAX_INPUT_BYTES {
         return Err(AppError::PayloadTooLarge.into());
     }
     let (prefix, incomplete) = match serde_json::from_str(raw).map_err(db)? {
@@ -252,7 +252,7 @@ pub(super) fn message_detail(row: &rusqlite::Row<'_>) -> Result<Option<MessageDe
             if !truncated {
                 return Ok(None);
             }
-            let (_, saved, slots) = model_history::text_body(row, 0, MAX_INPUT_BYTES)?
+            let (_, saved, slots) = model_history::text_body(row, 0)?
                 .into_input()
                 .ok_or_else(|| db("input preview does not match message body"))?;
             if saved != submission || slots.len() != content.len() {
@@ -294,11 +294,11 @@ pub(super) fn message_detail(row: &rusqlite::Row<'_>) -> Result<Option<MessageDe
     let TextBody::Assistant {
         text,
         incomplete: stored_incomplete,
-    } = model_history::text_body(row, 0, model_history::MAX_PREFIX_BYTES)?
+    } = model_history::text_body(row, 0)?
     else {
         return Err(db("truncated assistant preview has no assistant body"));
     };
-    if text.len() > model_history::MAX_PREFIX_BYTES {
+    if text.len() > MAX_INPUT_BYTES {
         return Err(AppError::PayloadTooLarge.into());
     }
     if incomplete != stored_incomplete || !text.starts_with(&prefix) || text.len() <= prefix.len() {

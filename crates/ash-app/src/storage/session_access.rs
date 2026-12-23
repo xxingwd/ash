@@ -78,9 +78,8 @@ pub(super) const ROOT_JOINS: &str = "
 pub(super) const ORDINARY: &str = "bw.project_id IS NULL AND bot.session_id IS NULL";
 pub(super) const MANAGED: &str = "NOT EXISTS(
     SELECT 1 FROM sessions child WHERE child.root_id=r.id AND child.id<>r.id AND (
-        child.parent_id IS NOT r.id OR (
-        NOT EXISTS(SELECT 1 FROM flat_agent_creations a WHERE a.child_id=child.id AND a.parent_id=r.id)
-        AND NOT EXISTS(SELECT 1 FROM imported_agent_creations a WHERE a.child_id=child.id AND a.parent_id=r.id))))";
+        child.parent_id IS NOT r.id OR
+        NOT EXISTS(SELECT 1 FROM flat_agent_creations a WHERE a.child_id=child.id AND a.parent_id=r.id)))";
 
 // Archive and restore also need this check regardless of the archived bit.
 pub(super) fn ordinary_root(c: &Connection, session: &Session) -> Result<bool> {
@@ -290,7 +289,7 @@ impl Store {
                                 params![id.to_string(), project.to_string(), requested_model, target.branch_id.to_string(), item.to_string()]).map_err(db)?;
                         }
                         let owner = SessionOwner::boot_in(&tx, target, true)?;
-                        let row = session::summary::current(&tx, None, proposed, false)?;
+                        let row = session::summary::stored(&tx, id)?;
                         Ok((target, Some((owner, row))))
                     }
                     Err(error) => Err(error),

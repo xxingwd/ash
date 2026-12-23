@@ -1,10 +1,10 @@
-use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, path::PathBuf, time::Duration};
 
 use ash_app::{ExtensionConfiguration, ModelConfiguration, ModelDefinition};
 use ash_protocol::Protocol;
 use axum::{
-    extract::{FromRequestParts, Query},
-    http::{request::Parts, StatusCode},
+    extract::{Query, State},
+    http::StatusCode,
     routing::{get, post},
     Json, Router,
 };
@@ -12,7 +12,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::{ApiError, WebState};
 
-/// Register server-owned configuration routes only on an operator-authorized router.
 pub(super) fn routes(router: Router<WebState>) -> Router<WebState> {
     router
         .route("/api/settings/models", get(models).put(save_models))
@@ -23,21 +22,6 @@ pub(super) fn routes(router: Router<WebState>) -> Router<WebState> {
         )
         .route("/api/settings/skills", get(skills).post(install_skills))
         .route("/api/settings/skills/reload", post(reload_skills))
-}
-
-pub(super) struct SettingsHost(Arc<ash_app::App>);
-
-impl FromRequestParts<WebState> for SettingsHost {
-    type Rejection = ApiError;
-
-    async fn from_request_parts(_: &mut Parts, state: &WebState) -> Result<Self, ApiError> {
-        if !state.app.settings_enabled() {
-            return Err(ApiError::Unavailable(
-                "settings require a configured flat host".into(),
-            ));
-        }
-        Ok(Self(state.app.clone()))
-    }
 }
 
 #[derive(Serialize)]
@@ -59,7 +43,7 @@ pub(super) struct ProviderResponse {
 }
 
 pub(super) async fn models(
-    SettingsHost(app): SettingsHost,
+    State(WebState { app, .. }): State<WebState>,
 ) -> Result<Json<BTreeMap<String, ProviderResponse>>, ApiError> {
     let config = app
         .model_configuration()
@@ -83,7 +67,7 @@ pub(super) async fn models(
 }
 
 pub(super) async fn save_models(
-    SettingsHost(app): SettingsHost,
+    State(WebState { app, .. }): State<WebState>,
     Json(config): Json<ModelConfiguration>,
 ) -> Result<StatusCode, ApiError> {
     app.save_model_configuration(config).await?;
@@ -91,7 +75,7 @@ pub(super) async fn save_models(
 }
 
 pub(super) async fn extensions(
-    SettingsHost(app): SettingsHost,
+    State(WebState { app, .. }): State<WebState>,
 ) -> Result<Json<ExtensionConfiguration>, ApiError> {
     Ok(Json(
         app.extension_configuration()
@@ -101,7 +85,7 @@ pub(super) async fn extensions(
 }
 
 pub(super) async fn save_extensions(
-    SettingsHost(app): SettingsHost,
+    State(WebState { app, .. }): State<WebState>,
     Json(config): Json<ExtensionConfiguration>,
 ) -> Result<StatusCode, ApiError> {
     app.save_extension_configuration(config).await?;
@@ -119,7 +103,6 @@ pub(super) struct SkillResponse {
 }
 
 pub(super) async fn skills(
-    _host: SettingsHost,
     Query(query): Query<SkillQuery>,
 ) -> Result<Json<Vec<SkillResponse>>, ApiError> {
     let directory = query
@@ -148,7 +131,7 @@ pub(super) struct InstallSkillRequest {
 }
 
 pub(super) async fn install_skills(
-    SettingsHost(app): SettingsHost,
+    State(WebState { app, .. }): State<WebState>,
     Json(request): Json<InstallSkillRequest>,
 ) -> Result<Json<ash_app::SkillInstallation>, ApiError> {
     app.install_skills(&request.url, request.directory)
@@ -157,7 +140,9 @@ pub(super) async fn install_skills(
         .map_err(|error| ApiError::BadRequest(error.to_string()))
 }
 
-pub(super) async fn reload_skills(SettingsHost(app): SettingsHost) -> Result<StatusCode, ApiError> {
+pub(super) async fn reload_skills(
+    State(WebState { app, .. }): State<WebState>,
+) -> Result<StatusCode, ApiError> {
     app.reload_skills().await.map_err(ApiError::from)?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -184,7 +169,7 @@ struct ModelPage {
 }
 
 pub(super) async fn discover(
-    SettingsHost(app): SettingsHost,
+    State(WebState { app, .. }): State<WebState>,
     Json(request): Json<DiscoverRequest>,
 ) -> Result<Json<Vec<RemoteModel>>, ApiError> {
     let protocol = request.protocol;
@@ -274,14 +259,12 @@ mod tests {
     use ash_app::{App, AppConfig};
     use axum::{
         body::{to_bytes, Body, Bytes},
-        extract::State,
         http::{header, HeaderMap, Method, Request, Uri},
         response::Response,
     };
     use serde_json::{json, Value};
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
     use tokio::{io::AsyncWriteExt, net::TcpListener, task::JoinHandle};
-    use tokio_util::sync::CancellationToken;
     use tower::ServiceExt;
 
     async fn serve_git_http(root: std::path::PathBuf) -> (std::net::SocketAddr, JoinHandle<()>) {
@@ -408,7 +391,6 @@ mod tests {
                 Request::builder()
                     .method(method)
                     .uri(path)
-                    .header(header::AUTHORIZATION, "Bearer settings-fixture")
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(value.to_string()))
                     .unwrap(),
@@ -431,13 +413,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn authenticated_host_discovers_models_with_the_saved_provider_key() {
+    async fn discovers_models_with_the_saved_provider_key() {
         let fixture = tempfile::tempdir().unwrap();
         let data = fixture.path().join("data");
-        let dist = fixture.path().join("dist");
         std::fs::create_dir(&data).unwrap();
-        std::fs::create_dir(&dist).unwrap();
-        std::fs::write(dist.join("index.html"), "settings fixture").unwrap();
         std::fs::write(
             data.join("model.yaml"),
             json!({"providers":{"fixture":{"api_key":"saved-fixture-key","models":{"model":{"protocol":"openai"}}}}})
@@ -445,27 +424,14 @@ mod tests {
         )
         .unwrap();
         let app = Arc::new(
-            App::start_flat_host(
-                AppConfig {
-                    data_dir: data,
-                    ..Default::default()
-                },
-                false,
-            )
+            App::load(AppConfig {
+                data_dir: data,
+                ..Default::default()
+            })
             .await
             .unwrap(),
         );
-        let router = crate::authenticated_model_router(
-            app.clone(),
-            &dist,
-            CancellationToken::new(),
-            |headers| {
-                headers
-                    .get(header::AUTHORIZATION)
-                    .is_some_and(|authorization| authorization == "Bearer settings-fixture")
-            },
-        )
-        .unwrap();
+        let router = crate::router(app.clone());
         let remote = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = remote.local_addr().unwrap();
         let authorization = Arc::new(Mutex::new(None));
@@ -510,13 +476,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn authenticated_host_installs_skills_from_a_local_http_repository() {
+    async fn installs_skills_from_a_local_http_repository() {
         let fixture = tempfile::tempdir().unwrap();
         let data = fixture.path().join("data");
-        let dist = fixture.path().join("dist");
         std::fs::create_dir(&data).unwrap();
-        std::fs::create_dir(&dist).unwrap();
-        std::fs::write(dist.join("index.html"), "settings fixture").unwrap();
         std::fs::write(
             data.join("model.yaml"),
             json!({"providers":{"fixture":{"api_key":"fake-test-key","models":{"model":{"protocol":"openai"}}}}})
@@ -524,27 +487,14 @@ mod tests {
         )
         .unwrap();
         let app = Arc::new(
-            App::start_flat_host(
-                AppConfig {
-                    data_dir: data,
-                    ..Default::default()
-                },
-                false,
-            )
+            App::load(AppConfig {
+                data_dir: data,
+                ..Default::default()
+            })
             .await
             .unwrap(),
         );
-        let router = crate::authenticated_model_router(
-            app.clone(),
-            &dist,
-            CancellationToken::new(),
-            |headers| {
-                headers
-                    .get(header::AUTHORIZATION)
-                    .is_some_and(|authorization| authorization == "Bearer settings-fixture")
-            },
-        )
-        .unwrap();
+        let router = crate::router(app.clone());
         let project = fixture.path().join("project");
         std::fs::create_dir(&project).unwrap();
         let http_root = fixture.path().join("http");
@@ -615,31 +565,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn authenticated_settings_persist_and_reload_from_the_configured_directory() {
+    async fn settings_persist_and_reload_from_the_configured_directory() {
         let fixture = tempfile::tempdir().unwrap();
         let data = fixture.path().join("data");
-        let dist = fixture.path().join("dist");
         std::fs::create_dir(&data).unwrap();
-        std::fs::create_dir(&dist).unwrap();
-        std::fs::write(dist.join("index.html"), "settings fixture").unwrap();
         let mut model_config = json!({"providers":{"fixture":{"api_key":"fake-test-key","models":{"first":{"protocol":"openai"},"second":{"protocol":"openai"}}}}});
         std::fs::write(data.join("model.yaml"), model_config.to_string()).unwrap();
         let config = AppConfig {
             data_dir: data.clone(),
             ..Default::default()
         };
-        let app = Arc::new(App::start_flat_host(config.clone(), false).await.unwrap());
-        let router = crate::authenticated_model_router(
-            app.clone(),
-            &dist,
-            CancellationToken::new(),
-            |headers| {
-                headers
-                    .get(header::AUTHORIZATION)
-                    .is_some_and(|authorization| authorization == "Bearer settings-fixture")
-            },
-        )
-        .unwrap();
+        let app = Arc::new(App::load(config.clone()).await.unwrap());
+        let router = crate::router(app.clone());
         let (status, providers) =
             request(&router, Method::GET, "/api/settings/models", Value::Null).await;
         assert_eq!(status, StatusCode::OK);
@@ -729,7 +666,7 @@ mod tests {
             StatusCode::NO_CONTENT
         );
         app.shutdown().await.unwrap();
-        let resumed = App::start_flat_host(config, true).await.unwrap();
+        let resumed = App::load(config).await.unwrap();
         let defaults = resumed.model_defaults().await.unwrap();
         assert_eq!(defaults.model, "fixture/second");
         assert_eq!(defaults.child_model.as_deref(), Some("fixture/first"));

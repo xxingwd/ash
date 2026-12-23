@@ -201,7 +201,7 @@ pub(super) fn submitted_input(
             ],
             |r| {
                 Ok((
-                    model_history::text_body(r, 0, MAX_INPUT_BYTES),
+                    model_history::text_body(r, 0),
                     r.get::<_, bool>(1)?,
                     r.get::<_, Option<i64>>(2)?,
                 ))

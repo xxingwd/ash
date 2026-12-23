@@ -5,19 +5,14 @@ use std::path::{Path, PathBuf};
 
 pub(super) struct WorkspacePath {
     pub directory: PathBuf,
-    root: Option<PathBuf>,
+    root: PathBuf,
     bot: String,
 }
 
 impl WorkspacePath {
-    pub(super) fn new(root: Option<PathBuf>, bot: SessionId) -> Self {
+    pub(super) fn new(root: PathBuf, bot: SessionId) -> Self {
         let bot = bot.to_string();
-        let directory = root
-            .as_deref()
-            .unwrap_or_else(|| Path::new(""))
-            .join("bots")
-            .join(&bot)
-            .join("workspace");
+        let directory = root.join("bots").join(&bot).join("workspace");
         Self {
             directory,
             root,
@@ -26,10 +21,7 @@ impl WorkspacePath {
     }
 
     pub(super) fn provision(&self) -> io::Result<()> {
-        if let Some(root) = &self.root {
-            provision(root, &self.bot)?;
-        }
-        Ok(())
+        provision(&self.root, &self.bot)
     }
 }
 
@@ -80,7 +72,7 @@ mod tests {
     fn bot_workspace_provision_is_idempotent_inside_the_supplied_root() {
         let root = tempfile::tempdir().unwrap();
         let bot = SessionId::new();
-        let path = WorkspacePath::new(Some(root.path().canonicalize().unwrap()), bot);
+        let path = WorkspacePath::new(root.path().canonicalize().unwrap(), bot);
         path.provision().unwrap();
         path.provision().unwrap();
         assert!(path.directory.is_dir());
@@ -95,7 +87,7 @@ mod tests {
         std::fs::create_dir(&target).unwrap();
         std::os::unix::fs::symlink(&target, canonical_root.join("bots")).unwrap();
         let bot = SessionId::new();
-        let path = WorkspacePath::new(Some(canonical_root), bot);
+        let path = WorkspacePath::new(canonical_root, bot);
         assert!(path.provision().is_err());
         assert!(!target.join(bot.to_string()).exists());
     }

@@ -32,17 +32,11 @@ const catalogEvents = (page) => {
 };
 
 const watchErrors = (page, errors) => {
-  const unavailableSettings = new Set([
-    '/api/settings/models',
-    '/api/settings/extensions',
-    '/api/settings/skills',
-  ]);
   page.on('pageerror', (error) => errors.push(error.message));
   page.on('response', (response) => {
     const status = response.status();
     if (status < 400) return;
     const path = new URL(response.url()).pathname;
-    if (status === 503 && unavailableSettings.has(path)) return;
     if (status === 404 && path === '/favicon.ico') return;
     errors.push(`${status} ${path}`);
   });

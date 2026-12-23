@@ -11,12 +11,12 @@ crash-test-fixture = []
 
 [dependencies]
 ash-core.workspace = true
-ash-migrate.workspace = true
 uuid.workspace = true
 ash-agent.workspace = true
 ash-protocol.workspace = true
 ash-tools.workspace = true
 anyhow.workspace = true
+thiserror.workspace = true
 futures.workspace = true
 parking_lot = "0.12"
 alacritty_terminal = { version = "0.26.0", default-features = false }

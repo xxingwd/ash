@@ -16,13 +16,15 @@ pub(super) fn read(
     project: ProjectId,
     flags: &LiveControl,
 ) -> Result<Vec<Arc<SessionSummary>>> {
-    let mut stmt=c.prepare_cached(&format!("SELECT {SESSION_FIELDS}, {FIELDS}, imported.child_id IS NOT NULL AS imported
+    let mut stmt = c
+        .prepare_cached(&format!(
+            "SELECT {SESSION_FIELDS}, {FIELDS}
         FROM sessions s JOIN branches b ON b.id=s.selected_branch_id AND b.session_id=s.id
-        LEFT JOIN imported_agent_creations imported ON imported.child_id=s.id AND imported.parent_id=?1
         WHERE s.root_id=?1 AND s.project_id=?2 AND NOT s.archived
-        AND NOT EXISTS(SELECT 1 FROM bot_threads WHERE owner_id=?1)
         AND (s.id=?1 OR NOT EXISTS(SELECT 1 FROM bots WHERE session_id=s.id))
-        ORDER BY s.created_at,s.id")).map_err(db)?;
+        ORDER BY s.created_at,s.id"
+        ))
+        .map_err(db)?;
     let mut query = stmt
         .query([root.to_string(), project.to_string()])
         .map_err(db)?;

@@ -35,7 +35,7 @@ pub fn tool(working_dir: Arc<Workspace>) -> Result<Arc<dyn Tool>, ToolError> {
     define_tool_with_options(
         "edit",
         "Edit one existing regular UTF-8 file using exact text replacements. Read the file first. Do not run an edit concurrently with other reads or writes of the same file. If any replacement fails, no changes are written; reread before retrying.",
-        ash_core::ToolOptions { preview, ..Default::default() },
+        ash_core::ToolOptions::with_preview(preview),
         move |ctx, args: EditArgs| {
             let working_dir = Arc::clone(&working_dir);
             let deadline = ctx.require_deadline();
@@ -319,6 +319,13 @@ mod tests {
                 .unwrap();
             tool.finish_preview(&mut preview, &output);
             assert_eq!(preview.changes, Some(expected));
+            assert_eq!(
+                preview.summary(),
+                format!(
+                    "stats.txt · +{} −{}",
+                    expected.additions, expected.deletions
+                )
+            );
             assert!(matches!(
                 preview.resource,
                 Some(ash_core::ToolResource::Edit { .. })

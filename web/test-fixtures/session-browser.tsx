@@ -7,7 +7,6 @@ import { followup, submitMessage } from '../src/session-submission';
 import { RpcClient } from '../src/rpc-client';
 import { bindSession } from '../src/session-client';
 import { SessionTranscript } from '../src/components/session-transcript';
-import { readingFor } from '../src/pane-state';
 import { createWorkspace } from '../src/panels';
 import { WorkspaceContext } from '../src/workspace-context';
 import '../src/styles.css';
@@ -61,7 +60,7 @@ async function discover() {
     unsubscribe();
   }
 }
-const reading = readingFor('primary', 'flat-fixture');
+const inputReading = new Map<string, { top: number }>();
 const png =
   config?.png ??
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a1V0AAAAASUVORK5CYII=';
@@ -128,23 +127,19 @@ function TranscriptFixture() {
                 .join(',')}
             </output>
             <SessionTranscript
-              inputReading={reading.inputs}
+              inputReading={inputReading}
               rows={session.rows}
               coverage={session.coverage}
               running={() => session.state()?.tail_closed === false}
               message={session.message}
+              input={session.input}
               copy={session}
               reasoning={session.reasoning}
               tool={session.tool}
-              hostResources={rpc.hostResources()}
               directory={directory}
               summary={session.summary}
               sessionId={row.id}
               agentName={(id) => session.state()?.members.find((member) => member.id === id)?.name}
-              isDirectChild={(id) =>
-                session.state()?.members.some((member) => member.id === id && member.parent_id === row.id) ??
-                false
-              }
             />
           </>
         )}

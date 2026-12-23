@@ -14,7 +14,6 @@ const input = {
   source: { kind: 'user' },
   content: [{ kind: 'text', text: 'hello', truncated: false }],
   submission: { original_branch_id: 'branch', original_mode: 'followup', queue_order: '1', created_at: date },
-  reply_to: null,
 } as const;
 const emptyQueue = { paused: false, total: 0, version: '2', next: null, entries: [] } as const;
 const summary = {
@@ -134,14 +133,7 @@ it.each([
       result: { kind: 'failed', text: 'Model unavailable', truncated: false },
     },
   ],
-  ['steer', { kind: 'agent', source: { kind: 'item', target: { session_id: 'parent', item_id: 'call' } } }],
-  [
-    'steer',
-    {
-      kind: 'agent',
-      source: { kind: 'item', target: { session_id: 'parent', item_id: 'call', content_index: 0 } },
-    },
-  ],
+  ['steer', { kind: 'agent', session_id: 'parent', item_id: 'call' }],
 ] as const)(
   'preserves the trusted source and %s submission when a queued input enters the transcript',
   (mode, source) => {
@@ -252,7 +244,6 @@ const reply = (text: string) =>
     source: { kind: 'assistant' },
     content: [{ kind: 'text', text, truncated: false }],
     submission: null,
-    reply_to: null,
   }) as const;
 
 it('appends at UTF-8 byte offsets and completes the same Item row', () => {
@@ -320,7 +311,6 @@ it('prepends recent history at its original cut without replacing the mounted ru
       phase: 'finished',
       preview: '',
       resource: null,
-      waiting_for_agent: false,
     }) as const;
   const watch = session.installSnapshot(snapshot({ history_head: '9', tail_closed: false }));
   expect(watch.historyRequest()).toEqual({ ...scope, through: '9' });
@@ -606,7 +596,6 @@ it('preserves a tool row across progress, confirmation and reconnect without sea
     phase: 'preparing',
     preview: 'waiting',
     resource: null,
-    waiting_for_agent: false,
   } as const;
   const watch = session.installSnapshot(snapshot({ tail_closed: false }));
   expect(watch.apply({ watch_id: '1', seq: '1', events: [{ type: 'tool.started', item: tool }] })).toBe(
@@ -623,8 +612,6 @@ it('preserves a tool row across progress, confirmation and reconnect without sea
           item_id: tool.id,
           phase: 'running',
           preview: 'new preview',
-          resource: null,
-          waiting_for_agent: false,
         },
       ],
     }),
@@ -651,7 +638,6 @@ it('does not join sparse tool rows across a missing page or seal at its edge', (
     phase: 'finished',
     preview: 'older',
     resource: null,
-    waiting_for_agent: false,
   } as const;
   const newer = {
     ...older,
@@ -725,7 +711,6 @@ it('seals before a break marker on a tool or reasoning Item', () => {
     phase: 'finished',
     preview: 'done',
     resource: null,
-    waiting_for_agent: false,
   } as const;
   const next = { ...tool, id: 'next', position: '5', call_id: 'next', break_before: true } as const;
   const reason = {
@@ -793,7 +778,7 @@ const workspaceContext = {
   kind: 'context',
   id: 'workspace',
   position: '2',
-  text: 'Workspace label updated',
+  text: '项目指令已更新',
 } as const;
 
 it('keeps a committed Context once by ID across replay and fixed-cut reconnect', () => {
@@ -853,7 +838,6 @@ it('shows missing statistics only when the loaded facts warrant them', () => {
         phase,
         preview: './claimed-target',
         resource: null,
-        waiting_for_agent: false,
       },
     }) as const;
   const labels = () =>
@@ -891,7 +875,6 @@ it.each([true, false])(
       phase: 'finished',
       preview: 'Add two integers',
       resource: null,
-      waiting_for_agent: false,
     } as const;
     const item = boundary ? { ...workspaceContext, break_before: true as const } : workspaceContext;
     expect(
@@ -923,6 +906,100 @@ it.each([true, false])(
   },
 );
 
+it('keeps agent handoffs and their work together until an external input or a gap', () => {
+  const session = createSessionState(scope);
+  const watch = session.installSnapshot(snapshot({ history_head: '9', tail_closed: false }));
+  const agent = {
+    ...input,
+    kind: 'message',
+    id: 'agent',
+    position: '2',
+    source: { kind: 'agent', session_id: 'peer', item_id: 'source' },
+  } as const;
+  const report = {
+    ...agent,
+    id: 'report',
+    position: '5',
+    break_before: true,
+    source: {
+      kind: 'agent_finished',
+      session_id: 'child',
+      execution_id: 'run',
+      result: { kind: 'cancelled' },
+    },
+  } as const;
+  const tool = {
+    kind: 'tool',
+    id: 'tool',
+    position: '3',
+    name: 'read',
+    phase: 'finished',
+    call_id: 'read',
+    preview: 'file',
+    resource: null,
+  } as const;
+  const items = [
+    { ...input, kind: 'message', position: '1' },
+    agent,
+    tool,
+    reply('intermediate'),
+    report,
+    { ...tool, id: 'next-tool', position: '6' },
+    { ...reply('final'), id: 'final', position: '7' },
+    {
+      ...input,
+      id: 'timer',
+      kind: 'message',
+      position: '8',
+      break_before: true,
+      source: { kind: 'scheduled_task', schedule_id: 'timer', scheduled_at: '1796601600000' },
+    },
+    { ...agent, id: 'last', position: '9' },
+  ] as const;
+  expect(
+    watch.installHistory(watch.historyRequest()!, {
+      items,
+      more: false,
+      through: '9',
+      elapsed_before: [
+        ['5', 42000],
+        ['8', 2000],
+      ],
+    }),
+  ).toBe('applied');
+  const coverage = { ...session.coverage(), closedTails: [4n], elapsedAt: new Map([[4n, 42000]]) };
+  const previous = processGroups(session.rows().slice(0, 4), coverage, false);
+  expect(previous.entries.at(-1)?.key).toBe('item:reply');
+  const live = processGroups(session.rows().slice(0, 6), coverage, true, previous.groups);
+  expect(live.entries.map((entry) => entry.key)).toEqual(['item:input', 'process:agent']);
+  expect(live.groups.get('agent')?.running).toBe(true);
+  const layout = processGroups(session.rows(), coverage, true, live.groups);
+  expect(layout.entries.map((entry) => entry.key)).toEqual([
+    'item:input',
+    'process:agent',
+    'item:final',
+    'item:timer',
+    'process:last',
+  ]);
+  const first = layout.groups.get('agent')!;
+  expect(first.members.map((row) => row.id)).toEqual(['agent', 'tool', 'reply', 'report', 'next-tool']);
+  expect(processLabels(first)).toEqual(['2 条协作消息', '2 次工具调用', '耗时 44s']);
+  expect(layout.groups.get('last')?.running).toBe(true);
+  const divided = processGroups(
+    session.rows(),
+    {
+      ranges: [
+        [0n, 4n],
+        [5n, 9n],
+      ],
+      closedTails: [],
+    },
+    true,
+  );
+  expect(divided.entries.map((entry) => entry.key)).toContain('item:reply');
+  expect(divided.groups.get('report')?.members.map((row) => row.id)).toEqual(['report', 'next-tool']);
+});
+
 it('projects the same stored duration after live completion, cold open, and historical paging', () => {
   const tool = {
     kind: 'tool',
@@ -933,7 +1010,6 @@ it('projects the same stored duration after live completion, cold open, and hist
     phase: 'finished',
     preview: '',
     resource: null,
-    waiting_for_agent: false,
   } as const;
   const live = createSessionState(scope);
   const watch = live.installSnapshot(snapshot({ tail_closed: false }));

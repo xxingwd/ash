@@ -1,3 +1,4 @@
+import { sessionLabel } from '../store';
 import { Button } from '@kobalte/core/button';
 import { createEffect, createMemo, createSignal, For, on, onCleanup, Show } from 'solid-js';
 import { errorDetails } from '../api';
@@ -20,7 +21,6 @@ type ArchivedSession = {
 type ArchivePage = { sessions: ArchivedSession[]; next: string | null };
 type ArchiveList = ArchivePage & { pages: number };
 
-const title = (row: ArchivedSession) => row.title || row.name || '新会话';
 const dialog = () => document.getElementById('settings-dialog') ?? undefined;
 const focusSettings = () => document.getElementById('close-settings')?.focus({ preventScroll: true });
 
@@ -232,7 +232,7 @@ export function ArchivedSessionsSettings(props: {
               return (
                 <ArchivedSessionRow
                   id={id}
-                  title={title(row())}
+                  title={sessionLabel(row())}
                   project={name()}
                   directory={project()?.directory}
                 >
@@ -294,7 +294,7 @@ export function ArchivedSessionsSettings(props: {
         }}
         onSubmit={(event) => void deleteSession(event)}
       >
-        永久删除“{target() && title(target()!)}”？会话及其子 Agent 的记录将被删除，无法恢复。
+        永久删除“{target() && sessionLabel(target()!)}”？会话及其子 Agent 的记录将被删除，无法恢复。
       </ConfirmDialog>
     </div>
   );

@@ -1,7 +1,7 @@
 use crate::{ModelItem, ToolCall, ToolOutput};
 use serde::{Deserialize, Serialize};
 
-use crate::{ItemBody, ItemId, ItemSummary, MessageContent, MessageSource, PartId};
+use crate::{ItemBody, ItemId, ItemSummary, MessageContent, PartId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -57,20 +57,18 @@ impl PartBody {
 
     pub fn text(&self) -> Option<&str> {
         match self.output()? {
-            ItemBody::Message { content, .. } => match content.as_slice() {
-                [MessageContent::Text { text }] => Some(text),
-                _ => None,
-            },
+            ItemBody::Message {
+                content: MessageContent::Text { text },
+            } => Some(text),
             _ => None,
         }
     }
 
     pub fn stream_text_mut(&mut self) -> Option<&mut String> {
         match self.output_mut()? {
-            ItemBody::Message { content, .. } => match content.as_mut_slice() {
-                [MessageContent::Text { text }] => Some(text),
-                _ => None,
-            },
+            ItemBody::Message {
+                content: MessageContent::Text { text },
+            } => Some(text),
             ItemBody::Reasoning { text, .. } => Some(text),
             _ => None,
         }
@@ -146,20 +144,17 @@ impl Part {
                     ItemSummary::Failed { error, .. } => error.len(),
                     ItemSummary::Cancelled { .. } => 0,
                 },
-                ItemBody::Message { content, .. } => content
-                    .iter()
-                    .map(|content| match content {
-                        MessageContent::Text { text } => text.len(),
-                        MessageContent::Image {
-                            media_type,
-                            data,
-                            alt,
-                        } => media_type
-                            .len()
-                            .saturating_add(data.len())
-                            .saturating_add(alt.as_ref().map_or(0, String::len)),
-                    })
-                    .fold(0, usize::saturating_add),
+                ItemBody::Message { content } => match content {
+                    MessageContent::Text { text } => text.len(),
+                    MessageContent::Image {
+                        media_type,
+                        data,
+                        alt,
+                    } => media_type
+                        .len()
+                        .saturating_add(data.len())
+                        .saturating_add(alt.as_ref().map_or(0, String::len)),
+                },
                 ItemBody::Tool {
                     call_id,
                     name,
@@ -205,12 +200,7 @@ impl Part {
     }
 
     pub fn assistant_message(content: MessageContent) -> ItemBody {
-        ItemBody::Message {
-            source: MessageSource::Assistant,
-            content: vec![content],
-            submission: None,
-            reply_to: None,
-        }
+        ItemBody::Message { content }
     }
 
     pub fn text(text: impl Into<String>) -> Self {
@@ -230,17 +220,6 @@ impl Part {
                         .collect::<std::collections::HashSet<_>>()
                         .len()
                         == input_ids.len()
-            }
-            PartBody::Output(ItemBody::Message {
-                source,
-                content,
-                submission,
-                reply_to,
-            }) => {
-                matches!(source, MessageSource::Assistant)
-                    && content.len() == 1
-                    && submission.is_none()
-                    && reply_to.is_none()
             }
             PartBody::Output(_) => true,
         }
@@ -284,10 +263,9 @@ impl Part {
             Some(ItemBody::Context { update }) => vec![ModelItem::Context(update.clone())],
             Some(ItemBody::ResponseEnd { .. }) => vec![ModelItem::ResponseEnd],
             Some(ItemBody::ContinuationReset) => vec![ModelItem::ContinuationReset],
-            Some(ItemBody::Message { content, .. }) => match content.as_slice() {
-                [MessageContent::Text { text }] => vec![ModelItem::Text(text.clone())],
-                _ => Vec::new(),
-            },
+            Some(ItemBody::Message {
+                content: MessageContent::Text { text },
+            }) => vec![ModelItem::Text(text.clone())],
             Some(ItemBody::Reasoning {
                 text,
                 elapsed_seconds,
@@ -324,27 +302,10 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn execution_messages_require_one_assistant_content_without_submission_or_reply() {
+    fn assistant_text_is_confirmable() {
         let part = Part::text("answer");
         assert!(part.is_confirmable());
-        for (source, contents) in [
-            (MessageSource::User, 1),
-            (MessageSource::Assistant, 0),
-            (MessageSource::Assistant, 2),
-        ] {
-            let part = Part::new(ItemBody::Message {
-                source,
-                content: vec![
-                    MessageContent::Text {
-                        text: "answer".into()
-                    };
-                    contents
-                ],
-                submission: None,
-                reply_to: None,
-            });
-            assert!(!part.is_confirmable());
-        }
+        assert_eq!(part.body.text(), Some("answer"));
     }
 
     #[test]
@@ -525,7 +486,7 @@ mod tests {
     #[test]
     fn live_summaries_cannot_be_confirmed_and_require_explicit_progress() {
         assert!(serde_json::from_value::<ItemBody>(json!({
-            "kind": "summary", "text": "old summary", "covered_through": crate::MessageId::new(),
+            "kind": "summary", "text": "old summary", "covered_through": uuid::Uuid::new_v4(),
         }))
         .is_err());
         let part = Part::new(ItemBody::Summary {

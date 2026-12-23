@@ -4,8 +4,8 @@ use crate::{
     background::BackgroundTask,
     session_publication::{BranchScope, ExecutionId, TaskPhase},
 };
-use ash_core::{AppError, ItemId, SessionId};
-use std::{collections::HashSet, sync::Arc};
+use ash_core::{AppError, ItemId};
+use std::sync::Arc;
 use uuid::Uuid;
 
 impl Store {
@@ -14,7 +14,6 @@ impl Store {
         scope: BranchScope,
         route: Arc<str>,
         title: String,
-        saturated: HashSet<SessionId>,
         origin: Option<(ExecutionId, ItemId)>,
     ) -> Result<BackgroundTask> {
         let policy = route.clone();
@@ -24,10 +23,7 @@ impl Store {
             route,
             session_access::Access::Read,
             move |c, sessions, session, flags| {
-                if flags.is_stopping(&session)
-                    || dispatch::state(c, session.id)?.is_paused()
-                    || saturated.contains(&session.root_id)
-                {
+                if flags.is_stopping(&session) || dispatch::state(c, session.id)?.is_paused() {
                     return Err(AppError::Busy.into());
                 }
                 let authorized = if session.parent_id.is_some() {

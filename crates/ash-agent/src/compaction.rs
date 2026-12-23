@@ -262,10 +262,14 @@ impl CompactionPressure {
     }
 }
 
+pub fn should_compact(tokens: usize, max_context_tokens: usize) -> bool {
+    tokens >= percent_ceil(max_context_tokens, TRIGGER_PERCENT)
+}
+
 pub(crate) fn pressure(tokens: usize, max_context_tokens: usize) -> CompactionPressure {
     if tokens > max_context_tokens {
         CompactionPressure::Overflow
-    } else if tokens >= percent_ceil(max_context_tokens, TRIGGER_PERCENT) {
+    } else if should_compact(tokens, max_context_tokens) {
         CompactionPressure::Threshold
     } else {
         CompactionPressure::None

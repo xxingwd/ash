@@ -107,11 +107,10 @@ fn connection_with_budget(
     mpsc::Receiver<Outbound>,
     mpsc::Receiver<AppError>,
 ) {
-    let (out, outgoing) = mpsc::channel(24);
+    let (out, outgoing) = mpsc::channel(OUTBOUND_CAPACITY);
     let (terminal, stopped) = mpsc::channel(1);
     (
         Arc::new(Connection {
-            trusted_host: false,
             app,
             initialized: AtomicBool::new(false),
             watches: WatchRegistry::default(),
@@ -317,7 +316,7 @@ async fn rpc_watch_survives_two_exchanges_and_reopens_at_the_same_terminal_summa
         }
     }
     assert!(queued);
-    let router = crate::router(app.clone()).unwrap();
+    let router = crate::router(app.clone());
     let image = attachment(&router, scope.session_id, input, 1).await;
     assert_eq!(image.status(), StatusCode::OK);
     assert_eq!(image.headers()[header::CONTENT_TYPE], "image/png");
@@ -331,7 +330,6 @@ async fn rpc_watch_survives_two_exchanges_and_reopens_at_the_same_terminal_summa
             .as_ref(),
         expected_bytes
     );
-    // A flat miss stays a 404 on the candidate DB, which has no legacy history.
     for index in [0, 2, 3, u64::MAX] {
         assert_eq!(
             attachment(&router, scope.session_id, input, index)
@@ -506,6 +504,7 @@ async fn catalog_delivers_committed_creation_and_matches_a_fresh_snapshot() {
     let (app, project) = App::session_fixture(Arc::new(TextModel(release.clone())))
         .await
         .unwrap();
+    let fixture_directory = app.listed_project(project).await.unwrap().directory;
     let app = Arc::new(app);
     let (c, mut out) = connection(app.clone());
     initialize(&c, &mut out).await;
@@ -517,7 +516,7 @@ async fn catalog_delivers_committed_creation_and_matches_a_fresh_snapshot() {
     assert_eq!(snapshot["sessions"], json!([]));
     assert_eq!(
         snapshot["projects"],
-        json!([{"id":project,"directory":"/unused","name":null,"archived":false}])
+        json!([{"id":project,"directory":fixture_directory,"name":null,"archived":false}])
     );
     let id = SessionId::new();
     let create = |project, model| {
@@ -1204,9 +1203,12 @@ async fn confirmed_arithmetic_tool_feeds_the_engine_and_keeps_full_payloads_out_
     let item = &started["item"];
     assert_eq!(item["phase"], "preparing");
     assert_eq!(item["call_id"], "sum-1");
+    assert_eq!(item["preview"], "19 + 23");
+    assert!(!item.to_string().contains("DETAIL_ONLY"));
     assert!(item.get("input").is_none() && item.get("result").is_none());
     let progress = next_item_event(&mut out, "tool.progress").await;
     assert_eq!(progress["phase"], "running");
+    assert_eq!(progress["preview"], item["preview"]);
     assert_eq!(progress["item_id"], item["id"]);
     assert!(progress.get("input").is_none() && progress.get("result").is_none());
     let detail = |scope: ash_app::session_publication::BranchScope| {
@@ -1225,6 +1227,7 @@ async fn confirmed_arithmetic_tool_feeds_the_engine_and_keeps_full_payloads_out_
     let snapshot = frame(&mut reads).await["result"].clone();
     let running = &snapshot["live_items"][0];
     assert_eq!(running["id"], item["id"]);
+    assert_eq!(running["preview"], item["preview"]);
     assert_eq!(running["phase"], "running");
     assert!(!running.to_string().contains("DETAIL_ONLY"));
     let close = json!({"jsonrpc":"2.0","id":5,"method":"watch/close","params":{
@@ -1236,6 +1239,7 @@ async fn confirmed_arithmetic_tool_feeds_the_engine_and_keeps_full_payloads_out_
     let ended = next_item_event(&mut out, "tool.ended").await;
     assert_eq!(ended["item"]["id"], item["id"]);
     assert_eq!(ended["item"]["position"], item["position"]);
+    assert_eq!(ended["item"]["preview"], item["preview"]);
     assert_eq!(ended["item"]["phase"], "finished");
     assert!(!ended.to_string().contains("DETAIL_ONLY"));
     let answer = next_item_event(&mut out, "message.ended").await;
@@ -1366,71 +1370,6 @@ async fn stop_settles_reasoning_and_running_tool_in_order_without_fabricating_a_
         "Forbidden"
     );
     assert_eq!(gate.available_permits(), 1);
-    c.closed.cancel();
-    reader.closed.cancel();
-    app.shutdown().await.unwrap();
-}
-
-struct TooManyArithmeticCalls;
-impl ModelClient for TooManyArithmeticCalls {
-    fn stream(&self, request: ModelRequest) -> Result<ModelStream, ProtocolError> {
-        assert!(request.context.current().unwrap().1.is_empty());
-        let call = |id| {
-            Ok(ModelEvent::ToolCall {
-                id: ash_core::ToolCallId::from_provider(id),
-                name: "add".into(),
-                arguments: arithmetic_args().to_string(),
-            })
-        };
-        Ok(Box::pin(stream::iter([
-            call("sum-1"),
-            call("sum-2"),
-            call("sum-3"),
-            call("sum-4"),
-            call("sum-5"),
-            Ok(ModelEvent::Stop(StopReason::EndTurn)),
-        ])))
-    }
-}
-
-#[tokio::test]
-async fn oversized_tool_batch_is_rejected_before_any_call_executes() {
-    let gate = Arc::new(Semaphore::new(5));
-    let (app, project) = App::arithmetic_fixture(Arc::new(TooManyArithmeticCalls), gate.clone())
-        .await
-        .unwrap();
-    let scope = app
-        .create_session(SessionId::new(), project, None)
-        .await
-        .unwrap();
-    let app = Arc::new(app);
-    let (c, mut out) = connection(app.clone());
-    let (reader, mut reads) = connection(app.clone());
-    initialize(&c, &mut out).await;
-    initialize(&reader, &mut reads).await;
-    request(&c, json!({"jsonrpc":"2.0","id":1,"method":"watch/open","params":{"kind":"session","session_id":scope.session_id,"branch_id":scope.branch_id}})).await;
-    frame(&mut out).await;
-    request(
-        &reader,
-        reasoning_send(scope.branch_id, &json!(ItemId::new()), &mixed_input()),
-    )
-    .await;
-    assert_eq!(frame(&mut reads).await["result"], Value::Null);
-    loop {
-        let batch = frame(&mut out).await;
-        let events = batch["params"]["events"].as_array().unwrap();
-        assert!(events.iter().all(|event| event["type"] != "tool.progress"));
-        if events.iter().any(|event| event["type"] == "error.added") {
-            let phases: Vec<_> = events
-                .iter()
-                .filter(|event| event["type"] == "tool.ended")
-                .map(|event| &event["item"]["phase"])
-                .collect();
-            assert_eq!(phases, ["failed", "failed", "failed", "failed"]);
-            break;
-        }
-    }
-    assert_eq!(gate.available_permits(), 5);
     c.closed.cancel();
     reader.closed.cancel();
     app.shutdown().await.unwrap();

@@ -1,11 +1,6 @@
 # Bots 与消息通道
 
-Bot 是普通根 Session 上的通用助手：简单请求可直接处理，有收益时才委派直属子 Agent。
-同一 Runtime 负责排队、执行、取消、确认及原请求回复；没有 BotRuntime、第二套 Agent 引擎或
-持久工作流。工作区、产品归属和 root/parent 控制域是三个事实，不因跨目录而扩权。
-
-一个 Bot 可接入多个独立外部会话，并保留原有网页会话。每个外部会话有独立执行根、历史、队列
-和回复路由；共用 Bot 的模型选择和固定 Project，不自动跨会话发送。
+> 本文记录历史设计。当前仅支持 Web 主会话、直属子 Agent 及定时任务，外部渠道已退役。当前行为见[协作契约](../COLLABORATION.md)。
 
 ## 使用
 
@@ -32,11 +27,7 @@ Bot 是普通根 Session 上的通用助手：简单请求可直接处理，有�
 Ash 将手填或扫码取得的凭证保存在宿主 SQLite 中（Unix 数据库文件权限为 `0600`，未做应用层加密）；
 备份也可能包含凭证。请保护数据目录和备份，只让可信用户管理 Ash 或执行其工具。
 
-### 数据目录与升级
-
-历史与入站身份使用 Turn／canonical Item；渠道接受收据返回 `input_item_id`，原请求和投递
-ledger 的身份保留，不从来源恢复执行资格。当前版本、自动升级支持范围及预检、备份操作统一见
-[迁移指南](../MIGRATING.md)。
+### 模型选择
 
 `configuration.model`
 （null／string）与 `session.config.model` 分别表达跟随意图和已解析实际模型；
@@ -45,10 +36,6 @@ ledger 的身份保留，不从来源恢复执行资格。当前版本、自动�
 Bot 跟随普通默认，不采用子默认。已有子 Agent 不随父或 Bot 切模型批量改变。
 模型目录后来删掉覆盖引用时，执行准备沿用普通默认回退，但保留覆盖选择供管理页核对；新保存的
 无效引用拒绝。跟随／覆盖的变更不改变渠道 request_id 和运行资格。
-
-历史上的 Bot 自有工作区迁移不移动旧根／子／Copy 的目录，也不会将业务目录标记为 Bot 自有。
-无法转换的旧自定义 Profile 或 `system_prompt` 会拒绝迁移；历史 Context 不回写。旧 Bot
-worktree 的异构 schema 20 不属于正式升级链，处置方式见[迁移指南](../MIGRATING.md)。
 
 ## 内部 Profile 与托管工作区范围
 
@@ -63,9 +50,7 @@ worktree 的异构 schema 20 不属于正式升级链，处置方式见[迁移�
 - 撤销或归档额外 Project 不强杀已活动执行，但禁止新建、后续派任务、排队启动和手动压缩；
   目录预检外出返回后最终接纳重查范围。取消、进度、终态报告和原请求路由仍可收尾。查询不检查文件或启动模型。
 - 删除 Bot 按整棵控制树取消／删除关系，不删除业务目录。自有 Project 有独立 Copy 引用时仍可
-  导航；默认保留目录和所有权标记，不执行自动 filesystem GC。Bot 已删除且无任何产品／工作区／
-  grants 引用、无存活终端时，可用[显式离线回收](bot-workspace-cleanup.md)释放空自有 workspace
-  及其元数据；非空目录保留，不递归删除模型产物，也不接管旧 Bot 或业务目录。
+  导航；默认保留目录和所有权标记，不执行自动 filesystem GC。
 
 内置 `bot` Profile 只开放子 Agent 协作和工作区查询，不提供文件、Shell、网页抓取、Skills 或 MCP 工具。
 子任务默认使用 `default`，也可选 `explore` 或 `review`，按各自的工具清单执行，不能创建孙代。
@@ -134,7 +119,7 @@ SQLite 保存 Bot 启用状态和队列调度资格；Runtime 只按 Stop 屏障
 - `GET /api/bots/{bot_id}/schedules/{id}/runs/{scheduled_at}` 查单次详情与 stdout／stderr。
 - `DELETE /api/bots/{bot_id}/schedules/{id}?expected_revision=1` 删除任务及其运行记录。每个任务保留最近 100 条已结束的运行；不撤回已提交会话输入。
 
-Prompt 用 `Followup` 请求现有会话推进，空闲且获准时唤醒、忙时排队。脚本由宿主直接运行，**不是由模型或模型的 Shell 工具执行**。脚本统一使用 Bash，解释器路径可在启动前用绝对路径 `ASH_SCHEDULE_BASH` 配置（默认 `/bin/bash`）。从旧库迁移的 `sh` 脚本保留原文并停用，不会自动按 Bash 执行；核对后再手动确认启用。脚本定义示例：`{"kind":"script","script":"printf 'ready\n'","notify":"none","timeout_seconds":30}`。省略超时默认 30 秒，`null` 不设超时，仍可取消。
+Prompt 用 `Followup` 请求现有会话推进，空闲且获准时唤醒、忙时排队。脚本由宿主直接运行，**不是由模型或模型的 Shell 工具执行**。脚本统一使用 Bash，解释器路径可在启动前用绝对路径 `ASH_SCHEDULE_BASH` 配置（默认 `/bin/bash`）。脚本定义示例：`{"kind":"script","script":"printf 'ready\n'","notify":"none","timeout_seconds":30}`。省略超时默认 30 秒，`null` 不设超时，仍可取消。
 
 宿主在 Bot 工作目录非交互执行，不继承宿主环境变量，只提供固定 `PATH`。脚本仍以宿主账户权限运行，不是沙箱，不可信脚本不可使用。退出状态 `0` 为成功，非零或意外信号为失败；stdout 和 stderr 各保留最多 16 KiB，超限继续排空并标记，不改变成功状态。超时和取消记录已读取的有界输出，清理原进程组；主动脱离进程组的子进程不保证随停止退出。
 

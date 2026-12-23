@@ -13,9 +13,9 @@ export async function toolJourney({ page, requests, frames, resultFor, ask, disc
   const group = page.locator('[data-process-group]');
   const heading = group.getByRole('button').first();
   const checkHeading = async () => {
-    assert.deepEqual(await heading.locator('.tool-card-header > span').allTextContents(), ['Add', 'add']);
+    assert.deepEqual(await heading.locator('.tool-card-header > span').allTextContents(), ['Add', '2 + 17']);
   };
-  await heading.waitFor();
+  await heading.getByText('2 + 17').waitFor();
   assert.equal(await group.count(), 1);
   assert.equal(await heading.getAttribute('aria-expanded'), 'true');
   await checkHeading();
@@ -48,8 +48,6 @@ export async function toolJourney({ page, requests, frames, resultFor, ask, disc
     false,
   );
   assert.equal(await heading.getAttribute('aria-expanded'), 'true');
-  // Both calls expose the same title on this backend, so this can discriminate
-  // between title and count, not between the first and second title sources.
   await checkHeading();
   assert.equal(await group.getByText(/次工具调用/).count(), 0);
 

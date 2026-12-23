@@ -36,7 +36,6 @@ yawc = { version = "0.5", default-features = false, features = ["axum"] }
 [dev-dependencies]
 flate2 = "1"
 ash-app = { workspace = true, features = ["session-test-fixture"] }
-ash-migrate.workspace = true
 insta.workspace = true
 rusqlite.workspace = true
 tower = "0.5.2"

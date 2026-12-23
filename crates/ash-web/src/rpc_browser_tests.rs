@@ -141,7 +141,7 @@ async fn drive(
     mut to_browser: ChildStdin,
     from_browser: ChildStdout,
 ) -> anyhow::Result<()> {
-    let router = crate::router(app.clone()).unwrap();
+    let router = crate::router(app.clone());
     let mut commands = BufReader::new(from_browser).lines();
     write_line(
         &mut to_browser,

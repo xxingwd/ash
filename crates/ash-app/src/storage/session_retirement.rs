@@ -16,15 +16,12 @@ pub(super) fn retire_history_tree(
     for &child in members.iter().filter(|&&id| id != root) {
         // Remove only internal receipts. Any unexpected outside FK must block
         // the entire deletion instead of being silently severed.
-        let mut removed = 0;
-        for sql in [
-            "DELETE FROM flat_agent_creations WHERE child_id=?1 AND parent_id=?2",
-            "DELETE FROM imported_agent_creations WHERE child_id=?1 AND parent_id=?2",
-        ] {
-            removed += tx
-                .execute(sql, params![child.to_string(), &root_id])
-                .map_err(db)?;
-        }
+        let removed = tx
+            .execute(
+                "DELETE FROM flat_agent_creations WHERE child_id=?1 AND parent_id=?2",
+                params![child.to_string(), &root_id],
+            )
+            .map_err(db)?;
         if removed != 1 {
             return Err(AppError::Conflict.into());
         }

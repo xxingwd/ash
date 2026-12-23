@@ -24,7 +24,7 @@ await test('a project draft starts exactly one session with its selected model',
         const reply = (result) => socket.send(JSON.stringify({ jsonrpc: '2.0', id: call.id, result }));
         switch (call.method) {
           case 'initialize':
-            return reply({ instance_id: 'fixture', protocol_version: 24 });
+            return reply({ instance_id: 'fixture', protocol_version: 25 });
           case 'model/list':
             return models.resolve(reply);
           case 'watch/open':
@@ -63,8 +63,8 @@ await test('a project draft starts exactly one session with its selected model',
               parent_id: null,
               project_id: project.id,
               selected_branch_id: 'branch',
-              name: 'Started fixture',
-              title: null,
+              name: 'root',
+              title: input.content[0].text,
               model,
               archived: false,
               created_at: date,
@@ -82,7 +82,6 @@ await test('a project draft starts exactly one session with its selected model',
               position: '1',
               kind: 'message',
               source: { kind: 'user' },
-              reply_to: null,
               content: input.content.map((part) => ({ ...part, truncated: false })),
               submission: {
                 original_branch_id: 'branch',
@@ -149,6 +148,10 @@ await test('a project draft starts exactly one session with its selected model',
     assert.equal(calls.filter(({ method }) => method === 'session/start').length, 1);
     finish();
     await page.waitForURL(`**/sessions/${session.id}`);
+    const sidebar = page.locator('[data-sidebar-projects]');
+    await sidebar.getByText('Keep my project draft', { exact: true }).waitFor();
+    await sidebar.getByRole('img', { name: '运行中' }).waitFor();
+    assert.equal(await sidebar.locator('.session-counts').count(), 0);
     await page.locator(`[data-item="${startedInput.id}"]`).getByText('Keep my project draft').waitFor();
     await page.waitForFunction(() => document.querySelector('.composer textarea')?.value === '');
     assert.equal(calls.filter(({ method }) => method === 'session/send').length, 0);

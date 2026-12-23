@@ -76,7 +76,15 @@ async fn automatic_compaction(fail: bool) {
         answered: Semaphore::new(0),
         fail,
     });
-    let (app, project) = App::session_fixture(model.clone()).await.unwrap();
+    let (app, project) = App::build_fixture(
+        model.clone(),
+        21 * 1024,
+        None,
+        vec![],
+        crate::HostTools::default(),
+    )
+    .await
+    .unwrap();
     let scope = app
         .create_session(SessionId::new(), project, None)
         .await

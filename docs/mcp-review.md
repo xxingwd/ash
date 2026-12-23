@@ -36,8 +36,7 @@ App MCP 资源（连接、配置、revision）
 source_tools 是可供选择的来源全集，selected_tools 是本轮可用能力，model_tools 是派生入口，
 三者职责不同；没有增加新的持久事实源、全局可变注册表、邮箱消息或网络协议。
 派生入口只在候选能力变更处重建；闭包共享不可变 Arc 快照，失败候选不替换已确认 State。
-Runner 仍统一处理取消、两分钟默认期限、工具并发许可和结果容量；实际 MCP 适配器没有自定义
-超时/许可策略。图片附件和 MCP 错误沿现有 ToolOutput / ToolError 返回。
+Runner 统一处理取消、两分钟默认期限和结果容量。图片附件和 MCP 错误沿现有 ToolOutput / ToolError 返回。
 
 Search/Call 参数由 Deserialize + JsonSchema 定义，未知字段拒绝；SearchResult 用枚举区分
 Catalog/Schemas。两个入口使用固定长度数组，不引入可变入口数量、协议探测或直接调用降级。
@@ -45,7 +44,7 @@ Catalog/Schemas。两个入口使用固定长度数组，不引入可变入口�
 
 ## MCP 重构阶段确认的兼容性遗留（历史）
 
-本节记录 MCP 重构阶段的判断，不代表当前实现。后续 schema 16 已退役 Agents Context：旧 Part 转为保留原 PartId 的历史 Text，相关类型、Copy、DTO、目录预算与展示分支均已删除。离线迁移与版本边界见 [MIGRATING.md 的 schema 16 记录](../MIGRATING.md#历史2026-11-03-审查修复schema-16--协议-v9)。
+本节记录 MCP 重构阶段的判断，不代表当前实现。后续 schema 16 已退役 Agents Context：旧 Part 转为保留原 PartId 的历史 Text，相关类型、Copy、DTO、目录预算与展示分支均已删除。离线迁移与版本边界见 [切换说明](../MIGRATING.md)。
 
 当时 `ContextUpdate::Agents` / `ContextKind::Agents` / `AgentSummary` 无实时生产者，仅为历史数据服务：
 

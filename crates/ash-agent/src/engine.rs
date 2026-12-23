@@ -339,7 +339,6 @@ pub struct ExecutionContext {
 #[derive(Clone)]
 pub struct Limits {
     pub models: Arc<Semaphore>,
-    pub tools: Arc<Semaphore>,
 }
 pub struct Execution {
     pub session_id: SessionId,
@@ -1237,11 +1236,9 @@ impl<'a> Runner<'a> {
         Ok(yielded)
     }
     async fn execute_tool_batches(&self, capabilities: &Capabilities, parts: &mut [Part]) {
-        for batch in parts.chunks_mut(8) {
-            stream::iter(batch)
-                .for_each_concurrent(None, |part| self.tool(capabilities, part))
-                .await;
-        }
+        stream::iter(parts)
+            .for_each_concurrent(None, |part| self.tool(capabilities, part))
+            .await;
     }
     async fn confirm(&mut self, transition: ValidatedTransition) -> Result<(), AshError> {
         let ValidatedTransition { parts, next } = transition;
@@ -1350,17 +1347,6 @@ impl<'a> Runner<'a> {
         };
         context
             .run(async {
-                let _permit = if tool.acquires_tool_permit() {
-                    Some(
-                        self.limits
-                            .tools
-                            .acquire()
-                            .await
-                            .map_err(|_| ToolError::Cancelled)?,
-                    )
-                } else {
-                    None
-                };
                 tracing::debug!(phase = "tool_attempt", %part_id);
                 let result = tool
                     .execute(context.clone(), arguments)

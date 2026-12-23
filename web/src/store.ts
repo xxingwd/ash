@@ -17,3 +17,7 @@ export function visibleSessionIds(
 export function projectName(project: { directory: string; name?: string | null }) {
   return project.name || project.directory.split(/[\\/]/).filter(Boolean).at(-1) || project.directory;
 }
+
+export function sessionLabel(row: { title: string | null; name: string }) {
+  return row.title || (row.name === 'root' ? '新会话' : row.name);
+}

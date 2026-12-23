@@ -6,17 +6,13 @@ use ash_core::{
     estimate_request_tokens, ContextRecord, ModelId, ModelRequestRef, TurnCursor, TurnId,
 };
 
-const MAX_SUMMARY_BYTES: usize = 32 * 1024;
-const MAX_BASELINE_BYTES: usize = 512 * 1024;
-const MAX_BASELINE_RECORDS: usize = 16;
-// The 128-KiB replay limit is lower than the model's default
-// window. Leave room for the next exchange, not only the pending first input.
-const AUTO_TRIGGER_TOKENS: usize = 16 * 1024;
-
 #[derive(Clone, Copy)]
 enum Start {
     Manual,
-    Automatic(ItemId),
+    Automatic {
+        pending: ItemId,
+        context_window: usize,
+    },
 }
 
 pub(crate) struct ManualCompact {
@@ -102,8 +98,17 @@ impl SessionOwner {
         scope: BranchScope,
         model: ModelId,
         pending: ItemId,
+        context_window: usize,
     ) -> Result<Option<ManualCompact>> {
-        self.start_summary(c, scope, model, Start::Automatic(pending))
+        self.start_summary(
+            c,
+            scope,
+            model,
+            Start::Automatic {
+                pending,
+                context_window,
+            },
+        )
     }
 
     fn start_summary(
@@ -196,11 +201,7 @@ impl SessionOwner {
             .filter(|draft| !draft.live)
             .ok_or(AppError::Conflict)?;
         let (body, phase, last, mark) = match completion {
-            Completion::Finished(text)
-                if !text.trim().is_empty()
-                    && text.len() <= MAX_SUMMARY_BYTES
-                    && !self.run.inbox.stopping() =>
-            {
+            Completion::Finished(text) if !text.trim().is_empty() && !self.run.inbox.stopping() => {
                 (
                     Body::Finished {
                         text,
@@ -344,10 +345,9 @@ impl SessionOwner {
                     values,
                     system,
                 } => {
-                    if !valid_text(&text) {
+                    if text.trim().is_empty() {
                         return Err(AppError::Forbidden.into());
                     }
-                    validate_baseline(&values, &system)?;
                     if ash_core::render_system(&values) != system {
                         return Err(AppError::Conflict.into());
                     }
@@ -420,22 +420,7 @@ fn persist(
     Ok(item)
 }
 
-fn valid_text(text: &str) -> bool {
-    !text.trim().is_empty() && text.len() <= MAX_SUMMARY_BYTES
-}
-
-fn validate_baseline(values: &[ContextRecord], system: &str) -> Result<()> {
-    if values.len() > MAX_BASELINE_RECORDS
-        || system.len() > MAX_BASELINE_BYTES
-        || super::super::encode(&(values, system))?.len() > MAX_BASELINE_BYTES
-    {
-        return Err(AppError::PayloadTooLarge.into());
-    }
-    Ok(())
-}
-
 pub(super) fn validate_frozen_context(values: &[ContextRecord], system: &str) -> Result<()> {
-    validate_baseline(values, system)?;
     if system != ash_core::render_system(values) && !(values.is_empty() && system.is_empty()) {
         return Err(AppError::Conflict.into());
     }
@@ -453,11 +438,14 @@ fn plan(
         return Err(AppError::Busy.into());
     }
     let pending = match start {
-        Start::Automatic(item) => {
+        Start::Automatic {
+            pending: item,
+            context_window,
+        } => {
             let entry = first_start_input(tx, scope)?
                 .filter(|entry| entry.id == item)
                 .ok_or(AppError::Conflict)?;
-            Some(entry)
+            Some((entry, context_window))
         }
         Start::Manual => {
             if !matches!(
@@ -501,7 +489,7 @@ fn plan(
         Err(ash_core::AshError::App(AppError::Forbidden)) if pending.is_some() => return Ok(None),
         Err(error) => return Err(error),
     };
-    if let Some(entry) = pending {
+    if let Some((entry, context_window)) = pending {
         let input = queued_input(tx, scope, &entry)?;
         let candidate = prefix.clone().with_current(input, Vec::new());
         let tokens = estimate_request_tokens(ModelRequestRef {
@@ -512,7 +500,7 @@ fn plan(
             tools: &[],
             max_tokens: None,
         });
-        if tokens < AUTO_TRIGGER_TOKENS {
+        if !ash_agent::compaction::should_compact(tokens, context_window) {
             return Ok(None);
         }
     }
@@ -547,12 +535,9 @@ pub(super) fn read_body(r: &Row<'_>, column: usize) -> Result<Body> {
         .get_ref(column)
         .and_then(|v| Ok(v.as_str()?))
         .map_err(db)?;
-    if encoded.len() > 6 * MAX_SUMMARY_BYTES + MAX_BASELINE_BYTES + 512 {
-        return Err(AppError::PayloadTooLarge.into());
-    }
     let body: Body = serde_json::from_str(encoded).map_err(|_| AppError::Forbidden)?;
     match &body {
-        Body::Finished { text, .. } | Body::LiveFinished { text, .. } if !valid_text(text) => {
+        Body::Finished { text, .. } | Body::LiveFinished { text, .. } if text.trim().is_empty() => {
             return Err(AppError::Forbidden.into());
         }
         Body::Finished { values, system, .. } | Body::LiveFinished { values, system, .. } => {

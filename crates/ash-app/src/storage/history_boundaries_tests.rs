@@ -259,23 +259,13 @@ fn pages_use_only_the_latest_close_between_public_items() {
 }
 
 #[test]
-fn oversized_replay_stops_before_scanning_older_spans() {
-    use super::super::tests::count_selects;
-    let (mut c, scope, _, _) = fixture_with_hidden_input();
+fn a_long_history_can_replay_across_more_than_two_thousand_spans() {
+    let (c, scope, _, _) = fixture_with_hidden_input();
     let mut cut = None;
-    let mut reads = Vec::new();
-    for i in 1..=2304 {
+    for i in 10..=2060 {
+        put_item(&c, scope, i, "error", true);
         cut = Some(span(&c, scope, i, i, cut));
-        if i == 2049 || i == 2304 {
-            reads.push(count_selects(&mut c, |c| {
-                assert!(matches!(
-                    model_history::project(c, scope, cut, &Input::user("next")),
-                    Err(AshError::App(AppError::PayloadTooLarge))
-                ));
-            }));
-        }
     }
-    assert_eq!(reads[0], reads[1]);
-    // Two reads per span (bounds and checkpoint), plus floor and one tool check per owner.
-    assert!(reads[0] <= 2 * 2049 + 2);
+    let context = model_history::project(&c, scope, cut, &Input::user("next")).unwrap();
+    assert!(context.history().is_empty());
 }

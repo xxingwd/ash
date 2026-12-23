@@ -19,7 +19,6 @@ type ComposerFormProps = {
   disabled?: boolean;
   readOnly?: boolean;
   onChange: (text: string) => void;
-  inputNotice?: JSX.Element;
   attachments: {
     scope: unknown;
     items: readonly ComposerAttachment[];
@@ -85,7 +84,6 @@ export function ComposerForm(props: ComposerFormProps) {
         />
         <TextField.Description class="sr-only">Enter 发送，Shift + Enter 换行。</TextField.Description>
       </TextField>
-      {props.inputNotice}
       <ComposerAttachments
         scope={props.attachments.scope}
         items={props.attachments.items}

@@ -18,13 +18,9 @@ type Pending = {
 /** One socket, no business retries. A new connection re-registers scopes and reads current facts. */
 export class RpcClient {
   instanceId = '';
-  private resourceAccess = false;
   private readonly connection = createSignal<number>();
   identity() {
     return this.connection[0]();
-  }
-  hostResources() {
-    return this.identity() !== undefined && this.resourceAccess;
   }
   terminalError: RpcError | null = null;
   private socket: WebSocket | null = null;
@@ -110,17 +106,15 @@ export class RpcClient {
     const initialized = await this.call<{
       instance_id: string;
       protocol_version: number;
-      host_resources?: boolean;
     }>('initialize', {
-      protocol_version: 24,
+      protocol_version: 25,
     });
     if (generation !== this.generation) throw new RpcError('连接已替换');
-    if (initialized.protocol_version !== 24 || !initialized.instance_id) {
+    if (initialized.protocol_version !== 25 || !initialized.instance_id) {
       this.disconnect();
       throw new RpcError('服务协议不匹配，请刷新页面', 'Conflict');
     }
     this.instanceId = initialized.instance_id;
-    this.resourceAccess = initialized.host_resources === true;
     this.connection[1](generation);
   }
   call<T>(method: string, params: object = {}, result?: (value: T) => void): Promise<T> {
@@ -159,7 +153,6 @@ export class RpcClient {
   }
   disconnect() {
     this.generation++;
-    this.resourceAccess = false;
     this.connection[1](undefined);
     const socket = this.socket;
     this.socket = null;

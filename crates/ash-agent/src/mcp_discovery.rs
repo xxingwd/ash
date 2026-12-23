@@ -1,7 +1,10 @@
 //! Stable model-facing entry points over the execution's selected MCP tools.
 use std::sync::Arc;
 
-use ash_core::{define_tool, CatalogEntry, Tool, ToolDefinition, ToolError};
+use ash_core::{
+    define_tool_with_options, CatalogEntry, Tool, ToolDefinition, ToolError, ToolOptions,
+    ToolPreview,
+};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -83,10 +86,19 @@ fn search_output(result: SearchResult) -> Result<String, ToolError> {
 ///
 /// Returns [`ToolError`] if the fixed entry definition cannot be built.
 pub(crate) fn search_tool(tools: Arc<[Arc<dyn Tool>]>) -> Result<Arc<dyn Tool>, ToolError> {
-    define_tool(SEARCH, SEARCH_DESCRIPTION, move |_, args: Search| {
-        let tools = Arc::clone(&tools);
-        async move { search_output(search(&tools, &args.query)) }
-    })
+    define_tool_with_options(
+        SEARCH,
+        SEARCH_DESCRIPTION,
+        ToolOptions::with_preview(|input| ToolPreview::fields(input, &["query"])),
+        move |_, args: Search| {
+            let tools = Arc::clone(&tools);
+            async move { search_output(search(&tools, &args.query)) }
+        },
+    )
+}
+
+pub(crate) fn call_preview(input: &serde_json::Value) -> ToolPreview {
+    ToolPreview::fields(input, &["name"])
 }
 
 /// The definition-only `mcp_call` envelope.
@@ -138,6 +150,7 @@ pub(crate) fn resolve_call<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ash_core::define_tool;
 
     #[test]
     fn search_results_distinguish_catalogs_from_complete_schemas() {

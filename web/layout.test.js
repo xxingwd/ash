@@ -30,7 +30,7 @@ async function observeSession(page) {
       const reply = (result) => socket.send(JSON.stringify({ jsonrpc: '2.0', id: call.id, result }));
       switch (call.method) {
         case 'initialize':
-          return reply({ instance_id: 'fixture', protocol_version: 24 });
+          return reply({ instance_id: 'fixture', protocol_version: 25 });
         case 'model/list':
           return reply({
             current: session.model,
@@ -75,7 +75,6 @@ async function observeSession(page) {
                 kind: 'message',
                 source: { kind: 'assistant' },
                 submission: null,
-                reply_to: null,
                 content: [
                   {
                     kind: 'text',

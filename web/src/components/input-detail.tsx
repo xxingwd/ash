@@ -1,6 +1,7 @@
 import { For, Show, type JSX } from 'solid-js';
 import { useNavigate } from '@solidjs/router';
 import { Collapsible } from '@kobalte/core/collapsible';
+import { agentSourceSessionId } from '../session-state';
 import { sessionPath } from '../navigation';
 import type { SessionMessage } from '../session-wire';
 import type { InputMode, MessageContentView } from '../protocol';
@@ -12,15 +13,12 @@ import { Icon } from './icon';
 import styles from './input-detail.module.css';
 
 type LeadSource = SessionMessage['source'] | null;
-export function agentSourceSessionId(source: LeadSource): string | null {
-  if (source?.kind === 'agent') return source.source.target.session_id;
-  return source?.kind === 'agent_finished' ? source.session_id : null;
-}
-function completionLabel(source: LeadSource): string | undefined {
+function completionLabel(source: LeadSource, compact = false): string | undefined {
   if (source?.kind !== 'agent_finished') return;
   switch (source.result.kind) {
     case 'stopped':
-      return source.result.reason === 'max_tokens' ? '达到输出上限' : '已完成';
+      if (source.result.reason === 'max_tokens') return '达到输出上限';
+      return compact ? undefined : '已完成';
     case 'cancelled':
       return '已取消';
     case 'interrupted':
@@ -136,7 +134,7 @@ export function CollaborationMessage(props: {
   sender: string;
   senderName?: () => string | undefined;
   preview: readonly MessageContentView[];
-  hasDetail: boolean;
+  source: LeadSource;
   open: boolean;
   setOpen: (value: boolean) => void;
   children: JSX.Element;
@@ -158,12 +156,13 @@ export function CollaborationMessage(props: {
         <span class={styles.separator} aria-hidden="true">
           ·
         </span>
-        <Show when={props.hasDetail || props.preview.length} fallback={<span>{excerpt()}</span>}>
-          <Collapsible.Trigger class={styles.previewTrigger}>
-            <span class={styles.excerpt}>{excerpt()}</span>
-            <Icon name="chevron" class={styles.chevron} />
-          </Collapsible.Trigger>
+        <Show when={completionLabel(props.source, true)}>
+          {(label) => <span class={styles.tag}>{label()}</span>}
         </Show>
+        <Collapsible.Trigger class={styles.previewTrigger}>
+          <span class={styles.excerpt}>{excerpt()}</span>
+          <Icon name="chevron" class={styles.chevron} />
+        </Collapsible.Trigger>
       </div>
       <DetailContent bodyClass={styles.collaborationDetail}>{props.children}</DetailContent>
     </Collapsible>

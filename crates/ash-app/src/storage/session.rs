@@ -79,7 +79,7 @@ pub(crate) use scheduled_input::ScheduledInputResult;
 
 #[path = "session_tool.rs"]
 mod tool;
-pub(crate) use tool::{valid_name as valid_tool_name, MAX_TOOL_PAYLOAD_BYTES};
+pub(crate) use tool::CompletedTool;
 pub use tool::{ToolDetail, ToolDetailResult};
 
 #[path = "compaction.rs"]
@@ -813,7 +813,7 @@ impl SessionOwner {
         &mut self,
         c: &mut Connection,
         execution: ExecutionId,
-        results: &[(ItemId, tool::ToolResult)],
+        results: &[CompletedTool],
         response: ProviderResponse,
     ) -> Result<(Cut, Option<Position>)> {
         self.confirm_output(c, execution, OutputEnd::Confirmed(results), response, None)
@@ -856,7 +856,7 @@ impl SessionOwner {
         self.check_streaming(execution)?;
         let ids = self.run.tools.iter().map(tool::ToolDraft::id);
         let exact_batch = match end {
-            OutputEnd::Confirmed(results) => ids.eq(results.iter().map(|(id, _)| *id)),
+            OutputEnd::Confirmed(results) => ids.eq(results.iter().map(|tool| tool.id)),
             OutputEnd::Rejected(rejected) => ids.eq(rejected.iter().map(|(id, _)| *id)),
             OutputEnd::Incomplete(_) => false,
         };
@@ -982,7 +982,6 @@ impl SessionOwner {
         text: String,
     ) -> Result<()> {
         self.check_streaming(execution)?;
-        check_reasoning_size(text.len())?;
         let started = std::time::Instant::now();
         let item = write_session(c, &mut self.publication, |tx, scope| {
             let position = reserve_output(tx, scope, &active_branch(tx, scope, execution)?, id)?;
@@ -1034,7 +1033,6 @@ impl SessionOwner {
         let previous = draft.text.len();
         item.elapsed_seconds = match progress {
             ReasoningProgress::Append(delta) => {
-                check_reasoning_size(previous.saturating_add(delta.len()))?;
                 draft.text.push_str(delta);
                 if previous < MAX_REASONING_PREVIEW_BYTES {
                     item.preview = reasoning_preview(&draft.text);
@@ -1733,9 +1731,6 @@ fn load_slots(
     slots: Vec<InputSlot>,
     mut limit: usize,
 ) -> Result<Vec<Content>> {
-    if slots.len() > crate::session_publication::MAX_CONTENT_SLOTS {
-        return Err(AppError::PayloadTooLarge.into());
-    }
     slots
         .into_iter()
         .enumerate()
@@ -2107,7 +2102,6 @@ fn reserve_output(
 }
 
 // Store only public output here. Provider payloads stay private.
-const MAX_REASONING_BODY_BYTES: usize = 128 * 1024;
 
 struct ReasoningDraft {
     item: Reasoning,
@@ -2135,13 +2129,6 @@ struct ReasoningPreview<T = String> {
     incomplete: bool,
 }
 
-fn check_reasoning_size(len: usize) -> Result<()> {
-    if len > MAX_REASONING_BODY_BYTES {
-        return Err(AppError::PayloadTooLarge.into());
-    }
-    Ok(())
-}
-
 fn reasoning_preview(text: &str) -> Arc<str> {
     text[..text.floor_char_boundary(MAX_REASONING_PREVIEW_BYTES)].into()
 }
@@ -2151,12 +2138,7 @@ fn reasoning_body(row: &Row<'_>, column: usize) -> Result<ReasoningBody> {
         .get_ref(column)
         .and_then(|value| Ok(value.as_str()?))
         .map_err(db)?;
-    if body.len() > 6 * MAX_REASONING_BODY_BYTES + 128 {
-        return Err(AppError::PayloadTooLarge.into());
-    }
-    let body: ReasoningBody = serde_json::from_str(body).map_err(db)?;
-    check_reasoning_size(body.text.len())?;
-    Ok(body)
+    serde_json::from_str(body).map_err(db)
 }
 
 fn persist_reasoning(
@@ -2243,7 +2225,7 @@ impl OutputDraft<'_> {
 
 #[derive(Clone, Copy)]
 enum OutputEnd<'a> {
-    Confirmed(&'a [(ItemId, tool::ToolResult)]),
+    Confirmed(&'a [CompletedTool]),
     Rejected(&'a [(ItemId, serde_json::Value)]),
     Incomplete(ExecutionOutcome),
 }
@@ -2270,7 +2252,7 @@ fn persist_output(
             OutputDraft::Tool { draft, member } => {
                 let tool = match end {
                     OutputEnd::Confirmed(results) => {
-                        tool::confirm_at(tx, scope, branch, draft, member, &results[member.index].1)
+                        tool::confirm_at(tx, scope, branch, draft, member, &results[member.index])
                     }
                     OutputEnd::Rejected(rejected) => {
                         tool::reject_at(tx, scope, branch, draft, member, &rejected[member.index].1)

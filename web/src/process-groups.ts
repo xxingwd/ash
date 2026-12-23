@@ -1,9 +1,11 @@
 import { formatDuration } from './format';
-import type { HistoryCoverage, TranscriptRow } from './session-state';
+import { agentSourceSessionId, type HistoryCoverage, type TranscriptRow } from './session-state';
+import type { LiveItem, SessionItem } from './session-wire';
 
 export type ProcessGroup = {
   key: string;
   members: TranscriptRow[];
+  collaborationCount: number;
   sealed: boolean;
   partial: boolean;
   running: boolean;
@@ -11,8 +13,12 @@ export type ProcessGroup = {
   elapsedMs?: number;
 };
 export type TranscriptEntry =
-  | { key: string; kind: 'item'; row: TranscriptRow; continuation: boolean }
+  | { key: string; kind: 'item'; row: TranscriptRow }
   | { key: string; kind: 'process'; group: ProcessGroup };
+
+function isCollaboration(item: SessionItem | LiveItem) {
+  return item.kind === 'message' && agentSourceSessionId(item.source) !== null;
+}
 
 /** Aggregate only process rows proven contiguous by the loaded coverage. */
 export function processGroups(
@@ -46,42 +52,49 @@ export function processGroups(
     group = undefined;
     knownStart = true;
   };
-  const closeExecution = (elapsedMs?: number) => {
+  let elapsed: number | undefined = 0;
+  const closeExecution = (elapsedMs?: number, continuing = false) => {
     if (latestProcess) {
+      elapsed = elapsed === undefined || elapsedMs === undefined ? undefined : elapsed + elapsedMs;
+      if (continuing) return;
       latestProcess.executionClosed = true;
-      latestProcess.elapsedMs = elapsedMs;
+      latestProcess.elapsedMs = elapsed;
     }
     latestProcess = undefined;
     seal();
   };
-  const processRow = (row: TranscriptRow) => {
-    if (!group) {
-      group = {
-        key: row.id,
-        members: [],
-        sealed: false,
-        partial: !knownStart,
-        running: false,
-        executionClosed: false,
-      };
-      latestProcess = group;
-      pending.push(group);
-      entries.push({ key: `process:${group.key}`, kind: 'process', group });
-    }
-    group.members.push(row);
+  const startProcess = (key: string): ProcessGroup => {
+    const process: ProcessGroup = {
+      key,
+      members: [],
+      collaborationCount: 0,
+      sealed: false,
+      partial: !knownStart,
+      running: false,
+      executionClosed: false,
+    };
+    elapsed = 0;
+    latestProcess = process;
+    pending.push(process);
+    entries.push({ key: `process:${key}`, kind: 'process', group: process });
+    return process;
   };
 
-  for (const row of rows) {
+  for (const [index, row] of rows.entries()) {
     const closedBefore = closedThrough(row.position);
     while (coverage.ranges[range] && coverage.ranges[range][1] < row.position) range++;
     const span = coverage.ranges[range];
     const sameRange = !!(span && previous && span[0] <= previous.position);
     const { kind, item } = row.value();
     const breakBefore = kind !== 'recovering' && item.break_before;
+    const agent = isCollaboration(item);
+    // An agent handoff can start another execution inside the same visual process.
+    const continuing = sameRange && agent && !!group;
     if (closedBefore !== undefined)
       closeExecution(
         coverage.elapsedAt?.get(closedBefore) ??
           (breakBefore && sameRange ? coverage.elapsedBefore?.get(row.position) : undefined),
+        continuing,
       );
     if (!sameRange) {
       group = undefined;
@@ -89,8 +102,18 @@ export function processGroups(
       pending = [];
       knownStart = span?.[0] === 0n;
     }
-    if (breakBefore) closeExecution(coverage.elapsedBefore?.get(row.position));
-    if (item.kind === 'message' || item.kind === 'error') {
+    if (breakBefore && (closedBefore === undefined || !sameRange))
+      closeExecution(coverage.elapsedBefore?.get(row.position), continuing);
+    const next = rows[index + 1];
+    const intermediate =
+      group?.collaborationCount &&
+      kind === 'committed' &&
+      item.kind === 'message' &&
+      item.submission === null &&
+      next &&
+      next.position <= span?.[1] &&
+      isCollaboration(next.value().item);
+    if (item.kind === 'error' || (item.kind === 'message' && !agent && !intermediate)) {
       // An empty/temporarily recovering assistant slot is still a stable
       // transcript row; it is not proof that the preceding process sealed.
       if (
@@ -99,14 +122,11 @@ export function processGroups(
       )
         seal();
       else group = undefined;
-      entries.push({
-        key: `item:${row.id}`,
-        kind: 'item',
-        row,
-        continuation: sameRange && !closedBefore && !breakBefore,
-      });
+      entries.push({ key: `item:${row.id}`, kind: 'item', row });
     } else {
-      processRow(row);
+      group ??= startProcess(row.id);
+      group.members.push(row);
+      if (agent) group.collaborationCount++;
     }
     previous = row;
   }
@@ -135,28 +155,30 @@ export function processGroups(
 
 export function processLabels(group: ProcessGroup): string[] {
   const kinds = new Set<TranscriptRow['kind']>();
-  const tools = new Set<string>();
+  let tools = 0;
+  const messages = group.collaborationCount;
   const editedFiles = new Set<string>();
   let editedFilesUnknown = false;
   for (const row of group.members) {
     const { kind, item } = row.value();
     kinds.add(item.kind);
     if (item.kind !== 'tool') continue;
-    tools.add(item.call_id);
+    tools++;
     if (kind !== 'committed' || item.phase !== 'finished') continue;
     const target = item.resource;
     if (target?.kind === 'edit' || (target?.kind === 'file' && !target.read)) editedFiles.add(target.path);
     else if (item.name === 'edit' || item.name === 'write') editedFilesUnknown = true;
   }
   const labels = group.partial ? ['已加载'] : [];
-  if (tools.size) {
-    labels.push(`${tools.size} 次工具调用`);
+  if (messages) labels.push(`${messages} 条协作消息`);
+  if (tools) {
+    labels.push(`${tools} 次工具调用`);
     if (editedFilesUnknown) labels.push('编辑文件数未知');
     else if (editedFiles.size) labels.push(`编辑 ${editedFiles.size} 个文件`);
   } else if (kinds.size === 1 && kinds.has('reasoning')) labels.push('思考');
   else if (kinds.size === 1 && kinds.has('summary')) labels.push('上下文压缩');
   else if (kinds.size === 1 && kinds.has('context')) labels.push('上下文更新');
-  else labels.push('执行过程');
+  else if (!messages) labels.push('执行过程');
   if (group.executionClosed)
     labels.push(group.elapsedMs === undefined ? '执行耗时未知' : `耗时 ${formatDuration(group.elapsedMs)}`);
   return labels;

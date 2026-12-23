@@ -1,6 +1,7 @@
+import { sessionLabel } from './store';
 import { Link } from '@kobalte/core/link';
 import { useLocation, useNavigate } from '@solidjs/router';
-import { createEffect, createMemo, onMount, onCleanup, Show } from 'solid-js';
+import { createEffect, createMemo, on, onMount, onCleanup, Show } from 'solid-js';
 import { closeContextMenu } from './components/context-menu';
 import { createSessionActions } from './components/session-actions';
 import { createProjectMenu } from './components/project-menu';
@@ -15,7 +16,7 @@ import { ToastRegion } from './components/feedback';
 import { createBotManagement, BotMenu, BotDialogs, BotInformation } from './components/bot-management';
 import { connectWorkspace } from './session-workspace';
 import { installWorkspaceShortcuts } from './workspace-shortcuts';
-import { bindTerminalProject, newTerminal, toggleTerminal } from './terminal-state';
+import { bindTerminalProject, newTerminal, restoreTerminals, toggleTerminal } from './terminal-state';
 import { shortcutLabel } from './shortcuts';
 import { boardPath, boardProjectPath, botsPath, projectPath, sessionPath } from './navigation';
 import { commandPaletteOpen, openProjectDialog, openSettings } from './overlays';
@@ -50,9 +51,15 @@ export function App() {
     return id && (workspace.session()?.root_id ?? workspace.lookup(id)?.root_id ?? id);
   });
   const botMode = () => workspace.route().kind === 'bots' || !!botManagement.find(selectedId());
-  const terminalProject = () =>
-    workspace.rpc.hostResources() && !workspace.board() && !botMode() ? workspace.project()?.id : undefined;
-  createEffect(() => bindTerminalProject(terminalProject(), terminalProject() ? workspace.rpc : undefined));
+  const terminalProject = createMemo(() =>
+    !workspace.board() && !botMode() ? workspace.project()?.id : undefined,
+  );
+  createEffect(
+    on([terminalProject, () => workspace.rpc.identity()], ([project, connection]) => {
+      bindTerminalProject(project, project ? workspace.rpc : undefined);
+      if (project && connection !== undefined) restoreTerminals();
+    }),
+  );
   onCleanup(() => bindTerminalProject(undefined));
   const mode = () => (workspace.board() ? 'board' : botMode() ? 'bots' : 'session');
   const openProject = (project: Pick<Project, 'id'>) =>
@@ -167,11 +174,11 @@ export function App() {
           .roots.filter((row) => names.has(row.project_id))
           .slice(0, DEFAULT_SESSION_LIMIT)
           .map(({ id }) => workspace.lookup(id)!);
-    return rows.map(({ id, title, name, project_id }) => ({
-      id: `session:${id}`,
-      label: title || name || '新会话',
-      detail: `切换会话 · ${names.get(project_id)}`,
-      run: () => openSession(id),
+    return rows.map((row) => ({
+      id: `session:${row.id}`,
+      label: sessionLabel(row),
+      detail: `切换会话 · ${names.get(row.project_id)}`,
+      run: () => openSession(row.id),
     }));
   }
   onMount(() => {

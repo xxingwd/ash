@@ -183,7 +183,10 @@ async fn claims_same_item_on_the_store_writer_and_reseeds_from_durable_history()
             let _ = reply.send(());
         }
     });
-    let store = Store::from_worker(sender, crate::storage::Database::Memory);
+    let store = Store::from_worker(
+        sender,
+        crate::storage::Database::Memory(Arc::new(tempfile::tempdir().unwrap())),
+    );
     let (mut repo, before) = store
         .call(move |c| {
             let mut repo = SessionOwner::load(c, selected)?;
@@ -557,7 +560,10 @@ async fn text_journey_keeps_ack_draft_and_fixed_history_distinct() {
             let _ = reply.send(());
         }
     });
-    let store = Store::from_worker(sender, crate::storage::Database::Memory);
+    let store = Store::from_worker(
+        sender,
+        crate::storage::Database::Memory(Arc::new(tempfile::tempdir().unwrap())),
+    );
     let input = ItemId::new();
     let output = ItemId::new();
     let (mut repo, initial) = store
@@ -1257,7 +1263,7 @@ fn projected_prefix_uses_raw_bodies_and_only_accepted_complete_history() {
 }
 
 #[test]
-fn projected_prefix_rejects_over_budget_and_unsupported_provider_state() {
+fn projected_prefix_accepts_large_history_and_rejects_unsupported_provider_state() {
     let (mut c, scope) = idle_queued_fixture();
     let mut repo = SessionOwner::load(&mut c, scope).unwrap();
     let item = ItemId::new();
@@ -1274,19 +1280,13 @@ fn projected_prefix_rejects_over_budget_and_unsupported_provider_state() {
         .unwrap();
     repo.finish(&mut c, execution, ExecutionOutcome::Done)
         .unwrap();
-    assert!(matches!(
-        repo.validate_text_prefix(&c, scope, "x"),
-        Err(AshError::App(AppError::PayloadTooLarge))
-    ));
+    repo.validate_text_prefix(&c, scope, "x").unwrap();
     c.execute(
         "UPDATE branches SET provider_floor=1 WHERE id=?1",
         [scope.branch_id.to_string()],
     )
     .unwrap();
-    assert!(matches!(
-        repo.validate_text_prefix(&c, scope, "x"),
-        Err(AshError::App(AppError::PayloadTooLarge))
-    ));
+    repo.validate_text_prefix(&c, scope, "x").unwrap();
     c.execute(
         "UPDATE branches SET provider_floor=NULL WHERE id=?1",
         [scope.branch_id.to_string()],
@@ -1400,6 +1400,7 @@ fn ordered_response_rolls_back_all_interleaved_output_until_the_end_commits() {
             tool,
             ToolCallId::from_provider("ordered-tool"),
             "add".into(),
+            "".into(),
         )
         .unwrap();
     owner
@@ -1417,7 +1418,11 @@ fn ordered_response_rolls_back_all_interleaved_output_until_the_end_commits() {
     owner
         .run_tool(execution, tool, serde_json::json!({"a":1,"b":2}))
         .unwrap();
-    let results = [(tool, Ok(ToolOutput::from("3")))];
+    let results = [CompletedTool {
+        id: tool,
+        preview: "1 + 2".into(),
+        result: Ok(ToolOutput::from("3")),
+    }];
     let response_id = ItemId::new();
     let response = || ProviderResponse {
         usage_delta: Default::default(),
@@ -1464,6 +1469,7 @@ fn ordered_response_rolls_back_all_interleaved_output_until_the_end_commits() {
         page.items.iter().map(HistoryItem::id).collect::<Vec<_>>(),
         [input, text1, thought1, tool, thought2, text2]
     );
+    assert!(matches!(&page.items[3], HistoryItem::Tool(tool) if &*tool.item.preview == "1 + 2"));
 }
 
 #[test]
@@ -1722,7 +1728,7 @@ fn member_refresh_shares_root_checks_and_clears_archived_peers() {
     for children in [0, 1, 4, 16] {
         let mut c = Connection::open_in_memory().unwrap();
         c.execute_batch("PRAGMA foreign_keys=ON").unwrap();
-        ash_migrate::initialize_flat_preview(&c).unwrap();
+        crate::storage::database::initialize(&c).unwrap();
         let project = ash_core::ProjectId::new();
         let root = SessionId::new();
         let cfg = ash_agent::AgentConfig::new(ash_core::ModelId::new("fixture/model"), None, None);
@@ -1755,7 +1761,20 @@ fn member_refresh_shares_root_checks_and_clears_archived_peers() {
                     true,
                 )
                 .unwrap();
-                tx.execute("INSERT INTO imported_agent_creations(child_id,parent_id,input_item_id,child_branch_id,source,request) VALUES (?1,?2,?3,?4,'{}','{}')",params![id.to_string(),root.to_string(),item.to_string(),scope.branch_id.to_string()]).unwrap();
+                tx.execute("INSERT INTO flat_agent_creations(child_id,parent_id,input_item_id,child_branch_id,source_branch_id,source_item_id,spec)
+                    SELECT ?1,?2,?3,?4,branch_id,id,'{}' FROM items WHERE session_id=?2",
+                    params![id.to_string(),root.to_string(),item.to_string(),scope.branch_id.to_string()]).unwrap();
+            } else {
+                enqueue_user(
+                    &tx,
+                    scope,
+                    ItemId::new(),
+                    &Input::user("source"),
+                    InputMode::Inject,
+                    &session.created_at,
+                    true,
+                )
+                .unwrap();
             }
             owners.insert(id, SessionOwner::load_text_in(&tx, scope, true).unwrap());
         }

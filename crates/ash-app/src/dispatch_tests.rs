@@ -95,7 +95,7 @@ fn insert_session(tx: &rusqlite::Transaction<'_>, session: &Session) {
 fn fixture_with_hidden_input() -> (Connection, BranchScope, BranchScope, ItemId) {
     let mut c = Connection::open_in_memory().unwrap();
     c.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
-    ash_migrate::initialize_flat_preview(&c).unwrap();
+    crate::storage::database::initialize(&c).unwrap();
     let root = BranchScope {
         session_id: SessionId::new(),
         branch_id: BranchId::new(),
@@ -106,8 +106,8 @@ fn fixture_with_hidden_input() -> (Connection, BranchScope, BranchScope, ItemId)
     };
     let tx = c.transaction().unwrap();
     tx.execute(
-        "INSERT INTO projects(id,directory) VALUES (?1,'/fixture-only')",
-        [fixture_project().to_string()],
+        "INSERT INTO projects(id,directory) VALUES (?1,?2)",
+        params![fixture_project().to_string(), env!("CARGO_MANIFEST_DIR")],
     )
     .unwrap();
     insert_session(&tx, &root_session(hidden));
@@ -161,10 +161,8 @@ fn runtime_fixture(store: Store) -> (Runtime, mpsc::Receiver<Queued>, mpsc::Rece
         super::RuntimeModel {
             route: "fixture".into(),
             injected: Some((Arc::new(TextModel), 200000)),
-            models: Arc::new(Models::default()),
             tool: None,
             tools: Default::default(),
-            workspace_context: WorkspaceContext::Disabled,
         },
     );
     (runtime, inbox, control_inbox)

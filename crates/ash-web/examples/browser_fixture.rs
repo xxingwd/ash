@@ -149,7 +149,7 @@ async fn main() -> anyhow::Result<()> {
         "{}",
         serde_json::json!({"url":format!("http://{}",listener.local_addr()?),"project":project_dir,"project_id":project.id,"session_id":session})
     );
-    let result = axum::serve(listener, ash_web::router(app.clone())?)
+    let result = axum::serve(listener, ash_web::router(app.clone()))
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;
         })

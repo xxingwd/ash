@@ -1,15 +1,24 @@
 import assert from 'node:assert/strict';
 
-const publicText = 'Workspace label updated';
+const publicText = '项目指令已更新';
 
 export async function contextJourney({ page, requests, frames, resultFor, ask, disconnect }) {
   const opening = resultFor(1, 'watch/open', 'session');
   const scope = { session_id: opening.state.session.id, branch_id: opening.state.session.selected_branch_id };
   const events = () => frames.flatMap(({ frame }) => frame.params?.events ?? []);
+  await page.evaluate(() => window.fixture.sendText('initialize workspace'));
+  await page.getByText('Workspace initialized.', { exact: true }).waitFor();
+  await page.waitForFunction(() => window.fixture.idle());
+  assert.equal(events().filter(({ type }) => type === 'context.added').length, 0);
+  assert.equal(await page.locator('[data-process-group]').count(), 0);
+  const initial = events()
+    .filter(({ type }) => type === 'message.added' || type === 'message.ended')
+    .map(({ item }) => item);
+  assert.equal(initial.length, 2);
   await page.evaluate(() => window.fixture.sendText('observe workspace'));
   const label = page.getByText(publicText, { exact: true });
   await label.waitFor();
-  const [input, context] = events().filter(
+  const [, input, context] = events().filter(
     ({ type }) => type === 'message.added' || type === 'context.added',
   );
   const { id, position } = context.item;
@@ -27,7 +36,9 @@ export async function contextJourney({ page, requests, frames, resultFor, ask, d
     window.savedInput = node;
   });
   const fixed = await page.evaluate((through) => window.fixture.readHistory(through), position);
-  assert.deepEqual(fixed, { items: [input.item, context.item], through: position, more: false });
+  assert.deepEqual(fixed.items, [...initial, input.item, context.item]);
+  assert.equal(fixed.through, position);
+  assert.equal(fixed.more, false);
 
   // Recover a real answer which settled after closing the first watch. The
   // already covered Context should not be reread or remounted.
@@ -59,7 +70,7 @@ export async function contextJourney({ page, requests, frames, resultFor, ask, d
   await process.click();
   assert.deepEqual(
     await page.locator('[data-item]').evaluateAll((rows) => rows.map((node) => node.dataset.item)),
-    [input.item.id, id, recovered.items[0].id],
+    [...initial.map((item) => item.id), input.item.id, id, recovered.items[0].id],
   );
   await label.evaluate((node) => {
     window.savedContext = node;
@@ -74,7 +85,5 @@ export async function contextJourney({ page, requests, frames, resultFor, ask, d
     frames.some(({ frame }) => JSON.stringify(frame).includes('WORKSPACE_MODEL_ONLY')),
     false,
   );
-  console.error(
-    'Chromium: real Context publication, fixed-cut reconnect, and unchanged second observation passed',
-  );
+  console.error('Chromium: private baseline, changed Context, reconnect, and unchanged observation passed');
 }

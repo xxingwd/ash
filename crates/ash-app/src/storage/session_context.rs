@@ -1,15 +1,9 @@
 //! Frozen model context attached to a claimed flat input. The public projection
 //! never exposes the model-facing record, and baselines have no public Item.
 use super::*;
-use crate::session_publication::ContextItem;
+use crate::session_publication::{ContextChange, ContextItem};
 use ash_core::{ContextRecord, ContextUpdate};
 use std::{collections::BTreeSet, path::Path};
-
-const MAX_INSTRUCTION_BODY_BYTES: usize = 16 * 1024;
-const MAX_INSTRUCTION_PATH_BYTES: usize = 4 * 1024;
-pub(crate) const MAX_CONTEXT_BODY_BYTES: usize = 512 * 1024;
-pub(crate) const MAX_RECORDS: usize = 16;
-pub(super) const MAX_INITIAL_CONTEXT_ITEMS: u64 = 4;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -112,9 +106,6 @@ impl Effect {
         {
             return Err(AppError::Forbidden.into());
         }
-        if records.len() > MAX_RECORDS {
-            return Err(AppError::PayloadTooLarge.into());
-        }
         let mut kinds = BTreeSet::new();
         for record in records {
             if !kinds.insert(record.kind()) {
@@ -186,21 +177,12 @@ impl SessionOwner {
             if !claimed
                 || successor(head.position)? != integer(branch.next_position.get())?
                 || (private && head.position != input)
-                || head.position.get().saturating_sub(input.get()) >= MAX_INITIAL_CONTEXT_ITEMS
                 || (head.position != input
                     && !precedes_acceptance(tx, scope, input, head, execution)?)
             {
                 return Err(AppError::Conflict.into());
             }
-            let (item, span) = insert(tx, scope, &branch, id, &body)?;
-            let position = item.position;
-            let context = if private {
-                set_private_head(tx, scope, span, position)?;
-                None
-            } else {
-                set_history_head(tx, scope, &mut branch, span, position)?;
-                Some(item)
-            };
+            let context = insert(tx, scope, &mut branch, id, &body)?;
             Ok(WriteDecision::Commit {
                 value: (),
                 publication: Commit::Execution {
@@ -239,18 +221,7 @@ pub(super) fn insert_updates(
             reset_continuation: update.reset_continuation,
         },
     };
-    let (item, span) = insert(tx, scope, branch, update.id, &body)?;
-    if body.effect.private() {
-        set_private_head(tx, scope, span, item.position)?;
-        branch.head = Some(Cut {
-            span,
-            position: item.position,
-        });
-        Ok(None)
-    } else {
-        set_history_head(tx, scope, branch, span, item.position)?;
-        Ok(Some(item))
-    }
+    insert(tx, scope, branch, update.id, &body)
 }
 
 fn set_private_head(
@@ -333,15 +304,12 @@ pub(super) fn validate_accepted(
 fn insert(
     tx: &Transaction<'_>,
     scope: BranchScope,
-    branch: &Branch,
+    branch: &mut Branch,
     id: ItemId,
     body: &Body,
-) -> Result<(ContextItem, Uuid)> {
+) -> Result<Option<ContextItem>> {
     body.effect.validate(&body.at)?;
     let encoded = super::super::encode(body)?;
-    if encoded.len() > MAX_CONTEXT_BODY_BYTES {
-        return Err(AppError::PayloadTooLarge.into());
-    }
     let instructions = body
         .effect
         .records()
@@ -356,16 +324,22 @@ fn insert(
             return Err(AppError::Forbidden.into());
         }
     }
-    let private = body.effect.private();
     let position = reserve_output(tx, scope, branch, id)?;
-    let item = ContextItem {
+    let span = append_span(tx, scope, branch.head, position)?;
+    let item = (!body.effect.private()).then(|| ContextItem {
         id,
         position,
         break_before: false,
-    };
-    let span = append_span(tx, scope, branch.head, position)?;
-    let preview = (!private)
-        .then(|| super::super::encode(&item.text()))
+        changes: body
+            .effect
+            .records()
+            .iter()
+            .map(|record| ContextChange::from(&record.update))
+            .collect(),
+    });
+    let preview = item
+        .as_ref()
+        .map(|item| super::super::encode(&item.changes))
         .transpose()?;
     tx.execute(
         "INSERT INTO items(id,session_id,branch_id,position,kind,visibility,body,preview)
@@ -375,24 +349,28 @@ fn insert(
             scope.session_id.to_string(),
             scope.branch_id.to_string(),
             integer(position.get())?,
-            if private { "private" } else { "public" },
+            if item.is_some() { "public" } else { "private" },
             encoded,
             preview
         ],
     )
     .map_err(db)?;
-    Ok((item, span))
+    if item.is_some() {
+        set_history_head(tx, scope, branch, span, position)?;
+    } else {
+        set_private_head(tx, scope, span, position)?;
+        branch.head = Some(Cut { span, position });
+    }
+    Ok(item)
 }
 
 pub(super) fn read_preview(r: &Row<'_>) -> rusqlite::Result<HistoryItem> {
     let item = ContextItem {
+        changes: super::super::decode(r.get("preview")?)?,
         break_before: false,
         id: id(r, "id")?,
         position: position(r, "position")?.ok_or(rusqlite::Error::InvalidQuery)?,
     };
-    if super::super::decode::<String>(r.get("preview")?)? != item.text() {
-        return Err(rusqlite::Error::InvalidQuery);
-    }
     Ok(HistoryItem::Context(item))
 }
 
@@ -401,9 +379,6 @@ pub(super) fn read_body(r: &Row<'_>, column: usize) -> Result<Body> {
         .get_ref(column)
         .and_then(|value| Ok(value.as_str()?))
         .map_err(db)?;
-    if encoded.len() > MAX_CONTEXT_BODY_BYTES {
-        return Err(AppError::PayloadTooLarge.into());
-    }
     let body: Body = serde_json::from_str(encoded).map_err(|_| AppError::Forbidden)?;
     body.effect.validate(&body.at)?;
     Ok(body)
@@ -414,11 +389,6 @@ fn validate_record(record: &ContextRecord, baseline: bool) -> Result<()> {
         ContextUpdate::Instructions { files } => match files.as_slice() {
             [] => Ok(()),
             [file] => {
-                if file.path.len() > MAX_INSTRUCTION_PATH_BYTES
-                    || file.body.len() > MAX_INSTRUCTION_BODY_BYTES
-                {
-                    return Err(AppError::PayloadTooLarge.into());
-                }
                 let path = Path::new(&file.path);
                 if !path.is_absolute() || !path.file_name().is_some_and(|name| name == "AGENTS.md")
                 {
@@ -432,20 +402,13 @@ fn validate_record(record: &ContextRecord, baseline: bool) -> Result<()> {
         | ContextUpdate::ActiveSkill { .. }
         | ContextUpdate::McpCatalog { .. }
         | ContextUpdate::Environment { .. } => Ok(()),
-        ContextUpdate::Section { source, key, .. }
-            if source == "agent_terminal" && key == "launch_shell" =>
-        {
+        ContextUpdate::Section { source, key, .. } => {
+            let fixed = matches!(source.as_str(), "core" | "profile");
+            if source.is_empty() || key.is_empty() || fixed && (!baseline || key != "guidance") {
+                return Err(AppError::Forbidden.into());
+            }
             Ok(())
         }
-        ContextUpdate::Section { source, key, .. }
-            if key == "guidance"
-                && (source == "skills"
-                    || baseline
-                        && matches!(source.as_str(), "core" | "profile" | "collaboration")) =>
-        {
-            Ok(())
-        }
-        ContextUpdate::Section { .. } => Err(AppError::Forbidden.into()),
     }
 }
 
@@ -460,7 +423,7 @@ pub(super) fn precedes_acceptance(
         .position
         .get()
         .checked_sub(input.get())
-        .filter(|count| (1..=MAX_INITIAL_CONTEXT_ITEMS).contains(count))
+        .filter(|count| *count > 0)
     else {
         return Ok(false);
     };

@@ -31,12 +31,11 @@ Preparing 已带完整原始 input_text，之前前端将其一律映射为 {}�
 
 ### 工具批内原位写回
 
-execute_tool_batches 使用已有 futures::StreamExt::for_each_concurrent，直接借用互不重叠的可变 Part，
-工具函数原位更新，不再入口克隆并返回整个 Part；移除完成结果 Vec、逐项 ID 查找和重复工具过滤。
-并发数量直接由八个 Part 的批大小限制，不重复配置第二个上限；事件发布仍保留所需的独立快照。
+`execute_tool_batches` 用 `for_each_concurrent(None, ...)` 并发运行同一响应里的所有工具。
+每个调用独占自己的 Part，完成后原位写回。工具各自发布进度，全部结束后按原顺序一起确认。
+同一响应内重复的调用 ID 会在执行前被拒绝。后续响应可以复用调用 ID。
 
-仍按 parts.chunks_mut(8) 分批：每八个 **Part**，不是每八个工具。批内并发、原数组顺序、批间屏障、
-工具生命周期发布和整批后的确认时机不变。不改为跨批 buffer_unordered 滚动并发，也不提前丢弃工具 future。
+会话订阅按排队事件的字节数计费。慢订阅超过预算时单独关闭，工具结果仍按原顺序落库并可从历史中读取。
 
 ### 内容转换与发布分开
 
@@ -64,7 +63,7 @@ ResponseAccumulator::apply(event, route) 同步处理事件，不发送消息；
 - 真实前端组件 Preparing → Running → Finished 的卡片身份、焦点、展开状态与复制。
   浏览器使用模拟 RPC 驱动当前协议，覆盖 1440px / 375px、亮 / 暗主题，不写用户配置。
 - 同步内容转换、文字/思考合并、Provider route 和用量单调性。
-- 混合工具与非工具 Part 的批间屏障、并发、顺序、身份及跨批取消收尾。
+- 混合工具与非工具 Part 的并发、回写顺序、身份和取消收尾。
 
 已通过：
 

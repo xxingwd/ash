@@ -1,3 +1,4 @@
+import { sessionLabel } from '../store';
 import { createEffect, createSignal, onCleanup } from 'solid-js';
 import * as Dialog from '@kobalte/core/dialog';
 import { Button } from '@kobalte/core/button';
@@ -101,7 +102,7 @@ export function createSessionActions(workspace: SessionWorkspace, path: () => st
     const selected = {
       value,
       id,
-      label: session.title || session.name || '新会话',
+      label: sessionLabel(session),
       path: path(),
       epoch,
       batch,

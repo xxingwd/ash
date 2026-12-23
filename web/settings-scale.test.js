@@ -13,10 +13,12 @@ await test('flat Settings supports direct percentage edits, debounced dragging a
         const reply = (result) => socket.send(JSON.stringify({ jsonrpc: '2.0', id: call.id, result }));
         switch (call.method) {
           case 'initialize':
-            return reply({ instance_id: 'scale-fixture', protocol_version: 24 });
+            return reply({ instance_id: 'scale-fixture', protocol_version: 25 });
           case 'watch/open':
             assert.deepEqual(call.params, { kind: 'catalog' });
             return reply({ watch_id: '1', seq: '0', bots: [], sessions: [], projects: [] });
+          case 'model/defaults':
+            return reply({ model: 'fixture/model', child_model: null });
           case 'model/list':
             return reply({ current: 'fixture/model', choices: [] });
           default:
@@ -24,26 +26,23 @@ await test('flat Settings supports direct percentage edits, debounced dragging a
         }
       });
     });
-    // The preview deliberately provides no privileged configuration to Settings.
-    const configurationRequests = [];
-    await page.route('**/api/settings/**', (route) => {
-      configurationRequests.push(route.request().url());
-      return route.fulfill({ status: 503, json: { error: 'Settings unavailable on preview' } });
-    });
+    await page.route('**/api/settings/models', (route) => route.fulfill({ json: {} }));
+    await page.route('**/api/settings/skills', (route) => route.fulfill({ json: [] }));
+    await page.route('**/api/settings/extensions', (route) =>
+      route.fulfill({ json: { mcp_servers: [], disabled_skills: [] } }),
+    );
     const errors = [];
     page.on('pageerror', (error) => errors.push(error.message));
     await page.setViewportSize({ width: 1440, height: 960 });
     await page.goto('https://flat.test/');
     await page.locator('#show-settings').waitFor();
     await openSettings(page);
-    for (const name of ['模型管理', '扩展']) {
-      await page.getByRole('tab', { name }).click();
-      await page
-        .getByRole('tabpanel', { name })
-        .getByText('此预览不提供服务器配置。', { exact: false })
-        .waitFor();
-    }
-    assert.deepEqual(configurationRequests, []);
+    await page.getByRole('tab', { name: '模型管理' }).click();
+    await page.getByRole('button', { name: '添加供应商' }).click();
+    await page.getByText('新供应商', { exact: true }).waitFor();
+    await page.getByRole('tab', { name: '扩展' }).click();
+    await page.getByRole('tab', { name: /MCP/ }).click();
+    await page.getByText('尚未配置 MCP 服务。').waitFor();
     await page.getByRole('tab', { name: '外观' }).click();
     const slider = page.getByRole('slider', { name: '界面缩放', exact: true });
     const percent = page.getByRole('spinbutton', { name: '界面缩放百分比' });

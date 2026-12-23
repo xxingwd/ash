@@ -1,4 +1,5 @@
 import type { Json, MessageContentView, ToolResource } from './protocol';
+import type { SessionTool } from './session-wire';
 
 /** Item detail results use Rust's externally tagged Result, not the old tool-result DTO. */
 export function toolResult(value: Json): {
@@ -39,6 +40,23 @@ export function toolResourceText(value: ToolResource | null, directory?: string)
       return displayUrl(value.url);
     case 'session':
       return value.session_id;
+  }
+}
+
+export function toolDescription(
+  { name, preview }: Pick<SessionTool, 'name' | 'preview'>,
+  directory?: string,
+) {
+  if (preview === name) return '';
+  switch (name) {
+    case 'read':
+    case 'edit':
+    case 'write':
+      return displayPath(preview, directory);
+    case 'webfetch':
+      return displayUrl(preview);
+    default:
+      return preview;
   }
 }
 

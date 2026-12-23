@@ -107,7 +107,7 @@ async fn enqueues_snapshot_before_already_queued_utf8_delta() {
         json!({
             "id": item.id, "position":"9007199254740993", "kind":"message", "break_before":true,
             "source":{"kind":"assistant"}, "content":[{"kind":"text","text":"已","truncated":false}],
-            "submission":null, "reply_to":null, "open_text":[0]
+            "submission":null, "open_text":[0]
         })
     );
     assert_eq!(
@@ -196,6 +196,18 @@ fn manual_summary_boundary_survives_live_settlement_and_history_serialization() 
     assert_eq!(start["item"]["break_before"], true);
     assert_eq!(end["item"]["break_before"], true);
     assert_eq!(end["item"], page["items"][0]);
+}
+
+#[test]
+fn agent_source_identifies_the_sending_item() {
+    let reference = app::AgentReference {
+        session_id: scope().session_id,
+        item_id: ItemId::new(),
+    };
+    assert_eq!(
+        value(Source::from(app::InputSource::Agent { source: reference })).unwrap(),
+        json!({"kind":"agent","session_id":reference.session_id,"item_id":reference.item_id})
+    );
 }
 
 #[test]
@@ -354,7 +366,7 @@ fn task_updates_serialize_only_the_visible_summary() {
 }
 
 #[test]
-fn trusted_tool_receipts_are_projected_only_for_connections_with_host_access() {
+fn tool_resources_match_in_history_and_live_events() {
     let tool = app::ConfirmedTool {
         item: app::ToolItem {
             id: ItemId::new(),
@@ -376,20 +388,39 @@ fn trusted_tool_receipts_are_projected_only_for_connections_with_host_access() {
         elapsed_before: vec![],
     };
     let event = app::Event::ToolEnded(tool);
-    for trusted in [false, true] {
-        let target = if trusted {
-            json!({"kind":"edit","path":"/trusted/receipt.txt"})
-        } else {
-            Value::Null
-        };
-        assert_eq!(
-            history_result_for(&page, trusted).unwrap()["items"][0]["resource"],
-            target
-        );
-        assert_eq!(
-            serde_json::to_value(project_event(&event, trusted).unwrap()).unwrap()["item"]
-                ["resource"],
-            target
-        );
-    }
+    let target = json!({"kind":"edit","path":"/trusted/receipt.txt"});
+    assert_eq!(
+        history_result(&page).unwrap()["items"][0]["resource"],
+        target
+    );
+    assert_eq!(
+        serde_json::to_value(Event::try_from(&event).unwrap()).unwrap()["item"]["resource"],
+        target
+    );
+}
+
+#[test]
+fn context_labels_identify_changes_without_exposing_extension_content() {
+    use ash_core::ContextUpdate;
+    let changes = [
+        ContextUpdate::Instructions { files: vec![] },
+        ContextUpdate::SkillCatalog { entries: vec![] },
+        ContextUpdate::ActiveSkill { skill: None },
+        ContextUpdate::McpCatalog { servers: vec![] },
+        ContextUpdate::Section {
+            source: "private-extension".into(),
+            key: "private-key".into(),
+            text: Some("private rules".into()),
+        },
+    ];
+    let item = app::ContextItem {
+        id: ItemId::new(),
+        position: app::Position::new(1).unwrap(),
+        break_before: false,
+        changes: changes.iter().map(app::ContextChange::from).collect(),
+    };
+    assert_eq!(
+        Context::from(&item).text,
+        "项目指令已移除，技能已更新，MCP 服务已更新，扩展上下文已更新"
+    );
 }

@@ -20,7 +20,7 @@ import {
 } from '../reading';
 import { processLabels, type ProcessGroup } from '../process-groups';
 import type { TranscriptRow } from '../session-state';
-import { displayToolName } from '../tool-display';
+import { displayToolName, toolDescription } from '../tool-display';
 import { ProcessDisclosure } from './process-disclosure';
 import { ScrollArea } from './scroll-area';
 import { ToolRow } from './tool-row';
@@ -28,6 +28,7 @@ import styles from './execution-process.module.css';
 
 export function ExecutionProcess(props: {
   group: Accessor<ProcessGroup>;
+  directory?: string;
   renderItem: (row: TranscriptRow, expanded: Set<string>) => JSX.Element;
   onNearStart: () => void;
 }) {
@@ -182,7 +183,7 @@ export function ExecutionProcess(props: {
           return (
             <ToolRow
               name={displayToolName(item.name)}
-              description={item.preview}
+              description={toolDescription(item, props.directory)}
               active={item.phase === 'running' || item.phase === 'preparing'}
             />
           );

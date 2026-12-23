@@ -310,7 +310,7 @@ App 命令
   任务/轮次/等待常量有界，部分工具失败不丢兄弟结果，Stop/interrupt/越权行为复用原宿主。
   首次示例发现汇总重复后只追加第二轮，未引入Artifact或第二调度器；不承诺持久Workflow/Git。
 - BASE审计逐路径覆盖Bot110、终端38、Gemini17个旧差异；D01—11各自记录已选/待定/消费者
-  边界，见[差异基线](remaining-baseline.md)。终端关键差异随后迁入：首resize→ready、64KiB
+  边界见当前架构说明。终端关键差异随后迁入：首resize→ready、64KiB
   ACK窗口/8KiB分块、输入/停滞超时、最多3次重连、隐藏detach不kill tmux。新增4个前端unit、
   后端流控unit及mock浏览器回归，并显式运行真实私有tmux socket用例1/1，>64KiB输出ACK、
   实际marker写入、同Shell变量/进程跨detach保留和stop均通过。不是用户默认socket；TERM增强、
@@ -409,7 +409,7 @@ App 命令
   未变化App表，真实逐级执行17—25脚本，每步version/FK/integrity检查，再当前App打开。
   覆盖queued active/passive→Steer/Inject、consumed执行/Part、非选中分支debug读取不混history、
   running恢复Interrupted但队列不自启、Frozen兼容正文、原提交模式重试、提升幂等与原Followup
-  身份保持。Bots为空不绕过策略确认；本线程单独运行**1/1通过**，详见[输入迁移](input-migration.md)。
+  身份保持。Bots为空不绕过策略确认；本线程单独运行**1/1通过**，详见当前测试记录。
 - 最终并发复跑确实出现一次既有`interrupting_a_child_preserves_its_session_and_history`失败：
   5秒drain超时，App阶段350通过/1失败/2忽略、93.52秒，不是历史/权限断言失败。
   `/tmp/ash-complete-workspace-final.log`和`.exit`保留exit101，未将失败忽略/删除/放宽。

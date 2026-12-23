@@ -32,12 +32,7 @@ async fn chromium_uses_real_flat_pty_and_observes_archive_from_another_window() 
     let archived = ash_core::SessionId::new();
     app.create_session(archived, project.id, None).await?;
     let shutdown = CancellationToken::new();
-    let routes =
-        authenticated_model_router(app.clone(), dist.path(), shutdown.clone(), |headers| {
-            headers
-                .get(header::COOKIE)
-                .is_some_and(|value| value == "terminal_fixture=authorized")
-        })?;
+    let routes = model_router(app.clone(), dist.path(), shutdown.clone())?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
     let server = tokio::spawn(async move { axum::serve(listener, routes).await });

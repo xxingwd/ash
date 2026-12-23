@@ -1,5 +1,5 @@
 //! Independent copies of a session or the visible prefix of a completed reply.
-use super::super::{bots, encode, get_session, now, query, workspaces};
+use super::super::{encode, get_session, now, query, workspaces};
 use super::{
     compaction, db, id, optional_id, params, position, provider, BranchId, BranchScope, Cut,
     ItemId, Result, TextBody, TextPreview, Transaction, Uuid,
@@ -120,7 +120,6 @@ struct ItemRow {
     preview: Option<String>,
     tool_attachments: String,
     withdrawn_at: Option<String>,
-    summary_elapsed_seconds: Option<i64>,
 }
 
 fn remap_item(ids: &Ids, item: &mut ItemRow) -> Result<()> {
@@ -257,7 +256,7 @@ fn remap_item(ids: &Ids, item: &mut ItemRow) -> Result<()> {
             *preview = encode(&view)?;
             item.body = encode(&body)?;
         }
-        "reasoning" | "error" | "summary_baseline" => {}
+        "reasoning" | "error" => {}
         // Do not copy a new codec with unrecognized internal references.
         _ => return Err(AppError::Conflict.into()),
     }
@@ -294,13 +293,12 @@ fn copy_items(
             preview: row.get("preview").map_err(db)?,
             tool_attachments: row.get("tool_attachments").map_err(db)?,
             withdrawn_at: row.get("withdrawn_at").map_err(db)?,
-            summary_elapsed_seconds: row.get("summary_elapsed_seconds").map_err(db)?,
         };
         remap_item(ids, &mut item)?;
         let item_id = ids.item(original).to_string();
         tx.execute(
-            "INSERT INTO items(id,session_id,branch_id,kind,visibility,body,preview,tool_attachments,withdrawn_at,summary_elapsed_seconds)
-            VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+            "INSERT INTO items(id,session_id,branch_id,kind,visibility,body,preview,tool_attachments,withdrawn_at)
+            VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
             params![
                 item_id,
                 destination,
@@ -310,8 +308,7 @@ fn copy_items(
                 item.body,
                 item.preview,
                 item.tool_attachments,
-                item.withdrawn_at,
-                item.summary_elapsed_seconds
+                item.withdrawn_at
             ],
         )
         .map_err(db)?;
@@ -536,9 +533,6 @@ pub(in crate::storage) fn copy_in(
     if source == destination {
         return Err(AppError::Conflict.into());
     }
-    if bots::bot_thread_owner(tx, source)?.is_some() {
-        return Err(AppError::Forbidden.into());
-    }
     let origin = Some(Origin { session_id: source });
     let fork_id = anchor.map(|item| BranchId::from(copy_id(destination, "fork", item)));
     match get_session(tx, destination) {
@@ -602,8 +596,8 @@ pub(in crate::storage) fn copy_in(
     let selected = ids.branch(original.selected_branch_id)?;
     tx.execute("INSERT INTO sessions(id,project_id,root_id,selected_branch_id,name,title,config,origin,
         created_at,updated_at,usage,dispatch_state,last_result)
-        SELECT ?2,project_id,?2,?3,name,title,config,?4,?5,?5,coalesce(?6,usage),'paused',CASE WHEN ?6 IS NULL THEN last_result END FROM sessions WHERE id=?1",
-        params![source_key, destination_key, selected.to_string(), encode(&origin)?, now(),anchor.map(|_|encode(&ash_core::Usage::default())).transpose()?]).map_err(db)?;
+        SELECT ?2,project_id,?2,?3,name,?7,config,?4,?5,?5,coalesce(?6,usage),'paused',CASE WHEN ?6 IS NULL THEN last_result END FROM sessions WHERE id=?1",
+        params![source_key, destination_key, selected.to_string(), encode(&origin)?, now(),anchor.map(|_|encode(&ash_core::Usage::default())).transpose()?, original.title]).map_err(db)?;
     workspaces::bind_in(tx, destination, workspaces::project_in(tx, source)?)?;
     write_history(tx, &ids, &source_key, &branches, &spans, anchor.is_some())?;
     Ok(Some(BranchScope {

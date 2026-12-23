@@ -121,9 +121,7 @@ Copy 在原复制事务内复制工作区引用到独立根，不复制子树、
 - Stop／删除 A 根只处理 A 控制域，不停止或删除 B 产品下无关 Session。
 - 删除 Session 级联释放其工作区 SQL 引用；不删除已有 Project、用户文件、未提交改动或 worktree。
 - 项目归档不是目录删除；尚无自动创建或回收受管 Git 资源的路径。
-- Bot 退役后可[显式离线回收](bot-workspace-cleanup.md)**空**自有 workspace：完整检查两种
-  Session 引用、grants 和独立终端；默认删除不执行清理，不扫描或删除旧 Bot／业务目录。
-  非空产物、无标记的失败创建遗留以及通用资源租约仍未实现回收。
+- 删除 Bot 时保留工作区目录和文件。
 
 Web 文件侧栏仍以产品归属 Project 为范围，未新增跨目录文件树。RPC v13 的 Session DTO
 以 workspace_id 明确执行资源；模型的 list_workspaces/query_workspace_agents 查询有界元数据，
@@ -131,19 +129,9 @@ Web 文件侧栏仍以产品归属 Project 为范围，未新增跨目录文件�
 可信调用方可用 App::workspace 和已确认 Environment 核对实际位置；订阅 Scope 形状不变。
 Bot 内部 owner 通过会话视图元数据恢复导航，不偷偷混入业务 Project 列表。
 
-## 升级与验证范围
+## 历史验证范围
 
-schema 23 正常启动会在 recover 前拒绝，须停用目标数据目录后运行：
-
-```sh
-python3 scripts/migrate-schema24.py --data-dir /path/to/data
-python3 scripts/migrate-schema24.py --data-dir /path/to/data --apply
-```
-
-只新增工作区引用表并从每个旧 Session.project_id 回填，保留历史、队列、Bot enablement、原配置、
-OperationId 和图片；不把目录有效性当作迁移成功条件，不恢复启动权限，不访问或清理项目文件。
-旧版本升级链继续逐级到 25；24 仅演进固定引用，25 加 Bot 的自有标记与额外授权，旧位置不变。
-已有 Bot 的通用能力转换需显式接受，备份／锁／事务／预览规则见[迁移](../MIGRATING.md)。
+当前版本直接使用[新数据目录](../MIGRATING.md)。
 
 公开回归 `tests/workspaces.rs` 现 **12 项**，覆盖归属／权限／订阅隔离、双位置并行真实工具／规则／Skills、
 Copy／重开、接纳幂等、目录缺失、Stop／删除，以及占满阻塞线程池时的查询响应。后续新增：

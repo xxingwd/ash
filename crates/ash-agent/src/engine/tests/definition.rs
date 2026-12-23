@@ -198,11 +198,8 @@ async fn tool_batch_observations_cannot_change_either_fixed_prompt_source() {
                 tools: None,
             })
         }
-        async fn before_tools(
-            &self,
-            context: &ash_core::PrepareContext<'_>,
-        ) -> Result<Option<ash_core::PrepareOutput>, AshError> {
-            self.prepare(context).await.map(Some)
+        fn revalidate_before_tools(&self) -> bool {
+            true
         }
     }
     let confirmed = history().effective_context();

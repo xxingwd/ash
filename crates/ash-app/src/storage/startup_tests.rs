@@ -124,7 +124,7 @@ async fn failed_boot_commit_never_admits_and_restart_expires_only_stale_grants()
 async fn catalog_starts_with_projects_in_stored_order() {
     let c = Connection::open_in_memory().unwrap();
     c.pragma_update(None, "foreign_keys", true).unwrap();
-    ash_migrate::initialize_flat_preview(&c).unwrap();
+    crate::storage::database::initialize(&c).unwrap();
     let first = ash_core::ProjectId::new();
     let second = ash_core::ProjectId::new();
     c.execute(
@@ -150,17 +150,9 @@ async fn catalog_starts_with_projects_in_stored_order() {
 }
 
 #[tokio::test]
-async fn item_and_preview_commit_writes_without_changing_open_snapshots() {
+async fn commits_writes_without_changing_open_snapshots() {
     let dir = tempfile::tempdir().unwrap();
-    let item = Store::open_item(dir.path().join("item")).await.unwrap();
-    check_concurrent_commit(item).await;
-    let preview = Store::open_flat_preview(dir.path().join("preview"), false)
-        .await
-        .unwrap();
-    check_concurrent_commit(preview).await;
-}
-
-async fn check_concurrent_commit(store: Store) {
+    let store = Store::open_item(dir.path().to_owned()).await.unwrap();
     fn count(c: &Connection) -> Result<i64> {
         c.query_row("SELECT count(*) FROM projects", [], |row| row.get(0))
             .map_err(db)
@@ -326,9 +318,9 @@ fn seed_catalog_history(c: &mut Connection) -> Result<()> {
                 .map_err(db)?
                 .execute([parent, id])
                 .map_err(db)?;
-            tx.prepare_cached("INSERT INTO imported_agent_creations(child_id,parent_id,input_item_id,child_branch_id,source,request)
-                    VALUES(?1,?2,?3,?4,'{}','{}')").map_err(db)?
-                    .execute(params![id,parent,input.to_string(),branch]).map_err(db)?;
+            tx.prepare_cached("INSERT INTO flat_agent_creations(child_id,parent_id,input_item_id,child_branch_id,source_branch_id,source_item_id,spec)
+                SELECT ?1,?2,?3,?4,branch_id,id,'{}' FROM items WHERE branch_id=?5 AND position=1").map_err(db)?
+                .execute(params![id,parent,input.to_string(),branch,&sessions[i-1].1]).map_err(db)?;
         }
     }
     tx.commit().map_err(db)
@@ -538,7 +530,7 @@ async fn archive_window_hides_children_unmanaged_roots_and_archived_projects() {
     assert_eq!(store.archived_sessions(0).await.unwrap().sessions.len(), 4);
     store
         .call(|c| {
-            c.execute("DELETE FROM imported_agent_creations", [])
+            c.execute("DELETE FROM flat_agent_creations", [])
                 .map_err(db)
         })
         .await

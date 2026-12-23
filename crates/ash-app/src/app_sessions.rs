@@ -1,6 +1,5 @@
 use super::*;
 use crate::{
-    runtime::dispatch::RuntimeModel,
     session::{CopyTarget, HistoryPage, HistoryRead, ItemDetail, QueueCursor, QueuePage},
     session_publication::{BranchScope, ExecutionId, OpeningCatalog, OpeningWatch},
     storage::session_access::RootRequest,
@@ -10,8 +9,7 @@ pub use crate::storage::agent_messages::AgentMessage;
 pub use crate::storage::collaboration::{ChildReceipt, ChildRequest, ChildSource};
 
 impl App {
-    /// Whether this host opened real operator-managed configuration.
-    pub fn settings_enabled(&self) -> bool {
+    fn settings_enabled(&self) -> bool {
         self.resources.has_builtin_extensions()
     }
 
@@ -28,26 +26,6 @@ impl App {
                 .map_err(|error| AshError::Config(error.into()))?;
         }
         Ok(())
-    }
-
-    pub(super) async fn start_injected(
-        store: Store,
-        config: AppConfig,
-        model: RuntimeModel,
-    ) -> Result<Self> {
-        store.initialize_host(model.route.clone()).await?;
-        let catalog = Catalog {
-            models: model.models.clone(),
-            selected: model.route.to_string(),
-        };
-        Ok(Self::start(
-            store,
-            config,
-            catalog,
-            Harness::custom(vec![], vec![]),
-            model,
-            None,
-        ))
     }
 }
 
@@ -480,7 +458,7 @@ mod tests;
 mod workspace_tests;
 
 #[cfg(any(test, feature = "session-test-fixture"))]
-use crate::execution::WorkspaceContext;
+use crate::runtime::dispatch::RuntimeModel;
 
 #[cfg(any(test, feature = "session-test-fixture"))]
 impl App {
@@ -492,8 +470,9 @@ impl App {
     ) -> Result<(Self, ProjectId)> {
         Self::build_fixture(
             client,
+            ash_agent::DEFAULT_MAX_CONTEXT_TOKENS,
             None,
-            WorkspaceContext::Disabled,
+            vec![],
             crate::HostTools::default(),
         )
         .await
@@ -506,8 +485,9 @@ impl App {
     ) -> Result<(Self, ProjectId)> {
         Self::build_fixture(
             client,
+            ash_agent::DEFAULT_MAX_CONTEXT_TOKENS,
             None,
-            WorkspaceContext::Snapshot,
+            vec![Arc::new(ash_agent::Instructions::workspace())],
             crate::HostTools::default(),
         )
         .await
@@ -519,11 +499,11 @@ impl App {
         client: Arc<dyn ash_core::ModelClient>,
         gate: Arc<Semaphore>,
     ) -> Result<(Self, ProjectId)> {
-        Self::arithmetic_with_workspace(
+        Self::arithmetic_with_extensions(
             client,
             [gate.clone(), gate],
             None,
-            WorkspaceContext::LiveFixture,
+            vec![Arc::new(ash_agent::Instructions::workspace())],
         )
         .await
     }
@@ -543,18 +523,24 @@ impl App {
         gates: [Arc<Semaphore>; 2],
         completed: Option<[Arc<Semaphore>; 2]>,
     ) -> Result<(Self, ProjectId)> {
-        Self::arithmetic_with_workspace(client, gates, completed, WorkspaceContext::Disabled).await
+        Self::arithmetic_with_extensions(client, gates, completed, vec![]).await
     }
 
-    async fn arithmetic_with_workspace(
+    async fn arithmetic_with_extensions(
         client: Arc<dyn ash_core::ModelClient>,
         gates: [Arc<Semaphore>; 2],
         completed: Option<[Arc<Semaphore>; 2]>,
-        workspace_context: WorkspaceContext,
+        extensions: Vec<Arc<dyn ash_core::Extension>>,
     ) -> Result<(Self, ProjectId)> {
-        let tool = ash_core::define_tool(
+        let tool = ash_core::define_tool_with_options(
             "add",
             "Add two integers",
+            ash_core::ToolOptions {
+                preview: |input| {
+                    ash_core::ToolPreview::text(&format!("{} + {}", input["a"], input["b"]))
+                },
+                ..Default::default()
+            },
             move |_, args: serde_json::Value| {
                 let slot =
                     usize::from(args.get("slot").and_then(serde_json::Value::as_u64) == Some(2));
@@ -591,8 +577,9 @@ impl App {
         )?;
         Self::build_fixture(
             client,
+            ash_agent::DEFAULT_MAX_CONTEXT_TOKENS,
             Some(tool),
-            workspace_context,
+            extensions,
             crate::HostTools::default(),
         )
         .await
@@ -604,47 +591,56 @@ impl App {
         client: Arc<dyn ash_core::ModelClient>,
         tools: crate::HostTools,
     ) -> Result<(Self, ProjectId)> {
-        Self::build_fixture(client, None, WorkspaceContext::Disabled, tools).await
+        Self::build_fixture(
+            client,
+            ash_agent::DEFAULT_MAX_CONTEXT_TOKENS,
+            None,
+            vec![],
+            tools,
+        )
+        .await
     }
 
-    async fn build_fixture(
+    pub(crate) async fn build_fixture(
         client: Arc<dyn ash_core::ModelClient>,
+        context_window: usize,
         tool: Option<Arc<dyn ash_core::Tool>>,
-        workspace_context: WorkspaceContext,
+        extensions: Vec<Arc<dyn ash_core::Extension>>,
         tools: crate::HostTools,
     ) -> Result<(Self, ProjectId)> {
         use crate::storage::db;
-        let mut c = rusqlite::Connection::open_in_memory().map_err(db)?;
+        let c = rusqlite::Connection::open_in_memory().map_err(db)?;
         c.pragma_update(None, "foreign_keys", true).map_err(db)?;
-        let project = ProjectId::new();
-        let tx = c.transaction().map_err(db)?;
-        ash_migrate::initialize_flat_preview(&tx).map_err(db)?;
-        tx.execute(
-            "INSERT INTO projects(id, directory) VALUES (?1,'/unused')",
-            [project.to_string()],
-        )
-        .map_err(db)?;
-        tx.commit().map_err(db)?;
+        let directory = tempfile::tempdir().map_err(|error| AshError::Config(error.into()))?;
+        let workspace = directory.path().join("project");
+        std::fs::create_dir(&workspace).map_err(|error| AshError::Config(error.into()))?;
+        crate::storage::database::initialize(&c).map_err(db)?;
         let route: Arc<str> = "fixture/text".into();
-        let (store, _) = Store::in_memory_fixture(c);
-        let app = Self::start_injected(
+        let data_dir = directory.path().to_owned();
+        let (store, _) = Store::in_memory(c, directory);
+        store.initialize_host(route.clone()).await?;
+        let app = Self::start(
             store,
             AppConfig {
-                data_dir: Default::default(),
+                data_dir,
                 model: None,
                 profile: "fixture".into(),
                 skill: None,
             },
+            Catalog {
+                models: Arc::default(),
+                selected: route.to_string(),
+            },
+            Harness::custom(vec![], extensions),
             RuntimeModel {
                 route,
-                injected: Some((client, ash_agent::DEFAULT_MAX_CONTEXT_TOKENS)),
-                models: Arc::default(),
+                injected: Some((client, context_window)),
                 tool,
                 tools,
-                workspace_context,
             },
-        )
-        .await?;
-        Ok((app, project))
+            None,
+        );
+        let project = app.create_project(workspace, None).await?;
+        Ok((app, project.id))
     }
 }
