@@ -41,7 +41,7 @@ impl ModelClient for FixtureModel {
                 .result
                 .as_ref()
                 .map(|output| {
-                    if request_data.tool == "read" {
+                    if matches!(request_data.tool.as_str(), "read" | "edit") {
                         Value::String(output.text.clone())
                     } else {
                         serde_json::from_str(&output.text).unwrap()
@@ -198,6 +198,64 @@ impl Fixture {
 }
 
 #[tokio::test]
+async fn history_preserves_commands_and_confirmed_edit_counts() {
+    use crate::session::{HistoryCut, HistoryDirection, HistoryRead};
+    let fixture = Fixture::open().await;
+    let scope = fixture
+        .app
+        .create_session(SessionId::new(), fixture.project, None)
+        .await
+        .unwrap();
+    let owner = scope.session_id;
+    std::fs::write(fixture.directory.join("a.txt"), "one\ntwo\n").unwrap();
+    fixture
+        .call(owner, "read", json!({"path":"a.txt","offset":1,"limit":2}))
+        .await
+        .unwrap();
+    fixture
+        .call(
+            owner,
+            "edit",
+            json!({"path":"a.txt","edits":[{"oldText":"two","newText":"three\nfour"}]}),
+        )
+        .await
+        .unwrap();
+    let shell = fixture
+        .exec(
+            owner,
+            json!({"command":"pwd","cwd":"subdir","background":true}),
+        )
+        .await;
+    fixture.list(owner).await;
+    fixture
+        .exec(owner, json!({"id":shell["id"],"close":true}))
+        .await;
+    let page = fixture
+        .app
+        .history(
+            scope,
+            HistoryRead {
+                cut: HistoryCut::Head,
+                direction: HistoryDirection::Recent,
+                limit: 30,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        page.tool_previews(),
+        [
+            "a.txt:1–2",
+            "a.txt · +2 −1",
+            "pwd",
+            "",
+            &format!("关闭 · {}", shell["id"].as_str().unwrap())
+        ]
+    );
+    fixture.app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn first_model_request_reports_the_executable_used_for_new_sessions() {
     let fixture = Fixture::open().await;
     let owner = fixture.create_session().await;
@@ -332,6 +390,31 @@ async fn cwd_with_an_existing_id_is_rejected_without_sending_input() {
 }
 
 #[tokio::test]
+async fn invalid_close_arguments_leave_the_terminal_untouched() {
+    let fixture = Fixture::open().await;
+    let owner = fixture.create_session().await;
+    let opened = fixture
+        .exec(owner, json!({"command":"value=kept","background":true}))
+        .await;
+    let id = &opened["id"];
+    for args in [
+        json!({"close":true}),
+        json!({"id":id,"close":true,"command":"value=changed"}),
+        json!({"id":id,"close":true,"cwd":"subdir"}),
+        json!({"id":id,"close":true,"background":true}),
+        json!({"id":id}),
+    ] {
+        assert!(fixture.call(owner, "terminal_exec", args).await.is_err());
+    }
+    assert_eq!(fixture.list(owner).await, json!([opened]));
+    let result = fixture
+        .exec(owner, json!({"id":id,"command":"echo $value; exit"}))
+        .await;
+    assert_eq!(result["stdout"], "kept\n");
+    fixture.app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn tool_ids_are_private_and_cannot_fall_back_to_new_sessions_or_pids() {
     let fixture = Fixture::open().await;
     let owner = fixture.create_session().await;
@@ -347,19 +430,23 @@ async fn tool_ids_are_private_and_cannot_fall_back_to_new_sessions_or_pids() {
             .await
             .is_err());
         assert!(fixture
-            .call(outsider, "terminal_close", json!({"id":id}))
+            .call(outsider, "terminal_exec", json!({"close":true,"id":id}))
             .await
             .is_err());
     }
     assert_eq!(fixture.list(outsider).await, json!([]));
     assert!(fixture
-        .call(owner, "terminal_close", json!({"id":opened["pid"]}))
+        .call(
+            owner,
+            "terminal_exec",
+            json!({"close":true,"id":opened["pid"]})
+        )
         .await
         .is_err());
     let closed = fixture
-        .call(owner, "terminal_close", json!({"id":opened["id"]}))
-        .await
-        .unwrap();
+        .exec(owner, json!({"id":opened["id"],"close":true}))
+        .await;
+    assert_reaped(opened["pid"].as_u64().unwrap());
     assert_eq!(
         closed,
         json!({
@@ -372,7 +459,11 @@ async fn tool_ids_are_private_and_cannot_fall_back_to_new_sessions_or_pids() {
     );
     assert_eq!(fixture.list(owner).await, json!([]));
     assert!(fixture
-        .call(owner, "terminal_close", json!({"id":opened["id"]}))
+        .call(
+            owner,
+            "terminal_exec",
+            json!({"close":true,"id":opened["id"]})
+        )
         .await
         .is_err());
     fixture.app.shutdown().await.unwrap();
@@ -498,7 +589,7 @@ async fn stop_archive_delete_and_shutdown_reap_their_own_sessions() {
 fn assert_reaped(pid: u64) {
     assert!(
         !std::path::Path::new(&format!("/proc/{pid}")).exists(),
-        "shell {pid} was not reaped"
+        "process {pid} was not reaped"
     );
 }
 
@@ -659,9 +750,53 @@ async fn close_reaps_the_shell_and_terminates_ordinary_descendants_with_inherite
     .unwrap();
     assert!(wait_cleanup(registry.cancel_scope(owner)).await);
     assert_reaped(pid.into());
-    let child = std::fs::read_to_string(format!("/proc/{child}/stat"));
-    // PID 1 may not immediately reap an orphan. A zombie is not a live process.
-    assert!(child.is_err() || child.unwrap().contains(") Z "));
+    assert_reaped(child.into());
+}
+
+#[tokio::test]
+async fn close_and_shell_exit_each_reap_only_their_own_detached_tree() {
+    use crate::terminal_process::tests::{detached_pids, DETACH};
+
+    let registry = AgentTerminalSessions::default();
+    let owner = SessionId::new();
+    let launch = |directory: &Path| {
+        let registration = registry
+            .reserve(owner, owner, directory, Arc::from(Path::new("/bin/bash")))
+            .unwrap();
+        let session = registration.session.clone();
+        process::launch(registration, directory).unwrap();
+        session
+    };
+    let first = tempfile::tempdir().unwrap();
+    let second = tempfile::tempdir().unwrap();
+    let a = launch(first.path());
+    let b = launch(second.path());
+    for session in [&a, &b] {
+        confirm_submission(
+            session
+                .enqueue_live(&context(owner), DETACH.into())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    }
+    let first_pids = detached_pids(first.path()).await;
+    let second_pids = detached_pids(second.path()).await;
+    assert!(a.request_close(true));
+    assert!(wait_cleanup(vec![a.done.clone()]).await);
+    for pid in first_pids {
+        assert_reaped(pid.into());
+    }
+    for pid in second_pids {
+        assert!(Path::new(&format!("/proc/{pid}")).exists());
+    }
+    confirm_submission(b.enqueue_live(&context(owner), "exit 7\n".into()).unwrap())
+        .await
+        .unwrap();
+    assert!(wait_cleanup(vec![b.done.clone()]).await);
+    for pid in second_pids {
+        assert_reaped(pid.into());
+    }
 }
 
 #[tokio::test]

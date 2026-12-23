@@ -1,15 +1,16 @@
 //! Private command sessions with disk logs. Live process identities are not persisted.
 use crate::storage::Store;
 use ash_core::{
-    define_tool, AshError, CancellationToken, ContextUpdate, Extension, PrepareContext,
-    PrepareOutput, SessionId, TerminalId, ToolContext, ToolContribution, ToolError, ToolPolicy,
+    define_tool, define_tool_with_options, AshError, CancellationToken, ContextUpdate, Extension,
+    PrepareContext, PrepareOutput, SessionId, TerminalId, ToolContext, ToolContribution, ToolError,
+    ToolOptions, ToolPolicy, ToolPreview,
 };
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::{Arc, Weak},
+    sync::{Arc, OnceLock, Weak},
     time::Duration,
 };
 use tokio::sync::{mpsc, oneshot};
@@ -38,6 +39,7 @@ struct Session {
     pid: Mutex<Option<u32>>,
     stop: CancellationToken,
     done: CancellationToken,
+    cleanup_error: OnceLock<std::io::Error>,
     input: mpsc::Sender<Submission>,
     logs: LogPaths,
     offsets: Mutex<[u64; 2]>,
@@ -200,6 +202,7 @@ impl AgentTerminalSessions {
             pid: Mutex::new(None),
             stop: CancellationToken::new(),
             done: CancellationToken::new(),
+            cleanup_error: OnceLock::new(),
             logs: LogPaths::new(&log_root.join(id.to_string())),
             offsets: Mutex::default(),
         });
@@ -274,8 +277,12 @@ pub(crate) async fn wait_cleanup(done: Vec<CancellationToken>) -> bool {
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct ExecArgs {
-    command: String,
+    /// One line of input. Required unless closing an existing session.
+    command: Option<String>,
     id: Option<TerminalId>,
+    /// Set true with id alone to close the session and its local descendants.
+    #[serde(default)]
+    close: bool,
     /// Starting directory for a new session only (relative to the bound workspace or absolute).
     cwd: Option<String>,
     #[serde(default)]
@@ -286,12 +293,6 @@ struct ExecArgs {
 #[serde(deny_unknown_fields)]
 struct ListArgs {}
 
-#[derive(Deserialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct CloseArgs {
-    id: TerminalId,
-}
-
 #[derive(Serialize)]
 struct Observation {
     #[serde(flatten)]
@@ -300,7 +301,7 @@ struct Observation {
     output: Output,
 }
 
-pub(crate) const NAMES: [&str; 3] = ["terminal_exec", "terminal_list", "terminal_close"];
+pub(crate) const NAMES: [&str; 2] = ["terminal_exec", "terminal_list"];
 
 /// Supplies session tools under the Harness's usual Profile selection.
 #[derive(Clone)]
@@ -325,11 +326,22 @@ impl AgentTerminalExtension {
 
     async fn exec(&self, ctx: ToolContext, args: ExecArgs) -> Result<String, ToolError> {
         let ExecArgs {
-            mut command,
+            command,
             id,
+            close,
             cwd,
             background,
         } = args;
+        if close {
+            let (Some(id), None, None, false) = (id, command, cwd, background) else {
+                return Err(ToolError::Execution(
+                    "close=true requires a terminal id alone, without command, cwd or background=true".into(),
+                ));
+            };
+            return self.close(ctx.session_id, id).await;
+        }
+        let mut command = command
+            .ok_or_else(|| ToolError::Execution("command is required unless close=true".into()))?;
         if command.len() > LINE_LIMIT || command.contains(['\r', '\n', '\0']) {
             return Err(ToolError::Execution(format!(
                 "terminal input must be one line of at most {LINE_LIMIT} bytes, without CR, LF or NUL"
@@ -410,8 +422,8 @@ impl AgentTerminalExtension {
         json(&Observation { summary, output })
     }
 
-    async fn close(&self, ctx: ToolContext, args: CloseArgs) -> Result<String, ToolError> {
-        let session = self.store.agent_terminals.lookup(ctx.session_id, args.id)?;
+    async fn close(&self, owner: SessionId, id: TerminalId) -> Result<String, ToolError> {
+        let session = self.store.agent_terminals.lookup(owner, id)?;
         if !session.request_close(true) {
             return Err(not_live());
         }
@@ -419,6 +431,9 @@ impl AgentTerminalExtension {
             return Err(ToolError::Execution(
                 "terminal cleanup is still in progress".into(),
             ));
+        }
+        if let Some(error) = session.cleanup_error.get() {
+            return Err(ToolError::Execution(error.to_string()));
         }
         json(&session.summary(None, Status::Closed))
     }
@@ -436,23 +451,24 @@ impl Extension for AgentTerminalExtension {
 
     async fn prepare(&self, _: &PrepareContext<'_>) -> Result<PrepareOutput, AshError> {
         let exec = self.clone();
-        let close = self.clone();
         let sessions = self.store.agent_terminals.clone();
         let tools = vec![
-            define_tool(
+            define_tool_with_options(
                 NAMES[0],
-                "Send one line and Enter to your private pipe-backed shell session. Omit id to start a session in the bound workspace, or set cwd to an absolute path or a path relative to the workspace. Supply id without cwd to keep the session state and send to whoever currently reads stdin, which may not be the shell. Default: briefly collect available output, not a command result. background=true returns after input is submitted without waiting for output. Both modes return stdout_path and stderr_path; use read on these files without sending terminal input. Logs remain after exit, and describe the session, not one command. No TTY.",
+                "Send command as one line and Enter to a private shell without a TTY. Omit id to start in the workspace or specify cwd for a new session. Supply id to send input to the current reader. By default, briefly collect available output. Set background=true to return immediately after submission. Use read on stdout_path and stderr_path for session logs. To close the session and its local process tree, pass only id and close=true. Logs remain after exit.",
+                ToolOptions::with_preview(|input| {
+                    if input["close"] == true {
+                        ToolPreview::join(std::iter::once("关闭").chain(input["id"].as_str()))
+                    } else {
+                        ToolPreview::fields(input, &["command"])
+                    }
+                }),
                 move |ctx, args| { let exec = exec.clone(); async move { exec.exec(ctx, args).await } },
             )?,
             define_tool(
                 NAMES[1],
                 "List only your live private command sessions. The pid is the host session process, not the last command or a remote process. Use id, not pid, for control.",
                 move |ctx, _: ListArgs| { let output = json(&sessions.list(&ctx)); async move { output } },
-            )?,
-            define_tool(
-                NAMES[2],
-                "Close the entire private command session by id, including ordinary local descendants. This does not confirm that independent remote processes have stopped.",
-                move |ctx, args| { let close = close.clone(); async move { close.close(ctx, args).await } },
             )?,
         ];
         let text = match &self.launch_shell {

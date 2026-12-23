@@ -206,9 +206,10 @@ async fn fixture(home: &Path) {
         assert!(has_tool(first, name), "missing {name}");
     }
     #[cfg(target_os = "linux")]
-    for name in ["terminal_exec", "terminal_list", "terminal_close"] {
+    for name in crate::agent_terminal::NAMES {
         assert!(has_tool(first, name), "missing {name}");
     }
+    assert!(!has_tool(first, "terminal_close"));
     assert!(has_tool(first, "mcp_search") && has_tool(first, "mcp_call"));
     assert!(tool_result(after_skill, "skill-call").contains(SKILL_RESULT));
     assert!(tool_result(after_search, "search-call").contains(MCP_TOOL));

@@ -47,6 +47,8 @@
 | `query_workspace_agents` | 工作区 ID | `ash-app/src/host_tools.rs` |
 | `start_background_task` | 注册的作业名 | `ash-app/src/host_tools.rs` |
 | `list_agents`、`list_workspaces` | 只显示工具名 | `ash-app/src/host_tools.rs` |
+| `terminal_exec` | 发送给终端的命令，关闭时显示“关闭 · 终端 ID” | `ash-app/src/agent_terminal.rs` |
+| `terminal_list` | 只显示工具名 | `ash-app/src/agent_terminal.rs` |
 
 多项摘要用 ` · ` 连接，最多显示 160 个字符。未定义专用预览的扩展使用 `ToolPreview::generic`。文件和网页的打开目标取自成功操作返回的资源凭据，摘要仅用于显示。
 

@@ -66,14 +66,10 @@ async fn non_tty_ssh_reuses_the_remote_shell_reports_disconnect_and_closes_the_l
         .trim()
         .parse()
         .unwrap();
-    fixture
-        .call(owner, "terminal_close", json!({"id":id}))
-        .await
-        .unwrap();
+    fixture.exec(owner, json!({"id":id,"close":true})).await;
     assert!(fixture.list(owner).await.as_array().unwrap().is_empty());
     assert_reaped(opened["pid"].as_u64().unwrap());
-    let client = std::fs::read_to_string(format!("/proc/{local_client}/stat"));
-    assert!(client.is_err() || client.unwrap().contains(") Z "));
+    assert_reaped(local_client.into());
     fixture.app.shutdown().await.unwrap();
 }
 

@@ -25,6 +25,8 @@ mod settings;
 mod skills;
 mod storage;
 mod terminal;
+#[cfg(target_os = "linux")]
+mod terminal_process;
 
 pub use storage::catalog::ArchivePage;
 pub use storage::database::SCHEMA_VERSION;

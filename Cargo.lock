@@ -150,6 +150,7 @@ dependencies = [
  "chrono",
  "futures",
  "insta",
+ "libc",
  "parking_lot",
  "portable-pty",
  "rusqlite",

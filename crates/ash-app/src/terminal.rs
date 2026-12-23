@@ -93,6 +93,7 @@ struct Live {
     input: mpsc::Sender<Command>,
     cancel: CancellationToken,
     closed: CancellationToken,
+    cleanup_error: Arc<std::sync::OnceLock<String>>,
 }
 
 struct Display {
@@ -277,6 +278,9 @@ impl App {
         if let Some(live) = live {
             live.cancel.cancel();
             live.closed.cancelled().await;
+            if let Some(error) = live.cleanup_error.get() {
+                return Err(io::Error::other(error.clone()).into());
+            }
         }
         Ok(())
     }

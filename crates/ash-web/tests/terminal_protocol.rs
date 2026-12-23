@@ -442,15 +442,10 @@ async fn exercise_terminal_protocol(
         !Path::new(&format!("/proc/{shell}")).exists(),
         "shutdown must reap the shell"
     );
-    // A killed foreground job may remain briefly as an orphaned zombie.
-    let job_state = std::fs::read_to_string(format!("/proc/{job}/stat"));
-    if let Ok(stat) = job_state {
-        assert_eq!(
-            stat.rsplit_once(") ").unwrap().1.as_bytes()[0],
-            b'Z',
-            "foreground job still running: {stat}"
-        );
-    }
+    assert!(
+        !Path::new(&format!("/proc/{job}")).exists(),
+        "shutdown must reap the foreground job"
+    );
     (project, id)
 }
 

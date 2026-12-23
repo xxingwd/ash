@@ -149,9 +149,9 @@ Web 使用 `watch/open` 订阅目录和会话，重连后重新读取快照。�
 读取、截断和错误行为见 [AGENTS.md](docs/agents.md)。
 --profile 支持 default、explore、review；角色选择工具，不构成安全隔离。
 
-Linux 上的默认角色可以用 `terminal_exec` 启动或复用私有 Shell，用 `terminal_list` 查看当前会话的终端，用 `terminal_close` 关闭指定终端。
+Linux 上的默认角色可以用 `terminal_exec` 启动或复用私有 Shell，用 `terminal_list` 查看当前会话的终端，用 `terminal_exec({id, close: true})` 关闭指定终端。
 Shell 使用管道，支持跨轮保留工作目录和变量。输出写入返回的日志路径，命令提交成功不代表执行结束。
-宿主需要支持 `pidfd_open`。停止会话、归档、删除或退出宿主会清理进程组。Web 项目终端有单独的 PTY 和生命周期。
+关闭终端、停止会话、归档、删除或退出宿主会回收本地进程树，系统要求见 [AI 命令会话](docs/ai-processes.md)。Web 项目终端有单独的 PTY 和生命周期。
 
 Ash 不预装 Skill，只从 `~/.agents/skills` 和工作目录的 `.agents/skills` 发现用户安装的技能，同名后者覆盖前者。Skill 的
 SKILL.md 包含 name、description 和可选 tools；名称为不超过 64 字符的小写字母、数字及单连字符，
