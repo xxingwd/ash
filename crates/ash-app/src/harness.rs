@@ -1,5 +1,11 @@
 //! Host-owned runtime capabilities, separate from a Session's durable AgentConfig.
-use crate::{runtime::Queued, AppConfig};
+use crate::{
+    plugin::{self, IdleReason, Plugin},
+    runtime::Queued,
+    session_publication::BranchScope,
+    storage::{Result, Store},
+    AppConfig,
+};
 use ash_agent::{Profile, ToolMode};
 use ash_core::{Extension, Tool};
 use std::sync::Arc;
@@ -15,9 +21,12 @@ use tokio::sync::{mpsc, Semaphore};
 #[derive(Clone)]
 pub struct Harness {
     pub(crate) builtins: bool,
+    workspace: Option<Arc<Workspace>>,
     tool_mode: ToolMode,
     tools: Vec<Arc<dyn Tool>>,
     extensions: Vec<Arc<dyn Extension>>,
+    scoped: Vec<plugin::ProfileSource>,
+    pub(crate) plugins: Vec<Arc<dyn Plugin>>,
 }
 
 impl Default for Harness {
@@ -27,6 +36,9 @@ impl Default for Harness {
             tool_mode: ToolMode::Direct,
             tools: Vec::new(),
             extensions: Vec::new(),
+            plugins: vec![],
+            workspace: None,
+            scoped: vec![],
         }
     }
 }
@@ -40,7 +52,52 @@ impl Harness {
             tool_mode: ToolMode::Direct,
             tools,
             extensions,
+            plugins: vec![],
+            workspace: None,
+            scoped: vec![],
         }
+    }
+
+    #[must_use]
+    pub fn with_plugin(mut self, plugin: impl Plugin + 'static) -> Self {
+        self.plugins.push(Arc::new(plugin));
+        self
+    }
+
+    pub(crate) async fn setup(&mut self, store: &Store, config: &AppConfig) -> Result<()> {
+        if self.builtins {
+            let config = Arc::new(config.clone());
+            let workspace = Arc::new(Workspace {
+                mcp: Arc::new(crate::extensions::Mcp::new(config.clone())),
+                skills: Arc::new(crate::extensions::Skills::new(config)),
+            });
+            self.plugins.insert(0, workspace.clone());
+            self.workspace = Some(workspace);
+        }
+        let mut names = std::collections::HashSet::new();
+        for plugin in &self.plugins {
+            if plugin.name().trim().is_empty() || !names.insert(plugin.name()) {
+                return Err(ash_core::AshError::Config(
+                    "empty or duplicate plugin name".into(),
+                ));
+            }
+        }
+        for (index, plugin) in self.plugins.iter().enumerate() {
+            let mut ctx = plugin::Context {
+                tools: &mut self.tools,
+                scoped: &mut self.scoped,
+                extensions: &mut self.extensions,
+                storage: plugin::Storage {
+                    store: store.clone(),
+                    name: plugin.name(),
+                },
+            };
+            if let Err(error) = plugin.setup(&mut ctx) {
+                let _ = plugin::shutdown(&self.plugins[..=index]).await;
+                return Err(error);
+            }
+        }
+        Ok(())
     }
 
     /// Choose tool exposure for executions built from this harness.
@@ -65,21 +122,42 @@ impl Harness {
     }
 }
 
-/// The capability boundary selected by Runtime at admission.
-struct Builtins {
+struct Workspace {
     mcp: Arc<crate::extensions::Mcp>,
     skills: Arc<crate::extensions::Skills>,
+}
+
+#[async_trait::async_trait]
+impl Plugin for Workspace {
+    fn name(&self) -> &'static str {
+        "workspace"
+    }
+
+    fn setup(&self, ctx: &mut plugin::Context<'_>) -> Result<()> {
+        let skills = self.skills.clone();
+        let mcp = self.mcp.clone();
+        ctx.profile_extension(|_| Arc::new(ash_agent::Instructions::workspace()));
+        ctx.profile_extension(move |profile| Arc::new(skills.with_profile(profile)));
+        ctx.profile_extension(move |profile| Arc::new(mcp.with_profile(profile)));
+        Ok(())
+    }
+    async fn shutdown(&self) -> Result<()> {
+        self.mcp.close().await;
+        Ok(())
+    }
 }
 
 pub(crate) struct Resources {
     pub config: Arc<AppConfig>,
     sender: mpsc::WeakSender<Queued>,
     bytes: Arc<Semaphore>,
-    builtins: Option<Builtins>,
+    workspace: Option<Arc<Workspace>>,
     pub(crate) extension_settings: Arc<tokio::sync::Mutex<bool>>,
     tool_mode: ToolMode,
     tools: Vec<Arc<dyn Tool>>,
     extensions: Vec<Arc<dyn Extension>>,
+    scoped: Vec<plugin::ProfileSource>,
+    pub(crate) plugins: Vec<Arc<dyn Plugin>>,
 }
 
 impl Resources {
@@ -90,24 +168,25 @@ impl Resources {
         harness: Harness,
     ) -> Self {
         let Harness {
-            builtins,
+            workspace,
+            scoped,
+            builtins: _,
             tool_mode,
             tools,
             extensions,
+            plugins,
         } = harness;
-        let builtins = builtins.then(|| Builtins {
-            mcp: Arc::new(crate::extensions::Mcp::new(config.clone())),
-            skills: Arc::new(crate::extensions::Skills::new(config.clone())),
-        });
         Self {
             config,
             sender,
             bytes,
-            builtins,
+            workspace,
+            scoped,
             extension_settings: Default::default(),
             tool_mode,
             tools,
             extensions,
+            plugins,
         }
     }
 
@@ -119,7 +198,7 @@ impl Resources {
     }
 
     pub(crate) fn has_builtin_extensions(&self) -> bool {
-        self.builtins.is_some()
+        self.workspace.is_some()
     }
 
     pub(crate) async fn item_sources(
@@ -142,25 +221,23 @@ impl Resources {
             .await
             .map_err(|error| ash_core::AshError::Config(error.into()))??;
         let mut extensions: Vec<Arc<dyn Extension>> = Vec::new();
-        if let Some(builtins) = &self.builtins {
-            extensions.push(Arc::new(ash_agent::Instructions::workspace()));
-            #[cfg(target_os = "linux")]
-            if profile.and_then(Profile::tools).is_none_or(|names| {
+        #[cfg(target_os = "linux")]
+        if builtins
+            && profile.and_then(Profile::tools).is_none_or(|names| {
                 names
                     .iter()
                     .any(|name| crate::agent_terminal::NAMES.contains(&name.as_str()))
-            }) {
-                extensions.push(Arc::new(
-                    crate::agent_terminal::AgentTerminalExtension::new(
-                        store.clone(),
-                        prompt.working_directory().to_path_buf(),
-                        &self.config.data_dir,
-                    ),
-                ));
-            }
-            extensions.push(Arc::new(builtins.skills.with_profile(profile)));
-            extensions.push(Arc::new(builtins.mcp.with_profile(profile)));
+            })
+        {
+            extensions.push(Arc::new(
+                crate::agent_terminal::AgentTerminalExtension::new(
+                    store.clone(),
+                    prompt.working_directory().to_path_buf(),
+                    &self.config.data_dir,
+                ),
+            ));
         }
+        extensions.extend(self.scoped.iter().map(|source| source(profile)));
         extensions.extend(self.extensions.iter().cloned());
         tools.extend(self.tools.iter().cloned());
         Ok(crate::execution::ConfiguredSources {
@@ -172,21 +249,47 @@ impl Resources {
     }
 
     pub fn refresh_skills(&self) {
-        if let Some(builtins) = &self.builtins {
+        if let Some(builtins) = &self.workspace {
             builtins.skills.refresh();
         }
     }
 
     pub fn refresh_mcp(&self) {
-        if let Some(builtins) = &self.builtins {
+        if let Some(builtins) = &self.workspace {
             builtins.mcp.refresh();
         }
     }
 
-    pub async fn close(&self) {
+    pub async fn close(&self) -> Result<()> {
         *self.extension_settings.lock().await = true;
-        if let Some(builtins) = &self.builtins {
-            builtins.mcp.close().await;
+        plugin::shutdown(&self.plugins).await
+    }
+}
+
+// Run in the finishing worker, never in the scheduler or SQLite writer.
+pub(crate) async fn on_idle(
+    plugins: &[Arc<dyn Plugin>],
+    store: &Store,
+    scope: BranchScope,
+    reason: IdleReason,
+    attempt: u8,
+) -> Result<()> {
+    if plugins.is_empty() {
+        return Ok(());
+    }
+    let names = plugins.iter().map(|p| p.name()).collect();
+    let snapshots = store.idle_snapshots(scope, names, reason, attempt).await?;
+    for (plugin, ctx) in plugins.iter().zip(snapshots) {
+        let name = plugin.name();
+        let decision =
+            tokio::time::timeout(std::time::Duration::from_secs(10), plugin.on_idle(&ctx))
+                .await
+                .map_err(|_| {
+                    ash_core::AshError::Config(format!("plugin {name} idle hook timed out").into())
+                })??;
+        if let Some(plugin::Continuation(text)) = decision {
+            return store.enqueue_plugin(scope, name, ctx, text).await;
         }
     }
+    Ok(())
 }

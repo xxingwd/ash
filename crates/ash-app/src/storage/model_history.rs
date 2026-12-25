@@ -640,6 +640,7 @@ fn sender_label(source: InputSource) -> Option<Content> {
             "[agent_finished session_id={} execution_id={}]",
             report.session_id, report.execution_id.0
         ),
+        InputSource::Plugin { .. } => "[plugin continuation]".to_owned(),
         InputSource::User | InputSource::ScheduledTask { .. } => return None,
     }))
 }
@@ -972,6 +973,7 @@ impl Projection {
             input @ (TextBody::User { .. }
             | TextBody::Agent { .. }
             | TextBody::Script { .. }
+            | TextBody::Plugin { .. }
             | TextBody::CommandFinished { .. }
             | TextBody::AgentFinished { .. }
             | TextBody::ScheduledTask { .. }) => {

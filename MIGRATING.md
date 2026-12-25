@@ -1,10 +1,12 @@
 # 从新数据目录启动 Ash
 
-本次是破坏性更新。Ash 只使用 **SQLite schema 53 和 RPC 25**。不提供旧库导入、升级或降级。会话、附件、队列、Bot、定时任务及其运行记录均从空库开始。
+本次是破坏性更新。Ash 只使用 **SQLite schema 54 和 RPC 25**。不提供旧库导入、升级或降级。会话、附件、队列、Bot、定时任务及其运行记录均从空库开始。
+
+schema 54 新增 `plugin_state`，按根会话和插件名保存带版本的 JSON 状态。自动续跑消息的正文和预览保存来源 `plugin` 及连续次数 `attempt`。schema 53 及更早的数据库会被只读拒绝，原文件保持不变。
 
 schema 53 为脚本通知和后台结果保存来源 `script` 与 `parent_tool_id`，后台子调用可以晚于父项所在批次提交。运行中的脚本和 `store()` 的内容不随重启恢复。
 
-schema 52 新增命令完成通知。消息正文与预览共同保存 `source: "command_finished"` 及原命令的 `command_id`，复制历史和重启都不会恢复命令或重发通知。schema 52 及更早的数据库会被只读拒绝，原文件保持不变。
+schema 52 新增命令完成通知。消息正文与预览共同保存 `source: "command_finished"` 及原命令的 `command_id`，复制历史和重启都不会恢复命令或重发通知。
 
 公开工具 Item 保留父调用关系。`items.body.member.parent_tool_id` 与 `items.preview.parent_tool_id` 必须一致。直接调用填 `null`，脚本子调用填所属 `exec` 的 Item ID。
 

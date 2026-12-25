@@ -739,3 +739,150 @@ async fn background_wakes_idle_model_and_replays_as_script_input_once() {
         assert_eq!(call.result.as_ref().unwrap().text, expected);
     }
 }
+
+struct Probe {
+    name: &'static str,
+    log: Arc<Mutex<Vec<String>>>,
+    fail: bool,
+}
+
+#[async_trait::async_trait]
+impl ash_app::plugin::Plugin for Probe {
+    fn name(&self) -> &'static str {
+        self.name
+    }
+
+    fn setup(&self, _: &mut ash_app::plugin::Context<'_>) -> Result<(), AshError> {
+        self.log
+            .lock()
+            .unwrap()
+            .push(format!("setup {}", self.name));
+        if self.fail {
+            return Err(AshError::Config("setup failed".into()));
+        }
+        Ok(())
+    }
+
+    async fn shutdown(&self) -> Result<(), AshError> {
+        self.log
+            .lock()
+            .unwrap()
+            .push(format!("close {}", self.name));
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn plugins_close_in_reverse_order_even_on_setup_failure() {
+    for fail in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let log = Arc::new(Mutex::new(vec![]));
+        let probe = |name, fail| Probe {
+            name,
+            fail,
+            log: log.clone(),
+        };
+        let harness = Harness::custom(vec![], vec![])
+            .with_plugin(probe("a", false))
+            .with_plugin(probe("b", fail));
+        let app = App::open_with_harness(
+            config(dir.path()),
+            models(Arc::new(RecordingModel::default())),
+            harness,
+        )
+        .await;
+        if fail {
+            assert!(matches!(app, Err(AshError::Config(_))));
+        } else {
+            app.unwrap().shutdown().await.unwrap();
+        }
+        assert_eq!(
+            *log.lock().unwrap(),
+            ["setup a", "setup b", "close b", "close a"]
+        );
+    }
+}
+
+struct Delayed {
+    started: Arc<tokio::sync::Notify>,
+    resume: Arc<tokio::sync::Notify>,
+    first: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl ash_app::plugin::Plugin for Delayed {
+    fn name(&self) -> &'static str {
+        "delayed"
+    }
+    fn setup(&self, _: &mut ash_app::plugin::Context<'_>) -> Result<(), AshError> {
+        Ok(())
+    }
+
+    async fn on_idle(
+        &self,
+        _: &ash_app::plugin::IdleContext,
+    ) -> Result<Option<ash_app::plugin::Continuation>, AshError> {
+        if !self.first.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            return Ok(None);
+        }
+        self.started.notify_one();
+        self.resume.notified().await;
+        Ok(Some(ash_app::plugin::Continuation::new("stale")))
+    }
+}
+
+#[tokio::test]
+async fn user_input_supersedes_an_idle_decision_in_flight() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = Arc::new(RecordingModel::default());
+    let started = Arc::new(tokio::sync::Notify::new());
+    let resume = Arc::new(tokio::sync::Notify::new());
+    let harness = Harness::custom(vec![], vec![]).with_plugin(Delayed {
+        started: started.clone(),
+        resume: resume.clone(),
+        first: true.into(),
+    });
+    let app = App::open_with_harness(
+        config(&dir.path().join("data")),
+        models(model.clone()),
+        harness,
+    )
+    .await
+    .unwrap();
+    let project = app.create_project(dir.path().into(), None).await.unwrap();
+    let id = SessionId::new();
+    let scope = app.create_session(id, project.id, None).await.unwrap();
+    let send = |text: &'static str| {
+        app.send(
+            scope.branch_id,
+            ItemId::new(),
+            text.into(),
+            ash_core::InputMode::Followup,
+        )
+    };
+    send("first").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), started.notified())
+        .await
+        .unwrap();
+    send("next").await.unwrap();
+    resume.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), app.drain(id))
+        .await
+        .unwrap()
+        .unwrap();
+    app.shutdown().await.unwrap();
+    let requests = model.0.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(
+        requests[1]
+            .context
+            .current()
+            .unwrap()
+            .0
+            .content
+            .first()
+            .unwrap()
+            .display_text(),
+        "next"
+    );
+}

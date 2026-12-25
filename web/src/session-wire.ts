@@ -25,6 +25,7 @@ export type AgentFinishedSource = {
 };
 type InputMessage = {
   source:
+    | { kind: 'plugin' }
     | { kind: 'user' }
     | { kind: 'script'; parent_tool_id: string }
     | { kind: 'command_finished'; command_id: string }

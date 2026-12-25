@@ -25,7 +25,7 @@
 
 业务回执和事件可以先后到达。客户端只向当前观察应用事件，取消观察不会取消执行。
 
-消息和队列条目的协作来源为 `{"kind":"agent","session_id":"…","item_id":"…"}`，标识发送方及其来源 Item。完成报告使用 `agent_finished`。脚本通知和后台结果使用 `{"kind":"script","parent_tool_id":"…"}`，关联发起的 exec Item。Linux 命令通知使用 `{"kind":"command_finished","command_id":"…"}`，由宿主写入原分支队列。其中 `command_id` 对应命令工具的 `session_id`。消息和队列条目均无 `reply_to`。工具的 `tool.progress` 事件携带 `item_id`、`phase` 和 `preview`，资源回执随已确认的工具 Item 返回。
+消息和队列条目的协作来源为 `{"kind":"agent","session_id":"…","item_id":"…"}`，标识发送方及其来源 Item。完成报告使用 `agent_finished`。插件续跑输入使用 `{"kind":"plugin"}`，由宿主以 `followup` 入队。连续次数和插件状态保留在宿主内部。脚本通知和后台结果使用 `{"kind":"script","parent_tool_id":"…"}`，关联发起的 exec Item。Linux 命令通知使用 `{"kind":"command_finished","command_id":"…"}`，由宿主写入原分支队列。其中 `command_id` 对应命令工具的 `session_id`。消息和队列条目均无 `reply_to`。工具的 `tool.progress` 事件携带 `item_id`、`phase` 和 `preview`，资源回执随已确认的工具 Item 返回。
 
 Code Mode 的每次子调用都有独立的工具 Item、进度和详情。实时与历史工具 Item 的可选字段 `parent_tool_id` 指向所属 `exec` 的 Item ID，与模型提供的 `call_id` 分开。直接调用省略该字段。父子项可能跨历史页，按 ID 关联。
 

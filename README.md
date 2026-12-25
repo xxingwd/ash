@@ -5,7 +5,7 @@ Responses 的流式模型接口，文件/shell 工具、持久会话、直属子
 
 Ash 使用 SQLite、单 Runtime 和 WebSocket JSON-RPC 25。Session 管理配置和分支，Branch 共享有序的 Item 前缀。执行期间按需装配 Agent。目前提供 Web 与非交互 CLI。
 
-新目录直接创建 schema 53。旧库不支持升级，请按[切换说明](MIGRATING.md)使用新数据目录。
+新目录直接创建 schema 54。旧库不支持升级，请按[切换说明](MIGRATING.md)使用新数据目录。
 
 ## Code Mode
 
@@ -207,6 +207,10 @@ Web 的扩展设置管理 MCP 服务器和禁用技能；MCP 连接、工具和�
 
 当前架构见 [DESIGN.md](DESIGN.md)。通用 Agent SDK、可组合 Harness、Git 工作流与 Goal 的
 [候选架构参考](docs/agent-sdk-harness.md)记录此前讨论的职责与约束，不是实施清单。
+
+## 共享任务
+
+`ash run` 和 `ash web` 默认注册 [Task 插件](docs/harness.md#插件与共享任务)。根会话和子会话共享任务列表，可以拆分任务、认领、分配和标记完成。会话空闲时，插件只请求继续当前分支上自己已认领且仍在进行的任务。等用户答复时应先标为 `blocked` 并写明原因。用户主动停止后，需要显式恢复或发送新输入才会继续。
 
 ## 开发检查
 

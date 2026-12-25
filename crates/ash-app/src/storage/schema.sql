@@ -58,6 +58,14 @@ CREATE TRIGGER sessions_id_immutable BEFORE UPDATE OF id ON sessions WHEN OLD.id
     SELECT RAISE(ABORT,'session id is immutable');
 END;
 
+CREATE TABLE plugin_state (
+    root_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    plugin TEXT NOT NULL,
+    revision INTEGER NOT NULL CHECK (revision > 0),
+    body TEXT NOT NULL CHECK (json_valid(body)),
+    PRIMARY KEY(root_id, plugin)
+) STRICT;
+
 CREATE TABLE branches (
     id TEXT PRIMARY KEY NOT NULL,
     session_id TEXT NOT NULL REFERENCES sessions(id),
@@ -133,6 +141,12 @@ CREATE TABLE items (
     CHECK (CASE
         WHEN kind <> 'message' THEN 1
         WHEN NOT json_valid(body) THEN 0
+        WHEN json_extract(body,'$.source') IS 'plugin' THEN
+            visibility='public' AND provider IS NULL AND json_valid(preview) IS 1
+            AND json_extract(preview,'$.source') IS 'plugin'
+            AND json_type(body,'$.attempt') IS 'integer'
+            AND json_extract(body,'$.attempt') BETWEEN 1 AND 255
+            AND json_extract(preview,'$.attempt') IS json_extract(body,'$.attempt')
         WHEN json_extract(body,'$.source') IS 'script' THEN
             visibility='public' AND provider IS NULL AND json_valid(preview) IS 1
             AND json_extract(preview,'$.source') IS 'script'

@@ -41,6 +41,7 @@ pub(crate) struct ExecutionRequest {
 }
 
 pub(crate) struct AdmittedText {
+    pub attempt: u8,
     script_store: engine::ScriptStore,
     pub execution: ExecutionId,
     pub cancellation: CancellationToken,
@@ -65,6 +66,10 @@ pub(crate) async fn admit(
         .with_session(scope, move |c, session| {
             let (execution, claim, input, prefix) = admit(c, session)?;
             Ok(AdmittedText {
+                attempt: match claim.source {
+                    crate::session_publication::InputSource::Plugin { attempt } => attempt,
+                    _ => 0,
+                },
                 script_store: session.script_store.clone(),
                 execution,
                 cancellation: session.cancellation(),
@@ -96,6 +101,7 @@ pub(crate) async fn run(
         limits,
     } = request;
     let AdmittedText {
+        attempt: _,
         script_store,
         execution,
         cancellation,

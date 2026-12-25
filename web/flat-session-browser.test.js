@@ -1174,6 +1174,23 @@ await test(
                   content: [{ kind: 'text', text: 'Background task completed.', truncated: false }],
                 },
               },
+              {
+                type: 'message.added',
+                item: {
+                  kind: 'message',
+                  id: 'continuation',
+                  position: '6',
+                  break_before: true,
+                  source: { kind: 'plugin' },
+                  submission: {
+                    original_branch_id: 'branch',
+                    original_mode: 'followup',
+                    queue_order: '3',
+                    created_at: date,
+                  },
+                  content: [{ kind: 'text', text: 'Continue the task.', truncated: false }],
+                },
+              },
             ],
           },
         }),
@@ -1190,6 +1207,9 @@ await test(
         await page.evaluate((variant) => {
           document.documentElement.dataset.theme = variant;
         }, theme);
+        const continuation = page.locator('[data-item="continuation"]');
+        await continuation.getByText('自动续跑', { exact: true }).waitFor();
+        assert.ok(await continuation.evaluate((el) => el.scrollWidth <= el.clientWidth));
         await script.getByText('脚本', { exact: true }).waitFor();
         await script.getByText(/Background task completed/).waitFor();
         assert.ok(await script.evaluate((el) => el.scrollWidth <= el.clientWidth));

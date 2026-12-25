@@ -66,7 +66,8 @@ impl Branch {
         let blocked = stopping || self.dispatch.is_paused();
         let mode = match source {
             InputSource::User if stopping => return Err(AppError::Busy.into()),
-            InputSource::Agent { .. }
+            InputSource::Plugin { .. }
+            | InputSource::Agent { .. }
             | InputSource::Script { .. }
             | InputSource::CommandFinished { .. }
             | InputSource::ScheduledTask { .. }
@@ -299,6 +300,18 @@ pub(super) fn insert_submission(
         created_at: submitted.to_owned(),
     };
     let (body, preview) = match source {
+        InputSource::Plugin { attempt } => (
+            TextBody::Plugin {
+                attempt,
+                content,
+                submission: submission.clone(),
+            },
+            TextPreview::Plugin {
+                attempt,
+                content: preview_content,
+                submission,
+            },
+        ),
         InputSource::User => (
             TextBody::User {
                 content,
@@ -448,5 +461,40 @@ impl crate::storage::Store {
             Ok(())
         })
         .await
+    }
+}
+
+impl SessionOwner {
+    pub(in crate::storage) fn continue_if_idle(
+        &mut self,
+        c: &mut Connection,
+        ctx: crate::plugin::IdleContext,
+        text: String,
+    ) -> Result<bool> {
+        self.submit(c, |tx, scope, summaries| {
+            let mut selected = branch(tx, scope)?;
+            if selected.execution.is_some()
+                || selected.dispatch.is_paused()
+                || selected.next_position.get() != ctx.next_position
+                || selected.queue_version != ctx.queue_version
+                || first_start_input(tx, scope)?.is_some()
+            {
+                return Ok(None);
+            }
+            let input = Input::user(text);
+            let source = InputSource::Plugin {
+                attempt: ctx.attempt.checked_add(1).ok_or(AppError::Overloaded)?,
+            };
+            selected.validate_input_prefix(tx, scope, source, validate_input_size(&input)?)?;
+            let pending = selected.prepare_input(
+                ItemId::new(),
+                source,
+                &input,
+                InputMode::Followup,
+                false,
+            )?;
+            let wake = pending.enqueue(tx, scope, &mut selected, &now(), summaries)?;
+            Ok(Some((selected, wake)))
+        })
     }
 }

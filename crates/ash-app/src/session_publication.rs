@@ -222,6 +222,10 @@ pub enum ExecutionOutcome {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MessageSource {
+    Plugin {
+        attempt: u8,
+        submission: Submission,
+    },
     Assistant {
         incomplete: bool,
     },
@@ -253,6 +257,9 @@ pub enum MessageSource {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InputSource {
+    Plugin {
+        attempt: u8,
+    },
     User,
     ScheduledTask {
         schedule_id: Uuid,
@@ -283,6 +290,10 @@ impl InputSource {
                 command_id,
                 submission,
             },
+            Self::Plugin { attempt } => MessageSource::Plugin {
+                attempt,
+                submission,
+            },
             Self::User => MessageSource::User { submission },
             Self::Agent { source } => MessageSource::Agent { source, submission },
             Self::AgentFinished { report } => MessageSource::AgentFinished { report, submission },
@@ -310,6 +321,10 @@ impl MessageSource {
                 command_id,
                 submission,
             } => Some((InputSource::CommandFinished { command_id }, submission)),
+            Self::Plugin {
+                attempt,
+                submission,
+            } => Some((InputSource::Plugin { attempt }, submission)),
             Self::User { submission } => Some((InputSource::User, submission)),
             Self::Agent { source, submission } => Some((InputSource::Agent { source }, submission)),
             Self::AgentFinished { report, submission } => {
@@ -539,6 +554,11 @@ impl QueueEntry {
             InputSource::AgentFinished { .. } => {
                 self.submission.original_mode == InputMode::Followup
             }
+            InputSource::Plugin { attempt } => {
+                attempt == 0
+                    || self.submission.original_mode != InputMode::Followup
+                    || !matches!(self.content.as_slice(), [slot] if text_only(slot))
+            }
             InputSource::User => false,
         } {
             return Err(AppError::Conflict);
@@ -642,6 +662,7 @@ impl Event {
                             MessageSource::User { submission }
                             | MessageSource::Agent { submission, .. }
                             | MessageSource::Script { submission, .. }
+                            | MessageSource::Plugin { submission, .. }
                             | MessageSource::CommandFinished { submission, .. }
                             | MessageSource::AgentFinished { submission, .. }
                             | MessageSource::ScheduledTask { submission, .. } => {

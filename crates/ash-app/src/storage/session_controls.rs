@@ -129,7 +129,7 @@ impl Store {
         &self,
         root: SessionId,
         route: std::sync::Arc<str>,
-    ) -> Result<()> {
+    ) -> Result<Vec<crate::session_publication::BranchScope>> {
         let control = self.control.clone();
         let wake = self.input_changes.clone();
         self.writer_call(move |c, registry| {
@@ -170,14 +170,16 @@ impl Store {
                     }
                 }
             })?;
+            let mut resumed = Vec::new();
             for (id, plan) in plans {
                 if let Some(owner) = owners.active.get_mut(&id) {
+                    resumed.push(owner.publication.scope());
                     owner.publication.publish(plan);
                 }
             }
             wake.ready.notify_one();
             wake.schedules.notify_one();
-            Ok(())
+            Ok(resumed)
         })
         .await
     }

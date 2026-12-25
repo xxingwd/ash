@@ -1,6 +1,6 @@
 # Ash architecture
 
-The default App uses schema 53 and RPC 25. The [Item session design](docs/flat-session-design.md) describes the current storage and execution model. See [PROTOCOL.md](PROTOCOL.md) for the wire contract and [the data-directory cutover](MIGRATING.md) for the fresh-database requirement.
+The default App uses schema 54 and RPC 25. The [Item session design](docs/flat-session-design.md) describes the current storage and execution model. See [PROTOCOL.md](PROTOCOL.md) for the wire contract and [the data-directory cutover](MIGRATING.md) for the fresh-database requirement.
 
 App owns one Runtime. The SQLite writer serializes Item admission, completion and publication. Each active execution has a cancellation token and a task. The host waits for committed settlement before acknowledging a stop. Profile selection uses the durable AgentConfig and process-local capabilities supplied by the host.
 
@@ -62,7 +62,7 @@ Profile selection is always strict. Schema 42 snapshots no longer store the `str
 older snapshots are normalized before Store startup.
 The original builtin-profile create_session API and Bot/child defaults remain unchanged.
 
-The v47 `App::open_with_harness` entry point accepts App-scoped Tool/Extension capabilities separately from Models and
+The `App::open_with_harness` entry point accepts App-scoped Tool/Extension capabilities separately from Models and
 Session definitions. Harness::default preserves the built-in tools, Instructions, Skills, MCP and
 Collaboration sources. Harness::custom installs only explicit resources, retaining the project's
 working-directory Environment without constructing optional product sources or reading their files.
@@ -78,8 +78,7 @@ threads retain a workspace reference for host metadata, but do not resolve or lo
 execution. Setup still races cancellation outside Runtime dispatch; all roles use the same
 engine::run and confirmation path. Injected Arc extensions are shared and must honor per-execution PrepareContext;
 Capabilities and confirmed context still belong to Runner. See [Harness](docs/harness.md) for API,
-resource lifetime, compatibility and the public two-definition example. No schema or protocol bump
-is required, and no alternate backend or persistent Workflow is introduced.
+resource lifetime, compatibility and the public two-definition example.
 
 ## Execution workspaces
 
@@ -99,8 +98,8 @@ Missing or redirected canonical directories fail, with no owner-project fallback
 only the reference; Stop/Delete remain scoped by root and never delete user resource directories.
 
 The Store holds the data-directory lock from the read-only probe through shutdown. A missing or empty
-database is initialized directly from `storage/schema.sql` at schema 53. An existing database must
-match schema 53 exactly before recovery or modification. Any other version or layout fails with the
+database is initialized directly from `storage/schema.sql` at schema 54. An existing database must
+match schema 54 exactly before recovery or modification. Any other version or layout fails with the
 original file unchanged. There is no migration entry point or historical schema handling.
 Managed Git resources, repository-generation validation and automatic resource collection remain
 unimplemented. See [Workspaces](docs/workspaces.md) for the D03 audit and remaining ENV boundaries.
@@ -139,7 +138,6 @@ startup and newly available capacity can discover eligible sessions directly fro
 Completion and required reports stay in one Store transaction, including the parent's current Branch
 and original Bot request routes. Bot enablement, queue admission and in-progress stopping barriers
 remain independent. Boot clears prior process grants and reauthorizes only eligible enabled Bots.
-Goal continuations keep their separate time and budget grant; their claim also checks durable pause.
 
 ## Bot schedules
 
@@ -152,47 +150,25 @@ selected branch together. The foreground model, Harness, and Extension do not ex
 scripts. A schedule does not choose the interpreter: all scripts use the host-configured Bash.
 See the [Bot schedule contract](docs/bots.md#bot-定时任务).
 
-## Goal facts, not continuation authority
+## Plugins and idle sessions
 
-Schema26 adds one optional Goal record per root Session, revisioned independently from Session.
-App, goal/read and goal/update RPC methods, and selected root tools share a Store CAS transaction.
-Clear leaves a revision tombstone; changing content resets derived progress/state, while an identical
-edit preserves them. Completion is an attributed claim with checked confirmed Item/Turn references
-inside the root/direct-child control domain, never an independently verified result.
+A trusted Rust plugin registers tools and preparation sources in `setup`. The default Workspace
+plugin owns project instructions, Skills and MCP. Extensions still run per execution and keep
+their existing Profile checks. Shutdown closes plugins in reverse order, including partially
+initialized plugins on setup failure. See [Harness](docs/harness.md) for the API.
 
-Goal state does not enqueue, grant queue admission, cancel work or override Stop. Active survives as data
-but has no automatic run authority. Fork/Edit/Regenerate/select keep the current Session Goal; Copy
-omits Goal rows and current preparation revokes the copied historical projection. Session deletion
-cascades Goal data, not evidence-retention leases. Default Harness contributes the goal/current
-Section and root read_goal/update_goal tools under normal strict selection; custom harnesses do not
-implicitly construct this source. Preparation only observes; final mutations still check revision
-and trusted ToolContext. The business transaction may precede engine ToolResult confirmation;
-updated_by is operation provenance, not proof a referenced tool Item is confirmed. Same-batch tools may continue
-and external side effects cannot be rolled back by Goal Pause or Clear.
+After execution closes, on explicit resume or during recovery of a live execution, the host
+takes a consistent snapshot of the selected idle branch. Plugins may propose a continuation
+in registration order. The first proposal wins. Hooks run outside the SQLite writer. Before
+enqueueing a typed plugin Followup, the writer verifies session eligibility, branch position,
+queue version, dispatch state and plugin revision. Stop cancels the active worker. Ordinary
+input takes priority. Bot trees and manual compaction do not participate in idle callbacks.
 
-RPC 21 exposes the host Goal input origin and finite continuation operations. A grant belongs only to
-this Runtime process and one ordinary non-Bot root/current Branch. Explicit arm requires Active and
-a matching Goal revision; state reads, Resume, restart and Copy never recreate a grant. It sets
-bounded root-round, stalled-progress and time allowances, not shared token/cost reservations.
-
-Runtime processes ordinary work first and checks buffered commands for each automatic admission.
-Store rechecks Goal/Branch/role/archive/tree-idle/queue/deadline and atomically enqueues a typed Goal
-input plus claims its running assistant. Failed or expired admission rolls back both; there is no
-queued continuation to revive on restart. A successful claim counts one root execution, not its
-provider attempts, summaries or child calls. Only progress from the exact in-flight automatic
-input Item can advance the grant's revision. Human input in any Session of the tree, Stop/cancel,
-actual Branch operations, external Goal edits, archive/delete and shutdown revoke future permission.
-Deadline processing is independent of channel quietness, and driver-side revocation always settles
-drains even when no future deadline remains. Old callbacks cannot mutate a rearmed grant.
-
-Round/no-progress/deadline limits disarm with an explicit reason for human action; they do not
-silently change Goal facts to Blocked/Completed or cancel admitted effects. A disarmed grant with
-an execution still in flight cannot be replaced before it finishes. No grant/counter is persistent,
-and there is still no cross-scope cost ledger, extra observer scope or Goal editor UI.
-See [Goal](docs/goals.md) for D08, policy scope, evidence and actual public consumers. Compression
-re-observes structured Goal facts before candidate confirmation; editing during summary generation
-revokes future grant authority, while admitted work may finish. Summary calls are not new root rounds,
-and restart never restores permission from the resulting prose or baseline.
+`ash-task` owns the shared task list and continuation policy. Plugins store one revisioned JSON
+document per collaboration root and plugin name. A task can only wake its owner on the branch
+where it was started. Assignment alone grants no execution. Blocked work requires explicit
+restart. Copy preserves historical plugin inputs and omits live plugin state. The CLI registers
+Task, while embedders opt in through `Harness::with_plugin`.
 
 ## Turns, Items and branches
 
@@ -226,7 +202,7 @@ candidates; Runner validates and installs them only after Store confirmation.
 Each model permit acquisition has its own cancellable 120-second deadline. Request payload checks
 run before waiting; cancellation wins simultaneous readiness, and the runner rechecks it after
 acquisition. Expiry does not invoke an adapter, spend an attempt, infer provider usage, or retry
-admission. This is not a whole-execution, provider-stream or Goal deadline. Model permits are still
+admission. The deadline covers permit acquisition alone. Model permits are still
 released before transport retry backoff; summary calls share the same admission path.
 
 Runner owns ModelCallStats separately from Usage: local preparations/failures, rejected request
@@ -286,7 +262,7 @@ then re-observe dynamic sources using ModelRequest against the candidate. Merge 
 refresh capabilities before validating the complete replacement request. Summary and baseline share
 one confirmation: no source failure becomes a silent revocation, and no candidate tools/context are
 installed early. Core/Profile remain fixed; manual compaction cannot adopt a changed definition or
-recover Goal authority from summary prose. Unchanged typed records retain their frozen text, while
+recover plugin state from summary prose. Unchanged typed records retain their frozen text, while
 new observations enter the new window without rewriting old Items. Manual compaction does not run a
 normal reply. A replacement must fit B, reach at most 70%
 of B and save at least 10% of the pre-compaction full request estimate. Summary generation has at
@@ -307,7 +283,7 @@ Inbox token-budget failures report the estimate and input budget separately from
 These are policy and fixture-tested contracts, not a completed live-provider benchmark.
 
 SQLite stores projects, preferences, sessions, branches, Turns, Items and image BLOBs, together
-with Goal, operation, creation, Bot and channel facts. Public reads select bounded fields without
+with plugin state, operation, creation, Bot and channel facts. Public reads select bounded fields without
 provider continuation or image bytes; explicit authorized detail and attachment reads resolve the
 owning Item. Internal trusted model, copy and export reads can restore complete facts. Immutable
 content, ownership, queue, cursor and relation constraints are enforced transactionally. WAL, FULL
@@ -317,7 +293,7 @@ ordered segments use bounded indexes, while non-monotonic paths require a comple
 
 ## Execution preparation
 
-App owns the Instructions, Skills and Mcp resources. Collaboration and Goal tools read advisory
+The Workspace plugin owns Instructions, Skills and MCP. Collaboration tools read advisory
 state from one committed snapshot and submit writes directly to Store. Runtime only coordinates
 active waits, promotion, compaction startup, and lifecycle. A small
 Extension contract returns a complete typed section snapshot and optional replacement tool candidates.
@@ -499,7 +475,7 @@ once, including when recv was already waiting. Delivered events remain owned by 
 dropped. Cancelling a pending recv does not consume its next event. Normal observer release/sender
 shutdown with no terminal reason still permits draining queued facts before None; neither release,
 overload, reconnect nor subscription changes cancel or authorize execution. Confirmed facts remain in
-Store. Reconnecting registers scopes and separately reads metadata and ordinary history windows. Neither step resumes work or re-arms a Goal.
+Store. Reconnecting registers scopes and separately reads metadata and ordinary history windows. Neither step resumes work.
 WebSocket connection teardown cancels and joins its RPC/observer/writer tasks, then releases the App
 observer. Losing a reply does not revoke an operation already committed, and closing a
 connection cannot cancel its parent Web scope. Cancelling the Web scope closes its child connections
@@ -537,7 +513,7 @@ External effects are never rolled back by history navigation.
 
 Copy is one transaction creating an independent root with remapped Branch/Turn/Item identities,
 internal references, summary cursors and image facts. It preserves historical token usage and
-calibration, but does not copy Goal facts, Goal grants, Bot execution eligibility, live children,
+calibration, but does not copy plugin state, Bot execution eligibility, live children,
 control authority or waits; it starts disabled. External references remain provenance only.
 Copies do not rewrite arbitrary tool JSON or prose. Replays of Copy/Fork/Edit/Regenerate use stored
 request fingerprints, not current defaults; they neither reselect nor schedule again.

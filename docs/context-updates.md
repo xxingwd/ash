@@ -2,11 +2,11 @@
 
 本文描述已实现的准备链路，历史验收见[迭代记录](iteration-baseline.md)。
 
-App 持有 Instructions、Skills、Mcp 领域模块；协作适配器读取 Runtime 当前事实。模块通过一个
+默认的 Workspace 插件注册 Instructions、Skills 和 MCP。协作适配器读取 Runtime 当前事实。模块通过一个
 Extension trait 返回 PrepareOutput，Runner 是唯一协调者。Runtime 不读取规则文件、发现技能
 或连接 MCP；这些工作在执行任务及其阻塞工作线程中完成。
 
-来源使用稳定字符串标识：core、profile、environment、instructions、skills、mcp、collaboration、goal，
+来源使用稳定字符串标识：core、profile、environment、instructions、skills、mcp、collaboration，
 自定义来源不需要扩展中央枚举。AGENTS 的读取与准备集中在
 `ash-agent/src/instructions.rs`，直接使用共享 InstructionFile；AGENTS.md 与协作 Agent 状态无关。
 当前状态通过 list_agents / wait_agent 查询。旧 Agents Context 已退役，仅由离线迁移转为非实时历史 Text。
@@ -108,13 +108,12 @@ App 的 Collaboration 来源自己声明根／子／Bot 角色共享的九个合
 旧 Extension 实现因默认方法保持源码兼容；依赖核心对 `collaboration` 名称特判的自定义宿主须改为
 显式声明，不能继续依靠字符串冒充装配事实。
 
-## Goal 状态来源
+## 共享任务
 
-默认内置Harness的goal/current Section仅读根当前结构化目标，Start/ModelRequest及批前观察；
-清除或Copy无Goal时显式textNone撤销旧投影。更新仍经候选确认，不改旧baseline/历史，不从
-摘要猜状态。根read_goal/update_goal工具执行权限由真实角色及严格Profile选择决定，最终
-操作另做修订CAS；可见性不授权，准备钩子不调度。samebatch工具可以并发，GoalPause/Block
-不撤销已开始效果；业务状态接受和工具结果确认不是同一个事务。详见[Goal](goals.md)。
+Task 插件通过工具读取和更新共享列表。执行准备阶段不注入任务快照，也不调度任务。
+执行结算后，宿主把已提交的插件状态交给 `on_idle`，再校验续跑请求并写入普通会话队列。
+工具写入和工具结果确认分属两次提交，中断后应先核对当前列表和已产生的效果。
+详见[插件与共享任务](harness.md#插件与共享任务)。
 
 ## 新定义的执行窗口
 
@@ -164,13 +163,13 @@ MCP 模块按工作目录及实际配置复用连接，配置替换不影响仍�
 Skill 发现保留内置、全局、当前 cwd 覆盖及错误语义，目录与加载器来自同次观察。技能重载只失效
 Skills，配置保存只失效发生变化的领域；重载不会无故重启 MCP。
 
-成功压缩先按已确认覆盖游标压缩原快照，之后以ModelRequest边界重新观察动态来源（包括
-Store中的结构化Goal），与候选最新effective合并、刷新capabilities，再验证完整token/payload/
+成功压缩先按已确认覆盖游标压缩原快照，之后以ModelRequest边界重新观察动态来源，
+与候选最新effective合并、刷新capabilities，再验证完整token/payload/
 收益。新baseline与Finished Summary一次确认，成功前不安装；固定Core/Profile仍拒变，不
 借手动压缩的Start采用新定义，不把第三方动态Section当固定来源。摘要期间来源改变可以在
 这次边界被重投影，不需等下一正常模型循环；同typed值仍保留原冻结正文，旧Parts不回写。
 
-Summary只保存摘要正文、覆盖位置和耗时，不保存context，也不作为Goal恢复权威。新system
+Summary只保存摘要正文、覆盖位置和耗时，不保存context，也不用于恢复插件状态。新system
 由本次候选冻结段落组装；恢复直接读取保存的system字节，不以新版renderer重新生成。
 旧窗口的Context更新从模型投影移除，持久历史保持不变。来源观察失败、候选验证失败、取消
 或提交失败保留原模型上下文/capabilities/压缩计划；失败不伪装来源撤销，Summary不先Finished

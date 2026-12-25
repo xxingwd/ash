@@ -238,9 +238,21 @@ impl App {
         if self.store.is_bot_root(root_id).await? {
             return self.set_bot_enabled(root_id, true).await.map(drop);
         }
-        self.store
+        let scopes = self
+            .store
             .resume_root(root_id, self.model_route.clone())
-            .await
+            .await?;
+        for scope in scopes {
+            crate::harness::on_idle(
+                &self.resources.plugins,
+                &self.store,
+                scope,
+                crate::plugin::IdleReason::Resumed,
+                0,
+            )
+            .await?;
+        }
+        Ok(())
     }
 
     pub async fn compact(&self, session_id: SessionId, expected_revision: u64) -> Result<()> {

@@ -235,6 +235,11 @@ pub(super) fn message_detail(row: &rusqlite::Row<'_>) -> Result<Option<MessageDe
             submission,
             ..
         }
+        | TextPreview::Plugin {
+            content,
+            submission,
+            ..
+        }
         | TextPreview::CommandFinished {
             content,
             submission,

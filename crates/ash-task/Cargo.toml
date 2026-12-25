@@ -1,0 +1,19 @@
+[package]
+name = "ash-task"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ash-app.workspace = true
+ash-core.workspace = true
+async-trait.workspace = true
+schemars.workspace = true
+serde.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+futures.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+rusqlite.workspace = true

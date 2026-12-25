@@ -15,14 +15,14 @@ impl Store {
     /// Repeated calls on this writer never reseed live owners or rerun recovery.
     #[cfg(test)]
     pub(crate) async fn initialize_sessions(&self) -> Result<()> {
-        self.initialize_owners(None).await
+        self.initialize_owners(None).await.map(drop)
     }
 
-    pub(crate) async fn initialize_host(&self, route: Arc<str>) -> Result<()> {
+    pub(crate) async fn initialize_host(&self, route: Arc<str>) -> Result<Vec<BranchScope>> {
         self.initialize_owners(Some(route)).await
     }
 
-    async fn initialize_owners(&self, route: Option<Arc<str>>) -> Result<()> {
+    async fn initialize_owners(&self, route: Option<Arc<str>>) -> Result<Vec<BranchScope>> {
         let control = self.control.clone();
         self.writer_call(move |c, owners| {
             let flags = control.read();
@@ -78,7 +78,7 @@ impl Store {
     }
 }
 
-fn stage_boot(tx: &Transaction<'_>, text_summaries: bool) -> Result<()> {
+fn stage_boot(tx: &Transaction<'_>, text_summaries: bool) -> Result<Vec<BranchScope>> {
     let scopes = query(
         tx,
         "SELECT id, selected_branch_id FROM sessions WHERE execution_id IS NOT NULL ORDER BY id",
@@ -110,10 +110,10 @@ fn stage_boot(tx: &Transaction<'_>, text_summaries: bool) -> Result<()> {
         };
         SessionOwner::recover_in(tx, scope, parent)?;
     }
-    Ok(())
+    Ok(scopes)
 }
 
-pub(super) fn boot(c: &mut Connection, host: bool) -> Result<()> {
+pub(super) fn boot(c: &mut Connection, host: bool) -> Result<Vec<BranchScope>> {
     let tx = c.transaction().map_err(db)?;
     let staged = (|| {
         if host {

@@ -11,6 +11,7 @@ pub(crate) mod collaboration;
 pub(crate) mod database;
 use database::LockedDirectory;
 mod members;
+mod plugins;
 mod schedule_runs;
 mod schedules;
 pub mod session;

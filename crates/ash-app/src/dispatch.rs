@@ -241,11 +241,27 @@ impl Runtime {
             limits: self.limits.clone(),
         };
         let store = self.store.clone();
+        let resources = self.resources.clone();
+        let interrupted = cancellation.clone();
+        let attempt = admitted.attempt;
         let task = self.tasks.spawn(async move {
-            let execution = execution::run(store, client, request, admitted)
-                .await
-                .map(|(id, _)| id);
-            TaskOutcome { scope, execution }
+            let result = execution::run(store.clone(), client, request, admitted).await;
+            if let Ok((_, outcome)) = &result {
+                if !bot && *outcome != crate::session_publication::ExecutionOutcome::Cancelled {
+                    let reason = crate::plugin::IdleReason::Finished(*outcome);
+                    let idle = crate::harness::on_idle(&resources.plugins, &store, scope, reason, attempt);
+                    tokio::select! {
+                        biased;
+                        _ = interrupted.cancelled() => {},
+                        result = idle => {
+                            if let Err(error) = result {
+                                tracing::error!(%error, session = %scope.session_id, "idle decision failed");
+                            }
+                        }
+                    }
+                }
+            }
+            TaskOutcome { scope, execution: result.map(|(id, _)| id) }
         });
         self.active.insert(
             session.id,

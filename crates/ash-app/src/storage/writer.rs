@@ -167,17 +167,21 @@ impl Sessions {
 }
 
 impl Writer {
-    pub(super) fn initialize(&mut self, c: &mut Connection, route: Option<Arc<str>>) -> Result<()> {
+    pub(super) fn initialize(
+        &mut self,
+        c: &mut Connection,
+        route: Option<Arc<str>>,
+    ) -> Result<Vec<BranchScope>> {
         if self.sessions.is_some() {
-            return Ok(());
+            return Ok(vec![]);
         }
-        super::startup::boot(c, route.is_some())?;
+        let recovered = super::startup::boot(c, route.is_some())?;
         self.catalog = route.as_ref().map(|_| CatalogPublication::new());
         self.sessions = Some(Sessions {
             route,
             ..Sessions::default()
         });
-        Ok(())
+        Ok(recovered)
     }
 
     fn flush(&mut self, c: &Connection, control: &parking_lot::RwLock<LiveControl>) {

@@ -5,7 +5,9 @@ use std::sync::Arc;
 use tokio::io::AsyncBufReadExt;
 
 pub async fn run(command: Command, config: AppConfig, mode: ash_app::ToolMode) -> Result<()> {
-    let harness = ash_app::Harness::default().with_tool_mode(mode);
+    let harness = ash_app::Harness::default()
+        .with_plugin(ash_task::TaskPlugin)
+        .with_tool_mode(mode);
     let app = Arc::new(App::load_with_harness(config, harness).await?);
     let result = async {
         match command {

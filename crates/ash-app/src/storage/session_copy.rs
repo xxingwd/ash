@@ -154,6 +154,23 @@ fn remap_item(ids: &Ids, item: &mut ItemRow) -> Result<()> {
             let mut projected: TextPreview = serde_json::from_str(preview).map_err(db)?;
             match (&mut body, &mut projected) {
                 (
+                    TextBody::Plugin {
+                        attempt,
+                        submission,
+                        ..
+                    },
+                    TextPreview::Plugin {
+                        attempt: other,
+                        submission: view,
+                        ..
+                    },
+                ) if attempt == other && *submission == *view => {
+                    submission.original_branch_id = ids.branch(submission.original_branch_id)?;
+                    *view = submission.clone();
+                    item.body = encode(&body)?;
+                    *preview = encode(&projected)?;
+                }
+                (
                     TextBody::User { submission, .. },
                     TextPreview::User {
                         submission: view, ..

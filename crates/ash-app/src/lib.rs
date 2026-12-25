@@ -18,6 +18,7 @@ mod harness;
 mod models;
 
 mod persistence;
+pub mod plugin;
 mod preview;
 mod project;
 mod runtime;

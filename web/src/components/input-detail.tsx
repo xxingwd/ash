@@ -40,16 +40,22 @@ export function InputLead(props: {
   transcript?: boolean;
 }) {
   const sessionId = () => agentSourceSessionId(props.source);
-  const label = () =>
-    props.source?.kind === 'script'
-      ? '脚本'
-      : props.source?.kind === 'command_finished'
-        ? '命令结束'
-        : props.source?.kind === 'scheduled_task'
-          ? '定时任务'
-          : props.source?.kind === 'user' && props.mode === 'steer'
-            ? '补充'
-            : null;
+  const label = () => {
+    switch (props.source?.kind) {
+      case 'plugin':
+        return '自动续跑';
+      case 'script':
+        return '脚本';
+      case 'command_finished':
+        return '命令结束';
+      case 'scheduled_task':
+        return '定时任务';
+      case 'user':
+        return props.mode === 'steer' ? '补充' : null;
+      default:
+        return null;
+    }
+  };
   return (
     <Show
       when={sessionId()}

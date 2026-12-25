@@ -97,6 +97,7 @@ enum Source {
     Script {
         parent_tool_id: ItemId,
     },
+    Plugin,
     CommandFinished {
         command_id: ash_core::TerminalId,
     },
@@ -114,6 +115,7 @@ enum Source {
 impl From<app::InputSource> for Source {
     fn from(source: app::InputSource) -> Self {
         match source {
+            app::InputSource::Plugin { .. } => Self::Plugin,
             app::InputSource::User => Self::User,
             app::InputSource::Script { parent_tool_id } => Self::Script { parent_tool_id },
             app::InputSource::CommandFinished { command_id } => {
@@ -192,6 +194,9 @@ impl<'a> Message<'a> {
 
     fn confirmed(message: &'a app::Message) -> Self {
         let (source, submission, incomplete) = match &message.source {
+            app::MessageSource::Plugin { submission, .. } => {
+                (Source::Plugin, Some(submission), None)
+            }
             app::MessageSource::User { submission } => (Source::User, Some(submission), None),
             app::MessageSource::Agent { source, submission } => {
                 (Source::Agent(*source), Some(submission), None)

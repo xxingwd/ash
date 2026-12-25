@@ -26,13 +26,34 @@ impl App {
     pub async fn open_with_harness(
         config: AppConfig,
         models: Arc<Models>,
-        harness: Harness,
+        mut harness: Harness,
     ) -> Result<Self, AshError> {
         let bash = crate::schedules::bash_path()?;
         let store = Store::open_item(config.data_dir.clone()).await?;
         let catalog = Self::select_model(&store, &config, models).await?;
         let route: Arc<str> = catalog.selected.as_str().into();
-        store.initialize_host(route.clone()).await?;
+        harness.setup(&store, &config).await?;
+        let recovered = match store.initialize_host(route.clone()).await {
+            Ok(scopes) => scopes,
+            Err(error) => {
+                let _ = crate::plugin::shutdown(&harness.plugins).await;
+                return Err(error);
+            }
+        };
+        for scope in recovered {
+            if let Err(error) = crate::harness::on_idle(
+                &harness.plugins,
+                &store,
+                scope,
+                crate::plugin::IdleReason::Recovered,
+                0,
+            )
+            .await
+            {
+                let _ = crate::plugin::shutdown(&harness.plugins).await;
+                return Err(error);
+            }
+        }
         let model = RuntimeModel {
             route,
             #[cfg(any(test, feature = "session-test-fixture"))]
@@ -174,6 +195,7 @@ mod tests {
             50,
             51,
             52,
+            53,
             crate::SCHEMA_VERSION,
             crate::SCHEMA_VERSION + 1,
         ] {

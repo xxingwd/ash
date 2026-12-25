@@ -114,17 +114,18 @@ impl Runtime {
         if !crate::agent_terminal::wait_cleanup(self.store.agent_terminals.cancel_all()).await {
             tracing::warn!("private terminal cleanup is still in progress during shutdown");
         }
-        self.resources.close().await;
+        let plugins = self.resources.close().await;
         let _model_save = self.store.model_save.lock().await;
         let closed = self.store.close().await;
         if let Some(reply) = self.shutdown_reply.take() {
-            let _ = reply.send(if result.is_ok() && closed.is_ok() {
+            let _ = reply.send(if result.is_ok() && plugins.is_ok() && closed.is_ok() {
                 Ok(())
             } else {
                 Err(AppError::StorageUnavailable.into())
             });
         }
         result?;
+        plugins?;
         closed
     }
     async fn drive(

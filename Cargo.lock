@@ -186,6 +186,7 @@ dependencies = [
  "anyhow",
  "ash-app",
  "ash-core",
+ "ash-task",
  "ash-web",
  "clap",
  "cli-updater",
@@ -251,6 +252,23 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "ash-task"
+version = "0.1.0"
+dependencies = [
+ "ash-app",
+ "ash-core",
+ "async-trait",
+ "futures",
+ "rusqlite",
+ "schemars",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

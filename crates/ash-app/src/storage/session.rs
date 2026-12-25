@@ -135,6 +135,7 @@ impl Inbox {
 /// A public history position, not proof that the model consumed this input.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct ClaimedInput {
+    pub source: InputSource,
     pub id: ItemId,
     pub position: Position,
     pub mode: InputMode,
@@ -1527,6 +1528,11 @@ enum TextBody {
         content: Vec<InputSlot>,
         submission: Submission,
     },
+    Plugin {
+        attempt: u8,
+        content: Vec<InputSlot>,
+        submission: Submission,
+    },
     CommandFinished {
         command_id: ash_core::TerminalId,
         content: Vec<InputSlot>,
@@ -1565,6 +1571,11 @@ impl TextBody {
                 content,
                 submission,
             } => Some((InputSource::Script { parent_tool_id }, submission, content)),
+            Self::Plugin {
+                attempt,
+                submission,
+                content,
+            } => Some((InputSource::Plugin { attempt }, submission, content)),
             Self::CommandFinished {
                 command_id,
                 content,
@@ -1615,6 +1626,11 @@ enum TextPreview {
         content: Vec<MessageContentView>,
         submission: Submission,
     },
+    Plugin {
+        attempt: u8,
+        content: Vec<MessageContentView>,
+        submission: Submission,
+    },
     CommandFinished {
         command_id: ash_core::TerminalId,
         content: Vec<MessageContentView>,
@@ -1657,6 +1673,17 @@ impl TextPreview {
                 content,
                 MessageSource::Script {
                     parent_tool_id,
+                    submission,
+                },
+            ),
+            Self::Plugin {
+                attempt,
+                submission,
+                content,
+            } => (
+                content,
+                MessageSource::Plugin {
+                    attempt,
                     submission,
                 },
             ),
@@ -2002,6 +2029,7 @@ fn start<T>(
     branch.execution = Some(execution);
     branch.dispatch = DispatchState::Queued;
     let claim = ClaimedInput {
+        source: entry.source,
         id: entry.id,
         position: branch.next_position,
         mode: entry.mode,

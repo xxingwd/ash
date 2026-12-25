@@ -7,7 +7,8 @@ for the tests that also run a real App and SQLite database.
 The Solid client in `web` is used by development tasks and embedded builds.
 The experimental React client has been moved out of the repository.
 
-The Web entry requires RPC 25. It uses Catalog and Session watches and renders Item history. Each
+The Web entry requires RPC 25. Inputs with source `{"kind":"plugin"}` carry the label
+“自动续跑” in the queue and history. It uses Catalog and Session watches and renders Item history. Each
 user or scheduled input starts a visual section. Incoming Agent messages and
 completion reports join the surrounding process, including replies between
 consecutive Agent handoffs. The final reply stays visible outside the
