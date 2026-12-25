@@ -1,6 +1,6 @@
 pub use crate::compaction::CompactionPlan;
 use crate::{
-    capabilities::Capabilities,
+    capabilities::{Caller, Capabilities},
     compaction::{self, CompactionPressure},
     context::context_bytes,
     Agent,
@@ -12,7 +12,7 @@ use ash_core::{
     SessionId, StopReason, ToolContext, ToolError, ToolOutput, ToolProgress, ToolTimeout, TurnId,
     TurnResult, Usage,
 };
-use futures::{stream, StreamExt};
+use futures::{stream, StreamExt, TryStreamExt};
 use std::{
     collections::HashSet,
     sync::Arc,
@@ -22,11 +22,14 @@ use tokio::sync::{oneshot, OwnedSemaphorePermit, Semaphore};
 mod channel;
 mod inbox;
 mod output;
+mod tools;
 pub use channel::{channel, Receiver, Sender};
 pub use inbox::{InboxInput, InputBatch};
 pub(super) use output::limit_tool_result;
+use tools::ToolExecutor;
 
-pub(crate) const MAX_AGENT_OUTPUT_BYTES: usize = 64 * 1024;
+/// Maximum text and attachment bytes visible in a single tool result.
+pub const MAX_AGENT_OUTPUT_BYTES: usize = 64 * 1024;
 const AGENT_OUTPUT_TAIL_BYTES: usize = 16 * 1024;
 const AGENT_OUTPUT_TRUNCATION_NOTICE: &str = "\n... tool output truncated ...\n";
 const MAX_RETRIES: u32 = 5;
@@ -81,6 +84,11 @@ pub struct RetryAttempt {
 }
 
 pub enum EngineEvent {
+    Script {
+        turn_id: TurnId,
+        parent: PartId,
+        input: ash_core::Input,
+    },
     /// The prepared normal request is ready to stream. This confirms model-input
     /// projection, not network delivery; the host must atomically accept or reject it.
     AcceptInput {
@@ -137,8 +145,12 @@ type HistoricalQuotes = dyn Fn(ash_core::TurnCursor, usize) -> futures::future::
     + Send
     + Sync;
 
+pub use ash_code_mode::{Store as ScriptStore, NAME as SCRIPT_NAME};
+
 #[derive(Clone)]
 pub struct Events {
+    script_store: ScriptStore,
+    script_ready: Arc<tokio::sync::Notify>,
     turn_id: TurnId,
     route: String,
     inbox: Option<inbox::Inbox>,
@@ -157,6 +169,8 @@ impl Events {
         Self {
             turn_id,
             inbox: None,
+            script_store: ScriptStore::default(),
+            script_ready: Arc::default(),
             route,
             tools_hash: None,
             historical_quotes: None,
@@ -208,6 +222,11 @@ impl Events {
             })
             .await?;
         result.await.map_err(|_| AppError::StorageUnavailable)?
+    }
+
+    pub fn with_script_store(mut self, store: ScriptStore) -> Self {
+        self.script_store = store;
+        self
     }
 
     pub fn with_inbox(mut self) -> Self {
@@ -395,6 +414,7 @@ pub async fn run_with_failure(
         compaction: context.compaction.map(Arc::new),
     };
     let mut runner = Runner {
+        background: Default::default(),
         initial_accepted: false,
         initial_permit: None,
         confirmed_tail: None,
@@ -423,6 +443,9 @@ pub async fn run_with_failure(
         }
         .await
     };
+    // Normal turns drain tasks in run_loop. Never let an aborted execution
+    // keep an event sender or a background script alive in its host.
+    runner.background.get_mut().shutdown().await;
     let (result, error) = match result {
         Ok(result) => (result, None),
         Err(AshError::Cancelled) => (TurnResult::Cancelled, Some(AshError::Cancelled)),
@@ -435,6 +458,7 @@ pub async fn run_with_failure(
     }
 }
 struct Runner<'a> {
+    background: tools::Background,
     initial_accepted: bool,
     initial_permit: Option<OwnedSemaphorePermit>,
     confirmed_tail: Option<ItemId>,
@@ -504,6 +528,13 @@ impl State {
                 PartBody::Output(ash_core::ItemBody::ContextBaseline { values, system }) => {
                     self.context.reset_baseline(values.clone(), system.clone())
                 }
+                PartBody::Output(ash_core::ItemBody::Tool {
+                    progress:
+                        ToolProgress::Finished {
+                            result: Ok(output), ..
+                        },
+                    ..
+                }) => self.capabilities.apply_output(agent, output)?,
                 PartBody::Output(ash_core::ItemBody::ResponseEnd { budget }) => {
                     self.context.set_budget_checkpoint(budget.clone())
                 }
@@ -521,12 +552,11 @@ impl State {
                 part.model_items(route, protocol, model)
             })
             .collect::<Vec<_>>();
-        self.capabilities.apply_items(agent, &items)?;
         if !items.is_empty() {
             self.context
                 .append_current(items.into_iter().map(Arc::new))?;
         }
-        let hash = tools_hash(&self.capabilities.definitions())?;
+        let hash = tools_hash(&self.capabilities.definitions(Caller::Model))?;
         let incompatible = self.context.history().iter()
             .flat_map(|(_, items)| items.iter())
             .chain(self.context.current().into_iter().flat_map(|(_, items)| items.iter()))
@@ -767,7 +797,7 @@ impl<'a> Runner<'a> {
             session_id: Some(self.session_id),
             system: context.system().map(str::to_owned),
             context,
-            tools: state.capabilities.definitions(),
+            tools: state.capabilities.definitions(Caller::Model),
             max_tokens: None,
         }
     }
@@ -891,13 +921,33 @@ impl<'a> Runner<'a> {
     }
 
     async fn run_loop(&mut self) -> Result<TurnResult, AshError> {
+        let mut stopping = None;
         loop {
             if self.cancellation.is_cancelled() {
                 return Err(AshError::Cancelled);
             }
-            let request = match self.receive().await? {
-                Some(prepared) => prepared,
-                None => {
+            self.collect_background().await?;
+            let request = match (self.receive().await?, stopping.take()) {
+                (Some(prepared), _) => prepared,
+                (None, Some(reason)) => {
+                    let tasks = self.background.get_mut();
+                    if tasks.is_empty() {
+                        if let Some(inbox) = &self.events.inbox {
+                            inbox.close().await?;
+                        }
+                        return Ok(TurnResult::Stopped(reason));
+                    }
+                    tokio::select! {
+                        () = self.cancellation.cancelled() => return Err(AshError::Cancelled),
+                        () = self.events.script_ready.notified() => {},
+                        task = tasks.join_next() => {
+                            if let Some(task) = task { self.commit_background(task).await?; }
+                        }
+                    }
+                    stopping = Some(reason);
+                    continue;
+                }
+                (None, None) => {
                     self.prepare(ash_core::PrepareBoundary::ModelRequest)
                         .await?;
                     self.prepare_conversation(self.request(self.state.context.clone()))?
@@ -968,6 +1018,10 @@ impl<'a> Runner<'a> {
                         return Ok(TurnResult::Yielded);
                     }
                     if !tools {
+                        if !self.background.get_mut().is_empty() {
+                            stopping = Some(reason);
+                            continue;
+                        }
                         if let Some(inbox) = &self.events.inbox {
                             inbox.close().await?;
                         }
@@ -1079,7 +1133,9 @@ impl<'a> Runner<'a> {
         attempts_left: &mut usize,
     ) -> Result<ModelResponse, AshError> {
         let events = Events {
-            tools_hash: Some(tools_hash(&self.state.capabilities.definitions())?),
+            tools_hash: Some(tools_hash(
+                &self.state.capabilities.definitions(Caller::Model),
+            )?),
             ..self.events.clone()
         };
         self.check_payload(&prepared)?;
@@ -1185,9 +1241,7 @@ impl<'a> Runner<'a> {
         checkpoint: Option<BudgetCheckpoint>,
     ) -> Result<bool, AshError> {
         reject_duplicate_tool_calls(&parts)?;
-        parts.push(Part::new(ash_core::ItemBody::ResponseEnd {
-            budget: checkpoint,
-        }));
+        let end = Part::new(ash_core::ItemBody::ResponseEnd { budget: checkpoint });
         let mut next = self.state.clone();
         if execute {
             if !self.agent.extensions.is_empty() {
@@ -1214,6 +1268,7 @@ impl<'a> Runner<'a> {
                             part.provider = None;
                         }
                     }
+                    parts.push(end);
                     parts.extend(
                         updates
                             .into_iter()
@@ -1225,20 +1280,27 @@ impl<'a> Runner<'a> {
                     return Ok(false);
                 }
             }
-            self.execute_tool_batches(&next.capabilities, &mut parts)
-                .await;
+            self.run_tools(&next.capabilities, &mut parts).await?;
         } else {
             parts.retain(Part::is_confirmable);
         }
+        parts.push(end);
         let yielded = tool_calls_yielded(&parts);
         let transition = next.transition(&self.agent, &self.events.route, parts)?;
         self.confirm(transition).await?;
         Ok(yielded)
     }
-    async fn execute_tool_batches(&self, capabilities: &Capabilities, parts: &mut [Part]) {
-        stream::iter(parts)
-            .for_each_concurrent(None, |part| self.tool(capabilities, part))
-            .await;
+    async fn run_tools(
+        &self,
+        capabilities: &Capabilities,
+        parts: &mut Vec<Part>,
+    ) -> Result<(), AppError> {
+        let executor = ToolExecutor::new(self, capabilities);
+        stream::iter(parts.iter_mut().map(Ok))
+            .try_for_each_concurrent(None, |part| executor.run_model_call(part))
+            .await?;
+        parts.extend(executor.into_children()?);
+        Ok(())
     }
     async fn confirm(&mut self, transition: ValidatedTransition) -> Result<(), AshError> {
         let ValidatedTransition { parts, next } = transition;
@@ -1279,86 +1341,6 @@ impl<'a> Runner<'a> {
         }
         self.state = next;
         Ok(())
-    }
-    async fn tool(&self, capabilities: &Capabilities, part: &mut Part) {
-        let PartBody::Output(ash_core::ItemBody::Tool {
-            name,
-            preview,
-            progress,
-            ..
-        }) = &mut part.body
-        else {
-            return;
-        };
-        let ToolProgress::Preparing { input_text } = progress else {
-            return;
-        };
-        let parsed = serde_json::from_str(input_text)
-            .map_err(|e| ToolError::Execution(format!("invalid tool arguments: {e}")));
-        let input = parsed
-            .as_ref()
-            .cloned()
-            .unwrap_or_else(|_| serde_json::json!({}));
-        let name = name.clone();
-        **preview = capabilities.preview(&name, &input);
-        *progress = ToolProgress::Running {
-            input: input.clone(),
-        };
-        self.events.tool(part.clone()).await;
-        let result = match parsed {
-            Ok(arguments) => {
-                self.execute_tool(capabilities, part.id, &name, arguments)
-                    .await
-            }
-            Err(error) => Err(error),
-        };
-        let result = limit_tool_result(result).map_err(|e| e.to_string());
-        let PartBody::Output(ash_core::ItemBody::Tool {
-            preview, progress, ..
-        }) = &mut part.body
-        else {
-            return;
-        };
-        if let Ok(output) = &result {
-            capabilities.finish_preview(&name, preview, output);
-            **preview = std::mem::take(preview.as_mut()).bounded();
-        }
-        *progress = ToolProgress::Finished { input, result };
-        self.events.tool(part.clone()).await;
-    }
-    async fn execute_tool(
-        &self,
-        capabilities: &Capabilities,
-        part_id: PartId,
-        name: &str,
-        arguments: serde_json::Value,
-    ) -> Result<ToolOutput, ToolError> {
-        let (tool, arguments) = capabilities.execution_tool(name, arguments)?;
-        let timeout = match tool.timeout() {
-            ToolTimeout::Default => Some(DEFAULT_TOOL_TIMEOUT),
-            ToolTimeout::Disabled => None,
-        };
-        let context = ToolContext {
-            session_id: self.session_id,
-            turn_id: self.committer.turn_id,
-            part_id,
-            cancellation: self.cancellation.clone(),
-            deadline: timeout.map(|d| Instant::now() + d),
-        };
-        context
-            .run(async {
-                tracing::debug!(phase = "tool_attempt", %part_id);
-                let result = tool
-                    .execute(context.clone(), arguments)
-                    .await
-                    .and_then(|output| {
-                        capabilities.validate_output(&self.agent, &output)?;
-                        Ok(output)
-                    });
-                tracing::debug!(phase = "tool_returned", %part_id, failed = result.is_err());
-                result
-            })
-            .await?
     }
     async fn compact_manual(&mut self) -> Result<(), AshError> {
         // Price the uncompressed request with the current tool schemas too. Pending
@@ -1801,6 +1783,7 @@ impl<'a> ResponseAccumulator<'a> {
             }
             ModelEvent::Continuation(data) => {
                 let part = Part {
+                    parent_tool_id: None,
                     id: PartId::new(),
                     body: PartBody::Output(ash_core::ItemBody::Reasoning {
                         text: String::new(),

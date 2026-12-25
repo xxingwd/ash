@@ -16,6 +16,7 @@ pub struct InputBatch {
 impl InputBatch {
     pub fn part(&self) -> Part {
         Part {
+            parent_tool_id: None,
             id: self.part_id,
             body: PartBody::Received {
                 input_ids: self.inputs.iter().map(|input| input.id).collect(),

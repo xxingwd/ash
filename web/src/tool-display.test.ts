@@ -56,7 +56,7 @@ describe('tool display names', () => {
 
 it('formats tool summaries without treating shell commands as paths or repeating the tool name', () => {
   expect(toolDescription({ name: 'read', preview: '/project/src/main.rs' }, '/project')).toBe('src/main.rs');
-  expect(toolDescription({ name: 'bash', preview: '/project/test.sh -v' }, '/project')).toBe(
+  expect(toolDescription({ name: 'exec_command', preview: '/project/test.sh -v' }, '/project')).toBe(
     '/project/test.sh -v',
   );
   expect(toolDescription({ name: 'skill', preview: 'frontend-review' })).toBe('frontend-review');

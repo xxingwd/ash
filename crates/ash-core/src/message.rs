@@ -23,6 +23,9 @@ pub struct ProviderData {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Part {
+    /// Host-generated nested tool calls are observable, but never model input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_tool_id: Option<PartId>,
     pub id: PartId,
     pub body: PartBody,
     pub provider: Option<ProviderData>,
@@ -193,6 +196,7 @@ impl Part {
 
     pub fn new(body: ItemBody) -> Self {
         Self {
+            parent_tool_id: None,
             id: PartId::new(),
             body: PartBody::Output(body),
             provider: None,
@@ -211,6 +215,11 @@ impl Part {
 
     /// Live output only emits single assistant text/image items without submitted input or references.
     pub fn is_valid(&self) -> bool {
+        if let Some(parent) = self.parent_tool_id {
+            return parent != self.id
+                && self.provider.is_none()
+                && matches!(self.body.output(), Some(ItemBody::Tool { .. }));
+        }
         match &self.body {
             PartBody::Received { input_ids } => {
                 self.provider.is_none()
@@ -259,6 +268,9 @@ impl Part {
     /// Project into a provider request after invalidating changed context prefixes.
     /// Opaque data must never cross a route, protocol or model boundary.
     pub fn model_items(&self, route: &str, protocol: &str, model: &str) -> Vec<ModelItem> {
+        if self.parent_tool_id.is_some() {
+            return Vec::new();
+        }
         let mut items = match self.body.output() {
             Some(ItemBody::Context { update }) => vec![ModelItem::Context(update.clone())],
             Some(ItemBody::ResponseEnd { .. }) => vec![ModelItem::ResponseEnd],
@@ -311,6 +323,7 @@ mod tests {
     #[test]
     fn input_receipts_cannot_carry_provider_state() {
         let receipt = Part {
+            parent_tool_id: None,
             id: PartId::new(),
             body: PartBody::Received {
                 input_ids: vec![ItemId::new()],
@@ -512,6 +525,7 @@ mod tests {
         "#);
         for ids in [vec![], vec![id, id]] {
             assert!(!Part {
+                parent_tool_id: None,
                 id: PartId::new(),
                 body: PartBody::Received { input_ids: ids },
                 provider: None
@@ -519,6 +533,7 @@ mod tests {
             .is_confirmable());
         }
         assert!(Part {
+            parent_tool_id: None,
             id: PartId::new(),
             body: PartBody::Received {
                 input_ids: vec![id]

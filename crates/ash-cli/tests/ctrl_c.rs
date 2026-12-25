@@ -255,6 +255,20 @@ fn assert_settled(data: &Path, result: &str, text: &str, usage: Option<(i64, i64
 }
 
 #[tokio::test]
+async fn run_exposes_only_exec_to_the_model_by_default() {
+    let mut peer = Peer::new(Response::Success).await;
+    let fixture = Fixture::new(&peer);
+    let mut process = fixture.spawn(Some("inspect available tools"), Logging::Quiet);
+    let output = process.finish().await;
+    assert!(output.status.success(), "{output:?}");
+    let request = bounded(&mut peer.request).await.unwrap();
+    let tools = request["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0]["function"]["name"], "exec");
+    bounded(&mut peer.task).await.unwrap();
+}
+
+#[tokio::test]
 async fn logged_success_prints_only_once_confirmed_reply_on_stdout_and_logs_and_usage_on_stderr() {
     for logging in [Logging::Flag, Logging::Environment] {
         let mut peer = Peer::new(Response::Success).await;

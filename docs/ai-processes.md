@@ -1,48 +1,83 @@
 # AI 命令会话
 
-Linux 默认 Harness 提供 AI 自己持有和复用的命令会话，和[用户 Web 项目终端](terminal-integration.md)不共享会话、权限或列表。AI 可在同一个 Bash 或已建立的非 TTY SSH 会话继续提交输入，但不接管终端画面。其他平台尚未提供这组工具。
+Linux 默认 Harness 只向获准的角色提供两个命令工具。每次 `exec_command` 都启动独立的 Shell，工作目录和变量只影响本次命令。需要连续执行的脚本可以包含多行。长任务可以一直用管道，只有程序需要交互输入或检测终端时才开 PTY。
 
-## 模型接口
+## 调用
 
-| 工具 | 契约 |
-| --- | --- |
-| `terminal_exec({command, id?, cwd?, background?})` | `command` 必填。省略 `id` 开新会话；`cwd` 省略时用绑定工作区，传入时与一次性 `bash` 的路径规则相同：相对路径以工作区为基准，接受绝对路径，并解析 `..` 和符号链接；目标须是目录。传入 `id` 时不能同时传 `cwd`，只向已有会话提交一行输入。`background` 默认 `false`：提交后短暂收集有界输出；`true` 在宿主接管且输入提交后立即返回。 |
-| `terminal_exec({id, close: true})` | 关闭指定会话并回收本地进程树，完成后返回 `closed` 和日志路径。关闭时只传 `id` 和 `close`。传入 PID、已关闭或无权访问的 ID 会报错。 |
-| `terminal_list()` | 只列出当前 AI 对话有权操作的受管会话；返回 `id`、会话状态、可用的宿主 `pid`、`launch_shell`、`stdout_path` 和 `stderr_path`。不是宿主进程表，也不列用户的 Web 终端。 |
+| 工具 | 输入 | 行为 |
+| --- | --- | --- |
+| `exec_command` | `cmd` 必填，另可传 `cwd`、`shell`、`login`、`tty`、`yield_time_ms`、`timeout_ms`、`max_output_tokens`、`wait_for`、`notify` | 启动并收集。默认使用管道，stdin 立即 EOF。 |
+| `write_stdin` | `session_id` 必填，另可传 `chars`、`yield_time_ms`、`max_output_tokens`、`wait_for`、`close` | 不传 `chars` 或传空串均为轮询。非空字符原样写入 PTY，不补换行。 |
 
-- `id` 使用现有 [`TerminalId`](../crates/ash-core/src/types.rs#L46)，是复用和关闭的唯一标识。未知、已关闭或不可访问的 ID 不允许继续发输入，不自动新建或切回本地。新会话彼此隔离；同一 ID 保留自己的工作目录、变量和前台程序。
-- `terminal_exec` 和 `terminal_list` 在用户可见结果中同时展示 `id` 和已知的 `pid`。`pid` 是 Ash 在执行宿主上持有的会话主进程 PID（例如启动的 Bash 或 PowerShell），不是当前命令或 SSH 远端进程的 PID。会话结束或没有可用 PID 时省略；PID 仅供查看和排查，不作为工具入参或操作依据。
-- `agent_terminal` 扩展在模型写第一条命令前，通过 `agent_terminal / launch_shell` 上下文告知新会话将使用的启动路径；只对可识别的 Bash／PowerShell 名称提示对应语法，不猜自定义启动器。两个工具的会话结果都带 `launch_shell`，记录该会话实际启动的可执行文件，不代表谁此刻在读 stdin。全局环境上下文不变。
-- **两种 `background` 值都保留会话。** 不拼接 `&`，不把 shell 内部开的后台进程登记成独立任务。`terminal_exec` 返回 `id`、会话状态、`stdout_path` 和 `stderr_path`。`running` 只表示会话存活；返回的输出可能含此前输入触发的内容，不保证某条命令已经退出、SSH 已登录或服务已就绪。
-- `command` 是提交给当前输入接收者的一行文本：如果远端 shell 已接管输入，这行就去远端。如果程序正在读 stdin，它也可能把这行当数据。串行写入能防止两次输入交错，**不能判定当前接收者是 shell**。不识别提示符来宣称命令完成，不把结果写成逐命令退出码。
-- 现有 [`bash` 工具](../crates/ash-tools/src/bash.rs#L73) 保留独立执行语义，适合需要单次完成结果的命令；它与 AI 命令会话、Bot 定时脚本各自独立。
+`cwd` 默认使用绑定工作区，可传绝对路径或相对工作区的目录，支持 `..` 和符号链接。进程使用宿主权限，工作目录不提供隔离。
 
-```text
-terminal_exec({command: "pwd", cwd: "subdir"})
-→ {id: "2b7cb4c1-5457-46e9-8ec3-73d16129b2e4", pid: 12345, status: "running", ...}
-terminal_exec({id: "2b7cb4c1-5457-46e9-8ec3-73d16129b2e4", command: "pwd"})
-→ 继续在同一个会话中运行；输出可验证当前目录仍是 subdir
-terminal_exec({id: "2b7cb4c1-5457-46e9-8ec3-73d16129b2e4", close: true})
-→ {id: "2b7cb4c1-5457-46e9-8ec3-73d16129b2e4", status: "closed", ...}
+`shell` 可为本次调用指定可执行文件的绝对路径。即使设置了 `cwd`，也不接受相对 Shell 路径。默认传 `-c`，显式设置 `login: true` 后传 `-lc`。所选 Shell 需要支持对应参数，登录配置可能改变环境、工作目录或产生额外输出。
+
+`yield_time_ms` 只控制本次等待。默认持续收集，直到等待结束或进程退出并读完尾部。设置 `wait_for` 后可以提前返回。启动默认 10000 ms，输入默认 250 ms，两者范围均为 250–30000 ms。空轮询默认 5000 ms，范围 5000–300000 ms。超出范围会取边界值。另可设置正整数 `timeout_ms` 限制进程总运行时长，跨调用生效。
+
+```json
+{"cmd":"cargo test --workspace","yield_time_ms":500}
 ```
+
+首次等待结束后若收到 `session_id`，在同一 Ash 会话中用它轮询。下面的 UUID 仅作示例。
+
+```json
+{"session_id":"2b7cb4c1-5457-46e9-8ec3-73d16129b2e4","yield_time_ms":15000}
+```
+
+- 管道和 PTY 均接受单独一个 `"\u0003"`。管道向命令进程组发送 SIGINT，PTY 写入 Ctrl+C。程序可以捕获或忽略中断。
+- `close: true` 强制回收本地进程树，不能同时传非空输入。普通输入写入超时后可能已部分送达，宿主不会自动重发。
+- 交互程序可用 `{"cmd":"python3 -q","tty":true,"yield_time_ms":250}` 启动，后续通过 `chars` 显式提交换行。PTY 只保留正常屏幕文本，忽略备用屏幕和终端控制序列，不模拟 TUI。交互回显由程序和终端设置决定。异步输出按收集窗口归属，不能推断每条 REPL 输入的完成时刻。
+
+## 等待输出与完成通知
+
+两种工具都可传 `wait_for`。字符串按字面匹配，`{"regex":"port=[0-9]+"}` 使用 Rust 正则语法。先检查本次尚未消费的缓冲内容，再检查后续输出。命中即返回 `matched: true`，未命中就退出或等到本次等待结束时返回 `matched: false`。不传时省略该字段。不能与 `close` 同用。
+
+模式编译前限制为 4096 字节（字面量按转义后计算）。流式匹配保留最多 16 KiB 的跨读取重叠区，超长正则匹配可能跨出这个范围。处理已截断的历史缓冲时分开检查首尾，不跨省略段拼接。匹配只说明看到了文本，服务可能仍在启动，PTY 的输入回显也会参与匹配。
+
+```js
+const server = await tools.exec_command({
+  cmd: "npm run dev",
+  wait_for: "Local:",
+  yield_time_ms: 15000
+})
+text({ready: server.matched, status: server.status, id: server.session_id})
+```
+
+首次收集结束并返回 `session_id` 后，命令才对模型可见并接受 `write_stdin`。每次准备请求时，模型都能看到自己会话的命令状态和待领取的退出结果。交互锁被占用时显示 `in_use`，此时应等待当前操作结束，避免重复轮询。Web 在首次收集期间也可按工具调用查看预览。
+
+`notify` 默认关闭。设置 `notify: true` 后，已返回 `session_id` 的命令在结束且结果仍未领取时，向原会话、原分支发送一次 `command_finished`。运行中的 Agent 在可接收输入的边界获得补充消息，空闲 Agent 由 Followup 唤醒。通知只包含命令 ID 和终态，不带日志，也不消费输出。
+
+直接返回终态、前台轮询已收尾、强制关闭、停止、归档、撤权和切换分支都不会另发唤醒。通知依赖宿主存活，不延长单次 CLI 或 Code Mode 脚本的寿命。重启后保留已提交的消息和未过期日志，进程 ID 不再可用。
+
+## 结果和完整日志
+
+直接调用返回 JSON 文本。Code Mode 直接返回对象，例如 `const result = await tools.exec_command({cmd:"pwd"})`，可读取 `result.output` 和 `result.exit_code`。两个命令工具共用同一个输出契约。脚本可用 `ALL_TOOLS.find(t => t.name === "exec_command").output_schema` 查看公共字段及 `oneOf` 中各状态的必填字段。
+
+| 状态 | 字段与后续操作 |
+| --- | --- |
+| `running` | `session_id` 和宿主 `pid`，只用前者控制。 |
+| `exited` | `exit_code`，非零也返回结构化结果。 |
+| `signaled` | `signal` 为终止信号编号。 |
+| `timed_out`、`cancelled` | 分别表示达到运行时限、主动关闭。 |
+
+所有正常响应都包含本次合并输出 `output`、绝对日志路径 `output_path`、本次等待耗时 `wall_time_seconds`、`truncated` 和按本次原始字节数除以 4 向上取整的 `original_token_count`。日志的零基半开区间 `[start_byte, end_byte)` 对应本次消费的所有字节，包括预览省略的中段。各调用的区间连续，空输出可以是零长度。
+
+每个命令在后台持续读取，内存待消费缓冲最多保留开头和结尾各 512 KiB。默认预览预算为 10000 个估算 token，另受 Agent 的 64 KiB 序列化结果限制。每次调用只领取新输出，截掉的部分不会重新排队。用 `grep` 搜索日志或用 `read` 按行回读。按字节回读时传 `path`、`start_byte` 和 `end_byte`，不可混用 `offset` 与 `limit`。每次最多 51200 字节，范围必须落在文件内且包含完整 UTF-8 字符。管道日志保留合并字节，PTY 日志保存过滤后的文本。日志写入失败会报错。
+
+Web 展开工具详情时每 500 ms 查询最近 4 KiB 和状态，不推进模型游标。关闭详情会停止查询。已确认的工具结果保留当次观察，不随后台进程改写。
 
 ## Linux 配置、限制与验证
 
-- 只在 Linux 的默认 Harness 提供工具，仍由 Profile 决定模型可用的工具。自定义 Harness 不会被额外授予工具。其他平台不注册这两个工具；没有 PowerShell、Job Object 或原生 Windows 验收，不因此改变 App 启动和 Bot 定时脚本的 Bash 配置。
-- 新会话默认 `/bin/bash`，可在 Ash 进程环境里设置 `ASH_AGENT_TERMINAL_SHELL`，指定其他能从非 TTY stdin 读取命令的 shell 的绝对可执行路径（不带参数）。只影响新开的 AI 命令会话，和 Web PTY、一次性 `bash`、Bot 定时脚本的配置分开。
-- 每 App 最多 16 个受管会话（包括正在启动或回收的会话），每会话最多 8 条排队输入（另有当前写入的一条），每行最多 8 KiB，不允许嵌入 CR、LF 或 NUL。后台只确认写入，不等待输出；默认观测窗口为 200 ms，窗口结束不表示命令结束。写入一旦开始，单个调用超时或取消并不能确定该行是否已送达，宿主不会重发。
-- 每个会话从启动起把 stdout 和 stderr 原样写到 `<data-dir>/agent-terminal-logs/<terminal-id>/{stdout,stderr}.log`，不污染工作树。`background: true` 返回两条绝对路径，不等待输出；Agent 用 `read` 读取文件，不必再发一行输入。日志属于整个会话，不按命令切分；命令也可以自行重定向。目录权限为 `0700`，同一宿主账户不是隔离边界。
-- 普通调用从文件读取两路各最多 16 KiB 的新增尾部，并推进各自的预览位置；`truncated` 只表示预览截断，不删除或改写磁盘内容。文件在关闭、退出和 App 重启后保留，但不会重建活终端。首版不自动轮转或清理；应留意磁盘占用和日志中的敏感输出，可在终端结束后人工清理。
-- 关闭会话、宿主 shell 退出或 Ash 关停时，Linux 会终止并回收该终端的本地进程树。后台任务、使用 `nohup` 或 `setsid` 的进程以及多次派生后被收养的子孙进程都在范围内。其他终端、SSH 远端和由外部服务管理器另行启动的进程不在范围内。
-- 每个终端有独立的 Linux 子进程回收器，需要内核支持 `close_range(CLOSE_RANGE_CLOEXEC)` 并可读取 `/proc/thread-self/children`。
-
-验证命令：
+- 新命令默认使用 `/bin/bash -c`。可将 `ASH_AGENT_TERMINAL_SHELL` 设为支持 `-c` 的可执行文件绝对路径。默认设置 `TERM=dumb`、`NO_COLOR=1` 和常用分页器为 `cat`。与 [Web 项目终端](terminal-integration.md) 和 Bot 定时脚本分开配置。
+- 每个 Ash 会话最多 16 个受管命令，整个 App 最多 64 个。子 Agent 按自己的会话计算。首次收集中、运行中和结束待领取的命令都占名额。会话满时只回收本会话的条目，仅全局满时可跨会话回收。优先回收最久未用且已结束的空闲条目，无法回收时拒绝新建。回收后原 ID 失效，未过期日志仍可回读。相同 ID 的写入和轮询串行，不同命令可并行。
+- 进程可跨轮次使用。模型准备上下文时会收到本会话正在运行和已结束待领取的 ID。最终结果只领取一次。停止会话、归档、删除、撤销授权及 App 关停均沿用归属范围清理。重启后不恢复进程。
+- 日志目录为 `<data-dir>/agent-terminal-logs/<session-id>/`，权限为 0700，文件名为 `output.log`。新命令启动时按需清理，每个 App 最多每小时一次。清理已回收命令的日志，先删除修改时间超过 7 天的文件，再从最旧的开始将总量降至 1 GiB。仍在运行和结束待领取的命令不参与清理。该限额不限制正在写入的日志。日志和交互参数可能含敏感信息，同一宿主账户不提供隔离。
+- 每个命令使用独立 Linux 子进程回收器，要求内核支持 `close_range(CLOSE_RANGE_CLOEXEC)` 并可读取 `/proc/thread-self/children`。回收范围包括脱离原进程组的本地后代。SSH 远端和外部服务管理器启动的独立进程不在范围内。
 
 ```sh
 cargo test -p ash-app --lib agent_terminal --locked --offline
 cargo test -p ash-app --lib non_tty_ssh_reuses --locked --offline -- --ignored
 ```
 
-SSH 夹具按需运行，需要本机 `ssh`、`ssh-keygen` 和能接受当前测试账户的 `/usr/sbin/sshd`。夹具生成临时密钥，通过 stdio `ProxyCommand` 建立非 TTY SSH，不监听端口，不连接外部目标。已验证同一 ID 保留远端 shell 状态、断开后输入返回本地 shell、关闭时结束本地 SSH 客户端；不宣称远端独立进程被杀。
-
-参考：[后台进程管理](research/managed-background-processes.md)、[管道／PTY 源码对照](research/ai-terminal-transports.md)、[本机微基准](research/terminal-pipe-vs-pty-benchmark.md)。
+第二条需要本机 OpenSSH 和能接受当前测试账户的 `/usr/sbin/sshd`。夹具使用临时密钥和 stdio ProxyCommand，不监听端口。它检查本地 PTY 连接非 TTY 远端 Shell 时的状态复用、断开及本地回收。

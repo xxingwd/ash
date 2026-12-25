@@ -18,6 +18,25 @@ pub struct ToolDefinition {
     pub name: String,
     pub description: String,
     pub parameters_schema: serde_json::Value,
+    /// Schema of the structured value returned to a script on success.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_schema: Option<serde_json::Value>,
+}
+
+/// A caller-scoped view of tools. Implementations resolve each call against the
+/// selected executors and apply the same policies as a direct invocation.
+#[async_trait::async_trait]
+pub trait ToolInvoker: Send + Sync {
+    fn definitions(&self) -> Vec<ToolDefinition>;
+    async fn notify(&self, parent: PartId, text: String) -> Result<(), ToolError>;
+
+    /// Run a child under this invocation's cancellation scope and parent ID.
+    async fn invoke(
+        &self,
+        parent: &ToolContext,
+        name: &str,
+        arguments: serde_json::Value,
+    ) -> Result<ToolOutput, ToolError>;
 }
 
 #[derive(Clone)]
@@ -103,6 +122,9 @@ pub struct ToolOutput {
     pub changes: Option<crate::LineChanges>,
     pub text: String,
     pub attachments: Vec<Content>,
+    /// Only live calls can opt into returning the JSON value directly to scripts.
+    #[serde(skip)]
+    pub format: ToolOutputFormat,
     /// Resource actually used by a successful trusted tool; never populated from model data.
     #[serde(skip)]
     pub receipt: Option<Box<crate::ToolResource>>,
@@ -112,7 +134,24 @@ pub struct ToolOutput {
     pub control: LoopControl,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ToolOutputFormat {
+    #[default]
+    Text,
+    Json,
+}
+
 impl ToolOutput {
+    /// Keep a single representation for direct rendering, storage and script calls.
+    pub fn json(value: &impl Serialize) -> Result<Self, ToolError> {
+        let text = serde_json::to_string(value).map_err(|e| ToolError::Execution(e.to_string()))?;
+        Ok(Self {
+            text,
+            format: ToolOutputFormat::Json,
+            ..Self::default()
+        })
+    }
+
     pub fn byte_len(&self) -> usize {
         self.attachments
             .iter()
@@ -185,9 +224,13 @@ pub trait Tool: Send + Sync {
             name: self.name().to_string(),
             description: self.description().to_string(),
             parameters_schema: self.parameters_schema(),
+            output_schema: self.output_schema(),
         }
     }
     fn parameters_schema(&self) -> serde_json::Value;
+    fn output_schema(&self) -> Option<serde_json::Value> {
+        None
+    }
     async fn execute(
         &self,
         ctx: ToolContext,
@@ -199,6 +242,7 @@ struct FnTool<Args, F, Fut, Output> {
     name: String,
     description: String,
     schema: serde_json::Value,
+    output_schema: Option<serde_json::Value>,
     timeout: ToolTimeout,
     preview: fn(&serde_json::Value) -> crate::ToolPreview,
     execute: F,
@@ -228,10 +272,23 @@ where
 
 /// Execution and presentation policies for a function tool.
 pub struct ToolOptions {
+    pub output_schema: Option<serde_json::Value>,
     pub timeout: ToolTimeout,
     pub preview: fn(&serde_json::Value) -> crate::ToolPreview,
 }
 impl ToolOptions {
+    /// Describe a ToolOutput::json value using its serialized representation.
+    pub fn with_json_output<T: schemars::JsonSchema + Serialize>(mut self) -> Self {
+        self.output_schema = Some(
+            tool_schema_settings()
+                .for_serialize()
+                .into_generator()
+                .into_root_schema_for::<T>()
+                .to_value(),
+        );
+        self
+    }
+
     pub fn with_preview(preview: fn(&serde_json::Value) -> crate::ToolPreview) -> Self {
         Self {
             preview,
@@ -243,6 +300,7 @@ impl ToolOptions {
 impl Default for ToolOptions {
     fn default() -> Self {
         Self {
+            output_schema: None,
             timeout: ToolTimeout::Default,
             preview: crate::ToolPreview::generic,
         }
@@ -267,26 +325,27 @@ where
     Output: Into<ToolOutput> + Send + Sync + 'static,
 {
     validate_definition(name, description)?;
-    let settings = schemars::generate::SchemaSettings::default().with(|settings| {
-        settings.inline_subschemas = true;
-        settings.meta_schema = None;
-    });
-    let schema = settings.into_generator().into_root_schema_for::<Args>();
-    let schema_value = serde_json::to_value(schema).map_err(|error| {
-        ToolError::Execution(format!(
-            "cannot serialize schema for tool '{name}': {error}"
-        ))
-    })?;
+    let schema = tool_schema_settings()
+        .into_generator()
+        .into_root_schema_for::<Args>();
 
     Ok(Arc::new(FnTool {
         name: name.to_string(),
         description: description.to_string(),
-        schema: schema_value,
+        schema: schema.to_value(),
+        output_schema: options.output_schema,
         timeout: options.timeout,
         preview: options.preview,
         execute: f,
         _phantom: std::marker::PhantomData,
     }))
+}
+
+fn tool_schema_settings() -> schemars::generate::SchemaSettings {
+    schemars::generate::SchemaSettings::default().with(|settings| {
+        settings.inline_subschemas = true;
+        settings.meta_schema = None;
+    })
 }
 
 fn validate_definition(name: &str, description: &str) -> Result<(), ToolError> {
@@ -328,6 +387,10 @@ where
 
     fn parameters_schema(&self) -> serde_json::Value {
         self.schema.clone()
+    }
+
+    fn output_schema(&self) -> Option<serde_json::Value> {
+        self.output_schema.clone()
     }
 
     async fn execute(

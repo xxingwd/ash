@@ -659,6 +659,7 @@ async fn inspect_rejection_retains_host_error_and_usage_without_confirming_respo
                         reply.send(Err(failure.into())).unwrap();
                     }
                     EngineEvent::Inspect { .. }
+                    | EngineEvent::Script { .. }
                     | EngineEvent::Inbox { .. }
                     | EngineEvent::Retry { .. }
                     | EngineEvent::CloseInbox { .. }
@@ -685,4 +686,69 @@ async fn inspect_rejection_retains_host_error_and_usage_without_confirming_respo
         );
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
+}
+
+#[tokio::test]
+async fn memory_scripts_deliver_notifications_and_background_outputs_once() {
+    struct Script(AtomicUsize);
+    impl ModelClient for Script {
+        fn stream(&self, request: ModelRequest) -> Result<ModelStream, ProtocolError> {
+            let step = self.0.fetch_add(1, Ordering::SeqCst);
+            let event = if step == 0 {
+                ModelEvent::ToolCall {
+                    id: ToolCallId::new(),
+                    name: "exec".into(),
+                    arguments: serde_json::json!({"code": r#"
+                        notify("starting")
+                        background(async () => text((await tools.echo({})).text))
+                        text("scheduled")
+                    "#})
+                    .to_string(),
+                }
+            } else {
+                let (_, items) = request.context.current().unwrap();
+                let inputs: Vec<_> = items
+                    .iter()
+                    .filter_map(|item| match item.as_ref() {
+                        ash_core::ModelItem::Input(input) => Some(input.text()),
+                        _ => None,
+                    })
+                    .collect();
+                assert!(inputs[0].contains("starting"));
+                assert!(inputs[0].contains("script parent_tool_id"));
+                if inputs.len() > 1 {
+                    assert_eq!(inputs.len(), 2);
+                    assert!(inputs[1].contains("tool fact"));
+                    ModelEvent::Text("received".into())
+                } else {
+                    ModelEvent::Text("foreground".into())
+                }
+            };
+            Ok(Box::pin(futures::stream::iter([
+                Ok(event),
+                Ok(ModelEvent::Stop(StopReason::EndTurn)),
+            ])))
+        }
+    }
+    let agent = Agent::new(
+        ash_core::ModelId::new("mock"),
+        vec![define_tool("echo", "echo", echo).unwrap()],
+    )
+    .with_tool_mode(ash_agent::ToolMode::CodeModeOnly);
+    let (mut handle, _) =
+        memory::run(Arc::new(Script(AtomicUsize::new(0))), agent, request()).unwrap();
+    let result = wait(&mut handle).await;
+    assert!(result.error.is_none(), "{:?}", result.error);
+    assert!(result
+        .parts
+        .iter()
+        .any(|part| part.body.text() == Some("received")));
+    assert_eq!(
+        result
+            .parts
+            .iter()
+            .filter(|part| part.parent_tool_id.is_some())
+            .count(),
+        1
+    );
 }

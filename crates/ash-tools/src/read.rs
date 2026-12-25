@@ -1,11 +1,18 @@
-use std::{fmt::Write as _, io::Read, num::NonZeroUsize, path::Path, sync::Arc, time::Instant};
+use std::{
+    fmt::Write as _,
+    io::{Read, Seek, SeekFrom},
+    num::NonZeroUsize,
+    path::Path,
+    sync::Arc,
+    time::Instant,
+};
 
 use ash_core::{define_tool_with_options, CancellationToken, Tool, ToolError, ToolOutput};
 use schemars::JsonSchema;
 use serde::Deserialize;
 
 use crate::path::Workspace;
-use crate::truncate::{self, LimitKind, DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES};
+use crate::truncate::{self, DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES};
 
 #[derive(Deserialize, JsonSchema)]
 struct ReadArgs {
@@ -15,6 +22,49 @@ struct ReadArgs {
     offset: Option<NonZeroUsize>,
     /// Maximum number of lines to read
     limit: Option<NonZeroUsize>,
+    /// Inclusive, zero-based start of a UTF-8 byte range. Requires end_byte.
+    start_byte: Option<u64>,
+    /// Exclusive end of the range. Do not combine byte ranges with offset/limit.
+    end_byte: Option<u64>,
+}
+
+enum Selection {
+    Lines {
+        offset: Option<usize>,
+        limit: Option<usize>,
+    },
+    Bytes {
+        start: u64,
+        len: usize,
+    },
+}
+
+impl ReadArgs {
+    fn selection(&self) -> Result<Selection, ToolError> {
+        match (self.start_byte, self.end_byte) {
+            (None, None) => Ok(Selection::Lines {
+                offset: self.offset.map(NonZeroUsize::get),
+                limit: self.limit.map(NonZeroUsize::get),
+            }),
+            (Some(start), Some(end)) if self.offset.is_none() && self.limit.is_none() => {
+                let len = end
+                    .checked_sub(start)
+                    .filter(|&n| n <= DEFAULT_MAX_BYTES as u64)
+                    .ok_or_else(|| {
+                        ToolError::Execution(format!(
+                            "expected start_byte <= end_byte and at most {DEFAULT_MAX_BYTES} bytes"
+                        ))
+                    })?;
+                Ok(Selection::Bytes {
+                    start,
+                    len: len as usize,
+                })
+            }
+            _ => Err(ToolError::Execution(
+                "provide both start_byte and end_byte without offset or limit".into(),
+            )),
+        }
+    }
 }
 
 struct TextReadState {
@@ -26,7 +76,7 @@ struct TextReadState {
     current: Vec<u8>,
     selected: Vec<u8>,
     output_lines: usize,
-    limited_by: Option<LimitKind>,
+    byte_limit: bool,
     has_more: bool,
 }
 
@@ -41,13 +91,13 @@ impl TextReadState {
             current: Vec::new(),
             selected: Vec::with_capacity(DEFAULT_MAX_BYTES.min(8 * 1024)),
             output_lines: 0,
-            limited_by: None,
+            byte_limit: false,
             has_more: false,
         }
     }
 
     const fn accepts_current_line(&self) -> bool {
-        self.line >= self.offset && self.line < self.end && self.limited_by.is_none()
+        self.line >= self.offset && self.line < self.end && !self.byte_limit
     }
 
     fn push(&mut self, byte: u8) {
@@ -64,7 +114,7 @@ impl TextReadState {
         if self.selected.len() + usize::from(self.output_lines > 0) + self.current.len()
             > DEFAULT_MAX_BYTES
         {
-            self.limited_by = Some(LimitKind::Bytes);
+            self.byte_limit = true;
             self.has_more = true;
         }
     }
@@ -82,7 +132,7 @@ impl TextReadState {
             .saturating_add(current.len())
             > DEFAULT_MAX_BYTES
         {
-            self.limited_by = Some(LimitKind::Bytes);
+            self.byte_limit = true;
             self.has_more = true;
             return;
         }
@@ -131,7 +181,7 @@ impl TextReadState {
 pub fn tool(working_dir: Arc<Workspace>) -> Result<Arc<dyn Tool>, ToolError> {
     define_tool_with_options(
         "read",
-        "Read a regular text file or image; directories, devices, and FIFOs are rejected. Text is truncated to 2000 lines or 50KB; use offset and limit to continue. Images are resized to 2000px / 5MB. Supported images: jpg, png, gif, webp, and bmp.",
+        "Read a regular text file or image; directories, devices, and FIFOs are rejected. Text is truncated to 2000 lines or 50KB; use offset and limit to continue. For command logs or long lines use [start_byte, end_byte) for up to 51200 UTF-8 bytes. Images are resized to 2000px / 5MB. Supported images: jpg, png, gif, webp, and bmp.",
         ash_core::ToolOptions::with_preview(preview),
         move |ctx, args: ReadArgs| {
             let working_dir = Arc::clone(&working_dir);
@@ -142,8 +192,7 @@ pub fn tool(working_dir: Arc<Workspace>) -> Result<Arc<dyn Tool>, ToolError> {
                 read_file(
                     &working_dir,
                     &args.path,
-                    args.offset.map(NonZeroUsize::get),
-                    args.limit.map(NonZeroUsize::get),
+                    args.selection()?,
                     cancellation,
                     deadline,
                 )
@@ -156,8 +205,7 @@ pub fn tool(working_dir: Arc<Workspace>) -> Result<Arc<dyn Tool>, ToolError> {
 async fn read_file(
     workspace: &Workspace,
     requested: &str,
-    offset: Option<usize>,
-    limit: Option<usize>,
+    selection: Selection,
     cancellation: CancellationToken,
     deadline: Instant,
 ) -> Result<ToolOutput, ToolError> {
@@ -165,7 +213,30 @@ async fn read_file(
     let path = workspace.path(&requested);
     crate::path::run_tool_blocking(cancellation, deadline, move |cancellation, deadline| {
         let mut file = path.open_regular("read", &cancellation, deadline)?;
-        let mut output = if let Some(media_type) = image_media_type(path.full_path()) {
+        let (offset, limit) = match selection {
+            Selection::Lines { offset, limit } => (offset, limit),
+            Selection::Bytes { .. } => (None, None),
+        };
+        let mut output = if let Selection::Bytes { start, len } = selection {
+            let mut bytes = vec![0; len];
+            let failure =
+                |e: std::io::Error| ToolError::Execution(format!("cannot read byte range: {e}"));
+            if start > file.metadata().map_err(failure)?.len() {
+                return Err(ToolError::Execution(
+                    "start_byte is beyond end of file".into(),
+                ));
+            }
+            file.seek(SeekFrom::Start(start)).map_err(failure)?;
+            file.read_exact(&mut bytes).map_err(failure)?;
+            crate::path::ensure_running(&cancellation, deadline)?;
+            String::from_utf8(bytes)
+                .map_err(|e| {
+                    ToolError::Execution(format!(
+                        "range must contain complete UTF-8 characters: {e}"
+                    ))
+                })?
+                .into()
+        } else if let Some(media_type) = image_media_type(path.full_path()) {
             let bytes = crate::path::read_limited(
                 &mut file,
                 crate::image::MAX_IMAGE_INGEST_BYTES,
@@ -300,9 +371,9 @@ fn render_reader(
             "offset {offset} is beyond end of file ({total_lines} lines total)"
         )));
     }
-    if state.output_lines == 0 && state.limited_by == Some(LimitKind::Bytes) {
+    if state.output_lines == 0 && state.byte_limit {
         return Ok(format!(
-            "[Line {offset} exceeds the {} read limit. Use bash to inspect a byte range.]",
+            "[Line {offset} exceeds the {} read limit. Use start_byte and end_byte to inspect a byte range.]",
             truncate::format_size(DEFAULT_MAX_BYTES)
         ));
     }
@@ -311,8 +382,8 @@ fn render_reader(
     let last_line = offset + state.output_lines.saturating_sub(1);
     if state.has_more {
         let next_offset = last_line + 1;
-        let reason = match state.limited_by {
-            Some(LimitKind::Bytes) => format!("{} limit", truncate::format_size(DEFAULT_MAX_BYTES)),
+        let reason = match state.byte_limit {
+            true => format!("{} limit", truncate::format_size(DEFAULT_MAX_BYTES)),
             _ if limit.is_none_or(|limit| limit > DEFAULT_MAX_LINES) => {
                 format!("{DEFAULT_MAX_LINES} line limit")
             }
@@ -414,8 +485,10 @@ mod tests {
             read_file(
                 &Workspace::new(root.path()).unwrap(),
                 "pipe",
-                None,
-                None,
+                Selection::Lines {
+                    offset: None,
+                    limit: None,
+                },
                 CancellationToken::new(),
                 Instant::now() + Duration::from_secs(1),
             ),
@@ -524,8 +597,10 @@ mod tests {
         let output = read_file(
             &Workspace::new(root.path()).unwrap(),
             "image.png",
-            None,
-            None,
+            Selection::Lines {
+                offset: None,
+                limit: None,
+            },
             CancellationToken::new(),
             Instant::now() + Duration::from_mins(1),
         )
@@ -550,8 +625,10 @@ mod tests {
         let output = read_file(
             &Workspace::new(root.path()).unwrap(),
             "wide.png",
-            None,
-            None,
+            Selection::Lines {
+                offset: None,
+                limit: None,
+            },
             CancellationToken::new(),
             Instant::now() + Duration::from_mins(1),
         )
@@ -583,8 +660,10 @@ mod tests {
         let error = read_file(
             &Workspace::new(root.path()).unwrap(),
             "huge.png",
-            None,
-            None,
+            Selection::Lines {
+                offset: None,
+                limit: None,
+            },
             CancellationToken::new(),
             Instant::now() + Duration::from_mins(1),
         )
@@ -610,8 +689,10 @@ mod tests {
         let error = read_file(
             &Workspace::new(root.path()).unwrap(),
             "notes.txt",
-            None,
-            None,
+            Selection::Lines {
+                offset: None,
+                limit: None,
+            },
             cancellation,
             Instant::now() + Duration::from_mins(1),
         )
@@ -629,8 +710,10 @@ mod tests {
         let error = read_file(
             &Workspace::new(root.path()).unwrap(),
             requested,
-            None,
-            None,
+            Selection::Lines {
+                offset: None,
+                limit: None,
+            },
             CancellationToken::new(),
             Instant::now() + Duration::from_mins(1),
         )
@@ -659,8 +742,10 @@ mod tests {
         let output = read_file(
             &Workspace::new(root.path()).unwrap(),
             file_path.to_str().unwrap(),
-            None,
-            None,
+            Selection::Lines {
+                offset: None,
+                limit: None,
+            },
             CancellationToken::new(),
             Instant::now() + Duration::from_mins(1),
         )
@@ -682,8 +767,10 @@ mod tests {
         let output = read_file(
             &Workspace::new(root.path()).unwrap(),
             "link.txt",
-            None,
-            None,
+            Selection::Lines {
+                offset: None,
+                limit: None,
+            },
             CancellationToken::new(),
             Instant::now() + Duration::from_mins(1),
         )

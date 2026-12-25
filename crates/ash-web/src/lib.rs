@@ -2,6 +2,8 @@
 mod assets;
 mod attachments;
 mod bots;
+#[cfg(target_os = "linux")]
+mod commands;
 mod dto;
 mod rpc;
 pub use rpc::session_transport;
@@ -143,6 +145,8 @@ fn routes(state: WebState, files: MethodRouter) -> Router {
         .route("/api/session/attachment", get(attachments::read))
         .route("/api/profiles", get(settings::profiles))
         .route("/api/workspace/terminal", get(terminal::upgrade));
+    #[cfg(target_os = "linux")]
+    let router = router.route("/api/session/command", get(commands::preview));
     let router = bot_schedule_routes(bots::flat::routes(router));
     workspace::routes(settings::routes(router))
         .fallback_service(files)

@@ -162,6 +162,7 @@ pub(crate) fn prune_tool_results(context: &ModelContext, from: usize) -> ModelCo
         let mut call = call.clone();
         call.result = Ok(ash_core::ToolOutput {
             text: clipped,
+            format: ash_core::ToolOutputFormat::Text,
             attachments: output.attachments.clone(),
             changes: output.changes,
             receipt: output.receipt.clone(),

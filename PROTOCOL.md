@@ -25,7 +25,9 @@
 
 业务回执和事件可以先后到达。客户端只向当前观察应用事件，取消观察不会取消执行。
 
-消息和队列条目的协作来源为 `{"kind":"agent","session_id":"…","item_id":"…"}`，标识发送方及其来源 Item。完成报告使用 `agent_finished`。消息和队列条目均无 `reply_to`。工具的 `tool.progress` 事件携带 `item_id`、`phase` 和 `preview`，资源回执随已确认的工具 Item 返回。
+消息和队列条目的协作来源为 `{"kind":"agent","session_id":"…","item_id":"…"}`，标识发送方及其来源 Item。完成报告使用 `agent_finished`。脚本通知和后台结果使用 `{"kind":"script","parent_tool_id":"…"}`，关联发起的 exec Item。Linux 命令通知使用 `{"kind":"command_finished","command_id":"…"}`，由宿主写入原分支队列。其中 `command_id` 对应命令工具的 `session_id`。消息和队列条目均无 `reply_to`。工具的 `tool.progress` 事件携带 `item_id`、`phase` 和 `preview`，资源回执随已确认的工具 Item 返回。
+
+Code Mode 的每次子调用都有独立的工具 Item、进度和详情。实时与历史工具 Item 的可选字段 `parent_tool_id` 指向所属 `exec` 的 Item ID，与模型提供的 `call_id` 分开。直接调用省略该字段。父子项可能跨历史页，按 ID 关联。
 
 首次准备的上下文基线没有公开 Item。后续变化通过 `context.added` 发布，历史使用相同的 `kind: "context"` 和 `text`。同批变化合并显示，例如“项目指令已移除，技能已更新”。简介不含指令正文、文件路径或自定义扩展标识，客户端直接展示，不解析文案。
 
@@ -45,6 +47,7 @@
 
 - `session/itemDetail {session_id, branch_id, item_id}` 按需读取正文、思考、工具或摘要详情。
 - `session/copyTarget {session_id, branch_id, anchor_item_id}` 返回可复制的目标或 `null`。
+- Linux 上的 `GET /api/session/command?session_id=...&item_id=...` 提供命令的只读观察。两个 ID 分别指 Ash 会话和工具 Item。返回当前状态和最近 4 KiB 的 `output`，查不到对应的受管命令时返回 `null`。响应禁止缓存，不推进模型输出游标。字段见 [AI 命令会话](docs/ai-processes.md)。
 - 图片提交使用 base64。读取使用 `/api/session/attachment`，由服务端核验所属会话、Item 和内容槽位。
 
 ## 输入和执行

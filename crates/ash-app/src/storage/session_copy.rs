@@ -205,6 +205,42 @@ fn remap_item(ids: &Ids, item: &mut ItemRow) -> Result<()> {
                     *preview = encode(&projected)?;
                 }
                 (
+                    TextBody::Script {
+                        parent_tool_id,
+                        submission,
+                        ..
+                    },
+                    TextPreview::Script {
+                        parent_tool_id: view_id,
+                        submission: view,
+                        ..
+                    },
+                ) if parent_tool_id == view_id && *submission == *view => {
+                    *parent_tool_id = ids.item(*parent_tool_id);
+                    *view_id = *parent_tool_id;
+                    submission.original_branch_id = ids.branch(submission.original_branch_id)?;
+                    *view = submission.clone();
+                    item.body = encode(&body)?;
+                    *preview = encode(&projected)?;
+                }
+                (
+                    TextBody::CommandFinished {
+                        command_id,
+                        submission,
+                        ..
+                    },
+                    TextPreview::CommandFinished {
+                        command_id: view_id,
+                        submission: view,
+                        ..
+                    },
+                ) if command_id == view_id && *submission == *view => {
+                    submission.original_branch_id = ids.branch(submission.original_branch_id)?;
+                    *view = submission.clone();
+                    item.body = encode(&body)?;
+                    *preview = encode(&projected)?;
+                }
+                (
                     TextBody::AgentFinished {
                         report, submission, ..
                     },
@@ -245,12 +281,17 @@ fn remap_item(ids: &Ids, item: &mut ItemRow) -> Result<()> {
                 return Err(AppError::Conflict.into());
             };
             let mut view: super::tool::Preview = serde_json::from_str(preview).map_err(db)?;
-            if body.call_id != view.call_id || body.name != view.name {
+            if body.call_id != view.call_id
+                || body.name != view.name
+                || body.member.parent_tool_id != view.parent_tool_id
+            {
                 return Err(AppError::Conflict.into());
             }
             let mapped = ash_core::ToolCallId::from_provider(
                 copy_id(ids.destination, "call", body.call_id.as_str()).to_string(),
             );
+            body.member.parent_tool_id = body.member.parent_tool_id.map(|id| ids.item(id));
+            view.parent_tool_id = body.member.parent_tool_id;
             body.call_id = mapped.clone();
             view.call_id = mapped;
             *preview = encode(&view)?;

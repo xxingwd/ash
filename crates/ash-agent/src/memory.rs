@@ -229,6 +229,8 @@ pub fn run(
 }
 
 struct Host {
+    messages: Vec<engine::InboxInput>,
+    receipt: Option<Part>,
     turn_id: TurnId,
     temporary: Temporary,
     confirmed: Vec<Part>,
@@ -244,6 +246,8 @@ impl Host {
         Self {
             turn_id,
             temporary: Temporary::default(),
+            messages: Vec::new(),
+            receipt: None,
             confirmed: Vec::new(),
             staged: None,
             usage: Usage::default(),
@@ -316,8 +320,28 @@ impl Host {
                 };
                 let _ = reply.send(result);
             }
+            EngineEvent::Script {
+                turn_id,
+                parent,
+                mut input,
+            } => {
+                self.check(turn_id)?;
+                input.content.insert(
+                    0,
+                    ash_core::Content::Text(format!("[script parent_tool_id={parent}]")),
+                );
+                self.messages.push(engine::InboxInput {
+                    id: ItemId::new(),
+                    content: Arc::new(input),
+                });
+            }
             EngineEvent::Inbox { turn_id, reply } => {
-                let _ = reply.send(self.check(turn_id).map(|()| None).map_err(Into::into));
+                let batch = (!self.messages.is_empty()).then(|| engine::InputBatch {
+                    part_id: PartId::new(),
+                    inputs: std::mem::take(&mut self.messages),
+                });
+                self.receipt = batch.as_ref().map(engine::InputBatch::part);
+                let _ = reply.send(self.check(turn_id).map(|()| batch).map_err(Into::into));
             }
             EngineEvent::CloseInbox { turn_id, reply } => {
                 let _ = reply.send(self.check(turn_id).map_err(Into::into));
@@ -381,10 +405,11 @@ impl Host {
             return Err(AppError::Conflict);
         }
         // Validate the entire candidate before installing any confirmed state.
-        // No inbox reservations or historical message IDs exist in this host.
         for part in parts.iter() {
             match &part.body {
-                PartBody::Received { .. } => return Err(AppError::Conflict),
+                PartBody::Received { .. } if self.receipt.take().as_ref() != Some(part) => {
+                    return Err(AppError::Conflict)
+                }
                 PartBody::Output(ash_core::ItemBody::Summary {
                     progress: ash_core::ItemSummary::Finished { covered, .. },
                 }) if !matches!(covered, ash_core::TurnCursor::ThroughItem { turn_id, item_id }

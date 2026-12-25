@@ -116,7 +116,10 @@ impl Profile {
                     .into(),
                 )
             })?;
-        Self::parse(name, markdown)
+        let profile = Self::parse(name, markdown)?;
+        #[cfg(not(target_os = "linux"))]
+        let profile = profile.without_tools(&["exec_command", "write_stdin"]);
+        Ok(profile)
     }
 
     pub fn builtins() -> Result<Vec<Self>, AshError> {
@@ -391,7 +394,10 @@ mod tests {
                 "read",
                 "glob",
                 "grep",
-                "bash",
+                #[cfg(target_os = "linux")]
+                "exec_command",
+                #[cfg(target_os = "linux")]
+                "write_stdin",
                 "webfetch",
                 "send_message",
                 "wait_agent",

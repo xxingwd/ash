@@ -87,6 +87,7 @@ pub struct ConfirmedReasoning {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ToolItem {
+    pub parent_tool_id: Option<ItemId>,
     pub id: ItemId,
     pub position: Position,
     pub break_before: bool,
@@ -236,6 +237,14 @@ pub enum MessageSource {
         source: AgentReference,
         submission: Submission,
     },
+    Script {
+        parent_tool_id: ItemId,
+        submission: Submission,
+    },
+    CommandFinished {
+        command_id: ash_core::TerminalId,
+        submission: Submission,
+    },
     AgentFinished {
         report: AgentFinished,
         submission: Submission,
@@ -252,6 +261,12 @@ pub enum InputSource {
     Agent {
         source: AgentReference,
     },
+    Script {
+        parent_tool_id: ItemId,
+    },
+    CommandFinished {
+        command_id: ash_core::TerminalId,
+    },
     AgentFinished {
         report: AgentFinished,
     },
@@ -260,6 +275,14 @@ pub enum InputSource {
 impl InputSource {
     pub(crate) fn claimed(self, submission: Submission) -> MessageSource {
         match self {
+            Self::Script { parent_tool_id } => MessageSource::Script {
+                parent_tool_id,
+                submission,
+            },
+            Self::CommandFinished { command_id } => MessageSource::CommandFinished {
+                command_id,
+                submission,
+            },
             Self::User => MessageSource::User { submission },
             Self::Agent { source } => MessageSource::Agent { source, submission },
             Self::AgentFinished { report } => MessageSource::AgentFinished { report, submission },
@@ -279,6 +302,14 @@ impl MessageSource {
     pub(crate) fn into_input(self) -> Option<(InputSource, Submission)> {
         match self {
             Self::Assistant { .. } => None,
+            Self::Script {
+                parent_tool_id,
+                submission,
+            } => Some((InputSource::Script { parent_tool_id }, submission)),
+            Self::CommandFinished {
+                command_id,
+                submission,
+            } => Some((InputSource::CommandFinished { command_id }, submission)),
             Self::User { submission } => Some((InputSource::User, submission)),
             Self::Agent { source, submission } => Some((InputSource::Agent { source }, submission)),
             Self::AgentFinished { report, submission } => {
@@ -497,6 +528,13 @@ impl QueueEntry {
                     InputMode::Followup | InputMode::Inject
                 ) || !matches!(self.content.as_slice(), [slot] if text_only(slot))
             }
+            InputSource::Script { .. } => self.submission.original_mode != InputMode::Steer,
+            InputSource::CommandFinished { .. } => {
+                !matches!(
+                    self.submission.original_mode,
+                    InputMode::Followup | InputMode::Steer
+                ) || !matches!(self.content.as_slice(), [slot] if text_only(slot))
+            }
             InputSource::Agent { .. } => !self.content.iter().all(text_only),
             InputSource::AgentFinished { .. } => {
                 self.submission.original_mode == InputMode::Followup
@@ -603,6 +641,8 @@ impl Event {
                         + match &message.source {
                             MessageSource::User { submission }
                             | MessageSource::Agent { submission, .. }
+                            | MessageSource::Script { submission, .. }
+                            | MessageSource::CommandFinished { submission, .. }
                             | MessageSource::AgentFinished { submission, .. }
                             | MessageSource::ScheduledTask { submission, .. } => {
                                 submission.created_at.len()
@@ -1294,6 +1334,7 @@ impl State {
                     // Finishing a call can enrich its summary with facts from the result.
                     if live.item.id != tool.item.id
                         || live.item.position != tool.item.position
+                        || live.item.parent_tool_id != tool.item.parent_tool_id
                         || live.item.call_id != tool.item.call_id
                         || live.item.name != tool.item.name
                         || live.item.break_before != tool.item.break_before

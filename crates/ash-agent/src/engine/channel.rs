@@ -67,6 +67,7 @@ fn event_bytes(event: &EngineEvent) -> Result<usize, AshError> {
         serde_json::to_writer(&mut size, part).map_err(|error| AshError::Storage(error.into()))
     };
     match event {
+        EngineEvent::Script { input, .. } => size.0 += input.byte_len(),
         EngineEvent::Stage { parts, .. } => {
             for value in parts.iter() {
                 part(value)?;

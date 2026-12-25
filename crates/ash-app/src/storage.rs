@@ -587,8 +587,13 @@ impl Store {
         &self,
         context: ash_core::ToolContext,
         log_root: PathBuf,
-        launch_shell: Arc<Path>,
-    ) -> std::result::Result<crate::agent_terminal::Registration, ash_core::ToolError> {
+    ) -> std::result::Result<
+        (
+            crate::agent_terminal::Registration,
+            crate::session_publication::BranchScope,
+        ),
+        ash_core::ToolError,
+    > {
         let store = self.clone();
         self.writer_call(move |c, owners| {
             let flags = store.control.read();
@@ -610,9 +615,11 @@ impl Store {
             {
                 return Err(AppError::Forbidden.into());
             }
+            let scope = owner.publication.scope();
             Ok(store
                 .agent_terminals
-                .reserve(session.id, session.root_id, &log_root, launch_shell))
+                .reserve(session.id, session.root_id, &log_root, context.part_id)
+                .map(|registration| (registration, scope)))
         })
         .await
         .map_err(|error| match error {

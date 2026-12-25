@@ -373,10 +373,13 @@ fn compaction_rebases_trusted_context_and_uses_complete_tool_results() {
             .start_tool(
                 &mut fixture.c,
                 execution,
-                item,
-                ToolCallId::from_provider(format!("call-{a}")),
-                "add".into(),
-                "".into(),
+                crate::session::ToolStart {
+                    id: item,
+                    parent_tool_id: None,
+                    call_id: ToolCallId::from_provider(format!("call-{a}")),
+                    name: "add".into(),
+                    preview: "".into(),
+                },
             )
             .unwrap();
         fixture
@@ -740,10 +743,13 @@ fn compaction_rejects_a_closed_tool_batch_with_a_missing_member() {
             .start_tool(
                 &mut fixture.c,
                 execution,
-                item,
-                ToolCallId::from_provider(format!("call-{a}")),
-                "add".into(),
-                "".into(),
+                crate::session::ToolStart {
+                    id: item,
+                    parent_tool_id: None,
+                    call_id: ToolCallId::from_provider(format!("call-{a}")),
+                    name: "add".into(),
+                    preview: "".into(),
+                },
             )
             .unwrap();
         fixture
@@ -794,10 +800,13 @@ fn live_boundary(fixture: &mut Fixture) -> (ExecutionId, Cut, Position) {
         .start_tool(
             &mut fixture.c,
             execution,
-            id,
-            ToolCallId::from_provider("live-tool"),
-            "add".into(),
-            "".into(),
+            crate::session::ToolStart {
+                id,
+                parent_tool_id: None,
+                call_id: ToolCallId::from_provider("live-tool"),
+                name: "add".into(),
+                preview: "".into(),
+            },
         )
         .unwrap();
     fixture
@@ -964,10 +973,13 @@ fn rejected_response_rolls_back_as_a_batch_and_replays_after_restart() {
             .start_tool(
                 &mut fixture.c,
                 execution,
-                id,
-                ToolCallId::from_provider(format!("never-run-{index}")),
-                "add".into(),
-                "".into(),
+                crate::session::ToolStart {
+                    id,
+                    parent_tool_id: None,
+                    call_id: ToolCallId::from_provider(format!("never-run-{index}")),
+                    name: "add".into(),
+                    preview: "".into(),
+                },
             )
             .unwrap();
     }

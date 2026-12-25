@@ -5,14 +5,29 @@ use crate::session_publication::{ConfirmedTool, ToolEndPhase, ToolItem};
 use ash_core::{ToolCallId, ToolOutput, ToolResource};
 use serde_json::Value;
 
+pub(crate) struct ToolStart {
+    pub id: ItemId,
+    pub parent_tool_id: Option<ItemId>,
+    pub call_id: ToolCallId,
+    pub name: Arc<str>,
+    pub preview: Arc<str>,
+}
+
 pub(super) struct ToolDraft {
     item: ToolItem,
     input: Option<Value>,
 }
 
 impl ToolDraft {
+    pub(super) fn is_script(&self) -> bool {
+        self.item.parent_tool_id.is_none()
+            && self.item.name.as_ref() == ash_agent::engine::SCRIPT_NAME
+    }
     pub(super) fn id(&self) -> ItemId {
         self.item.id
+    }
+    pub(super) fn parent_tool_id(&self) -> Option<ItemId> {
+        self.item.parent_tool_id
     }
     pub(super) fn position(&self) -> Position {
         self.item.position
@@ -48,6 +63,8 @@ pub enum ToolDetailResult {
 #[derive(Clone, Copy, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct BatchMember {
+    pub background: bool,
+    pub parent_tool_id: Option<ItemId>,
     pub index: usize,
     pub count: usize,
 }
@@ -64,6 +81,7 @@ pub(super) struct Body {
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct Preview {
+    pub(super) parent_tool_id: Option<ItemId>,
     pub(super) call_id: ToolCallId,
     pub(super) name: Arc<str>,
     pub(super) preview: Arc<str>,
@@ -75,17 +93,38 @@ impl SessionOwner {
         &mut self,
         c: &mut Connection,
         execution: ExecutionId,
-        id: ItemId,
-        call_id: ToolCallId,
-        name: Arc<str>,
-        preview: Arc<str>,
+        start: ToolStart,
+    ) -> Result<()> {
+        if let Some(parent) = start.parent_tool_id {
+            if !self.run.tools.iter().any(|draft| {
+                draft.id() == parent && draft.parent_tool_id().is_none() && draft.input.is_some()
+            }) {
+                return Err(AppError::Conflict.into());
+            }
+        }
+        self.reserve_tool(c, execution, start)
+    }
+
+    fn reserve_tool(
+        &mut self,
+        c: &mut Connection,
+        execution: ExecutionId,
+        start: ToolStart,
     ) -> Result<()> {
         self.check_streaming(execution)?;
+        let ToolStart {
+            id,
+            parent_tool_id,
+            call_id,
+            name,
+            preview,
+        } = start;
         let item = write_session(c, &mut self.publication, |tx, scope| {
             let position = reserve_output(tx, scope, &active_branch(tx, scope, execution)?, id)?;
             tx.execute("INSERT INTO items(id,session_id,branch_id,kind,visibility,body) VALUES (?1,?2,?3,'tool','private','null')",
                 params![id.to_string(), scope.session_id.to_string(), scope.branch_id.to_string()]).map_err(db)?;
             let item = ToolItem {
+                parent_tool_id,
                 id,
                 position,
                 break_before: false,
@@ -103,6 +142,78 @@ impl SessionOwner {
             })
         })?;
         self.run.tools.push(ToolDraft { item, input: None });
+        Ok(())
+    }
+
+    /// Delayed children belong to an already confirmed exec. They have no
+    /// provider response of their own and never reopen the parent's batch.
+    pub(crate) fn confirm_background(
+        &mut self,
+        c: &mut Connection,
+        execution: ExecutionId,
+        parts: &[ash_core::Part],
+    ) -> Result<()> {
+        if !self.run.tools.is_empty() {
+            return Err(AppError::Conflict.into());
+        }
+        let mut results = Vec::with_capacity(parts.len());
+        for part in parts {
+            let Some(ash_core::ItemBody::Tool {
+                call_id,
+                name,
+                preview,
+                progress: ash_core::ToolProgress::Finished { input, result },
+            }) = part.body.output()
+            else {
+                return Err(AppError::Conflict.into());
+            };
+            let parent = ItemId::from(Uuid::from(part.parent_tool_id.ok_or(AppError::Conflict)?));
+            if !self.run.scripts.contains(&parent) {
+                return Err(AppError::Conflict.into());
+            }
+            let id = ItemId::from(Uuid::from(part.id));
+            let preview: Arc<str> = preview.summary().into();
+            self.reserve_tool(
+                c,
+                execution,
+                ToolStart {
+                    id,
+                    parent_tool_id: Some(parent),
+                    call_id: call_id.clone(),
+                    name: name.as_str().into(),
+                    preview: preview.clone(),
+                },
+            )?;
+            self.run_tool(execution, id, input.clone())?;
+            results.push(CompletedTool {
+                id,
+                preview,
+                result: result.clone(),
+            });
+        }
+        let drafts = output_drafts(&self.publication, &self.run.reasoning, &self.run.tools);
+        write_session(c, &mut self.publication, |tx, scope| {
+            let mut branch = active_branch(tx, scope, execution)?;
+            let items = persist_output(
+                tx,
+                scope,
+                &mut branch,
+                drafts,
+                OutputEnd::Confirmed(&results),
+            )?;
+            Ok(WriteDecision::Commit {
+                value: (),
+                publication: Commit::Execution {
+                    id: execution,
+                    change: ExecutionCommit::Response {
+                        items,
+                        context: None,
+                    },
+                }
+                .into(),
+            })
+        })?;
+        self.run.tools.clear();
         Ok(())
     }
 
@@ -340,6 +451,7 @@ fn persist(
         },
     })?;
     let preview = super::super::encode(&Preview {
+        parent_tool_id: item.parent_tool_id,
         call_id: item.call_id.clone(),
         name: item.name.clone(),
         preview: item.preview.clone(),
@@ -368,6 +480,7 @@ pub(super) fn read_preview(r: &Row<'_>) -> rusqlite::Result<HistoryItem> {
     let preview: Preview = super::super::decode(r.get("preview")?)?;
     Ok(HistoryItem::Tool(ConfirmedTool {
         item: ToolItem {
+            parent_tool_id: preview.parent_tool_id,
             id: id(r, "id")?,
             position: position(r, "position")?.ok_or(rusqlite::Error::InvalidQuery)?,
             break_before: false,

@@ -396,5 +396,13 @@ export function createSessionState(scope: SessionScope) {
     }
     return { apply, historyRequest, olderRequest, installHistory };
   }
-  return { rows, coverage, state, older, installSnapshot };
+  function parentTool(id: string) {
+    // Subscribe to history prepends as well as progress on the parent itself.
+    rows();
+    const item = items.get(id)?.row.value().item;
+    if (item && (item.kind !== 'tool' || item.parent_tool_id !== undefined))
+      throw new Error('Invalid parent tool');
+    return item;
+  }
+  return { rows, coverage, state, older, installSnapshot, parentTool };
 }

@@ -954,3 +954,248 @@ await test('confirmed file, Diff and URL actions use the inspector across reconn
     await browser.close();
   }
 });
+
+await test(
+  'a script child resolves its parent across pages without losing focus or reading parent details',
+  { timeout: 45000 },
+  async () => {
+    const { browser, page, serve } = await launchBrowser();
+    try {
+      await serve();
+      const calls = [];
+      const tool = { kind: 'tool', name: 'exec', phase: 'finished', resource: null };
+      const parent = {
+        ...tool,
+        id: 'outer',
+        position: '2',
+        call_id: 'a',
+        preview: 'first script ' + 'x'.repeat(140),
+      };
+      const other = { ...tool, id: 'other', position: '3', call_id: 'b', preview: 'second script' };
+      const child = {
+        ...tool,
+        id: 'child',
+        position: '4',
+        call_id: 'c',
+        name: 'read',
+        preview: 'file.txt',
+        parent_tool_id: parent.id,
+      };
+      await page.routeWebSocket('**/*', (socket) => {
+        socket.onMessage((raw) => {
+          const { id, method, params } = JSON.parse(raw);
+          const respond = (result) => socket.send(JSON.stringify({ id, jsonrpc: '2.0', result }));
+          switch (method) {
+            case 'initialize':
+              return respond({ protocol_version: 25, instance_id: 'fixture' });
+            case 'watch/open':
+              return respond({
+                watch_id: '1',
+                seq: '0',
+                state: { ...state, history_head: '4', tail_closed: false },
+                live_items: [],
+              });
+            case 'session/history':
+              return respond(
+                params.before
+                  ? { items: [parent, other], more: false, through: '4' }
+                  : { items: [child], more: true, through: '4' },
+              );
+            case 'session/itemDetail':
+              calls.push(params.item_id);
+              return respond({
+                item_id: params.item_id,
+                kind: 'tool',
+                input: {},
+                result: { kind: 'output', text: 'ok' },
+              });
+            default:
+              assert.fail(`Unexpected RPC ${method}`);
+          }
+        });
+      });
+      await page.goto('https://flat.test/');
+      await page.evaluate(() => window.fixture.connect());
+      const group = page.locator('[data-process-group="child"]');
+      const heading = group.getByRole('button').first();
+      await heading.waitFor();
+      if ((await heading.getAttribute('aria-expanded')) === 'false') await heading.click();
+      const row = page.locator('[data-item="child"]');
+      const trigger = row.getByRole('button', { name: 'Read file.txt' });
+      await trigger.focus();
+      await page.keyboard.press('Enter');
+      await row.getByText('父调用尚未加载').waitFor();
+      await row.getByText('ok', { exact: true }).waitFor();
+      const original = await trigger.elementHandle();
+      await page.evaluate(() => window.fixture.loadOlder());
+      await row.getByText(parent.preview, { exact: true }).waitFor();
+      for (const [width, theme] of [
+        [1100, 'light'],
+        [375, 'dark'],
+      ]) {
+        await page.setViewportSize({ width, height: 720 });
+        await page.evaluate((variant) => {
+          document.documentElement.dataset.theme = variant;
+        }, theme);
+        const lines = await row.locator('.tool-card-header').evaluateAll((nodes) =>
+          nodes.map((node) => {
+            const { x, width, height } = node.getBoundingClientRect();
+            return { x, width, height, font: getComputedStyle(node).fontSize };
+          }),
+        );
+        assert.equal(lines.length, 2);
+        assert.deepEqual(lines[1], lines[0]);
+        assert.ok(lines[1].x + lines[1].width <= width);
+      }
+      assert.equal(await row.getByText('second script').count(), 0);
+      assert.equal(
+        await original.evaluate((node) => node.isConnected && node === document.activeElement),
+        true,
+      );
+      assert.deepEqual(calls, ['child']);
+    } finally {
+      await browser.close();
+    }
+  },
+);
+
+await test(
+  'an expanded command observes live output without replacing its committed result',
+  { timeout: 20000 },
+  async () => {
+    const { browser, page, serve } = await launchBrowser();
+    try {
+      await serve((route) => route.abort());
+      let previews = 0;
+      await page.route('**/api/session/command?*', (route) => {
+        const url = new URL(route.request().url());
+        assert.equal(url.searchParams.get('session_id'), 'session');
+        assert.equal(url.searchParams.get('item_id'), 'cmd');
+        return route.fulfill({ json: { status: 'running', output: 'Live command delta ' + ++previews } });
+      });
+      const item = {
+        kind: 'tool',
+        id: 'cmd',
+        position: '3',
+        call_id: 'a',
+        name: 'exec_command',
+        phase: 'running',
+        preview: 'cargo test',
+        resource: null,
+      };
+      let socket;
+      let finished = false;
+      await page.routeWebSocket('**/*', (ws) => {
+        socket = ws;
+        ws.onMessage((raw) => {
+          const { id, method } = JSON.parse(raw);
+          const respond = (result) => ws.send(JSON.stringify({ jsonrpc: '2.0', id, result }));
+          if (method === 'initialize') return respond({ instance_id: 'command', protocol_version: 25 });
+          if (method === 'watch/open')
+            return respond({
+              watch_id: '1',
+              seq: '0',
+              live_items: [item],
+              state: { ...state, tail_closed: false },
+            });
+          if (method === 'session/itemDetail')
+            return respond({
+              kind: 'tool',
+              item_id: item.id,
+              input: { cmd: 'cargo test' },
+              result: finished ? { kind: 'output', text: 'Final command output' } : undefined,
+            });
+          assert.fail(method);
+        });
+      });
+      await page.goto('https://flat.test/');
+      await page.evaluate(() => window.fixture.connect());
+      const row = page.locator('[data-item="cmd"]');
+      const toggle = row.getByRole('button', { name: /cargo test/ });
+      await toggle.waitFor();
+      assert.equal(previews, 0);
+      await toggle.click();
+      await row.getByText(/Live command delta 2/).waitFor();
+      finished = true;
+      socket.send(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          method: 'watch.events',
+          params: {
+            watch_id: '1',
+            seq: '1',
+            events: [{ type: 'tool.ended', item: { ...item, phase: 'finished' } }],
+          },
+        }),
+      );
+      await row.getByText('Final command output').waitFor();
+      assert.equal(await row.getByText(/Live command delta/).count(), 0);
+      socket.send(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          method: 'watch.events',
+          params: {
+            watch_id: '1',
+            seq: '2',
+            events: [
+              {
+                type: 'message.added',
+                item: {
+                  kind: 'message',
+                  id: 'notice',
+                  position: '4',
+                  break_before: true,
+                  source: { kind: 'command_finished', command_id: 'command-id' },
+                  submission: {
+                    original_branch_id: 'branch',
+                    original_mode: 'followup',
+                    queue_order: '1',
+                    created_at: date,
+                  },
+                  content: [
+                    { kind: 'text', text: 'Command command-id exited with code 7.', truncated: false },
+                  ],
+                },
+              },
+              {
+                type: 'message.added',
+                item: {
+                  kind: 'message',
+                  id: 'script-notice',
+                  position: '5',
+                  break_before: true,
+                  source: { kind: 'script', parent_tool_id: 'script-id' },
+                  submission: {
+                    original_branch_id: 'branch',
+                    original_mode: 'steer',
+                    queue_order: '2',
+                    created_at: date,
+                  },
+                  content: [{ kind: 'text', text: 'Background task completed.', truncated: false }],
+                },
+              },
+            ],
+          },
+        }),
+      );
+      const notice = page.locator('[data-item="notice"]');
+      await notice.getByText('命令结束').waitFor();
+      await notice.getByText(/exited with code 7/).waitFor();
+      const script = page.locator('[data-item="script-notice"]');
+      for (const [width, theme] of [
+        [1100, 'light'],
+        [375, 'dark'],
+      ]) {
+        await page.setViewportSize({ width, height: 720 });
+        await page.evaluate((variant) => {
+          document.documentElement.dataset.theme = variant;
+        }, theme);
+        await script.getByText('脚本', { exact: true }).waitFor();
+        await script.getByText(/Background task completed/).waitFor();
+        assert.ok(await script.evaluate((el) => el.scrollWidth <= el.clientWidth));
+      }
+    } finally {
+      await browser.close();
+    }
+  },
+);

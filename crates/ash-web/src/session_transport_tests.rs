@@ -366,9 +366,11 @@ fn task_updates_serialize_only_the_visible_summary() {
 }
 
 #[test]
-fn tool_resources_match_in_history_and_live_events() {
+fn tool_resources_and_parent_identity_match_in_history_and_live_events() {
+    let parent = ItemId::new();
     let tool = app::ConfirmedTool {
         item: app::ToolItem {
+            parent_tool_id: Some(parent),
             id: ItemId::new(),
             position: app::Position::new(1).unwrap(),
             break_before: false,
@@ -388,6 +390,14 @@ fn tool_resources_match_in_history_and_live_events() {
         elapsed_before: vec![],
     };
     let event = app::Event::ToolEnded(tool);
+    assert_eq!(
+        history_result(&page).unwrap()["items"][0]["parent_tool_id"],
+        json!(parent)
+    );
+    assert_eq!(
+        serde_json::to_value(Event::try_from(&event).unwrap()).unwrap()["item"]["parent_tool_id"],
+        json!(parent)
+    );
     let target = json!({"kind":"edit","path":"/trusted/receipt.txt"});
     assert_eq!(
         history_result(&page).unwrap()["items"][0]["resource"],

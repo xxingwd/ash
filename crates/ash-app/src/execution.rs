@@ -22,6 +22,7 @@ use rusqlite::Connection;
 use std::sync::Arc;
 
 pub(crate) struct ConfiguredSources {
+    pub tool_mode: ash_agent::ToolMode,
     pub tools: Vec<Arc<dyn ash_core::Tool>>,
     pub prompt: ash_agent::PromptContext,
     pub extensions: Vec<Arc<dyn ash_core::Extension>>,
@@ -40,6 +41,7 @@ pub(crate) struct ExecutionRequest {
 }
 
 pub(crate) struct AdmittedText {
+    script_store: engine::ScriptStore,
     pub execution: ExecutionId,
     pub cancellation: CancellationToken,
     scope: BranchScope,
@@ -63,6 +65,7 @@ pub(crate) async fn admit(
         .with_session(scope, move |c, session| {
             let (execution, claim, input, prefix) = admit(c, session)?;
             Ok(AdmittedText {
+                script_store: session.script_store.clone(),
                 execution,
                 cancellation: session.cancellation(),
                 scope,
@@ -93,6 +96,7 @@ pub(crate) async fn run(
         limits,
     } = request;
     let AdmittedText {
+        script_store,
         execution,
         cancellation,
         scope,
@@ -142,6 +146,7 @@ pub(crate) async fn run(
     let agent = if let Some(sources) = configured_sources {
         tools.extend(sources.tools);
         Agent::from_config(config, tools)
+            .with_tool_mode(sources.tool_mode)
             .with_prompt_context(sources.prompt)
             .with_extensions(sources.extensions)
     } else {
@@ -158,6 +163,7 @@ pub(crate) async fn run(
             session_id: scope.session_id,
             kind: MessageKind::Normal,
             events: engine::Events::new(turn_id, route, sender.clone())
+                .with_script_store(script_store)
                 .with_inbox()
                 .with_reported_retries()
                 .with_unconfirmed_truncation()
@@ -342,6 +348,23 @@ impl Host {
                         Err(AshError::Cancelled) => {}
                         result => result?,
                     }
+                }
+            }
+            EngineEvent::Script {
+                turn_id,
+                parent,
+                input,
+            } => {
+                self.check(turn_id)?;
+                let parent = ItemId::from(uuid::Uuid::from(parent));
+                match self
+                    .edit(move |c, owner, execution| {
+                        owner.script_message(c, execution, parent, input)
+                    })
+                    .await
+                {
+                    Err(AshError::Cancelled) => {}
+                    result => result?,
                 }
             }
             EngineEvent::Inbox { turn_id, reply } => {
@@ -541,10 +564,18 @@ impl Host {
         let call_id = call_id.clone();
         let name = Arc::from(name.as_str());
         let description = preview.summary().into();
-        self.edit(move |c, repo, execution| {
-            repo.start_tool(c, execution, id, call_id, name, description)
-        })
-        .await?;
+        let parent_tool_id = part
+            .parent_tool_id
+            .map(|parent| ItemId::from(uuid::Uuid::from(parent)));
+        let start = crate::session::ToolStart {
+            id,
+            parent_tool_id,
+            call_id,
+            name,
+            preview: description,
+        };
+        self.edit(move |c, repo, execution| repo.start_tool(c, execution, start))
+            .await?;
         self.output.push(part);
         Ok(())
     }
@@ -569,7 +600,11 @@ impl Host {
         else {
             return Err(AppError::Conflict.into());
         };
-        if part.provider.is_some() || name != old_name || call_id != old_call {
+        if part.parent_tool_id != saved.parent_tool_id
+            || part.provider.is_some()
+            || name != old_name
+            || call_id != old_call
+        {
             return Err(AppError::Conflict.into());
         }
         match (old, progress) {
@@ -630,6 +665,15 @@ impl Host {
         let parts = self.staged.take().ok_or(AppError::Conflict)?;
         if !parts.iter().map(|part| part.id).eq(ids.iter().copied()) {
             return Err(AppError::Conflict.into());
+        }
+        if self.output.is_empty() && parts.first().is_some_and(|p| p.parent_tool_id.is_some()) {
+            let background = parts.clone();
+            self.edit(move |c, owner, execution| {
+                owner.confirm_background(c, execution, &background)
+            })
+            .await?;
+            self.confirmed_tool = None;
+            return Ok(parts);
         }
         if self.live_compaction.is_some() {
             self.commit_live_compaction(&parts).await?;
@@ -979,7 +1023,7 @@ fn finished_tool(part: &Part) -> std::result::Result<CompletedTool, AppError> {
 fn response_atoms(output: &[Part]) -> (Vec<ProviderAtom>, usize) {
     let mut atoms = Vec::new();
     let mut public = 0;
-    for part in output {
+    for part in output.iter().filter(|part| part.parent_tool_id.is_none()) {
         if let Some(data) = &part.provider {
             atoms.push(ProviderAtom {
                 after: public,

@@ -5,7 +5,42 @@ Responses 的流式模型接口，文件/shell 工具、持久会话、直属子
 
 Ash 使用 SQLite、单 Runtime 和 WebSocket JSON-RPC 25。Session 管理配置和分支，Branch 共享有序的 Item 前缀。执行期间按需装配 Agent。目前提供 Web 与非交互 CLI。
 
-新目录直接创建 schema 50。旧库不支持升级，请按[切换说明](MIGRATING.md)使用新数据目录。
+新目录直接创建 schema 53。旧库不支持升级，请按[切换说明](MIGRATING.md)使用新数据目录。
+
+## Code Mode
+
+`ash web` 和 `ash run` 的普通会话默认启用 `code-mode-only`，模型只看到 JavaScript 工具 `exec`。
+使用 `--tool-mode code-mode` 可同时开放直接调用，使用 `--tool-mode direct` 可关闭脚本入口。
+
+```sh
+ash web --host 127.0.0.1
+ash run "列出当前可用工具，再读 Cargo.toml 概括项目结构"
+```
+
+模型可用 `{"code":"text(ALL_TOOLS.map(t => t.name))"}` 查询当前 Profile 可用的工具。
+每条定义含 `name`、`description` 和 `parameters_schema`。例如，在提供 `read` 的会话中，
+可将下面的脚本放进 `exec` 的 `code` 字段。
+
+```js
+const files = await Promise.all(["Cargo.toml", "README.md"].map(path => tools.read({ path })))
+text(files.map(file => file.text.slice(0, 200)))
+```
+
+每次调用使用独立的进程内 QuickJS 运行时，不提供 Node.js、模块导入或定时器。
+前台用 `text()`、`image()` 汇总结果。`notify()` 可以单独发送进度，`background()` 在前台成功后运行回调，完成或失败时自动向会话投递一次结果。每次子调用都有独立记录。
+
+```js
+background(async () => {
+  const result = await tools.read({ path: "README.md" })
+  store("readme", result.text)
+  text({ characters: result.text.length })
+})
+text("已安排读取 README.md")
+```
+
+同一分支后续的 `exec` 可通过 `load("readme")` 读取已保存的内容。缓存只在当前进程内有效。
+脚本可以使用已开放工具的全部权限，包括文件和 shell 权限。需要进程隔离时请在外部配置。
+限制与 SDK 接入见 [Harness 装配](docs/harness.md#工具调用模式)。
 
 ## Bots 与草稿
 
@@ -149,8 +184,7 @@ Web 使用 `watch/open` 订阅目录和会话，重连后重新读取快照。�
 读取、截断和错误行为见 [AGENTS.md](docs/agents.md)。
 --profile 支持 default、explore、review；角色选择工具，不构成安全隔离。
 
-Linux 上的默认角色可以用 `terminal_exec` 启动或复用私有 Shell，用 `terminal_list` 查看当前会话的终端，用 `terminal_exec({id, close: true})` 关闭指定终端。
-Shell 使用管道，支持跨轮保留工作目录和变量。输出写入返回的日志路径，命令提交成功不代表执行结束。
+Linux 上用 `exec_command` 在独立 Shell 中执行脚本或命令。长任务返回 `session_id`，用 `write_stdin` 轮询增量输出、发送输入或关闭。默认使用管道，交互程序可设 `tty: true`。结果含进程状态和完整日志路径。可传 `wait_for` 等待输出标记，或传 `notify: true` 在后台命令结束后唤醒 Agent。Code Mode 直接读取返回对象的字段。
 关闭终端、停止会话、归档、删除或退出宿主会回收本地进程树，系统要求见 [AI 命令会话](docs/ai-processes.md)。Web 项目终端有单独的 PTY 和生命周期。
 
 Ash 不预装 Skill，只从 `~/.agents/skills` 和工作目录的 `.agents/skills` 发现用户安装的技能，同名后者覆盖前者。Skill 的

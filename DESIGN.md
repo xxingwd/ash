@@ -1,6 +1,6 @@
 # Ash architecture
 
-The default App uses schema 50 and RPC 25. The [Item session design](docs/flat-session-design.md) describes the current storage and execution model. See [PROTOCOL.md](PROTOCOL.md) for the wire contract and [the data-directory cutover](MIGRATING.md) for the fresh-database requirement.
+The default App uses schema 53 and RPC 25. The [Item session design](docs/flat-session-design.md) describes the current storage and execution model. See [PROTOCOL.md](PROTOCOL.md) for the wire contract and [the data-directory cutover](MIGRATING.md) for the fresh-database requirement.
 
 App owns one Runtime. The SQLite writer serializes Item admission, completion and publication. Each active execution has a cancellation token and a task. The host waits for committed settlement before acknowledging a stop. Profile selection uses the durable AgentConfig and process-local capabilities supplied by the host.
 
@@ -23,7 +23,8 @@ export can access complete durable facts; public RPC exposes filtered, bounded p
 | --- | --- |
 | ash-core | Item, Branch, engine IDs, model/tool contracts and errors |
 | ash-protocol | Provider request translation and streaming parsers |
-| ash-tools | Cancellable filesystem, shell, search and web tools |
+| ash-tools | Cancellable filesystem, search and web tools |
+| ash-code-mode | QuickJS runtime and asynchronous bridge to the selected tools |
 | ash-agent | Agent configuration, prompts, skills, MCP and execution loop |
 | ash-app | Public App API, private Runtime, concrete SQLite Store and collaboration |
 | ash-web | Public JSON-RPC DTOs, subscriptions, resources, PTY and Web assets |
@@ -98,8 +99,8 @@ Missing or redirected canonical directories fail, with no owner-project fallback
 only the reference; Stop/Delete remain scoped by root and never delete user resource directories.
 
 The Store holds the data-directory lock from the read-only probe through shutdown. A missing or empty
-database is initialized directly from `storage/schema.sql` at schema 50. An existing database must
-match schema 50 exactly before recovery or modification. Any other version or layout fails with the
+database is initialized directly from `storage/schema.sql` at schema 53. An existing database must
+match schema 53 exactly before recovery or modification. Any other version or layout fails with the
 original file unchanged. There is no migration entry point or historical schema handling.
 Managed Git resources, repository-generation validation and automatic resource collection remain
 unimplemented. See [Workspaces](docs/workspaces.md) for the D03 audit and remaining ENV boundaries.
@@ -330,15 +331,28 @@ Committer, then replaces the validated execution state. No polling, plugin loade
 is needed. A handle refresh without a content diff still replaces executors; model-visible tool
 changes invalidate private continuations.
 
-MCP executors stay in the selected capability catalog. Models discover their complete schemas
-through `mcp_search` and invoke them through `mcp_call`; individual MCP definitions are not added
-to model tool declarations. These two stable entry points work across all provider protocols.
+Each execution owns one Profile-filtered tool catalog. Listing and lookup use the same
+visibility rules. The model sees direct entries, `exec`, or both according to the host's
+tool mode. Scripts see the selected executors, including individual MCP tools. A resolved
+entry owns preview, argument handling and final preview updates for the entire call.
+The execution step uses the snapshot after tool-batch revalidation.
+
+QuickJS keeps the foreground and its callbacks in one runtime with a shared deadline.
+The execution owns pending callbacks and drains the inbox before normal completion.
+Progress notifications and callback results enter the session queue as script inputs
+linked to the original tool. Background child records form a separate batch at a safe
+response boundary. Replay validates their parent in the same execution and omits
+them from provider messages. Only JSON values in the process-local branch store
+cross JavaScript runtimes. Session copies and restarts do not restore running code.
+
+When direct calls are enabled, `mcp_search` and `mcp_call` expose the selected MCP targets
+without adding their schemas to provider declarations. The gateway preview shows the target
+name and keeps arguments in the detail. Scripts use the same targets by their exact names
+and preview them through the target's own implementation. Both routes apply the target's
+timeout policy. Script-only mode skips gateway construction.
 McpCatalog continues to announce tool names and descriptions through chronological Context updates.
-Search and invocation share the current Profile/skill selection and refreshed executors.
-Runner resolves `mcp_call` to the selected target before applying its timeout and tool-permit policy;
-the gateway does not override those policies. Tool identity is case-sensitive. Remote names accept
-1–128 ASCII letters, digits, `_`, `-` or `.`, with unambiguous local encoding; the encoded identity is
-an argument, not a provider function declaration, and has no provider-name length cap.
+Tool identity is case-sensitive. Remote names accept 1–128 ASCII letters, digits, `_`, `-` or
+`.`, with unambiguous local encoding. The encoded identity has no provider-name length cap.
 
 Source names distinguish Instructions (AGENTS.md) from Collaboration (Agent tools).
 Current Agent state is queried through list_agents or wait_agent. The retired Agents Context category
@@ -645,6 +659,18 @@ atomically confirms canonical Item movement, `consumed_through`, output and usag
 model stream. ToolOutput contains only its own output. Closing does not receive late input, and Inject
 never grants idle dispatch. A Summary covers an exact Turn/Item cursor; unconfirmed inputs cannot
 enter that prefix.
+
+## Agent command sessions
+
+The Linux App owns command sessions. Each `exec_command` starts one supervised shell with a
+merged pipe or a PTY. `write_stdin` serializes raw input, interruption, polling and forced
+closure per command. Output collection continues between calls. The final result becomes
+available after process exit and stream drainage. A read-only Web preview has no effect on
+the model cursor. Optional output conditions observe the pending stream before preview truncation.
+Opt-in completion messages use the existing queue with a dedicated command source. Admission
+checks the original branch, current grants and stop state on the writer. Tool output format is
+a runtime hint for scripts. Persisted tool results keep one text representation.
+See [command sessions](docs/ai-processes.md) for ownership and limits.
 
 ## Project terminals
 

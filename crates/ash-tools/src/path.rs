@@ -36,10 +36,6 @@ impl Workspace {
         Ok(Arc::new(Self { root }))
     }
 
-    pub(crate) fn root(&self) -> &Path {
-        &self.root
-    }
-
     pub(crate) fn path(&self, requested: &str) -> WorkspacePath {
         let requested = Path::new(requested);
         let full_path = if requested.is_absolute() {

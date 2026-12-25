@@ -71,6 +71,13 @@ times on the same watch at the same cut. Exhaustion releases the watch and repor
 the error. Access errors and unavailable storage stop recovery. Avoid replaying writes. Discard late results from a previous watch.
 
 [Process groups](src/process-groups.ts) combine adjacent non-body Items.
+Script notifications and background results use the existing input label 脚本 and
+carry the source `parent_tool_id` in queue and history. A background child may
+arrive in a later process group after the original tool has finished.
+Each Code Mode child call has its own tool row and detail. Its optional `parent_tool_id`
+refers to the enclosing `exec` Item ID. An expanded child shows the parent preview
+from the session index. It marks an unloaded parent until its history page arrives,
+preserving the child's position, focus and detail without fetching parent details.
 While running, the process opens and follows its tail. Scrolling up or selecting text
 pauses following. Completion folds the process and keeps its summary and the reply
 visible. The last tool's name and preview identify active tool work. Tool inputs,

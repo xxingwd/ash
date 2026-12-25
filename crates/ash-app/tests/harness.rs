@@ -88,7 +88,7 @@ fn tools() -> Vec<Arc<dyn Tool>> {
         .collect()
 }
 
-fn models(model: Arc<RecordingModel>) -> Arc<Models> {
+fn models(model: Arc<dyn ModelClient>) -> Arc<Models> {
     Arc::new(
         Models::from_config(
             serde_json::from_value(serde_json::json!({
@@ -471,4 +471,271 @@ async fn a_pending_preparation_does_not_block_other_sessions_or_stop_and_query_c
         ash_app::session_publication::SessionStatus::Idle
     );
     app.shutdown().await.unwrap();
+}
+
+#[derive(Default)]
+struct ScriptModel(Mutex<Vec<ModelRequest>>);
+
+impl ModelClient for ScriptModel {
+    fn stream(&self, request: ModelRequest) -> Result<ModelStream, ProtocolError> {
+        let mut requests = self.0.lock().unwrap();
+        let event = if requests.is_empty() {
+            ModelEvent::ToolCall {
+                id: ToolCallId::new(),
+                name: "exec".into(),
+                arguments: serde_json::json!({"code": r#"
+                    text(ALL_TOOLS.map(t => t.name))
+                    if (tools.beta || tools.exec) throw new Error("tool isolation failed")
+                    const value = await tools.alpha({})
+                    text(value.text.length)
+                "#})
+                .to_string(),
+            }
+        } else {
+            ModelEvent::Text("done".into())
+        };
+        requests.push(request);
+        Ok(Box::pin(futures::stream::iter([
+            Ok(event),
+            Ok(ModelEvent::Stop(StopReason::EndTurn)),
+        ])))
+    }
+}
+
+async fn assert_nested_history(app: &App, id: SessionId) -> ItemId {
+    use ash_app::session::{
+        HistoryCut, HistoryDirection, HistoryItem, HistoryRead, ItemDetail, ToolDetailResult,
+    };
+    let scope = ash_app::session_publication::BranchScope {
+        session_id: id,
+        branch_id: app
+            .read_session(id)
+            .await
+            .unwrap()
+            .session
+            .selected_branch_id,
+    };
+    let page = app
+        .history(
+            scope,
+            HistoryRead {
+                cut: HistoryCut::Head,
+                direction: HistoryDirection::Recent,
+                limit: 50,
+            },
+        )
+        .await
+        .unwrap();
+    let tools: Vec<_> = page
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            HistoryItem::Tool(tool) => Some(&tool.item),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(tools.len(), 2);
+    assert_eq!(&*tools[0].name, "exec");
+    assert_eq!(tools[0].parent_tool_id, None);
+    assert_eq!(&*tools[1].name, "alpha");
+    assert_eq!(tools[1].parent_tool_id, Some(tools[0].id));
+    assert_ne!(tools[1].call_id, tools[0].call_id);
+    let Some(ItemDetail::Tool(detail)) = app.item_detail(scope, tools[1].id).await.unwrap() else {
+        panic!("expected tool detail")
+    };
+    assert!(
+        matches!(detail.result, Some(ToolDetailResult::Output { text }) if text == "evidence from alpha")
+    );
+    tools[0].id
+}
+
+#[tokio::test]
+async fn script_children_survive_copy_and_restart_without_entering_model_history() {
+    use ash_app::{session_publication::ExecutionResult, ToolMode};
+    let directory = tempfile::tempdir().unwrap();
+    let data = directory.path().join("data");
+    let model = Arc::new(ScriptModel::default());
+    let open = || {
+        App::open_with_harness(
+            config(&data),
+            models(model.clone()),
+            Harness::custom(vec![], vec![Arc::new(Notes(None))])
+                .with_tool_mode(ToolMode::CodeModeOnly),
+        )
+    };
+    let app = open().await.unwrap();
+    let project = app
+        .create_project(directory.path().into(), None)
+        .await
+        .unwrap();
+    let id = SessionId::new();
+    app.create_session_with_config(id, project.id, definition("reviewer", "alpha"))
+        .await
+        .unwrap();
+    assert_eq!(run_task(&app, id).await, ExecutionResult::Done);
+    let original = assert_nested_history(&app, id).await;
+    let copy = SessionId::new();
+    app.copy_session(id, copy, None).await.unwrap();
+    app.shutdown().await.unwrap();
+    let app = open().await.unwrap();
+    assert_eq!(assert_nested_history(&app, id).await, original);
+    assert_ne!(assert_nested_history(&app, copy).await, original);
+    assert_eq!(run_task(&app, copy).await, ExecutionResult::Done);
+    app.shutdown().await.unwrap();
+    let requests = model.0.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    for (index, request) in requests.iter().enumerate() {
+        assert_eq!(request.tools.len(), 1);
+        assert_eq!(request.tools[0].name, "exec");
+        let calls = request
+            .context
+            .history()
+            .iter()
+            .flat_map(|(_, items)| items.iter())
+            .chain(
+                request
+                    .context
+                    .current()
+                    .into_iter()
+                    .flat_map(|(_, items)| items.iter()),
+            )
+            .filter_map(|item| item.tool_call())
+            .collect::<Vec<_>>();
+        assert_eq!(calls.len(), usize::from(index != 0));
+        if let Some(call) = calls.first() {
+            assert_eq!(call.name, "exec");
+            assert_eq!(call.result.as_ref().unwrap().text, "[\"alpha\"]\n19");
+        }
+    }
+}
+
+#[derive(Default)]
+struct BackgroundModel {
+    requests: Mutex<Vec<ModelRequest>>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+impl ModelClient for BackgroundModel {
+    fn stream(&self, request: ModelRequest) -> Result<ModelStream, ProtocolError> {
+        let mut requests = self.requests.lock().unwrap();
+        let event = match requests.len() {
+            0 => ModelEvent::ToolCall {
+                id: ToolCallId::new(),
+                name: "exec".into(),
+                arguments: serde_json::json!({"code": r#"
+                    const prefix = "background result"
+                    notify("progress only")
+                    background(async () => {
+                        const value = await tools.alpha({})
+                        store("last", value.text)
+                        text(prefix)
+                        text(value.text)
+                    })
+                    text("foreground only")
+                "#})
+                .to_string(),
+            },
+            1 => {
+                // A foreground wait on the callback would deadlock here.
+                self.release.notify_one();
+                ModelEvent::Text("independent work".into())
+            }
+            3 | 5 | 7 => ModelEvent::ToolCall {
+                id: ToolCallId::new(),
+                name: "exec".into(),
+                arguments: serde_json::json!({"code": "text(load('last'))"}).to_string(),
+            },
+            _ => ModelEvent::Text("done".into()),
+        };
+        requests.push(request);
+        Ok(Box::pin(futures::stream::iter([
+            Ok(event),
+            Ok(ModelEvent::Stop(StopReason::EndTurn)),
+        ])))
+    }
+}
+
+#[tokio::test]
+async fn background_wakes_idle_model_and_replays_as_script_input_once() {
+    use ash_app::{session_publication::ExecutionResult, ToolMode};
+    let directory = tempfile::tempdir().unwrap();
+    let data = directory.path().join("data");
+    let model = Arc::new(BackgroundModel::default());
+    let open = || {
+        let release = model.release.clone();
+        let tool = define_tool("alpha", "wait for model", move |_, _: serde_json::Value| {
+            let release = release.clone();
+            async move {
+                release.notified().await;
+                Ok("evidence from alpha")
+            }
+        })
+        .unwrap();
+        App::open_with_harness(
+            config(&data),
+            models(model.clone()),
+            Harness::custom(vec![tool], vec![]).with_tool_mode(ToolMode::CodeModeOnly),
+        )
+    };
+    let app = open().await.unwrap();
+    let project = app
+        .create_project(directory.path().into(), None)
+        .await
+        .unwrap();
+    let id = SessionId::new();
+    app.create_session_with_config(id, project.id, definition("reviewer", "alpha"))
+        .await
+        .unwrap();
+    assert_eq!(run_task(&app, id).await, ExecutionResult::Done);
+    let original = assert_nested_history(&app, id).await;
+    let copy = SessionId::new();
+    app.copy_session(id, copy, None).await.unwrap();
+    let remapped = assert_nested_history(&app, copy).await;
+    assert_ne!(original, remapped);
+    assert_eq!(run_task(&app, id).await, ExecutionResult::Done);
+    assert_eq!(run_task(&app, copy).await, ExecutionResult::Done);
+    app.shutdown().await.unwrap();
+    let app = open().await.unwrap();
+    assert_eq!(run_task(&app, id).await, ExecutionResult::Done);
+    app.shutdown().await.unwrap();
+    let requests = model.requests.lock().unwrap();
+    assert_eq!(requests.len(), 9);
+    let messages = |request: &ModelRequest| {
+        request
+            .context
+            .history()
+            .iter()
+            .flat_map(|(_, items)| items.iter())
+            .chain(
+                request
+                    .context
+                    .current()
+                    .into_iter()
+                    .flat_map(|(_, items)| items.iter()),
+            )
+            .filter_map(|item| match item.as_ref() {
+                ModelItem::Input(input) => Some(input.text()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let progress = messages(&requests[1]);
+    assert_eq!(progress.len(), 1);
+    assert!(progress[0].contains("progress only"));
+    for (index, parent) in [(2, original), (3, original), (5, remapped), (7, original)] {
+        let inputs = messages(&requests[index]);
+        assert_eq!(inputs.len(), 2, "{inputs:?}");
+        assert!(inputs[1].contains("background result"));
+        assert!(inputs[1].contains(&parent.to_string()));
+    }
+    for (index, expected) in [
+        (1, "foreground only"),
+        (4, "evidence from alpha"),
+        (6, "undefined"),
+        (8, "undefined"),
+    ] {
+        let (_, items) = requests[index].context.current().unwrap();
+        let call = items.iter().find_map(|item| item.tool_call()).unwrap();
+        assert_eq!(call.result.as_ref().unwrap().text, expected);
+    }
 }

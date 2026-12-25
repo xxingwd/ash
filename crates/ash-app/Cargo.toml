@@ -23,6 +23,7 @@ alacritty_terminal = { version = "0.26.0", default-features = false }
 portable-pty = "0.9.0"
 tokio.workspace = true
 schemars.workspace = true
+regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -40,7 +41,7 @@ rustix = { workspace = true, features = ["fs", "process"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
-rustix = { workspace = true, features = ["runtime", "pty"] }
+rustix = { workspace = true, features = ["runtime", "pty", "termios"] }
 
 [target.'cfg(not(unix))'.dependencies]
 same-file.workspace = true

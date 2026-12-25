@@ -218,6 +218,8 @@ export function bindSession(rpc: RpcClient, target: SessionScope, options: { his
       readDetail('reasoning', row, epoch, terminal),
   };
   const tool = {
+    sessionId: scope.session_id,
+    parent: session.parentTool,
     epoch: detailEpoch,
     read: (row: TranscriptRow, epoch: number, terminal: boolean) => readDetail('tool', row, epoch, terminal),
   };

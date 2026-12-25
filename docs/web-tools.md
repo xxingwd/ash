@@ -14,7 +14,7 @@
 
 同一条消息里相邻、已完成的多个 Read 是唯一按文件名点击的展示。名称和文件使用同一行 flex 换行：第一行放名称以及当前行放得下的文件，放不下的文件再换到下一行，并与第一个文件左对齐。名称保持在第一行，不相对整组垂直居中。每个成功文件跳到 Explorer，并带上请求的行号。单条路径不拆开，也不横向滚动。成功文件只打开，不展开详情。失败文件用危险色标出，点击该文件名展开整组输入和错误，不打开文件。“Read” 名称本身不可点击。
 
-其他所有工具都点击整个内容块，包括单个 Read、Write、Edit、Webfetch、Bash、Grep、Glob、Skill、Agent、MCP 和未知工具。
+其他所有工具都点击整个内容块，包括单个 Read、Write、Edit、Webfetch、Exec Command、Write Stdin、Grep、Glob、Skill、Agent、MCP 和未知工具。
 
 | 条件 | 动作 |
 | --- | --- |
@@ -36,7 +36,6 @@
 | `edit` | 文件路径。成功且有实际统计时追加增删行数，如 `src/main.rs · +3 −1` | `ash-tools/src/edit.rs` |
 | `glob` | 匹配模式、搜索路径 | `ash-tools/src/glob.rs` |
 | `grep` | 正则、搜索路径、文件过滤模式。当前目录可以省略，正则 `.` 原样保留 | `ash-tools/src/grep.rs` |
-| `bash` | 命令文本 | `ash-tools/src/bash.rs` |
 | `webfetch` | 请求 URL | `ash-tools/src/webfetch.rs` |
 | `skill` | 技能名 | `ash-agent/src/skill.rs` |
 | `mcp_search` | 搜索词。空查询只显示工具名 | `ash-agent/src/mcp_discovery.rs` |
@@ -47,8 +46,8 @@
 | `query_workspace_agents` | 工作区 ID | `ash-app/src/host_tools.rs` |
 | `start_background_task` | 注册的作业名 | `ash-app/src/host_tools.rs` |
 | `list_agents`、`list_workspaces` | 只显示工具名 | `ash-app/src/host_tools.rs` |
-| `terminal_exec` | 发送给终端的命令，关闭时显示“关闭 · 终端 ID” | `ash-app/src/agent_terminal.rs` |
-| `terminal_list` | 只显示工具名 | `ash-app/src/agent_terminal.rs` |
+| `exec_command` | 本次命令文本 | `ash-app/src/agent_terminal.rs` |
+| `write_stdin` | 轮询、输入或关闭及命令会话 ID，不在标题中展示输入内容 | `ash-app/src/agent_terminal.rs` |
 
 多项摘要用 ` · ` 连接，最多显示 160 个字符。未定义专用预览的扩展使用 `ToolPreview::generic`。文件和网页的打开目标取自成功操作返回的资源凭据，摘要仅用于显示。
 

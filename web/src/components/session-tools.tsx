@@ -1,12 +1,13 @@
 import { createSignal, onCleanup, Show } from 'solid-js';
 import type { bindSession } from '../session-client';
 import type { TranscriptRow } from '../session-state';
+import { createCommandPreview, yieldedCommand } from '../command-preview';
 import { createDetail } from '../session-detail';
 import { displayToolName, toolDescription, toolResourceText } from '../tool-display';
 import { editsOf, inspect } from '../inspector';
 import { useWorkspace } from '../workspace-context';
 import { Spinner } from './icon';
-import { ProcessDisclosure } from './process-disclosure';
+import { ProcessDisclosure, ProcessLabel } from './process-disclosure';
 import { ReadError } from './step';
 import { ToolResourceAction, ToolSection } from './tool-call';
 import { ToolRow } from './tool-row';
@@ -97,6 +98,14 @@ export function ToolCall(props: {
         return '工具结果未知';
     }
   };
+  const preview = createCommandPreview(() => {
+    if (!open() || props.reader.epoch() === undefined) return;
+    const current = item();
+    if (current.name !== 'exec_command' && current.name !== 'write_stdin') return;
+    const active = current.phase === 'running';
+    if (!active && (current.phase !== 'finished' || !yieldedCommand(output()))) return;
+    return { session: props.reader.sessionId, item: props.row.id, active };
+  });
   return (
     <div data-item={props.row.id}>
       <ProcessDisclosure
@@ -131,6 +140,15 @@ export function ToolCall(props: {
           </ToolRow>
         )}
       >
+        <Show when={item().parent_tool_id}>
+          {(id) => (
+            <Show when={props.reader.parent(id())} fallback={<ProcessLabel>父调用尚未加载</ProcessLabel>}>
+              {(parent) => (
+                <ToolRow name={`来自 ${displayToolName(parent().name)}`} description={parent().preview} />
+              )}
+            </Show>
+          )}
+        </Show>
         <Show when={detail.loading()}>
           <Spinner />
         </Show>
@@ -138,7 +156,9 @@ export function ToolCall(props: {
         <Show when={input() !== undefined}>
           <ToolSection kind="input" text={JSON.stringify(input(), null, 2)} />
         </Show>
-        <Show when={output() !== undefined}>
+        <ReadError text={preview.error()} retry={preview.retry} />
+        <Show when={preview.text()}>{(text) => <ToolSection kind="output" text={text()} />}</Show>
+        <Show when={output() !== undefined && !preview.text()}>
           <ToolSection kind="output" text={output()!} />
         </Show>
       </ProcessDisclosure>

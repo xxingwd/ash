@@ -146,7 +146,11 @@ async fn manual_compaction_includes_extension_schemas_in_candidate_admission() {
             }]
         ));
         assert_eq!(runner.state.context, original);
-        assert!(runner.state.capabilities.definitions().is_empty());
+        assert!(runner
+            .state
+            .capabilities
+            .definitions(Caller::Model)
+            .is_empty());
         assert!(Arc::ptr_eq(
             runner.state.compaction.as_ref().unwrap(),
             &original_plan
@@ -214,14 +218,20 @@ async fn manual_compaction_refreshes_dynamic_sections_but_keeps_fixed_definition
         runner.state.context.system(),
         Some(candidate_system.as_str())
     );
-    assert_eq!(runner.state.capabilities.definitions().len(), 1);
+    assert_eq!(
+        runner.state.capabilities.definitions(Caller::Model).len(),
+        1
+    );
     assert!(old.system().unwrap().contains("frozen instructions"));
     let requests = model.prepared.lock().unwrap();
     let candidate = requests
         .iter()
         .find(|request| request.context.summary().is_some())
         .unwrap();
-    assert_eq!(candidate.tools, runner.state.capabilities.definitions());
+    assert_eq!(
+        candidate.tools,
+        runner.state.capabilities.definitions(Caller::Model)
+    );
     assert_eq!(candidate.system.as_deref(), Some(candidate_system.as_str()));
     assert_eq!(
         model.started.load(Ordering::SeqCst),
@@ -258,7 +268,11 @@ async fn rejected_manual_compaction_does_not_install_prepared_tools_or_context()
         Err(AshError::App(AppError::StorageUnavailable))
     ));
     assert_eq!(runner.state.context, original);
-    assert!(runner.state.capabilities.definitions().is_empty());
+    assert!(runner
+        .state
+        .capabilities
+        .definitions(Caller::Model)
+        .is_empty());
     assert_eq!(model.started.load(Ordering::SeqCst), 1);
 }
 
@@ -303,7 +317,11 @@ async fn compaction_cannot_adopt_a_changed_fixed_core_or_profile_definition() {
             "fixed definition failure must not confirm candidate parts"
         );
         assert_eq!(runner.state.context, original);
-        assert!(runner.state.capabilities.definitions().is_empty());
+        assert!(runner
+            .state
+            .capabilities
+            .definitions(Caller::Model)
+            .is_empty());
         assert_eq!(model.started.load(Ordering::SeqCst), 0);
     }
 }
@@ -352,7 +370,11 @@ async fn failed_post_summary_observation_keeps_the_confirmed_context_tools_and_p
         }]
     ));
     assert_eq!(runner.state.context, original);
-    assert!(runner.state.capabilities.definitions().is_empty());
+    assert!(runner
+        .state
+        .capabilities
+        .definitions(Caller::Model)
+        .is_empty());
     assert!(Arc::ptr_eq(
         runner.state.compaction.as_ref().unwrap(),
         &plan

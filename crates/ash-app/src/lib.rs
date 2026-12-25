@@ -1,5 +1,7 @@
 #[cfg(target_os = "linux")]
 mod agent_terminal;
+#[cfg(target_os = "linux")]
+pub use agent_terminal::CommandPreview;
 mod app;
 mod bots;
 
@@ -38,6 +40,7 @@ pub use config::AppConfig;
 pub use domain::*;
 pub use host_tools::HostTools;
 
+pub use ash_agent::ToolMode;
 pub use harness::Harness;
 pub use models::{
     Config as ModelConfiguration, Model as ModelDefinition, ModelDefaults, ModelList, ModelOption,

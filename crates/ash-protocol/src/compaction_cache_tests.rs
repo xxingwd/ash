@@ -242,6 +242,7 @@ fn compaction_prefix_cache_comparison() {
     request.tools.push(ToolDefinition {
         name: "tool".into(),
         description: "Return inspection logs".into(),
+        output_schema: None,
         parameters_schema: json!({"type": "object", "properties": {}}),
     });
     let mut original = ModelContext::default();

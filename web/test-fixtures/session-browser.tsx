@@ -90,6 +90,7 @@ const send = () =>
 Object.assign(window, {
   fixture: {
     connect,
+    loadOlder: () => selected()!.session.loadOlder((apply) => apply()),
     panel: () => workspace.find(workspace.active())?.spec,
     send,
     sendText,

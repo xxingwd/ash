@@ -191,7 +191,6 @@ async fn fixture(home: &Path) {
         "grep",
         "edit",
         "write",
-        "bash",
         "webfetch",
         "skill",
         "spawn_agent",
@@ -209,7 +208,9 @@ async fn fixture(home: &Path) {
     for name in crate::agent_terminal::NAMES {
         assert!(has_tool(first, name), "missing {name}");
     }
-    assert!(!has_tool(first, "terminal_close"));
+    for retired in ["bash", "terminal_exec", "terminal_list", "terminal_close"] {
+        assert!(!has_tool(first, retired));
+    }
     assert!(has_tool(first, "mcp_search") && has_tool(first, "mcp_call"));
     assert!(tool_result(after_skill, "skill-call").contains(SKILL_RESULT));
     assert!(tool_result(after_search, "search-call").contains(MCP_TOOL));

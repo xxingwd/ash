@@ -41,11 +41,15 @@ export function InputLead(props: {
 }) {
   const sessionId = () => agentSourceSessionId(props.source);
   const label = () =>
-    props.source?.kind === 'scheduled_task'
-      ? '定时任务'
-      : props.source?.kind === 'user' && props.mode === 'steer'
-        ? '补充'
-        : null;
+    props.source?.kind === 'script'
+      ? '脚本'
+      : props.source?.kind === 'command_finished'
+        ? '命令结束'
+        : props.source?.kind === 'scheduled_task'
+          ? '定时任务'
+          : props.source?.kind === 'user' && props.mode === 'steer'
+            ? '补充'
+            : null;
   return (
     <Show
       when={sessionId()}

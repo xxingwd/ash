@@ -19,7 +19,11 @@ pub fn validate_part_update(previous: &Part, next: &Part, ended: bool) -> Result
         (None, None) => true,
         _ => false,
     };
-    if !same_kind || !next.is_valid() || (ended && previous.body != next.body) {
+    if previous.parent_tool_id != next.parent_tool_id
+        || !same_kind
+        || !next.is_valid()
+        || (ended && previous.body != next.body)
+    {
         return Err(AppError::Conflict);
     }
     if let PartBody::Output(ash_core::ItemBody::Tool {
@@ -97,6 +101,7 @@ mod tests {
             },
         ] {
             let replacement = Part {
+                parent_tool_id: None,
                 id: text.id,
                 body: PartBody::Output(body),
                 provider: None,

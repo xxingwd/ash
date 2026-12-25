@@ -1,4 +1,3 @@
-mod bash;
 mod edit;
 mod glob;
 mod grep;
@@ -28,7 +27,6 @@ pub fn tools(working_dir: impl Into<PathBuf>) -> Result<Vec<Arc<dyn Tool>>, Tool
         read::tool(Arc::clone(&workspace))?,
         glob::tool(Arc::clone(&workspace))?,
         grep::tool(Arc::clone(&workspace))?,
-        bash::tool(Arc::clone(&workspace))?,
         edit::tool(Arc::clone(&workspace))?,
         write::tool(Arc::clone(&workspace))?,
         webfetch::tool()?,
@@ -58,10 +56,7 @@ mod tests {
             .map(|tool| tool.name().to_string())
             .collect::<Vec<_>>();
 
-        assert_eq!(
-            names,
-            ["read", "glob", "grep", "bash", "edit", "write", "webfetch"]
-        );
+        assert_eq!(names, ["read", "glob", "grep", "edit", "write", "webfetch"]);
     }
 
     #[test]
@@ -89,11 +84,6 @@ mod tests {
                 ". · *.rs",
             ),
             (
-                "bash",
-                json!({"command":"cargo test","cwd":"/tmp","timeout":9}),
-                "cargo test",
-            ),
-            (
                 "webfetch",
                 json!({"url":"https://example.org","timeout":8}),
                 "https://example.org",
@@ -114,16 +104,12 @@ mod tests {
 
         assert_eq!(
             property_names(&definitions["read"]),
-            ["limit", "offset", "path"]
+            ["end_byte", "limit", "offset", "path", "start_byte"]
         );
         assert_eq!(property_names(&definitions["glob"]), ["path", "pattern"]);
         assert_eq!(
             property_names(&definitions["grep"]),
             ["include", "path", "pattern"]
-        );
-        assert_eq!(
-            property_names(&definitions["bash"]),
-            ["command", "cwd", "timeout"]
         );
         assert_eq!(property_names(&definitions["edit"]), ["edits", "path"]);
         assert_eq!(property_names(&definitions["write"]), ["content", "path"]);
@@ -131,7 +117,6 @@ mod tests {
         assert_eq!(required_names(&definitions["read"]), ["path"]);
         assert_eq!(required_names(&definitions["glob"]), ["pattern"]);
         assert_eq!(required_names(&definitions["grep"]), ["pattern"]);
-        assert_eq!(required_names(&definitions["bash"]), ["command"]);
         assert_eq!(required_names(&definitions["edit"]), ["edits", "path"]);
         assert_eq!(required_names(&definitions["write"]), ["content", "path"]);
         assert_eq!(required_names(&definitions["webfetch"]), ["url"]);
@@ -156,14 +141,6 @@ mod tests {
             definitions["grep"].parameters_schema["properties"]["path"]["description"],
             "File or directory to search. Defaults to the current directory."
         );
-        assert_eq!(
-            definitions["bash"].parameters_schema["properties"]["cwd"]["description"],
-            "Directory to run in. Defaults to the current directory."
-        );
-        assert!(definitions["bash"]
-            .description
-            .contains("Each call starts in the current directory."));
-        assert!(!definitions["bash"].description.contains("`cd`"));
 
         let edit_schema = &definitions["edit"].parameters_schema;
         assert!(edit_schema.get("$defs").is_none());

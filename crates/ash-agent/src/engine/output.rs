@@ -6,6 +6,13 @@ pub(crate) fn limit_tool_result(
 ) -> Result<ToolOutput, ToolError> {
     match result {
         Ok(mut output) => {
+            if output.format == ash_core::ToolOutputFormat::Json
+                && (output.text.len() > MAX_AGENT_OUTPUT_BYTES || !output.attachments.is_empty())
+            {
+                return Err(ToolError::Execution(
+                    "structured output must fit the text budget and contain no attachments".into(),
+                ));
+            }
             limit_tool_text(&mut output);
             Ok(output)
         }

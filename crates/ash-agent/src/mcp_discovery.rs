@@ -119,6 +119,7 @@ pub(crate) fn call_definition() -> Result<ToolDefinition, ToolError> {
     Ok(ToolDefinition {
         name: CALL.into(),
         description: CALL_DESCRIPTION.into(),
+        output_schema: None,
         parameters_schema: serde_json::to_value(schema).map_err(|error| {
             ToolError::Execution(format!(
                 "cannot serialize schema for tool '{CALL}': {error}"
@@ -170,6 +171,7 @@ mod tests {
         insta::assert_json_snapshot!(SearchResult::Schemas {
             tools: vec![ToolDefinition {
                 name: "remote".into(), description: "Remote tool".into(),
+                output_schema: None,
                 parameters_schema: serde_json::json!({"type":"object"}),
             }],
         }, @r#"

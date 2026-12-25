@@ -121,6 +121,32 @@ CREATE TABLE items (
             AND json_type(response_budget) IS 'object'
         )
     ),
+    CHECK (kind <> 'tool' OR visibility <> 'public' OR (
+        json_type(body,'$.member.background') IS NOT NULL
+        AND json_type(body,'$.member.background') IN ('true','false')
+        AND (json_extract(body,'$.member.background')=0 OR json_type(body,'$.member.parent_tool_id') IS 'text')
+        AND json_type(body,'$.member.parent_tool_id') IS NOT NULL
+        AND json_type(body,'$.member.parent_tool_id') IN ('null','text')
+        AND json_type(preview,'$.parent_tool_id') IS json_type(body,'$.member.parent_tool_id')
+        AND json_extract(body,'$.member.parent_tool_id') IS json_extract(preview,'$.parent_tool_id')
+    )),
+    CHECK (CASE
+        WHEN kind <> 'message' THEN 1
+        WHEN NOT json_valid(body) THEN 0
+        WHEN json_extract(body,'$.source') IS 'script' THEN
+            visibility='public' AND provider IS NULL AND json_valid(preview) IS 1
+            AND json_extract(preview,'$.source') IS 'script'
+            AND json_type(body,'$.parent_tool_id') IS 'text'
+            AND json_extract(preview,'$.parent_tool_id') IS json_extract(body,'$.parent_tool_id')
+        WHEN json_extract(body,'$.source') IS NOT 'command_finished' THEN 1
+        WHEN json_valid(preview) IS NOT 1 THEN 0
+        ELSE visibility='public' AND provider IS NULL
+            AND json_extract(preview,'$.source') IS 'command_finished'
+            AND json_type(body,'$.command_id') IS 'text'
+            AND json_extract(preview,'$.command_id') IS json_extract(body,'$.command_id')
+            AND json_array_length(body,'$.content') IS 1
+            AND json_extract(body,'$.content[0].kind') IS 'text'
+    END),
     CHECK (kind <> 'context' OR
         (visibility = 'private' AND preview IS NULL) OR
         (visibility = 'public' AND json_array_length(preview) > 0)),

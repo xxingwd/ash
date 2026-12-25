@@ -33,7 +33,7 @@ Ash 不预装 Skill。用户自行安装的技能与 AGENTS.md 使用相同的�
 ---
 name: example-workflow
 description: Explain when this workflow should be loaded.
-tools: [read, bash]
+tools: [read, exec_command, write_stdin]
 ---
 # Example workflow
 

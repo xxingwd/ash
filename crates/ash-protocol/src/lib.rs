@@ -436,6 +436,7 @@ mod tests {
         request.tools = vec![ToolDefinition {
             name: "mcp__server__tool".into(),
             description: "full schema".into(),
+            output_schema: Some(json!({"type": "string", "title": "SCRIPT_ONLY_RESULT"})),
             parameters_schema: schema.clone(),
         }];
         for (body, tool_schema) in [
@@ -456,6 +457,7 @@ mod tests {
             },
         ] {
             assert_eq!(tool_schema, schema);
+            assert!(!body["tools"].to_string().contains("SCRIPT_ONLY_RESULT"));
             let system = body
                 .get("system")
                 .or_else(|| body.get("instructions"))
@@ -492,6 +494,7 @@ mod tests {
         let definition = ash_core::ToolDefinition {
             name: "mcp__server__tool".into(),
             description: "canonical tool schema".into(),
+            output_schema: None,
             parameters_schema: json!({
                 "$schema": "https://json-schema.org/draft/2020-12/schema",
                 "title": "CanonicalArguments",

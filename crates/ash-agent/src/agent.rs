@@ -15,9 +15,19 @@ pub struct AgentConfig {
 
 pub const DEFAULT_MAX_CONTEXT_TOKENS: usize = 1_000_000;
 
+/// Process-local exposure policy. The profile still selects every underlying tool.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ToolMode {
+    #[default]
+    Direct,
+    CodeMode,
+    CodeModeOnly,
+}
+
 /// Fixed definition assembled for an execution. Mutable capabilities belong to Runner.
 #[derive(Clone)]
 pub struct Agent {
+    pub(crate) tool_mode: ToolMode,
     pub(crate) catalog: Vec<Arc<dyn Tool>>,
     pub(crate) extensions: Vec<Arc<dyn ash_core::Extension>>,
     pub(crate) config: AgentConfig,
@@ -46,11 +56,18 @@ impl Agent {
     pub fn from_config(config: AgentConfig, tools: Vec<Arc<dyn Tool>>) -> Self {
         Self {
             catalog: tools,
+            tool_mode: ToolMode::Direct,
             extensions: Vec::new(),
             config,
             prompt_context: None,
             max_context_tokens: DEFAULT_MAX_CONTEXT_TOKENS,
         }
+    }
+
+    #[must_use]
+    pub fn with_tool_mode(mut self, mode: ToolMode) -> Self {
+        self.tool_mode = mode;
+        self
     }
 
     /// Set the working environment. Context sources are assembled with `with_extensions`.
@@ -142,6 +159,7 @@ impl Agent {
 
 #[cfg(test)]
 mod tests {
+    use crate::capabilities::Caller;
     use ash_core::define_tool;
 
     use super::*;
@@ -326,9 +344,9 @@ mod tests {
             }],
             ..Default::default()
         };
-        let definitions = capabilities.definitions();
+        let definitions = capabilities.definitions(Caller::Model);
         capabilities.validate_output(&agent, &output).unwrap();
-        assert_eq!(capabilities.definitions(), definitions);
+        assert_eq!(capabilities.definitions(Caller::Model), definitions);
 
         let ash_core::ToolEffect::SkillLoaded { tools, .. } = &mut output.effects[0];
         tools.push("missing".into());
@@ -340,7 +358,7 @@ mod tests {
                 .unwrap_err()
                 .to_string()
         );
-        assert_eq!(capabilities.definitions(), definitions);
+        assert_eq!(capabilities.definitions(Caller::Model), definitions);
 
         let ash_core::ToolEffect::SkillLoaded { tools, .. } = &mut output.effects[0];
         tools.pop();

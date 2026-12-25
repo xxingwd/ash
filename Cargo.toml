@@ -4,6 +4,7 @@ members = [
     "crates/ash-core",
     "crates/ash-protocol",
     "crates/ash-tools",
+    "crates/ash-code-mode",
     "crates/ash-agent",
     "crates/ash-cli",
     "crates/ash-app",
@@ -21,6 +22,7 @@ ash-app = { path = "crates/ash-app" }
 ash-core = { path = "crates/ash-core" }
 ash-protocol = { path = "crates/ash-protocol" }
 ash-tools = { path = "crates/ash-tools" }
+ash-code-mode = { path = "crates/ash-code-mode" }
 ash-agent = { path = "crates/ash-agent" }
 ash-web = { path = "crates/ash-web" }
 

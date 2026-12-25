@@ -4,8 +4,9 @@ use ash_app::{App, AppConfig};
 use std::sync::Arc;
 use tokio::io::AsyncBufReadExt;
 
-pub async fn run(command: Command, config: AppConfig) -> Result<()> {
-    let app = Arc::new(App::load(config).await?);
+pub async fn run(command: Command, config: AppConfig, mode: ash_app::ToolMode) -> Result<()> {
+    let harness = ash_app::Harness::default().with_tool_mode(mode);
+    let app = Arc::new(App::load_with_harness(config, harness).await?);
     let result = async {
         match command {
             Command::Web { host, port } => {

@@ -629,6 +629,12 @@ struct StoredInput {
 // Only model requests need a sender label. Receipts and public Items retain the original content.
 fn sender_label(source: InputSource) -> Option<Content> {
     Some(Content::Text(match source {
+        InputSource::Script { parent_tool_id } => {
+            format!("[script parent_tool_id={parent_tool_id}]")
+        }
+        InputSource::CommandFinished { command_id } => {
+            format!("[command_finished session_id={command_id}]")
+        }
         InputSource::Agent { source } => format!("[agent session_id={}]", source.session_id),
         InputSource::AgentFinished { report } => format!(
             "[agent_finished session_id={} execution_id={}]",
@@ -703,6 +709,7 @@ impl Projection {
 }
 
 struct Exchange {
+    scripts: HashSet<ItemId>,
     owner: BranchId,
     execution: Uuid,
     consumed: Position,
@@ -713,6 +720,8 @@ struct Exchange {
     batch: Option<ReplayBatch>,
 }
 struct ReplayBatch {
+    background: bool,
+    direct: HashSet<ItemId>,
     count: usize,
     ids: HashSet<ToolCallId>,
 }
@@ -886,6 +895,47 @@ impl Projection {
 
     fn tool(&mut self, c: &Connection, owner: BranchId, row: &rusqlite::Row<'_>) -> Result<()> {
         let (member, mut call, bytes) = super::tool::replay_call(row, 3)?;
+        let exchange = self
+            .exchange
+            .as_mut()
+            .filter(|e| e.owner == owner)
+            .ok_or(AppError::Forbidden)?;
+        let batch = exchange.batch.get_or_insert_with(|| ReplayBatch {
+            background: member.background,
+            direct: HashSet::new(),
+            count: member.count,
+            ids: HashSet::new(),
+        });
+        if member.background != batch.background
+            || member.count != batch.count
+            || member.index != batch.ids.len()
+            || member.index >= batch.count
+            || !batch.ids.insert(call.id.clone())
+        {
+            return Err(AppError::Forbidden.into());
+        }
+        if member.background {
+            let parent = member.parent_tool_id.ok_or(AppError::Forbidden)?;
+            if !exchange.scripts.contains(&parent) {
+                return Err(AppError::Forbidden.into());
+            }
+            // Background batches have no provider response to close them.
+            if batch.ids.len() == batch.count {
+                exchange.batch = None;
+            }
+            return Ok(());
+        }
+        if let Some(parent) = member.parent_tool_id {
+            if !batch.direct.contains(&parent) {
+                return Err(AppError::Forbidden.into());
+            }
+            return Ok(());
+        }
+        let item = id(row, "id").map_err(db)?;
+        batch.direct.insert(item);
+        if call.name == ash_agent::engine::SCRIPT_NAME {
+            exchange.scripts.insert(item);
+        }
         self.add_bytes(bytes)?;
         let slots = row
             .get_ref("tool_attachments")
@@ -895,7 +945,6 @@ impl Projection {
             serde_json::from_str::<Vec<InputSlot>>(slots).map_err(|_| AppError::Forbidden)?;
         if !slots.is_empty() {
             let result = call.result.as_mut().map_err(|_| AppError::Forbidden)?;
-            let item = id(row, "id").map_err(db)?;
             result.attachments = load_slots(
                 c,
                 item,
@@ -904,22 +953,7 @@ impl Projection {
             )?;
             self.add_bytes(result.attachments.iter().map(content_payload).sum())?;
         }
-        let exchange = self
-            .exchange
-            .as_mut()
-            .filter(|e| e.owner == owner)
-            .ok_or(AppError::Forbidden)?;
-        let batch = exchange.batch.get_or_insert_with(|| ReplayBatch {
-            count: member.count,
-            ids: HashSet::new(),
-        });
-        if member.count != batch.count
-            || member.index != batch.ids.len()
-            || member.index >= batch.count
-            || !batch.ids.insert(call.id.clone())
-        {
-            return Err(AppError::Forbidden.into());
-        }
+        let exchange = self.exchange.as_mut().ok_or(AppError::Forbidden)?;
         exchange.output.push(Arc::new(ModelItem::ToolCall(call)));
         Ok(())
     }
@@ -937,6 +971,8 @@ impl Projection {
         match body {
             input @ (TextBody::User { .. }
             | TextBody::Agent { .. }
+            | TextBody::Script { .. }
+            | TextBody::CommandFinished { .. }
             | TextBody::AgentFinished { .. }
             | TextBody::ScheduledTask { .. }) => {
                 let (source, submission, slots) = input.into_input().ok_or(AppError::Forbidden)?;
@@ -1092,6 +1128,7 @@ impl Projection {
         }
         let response_start = output.len();
         self.exchange = Some(Exchange {
+            scripts: HashSet::new(),
             owner,
             execution,
             consumed: claimed,
@@ -1231,10 +1268,13 @@ fn ordered_replay_does_not_invent_a_response_end_at_a_fixed_cut() {
             .start_tool(
                 &mut c,
                 execution,
-                id(n),
-                ToolCallId::from_provider(format!("fixture-{n}")),
-                "add".into(),
-                "".into(),
+                crate::session::ToolStart {
+                    id: id(n),
+                    parent_tool_id: None,
+                    call_id: ToolCallId::from_provider(format!("fixture-{n}")),
+                    name: "add".into(),
+                    preview: "".into(),
+                },
             )
             .unwrap();
         owner

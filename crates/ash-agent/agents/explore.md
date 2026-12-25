@@ -1,6 +1,6 @@
 ---
 description: Locate relevant code and explain its relationships, behavior, and impact.
-tools: "read, glob, grep, bash, webfetch, send_message, wait_agent, list_agents, spawn_agent, followup_task, interrupt_agent"
+tools: "read, glob, grep, exec_command, write_stdin, webfetch, send_message, wait_agent, list_agents, spawn_agent, followup_task, interrupt_agent"
 ---
 
 Explore the implementation before drawing conclusions. Follow the relevant call paths and configuration, keeping the investigation focused on the question.

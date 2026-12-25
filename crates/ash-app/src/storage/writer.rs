@@ -72,6 +72,7 @@ pub(super) struct Sessions {
     pub(super) changes: BTreeMap<SessionId, Arc<SessionSummary>>,
     pub(super) member_roots: BTreeSet<SessionId>,
     recent: HashMap<SessionId, Arc<[TaskSummary]>>,
+    scripts: HashMap<SessionId, (ash_core::BranchId, ash_agent::engine::ScriptStore)>,
     pub(super) route: Option<Arc<str>>,
 }
 
@@ -92,6 +93,11 @@ impl Sessions {
             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::hash_map::Entry::Vacant(entry) => {
                 let mut owner = load()?;
+                if let Some((branch, store)) = self.scripts.remove(&scope.session_id) {
+                    if branch == scope.branch_id {
+                        owner.script_store = store;
+                    }
+                }
                 if let Some(tasks) = self.recent.remove(&scope.session_id) {
                     owner.publication.restore_tasks(tasks);
                 }
@@ -128,6 +134,7 @@ impl Sessions {
     }
 
     pub(super) fn remove(&mut self, id: &SessionId) -> Option<SessionOwner> {
+        self.scripts.remove(id);
         self.recent.remove(id);
         self.active.remove(id)
     }
@@ -140,6 +147,15 @@ impl Sessions {
             owner.publication.flush_detail();
             if owner.publication.retain_live() {
                 return true;
+            }
+            if !owner.script_store.is_empty() {
+                self.scripts.insert(
+                    id,
+                    (
+                        owner.publication.scope().branch_id,
+                        owner.script_store.clone(),
+                    ),
+                );
             }
             let tasks = owner.publication.tasks();
             if !tasks.is_empty() {

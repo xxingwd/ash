@@ -26,6 +26,8 @@ export type AgentFinishedSource = {
 type InputMessage = {
   source:
     | { kind: 'user' }
+    | { kind: 'script'; parent_tool_id: string }
+    | { kind: 'command_finished'; command_id: string }
     | { kind: 'scheduled_task'; schedule_id: string; scheduled_at: string }
     | AgentSource
     | AgentFinishedSource;
@@ -63,6 +65,7 @@ type ActiveToolPhase = 'preparing' | 'running';
 type EndPhase = 'finished' | 'failed' | 'cancelled';
 type Tool<Phase> = ItemKey & {
   kind: 'tool';
+  parent_tool_id?: string;
   call_id: string;
   name: string;
   phase: Phase;

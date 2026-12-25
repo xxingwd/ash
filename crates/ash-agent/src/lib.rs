@@ -14,7 +14,7 @@ mod profile;
 mod prompt;
 mod skill;
 
-pub use agent::{Agent, AgentConfig, DEFAULT_MAX_CONTEXT_TOKENS};
+pub use agent::{Agent, AgentConfig, ToolMode, DEFAULT_MAX_CONTEXT_TOKENS};
 pub use instructions::Instructions;
 pub use mcp::{McpManager, McpServerConfig};
 pub use profile::Profile;

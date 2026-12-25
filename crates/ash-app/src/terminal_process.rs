@@ -7,9 +7,12 @@ use rustix::{
     runtime::{exit_group, kernel_fork, Fork},
 };
 use std::{
-    io::{self, Read},
+    io::{self, Read, Write},
     net::Shutdown,
-    os::{fd::AsRawFd, unix::net::UnixStream},
+    os::{
+        fd::AsRawFd,
+        unix::{net::UnixStream, process::ExitStatusExt},
+    },
 };
 use tokio::process::{Child, Command};
 
@@ -40,8 +43,18 @@ impl TerminalProcess {
         })
     }
 
-    pub fn take_stdin(&mut self) -> Option<tokio::process::ChildStdin> {
-        self.supervisor.stdin.take()
+    // The supervisor still owns the unreaped PID when it delivers SIGINT.
+    pub fn interrupt(&self) -> io::Result<()> {
+        (&self.control).write_all(&[3])
+    }
+
+    // Read once, after wait(). The supervisor's own exit status only describes cleanup.
+    pub fn command_status(&self) -> io::Result<std::process::ExitStatus> {
+        let mut status = [0; 4];
+        (&self.control).read_exact(&mut status)?;
+        Ok(std::process::ExitStatus::from_raw(i32::from_ne_bytes(
+            status,
+        )))
     }
 
     pub async fn wait(&mut self) -> io::Result<()> {
@@ -121,7 +134,11 @@ fn supervise(control: &UnixStream, pty: bool) -> io::Result<()> {
                 if ready {
                     let bytes = shell.as_raw_pid().to_ne_bytes();
                     if libc::write(0, bytes.as_ptr().cast(), bytes.len()) == 4 {
-                        watch(shell);
+                        if let Some(status) = watch(shell) {
+                            let bytes = status.to_ne_bytes();
+                            // The owner may already have dropped its endpoint.
+                            libc::write(0, bytes.as_ptr().cast(), bytes.len());
+                        }
                     }
                 }
                 let result = reap_tree(if ready { 2 } else { children.as_raw_fd() });
@@ -134,7 +151,7 @@ fn supervise(control: &UnixStream, pty: bool) -> io::Result<()> {
 // Include children created with a nonstandard clone exit signal.
 const ALL: WaitOptions = WaitOptions::from_bits_retain(libc::__WALL as u32);
 
-fn watch(shell: Pid) {
+fn watch(shell: Pid) -> Option<i32> {
     let mut fds = [0, 1].map(|fd| libc::pollfd {
         fd,
         events: libc::POLLIN,
@@ -145,16 +162,26 @@ fn watch(shell: Pid) {
         // SAFETY: these two descriptors and buffers are private to this
         // single-threaded monitor.
         unsafe {
-            if libc::poll(fds.as_mut_ptr(), 2, -1) < 0 || fds[0].revents != 0 {
-                return;
+            if libc::poll(fds.as_mut_ptr(), 2, -1) < 0 {
+                return None;
+            }
+            if fds[0].revents != 0 {
+                let mut byte = 0u8;
+                if libc::read(0, (&mut byte as *mut u8).cast(), 1) != 1 || byte != 3 {
+                    return None;
+                }
+                libc::kill(-shell.as_raw_pid(), libc::SIGINT);
+            }
+            if fds[1].revents == 0 {
+                continue;
             }
             if libc::read(1, event.as_mut_ptr().cast(), event.len()) <= 0 {
-                return;
+                return None;
             }
         }
-        while let Ok(Some((pid, _))) = wait(ALL | WaitOptions::NOHANG) {
+        while let Ok(Some((pid, status))) = wait(ALL | WaitOptions::NOHANG) {
             if pid == shell {
-                return;
+                return Some(status.as_raw());
             }
         }
     }

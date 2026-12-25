@@ -30,13 +30,13 @@ async fn non_tty_ssh_reuses_the_remote_shell_reports_disconnect_and_closes_the_l
     let fixture = Fixture::open().await;
     let owner = fixture.create_session().await;
     let start = format!(
-        "bash {}; printf 'local-connected-client-exited:%s\\n' \"$?\"",
+        "stty -echo; bash {}; printf 'local-connected-client-exited:%s\\n' \"$?\"",
         connect.display()
     );
     let opened = fixture
-        .exec(owner, json!({"command":start,"background":true}))
+        .exec(owner, json!({"cmd":start,"tty":true,"yield_time_ms":250}))
         .await;
-    let id = &opened["id"];
+    let id = &opened["session_id"];
     let establish = "remote_marker=kept; cd /; printf 'fixture-ready\\n'";
     observe(&fixture, owner, id, establish, "fixture-ready\n").await;
     let state = observe(
@@ -57,17 +57,19 @@ async fn non_tty_ssh_reuses_the_remote_shell_reports_disconnect_and_closes_the_l
     )
     .await;
 
-    fixture
-        .exec(owner, json!({"id":id,"command":start,"background":true}))
+    let opened = fixture
+        .exec(owner, json!({"cmd":start,"tty":true,"yield_time_ms":250}))
         .await;
+    let id = &opened["session_id"];
     observe(&fixture, owner, id, establish, "fixture-ready\n").await;
     let local_client: u32 = std::fs::read_to_string(directory.join("client.pid"))
         .unwrap()
         .trim()
         .parse()
         .unwrap();
-    fixture.exec(owner, json!({"id":id,"close":true})).await;
-    assert!(fixture.list(owner).await.as_array().unwrap().is_empty());
+    fixture
+        .write(owner, json!({"session_id":id,"close":true}))
+        .await;
     assert_reaped(opened["pid"].as_u64().unwrap());
     assert_reaped(local_client.into());
     fixture.app.shutdown().await.unwrap();
@@ -80,16 +82,19 @@ async fn observe(
     command: &str,
     expected: &str,
 ) -> Value {
-    let mut response = fixture
-        .exec(owner, json!({"id":id,"command":command}))
+    let response = fixture
+        .write(
+            owner,
+            json!({"session_id":id,"chars":format!("{command}\n"), "yield_time_ms":1000}),
+        )
         .await;
-    let mut output = String::new();
-    for _ in 0..10 {
-        output.push_str(response["stdout"].as_str().unwrap_or_default());
-        if output.contains(expected) {
-            return response;
-        }
-        response = fixture.exec(owner, json!({"id":id,"command":""})).await;
-    }
-    panic!("did not see {expected:?}: {output:?}, last response={response:?}");
+    assert!(
+        response["output"]
+            .as_str()
+            .unwrap()
+            .replace("\r\n", "\n")
+            .contains(expected),
+        "{response}"
+    );
+    response
 }

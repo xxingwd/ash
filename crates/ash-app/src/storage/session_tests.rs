@@ -1397,10 +1397,13 @@ fn ordered_response_rolls_back_all_interleaved_output_until_the_end_commits() {
         .start_tool(
             &mut c,
             execution,
-            tool,
-            ToolCallId::from_provider("ordered-tool"),
-            "add".into(),
-            "".into(),
+            crate::session::ToolStart {
+                id: tool,
+                parent_tool_id: None,
+                call_id: ToolCallId::from_provider("ordered-tool"),
+                name: "add".into(),
+                preview: "".into(),
+            },
         )
         .unwrap();
     owner

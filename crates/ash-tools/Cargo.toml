@@ -20,4 +20,4 @@ ignore = { workspace = true }
 regex = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
-rustix = { workspace = true, features = ["process", "fs"] }
+rustix = { workspace = true, features = ["fs"] }

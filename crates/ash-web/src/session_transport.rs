@@ -94,6 +94,12 @@ enum Source {
     User,
     Assistant,
     Agent(app::AgentReference),
+    Script {
+        parent_tool_id: ItemId,
+    },
+    CommandFinished {
+        command_id: ash_core::TerminalId,
+    },
     AgentFinished {
         session_id: SessionId,
         execution_id: app::ExecutionId,
@@ -109,6 +115,10 @@ impl From<app::InputSource> for Source {
     fn from(source: app::InputSource) -> Self {
         match source {
             app::InputSource::User => Self::User,
+            app::InputSource::Script { parent_tool_id } => Self::Script { parent_tool_id },
+            app::InputSource::CommandFinished { command_id } => {
+                Self::CommandFinished { command_id }
+            }
             app::InputSource::Agent { source } => Self::Agent(source),
             app::InputSource::AgentFinished { report } => Self::AgentFinished {
                 session_id: report.session_id,
@@ -186,6 +196,26 @@ impl<'a> Message<'a> {
             app::MessageSource::Agent { source, submission } => {
                 (Source::Agent(*source), Some(submission), None)
             }
+            app::MessageSource::Script {
+                parent_tool_id,
+                submission,
+            } => (
+                Source::Script {
+                    parent_tool_id: *parent_tool_id,
+                },
+                Some(submission),
+                None,
+            ),
+            app::MessageSource::CommandFinished {
+                command_id,
+                submission,
+            } => (
+                Source::CommandFinished {
+                    command_id: *command_id,
+                },
+                Some(submission),
+                None,
+            ),
             app::MessageSource::AgentFinished { report, submission } => (
                 Source::from(app::InputSource::AgentFinished { report: *report }),
                 Some(submission),
@@ -711,6 +741,8 @@ struct Tool<'a> {
     position: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     break_before: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parent_tool_id: Option<ItemId>,
     call_id: &'a ash_core::ToolCallId,
     name: &'a str,
     phase: ToolPhase,
@@ -725,6 +757,7 @@ impl<'a> Tool<'a> {
             id: item.id,
             position: item.position.to_string(),
             break_before: item.break_before.then_some(true),
+            parent_tool_id: item.parent_tool_id,
             call_id: &item.call_id,
             name: &item.name,
             phase,

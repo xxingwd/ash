@@ -8,8 +8,13 @@ impl App {
     /// Load configuration and start the native Item host in its data directory.
     /// The caller must authenticate operator access before exposing host capabilities remotely.
     pub async fn load(config: AppConfig) -> Result<Self, AshError> {
+        Self::load_with_harness(config, Harness::default()).await
+    }
+
+    /// Load configured models with process-local tool capabilities.
+    pub async fn load_with_harness(config: AppConfig, harness: Harness) -> Result<Self, AshError> {
         let models = load_models(&config).await?;
-        Self::open(config, models).await
+        Self::open_with_harness(config, models, harness).await
     }
 
     /// Start the native Item host with caller-provided model capabilities.
@@ -166,6 +171,9 @@ mod tests {
             47,
             48,
             49,
+            50,
+            51,
+            52,
             crate::SCHEMA_VERSION,
             crate::SCHEMA_VERSION + 1,
         ] {

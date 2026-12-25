@@ -55,10 +55,13 @@ fn live_compaction_replays_exact_provider_tailed_cut_and_its_copy() {
         .start_tool(
             &mut c,
             execution,
-            item(11),
-            ToolCallId::from_provider("exact-call"),
-            "add".into(),
-            "".into(),
+            crate::session::ToolStart {
+                id: item(11),
+                parent_tool_id: None,
+                call_id: ToolCallId::from_provider("exact-call"),
+                name: "add".into(),
+                preview: "".into(),
+            },
         )
         .unwrap();
     owner

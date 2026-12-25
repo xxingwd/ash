@@ -23,6 +23,10 @@ struct Cli {
     #[arg(long, global = true)]
     data_dir: Option<std::path::PathBuf>,
 
+    /// How models access tools (direct, code-mode, code-mode-only)
+    #[arg(long, global = true, default_value = "code-mode-only", value_parser = parse_tool_mode)]
+    tool_mode: ash_app::ToolMode,
+
     /// Skill to activate
     #[arg(short, long, global = true)]
     skill: Option<String>,
@@ -62,6 +66,16 @@ enum Command {
     },
 }
 
+fn parse_tool_mode(value: &str) -> Result<ash_app::ToolMode, &'static str> {
+    use ash_app::ToolMode;
+    match value {
+        "direct" => Ok(ToolMode::Direct),
+        "code-mode" => Ok(ToolMode::CodeMode),
+        "code-mode-only" => Ok(ToolMode::CodeModeOnly),
+        _ => Err("expected direct, code-mode or code-mode-only"),
+    }
+}
+
 impl Cli {
     fn validate(&self) -> Result<(), clap::Error> {
         if self.update && self.command.is_some() {
@@ -98,7 +112,7 @@ fn main() -> anyhow::Result<()> {
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
-        .block_on(modes::run(command, config))
+        .block_on(modes::run(command, config, cli.tool_mode))
 }
 
 fn updater() -> Result<Updater, cli_updater::Error> {
@@ -165,6 +179,36 @@ mod tests {
         ] {
             assert!(Cli::try_parse_from(args).unwrap().validate().is_err());
         }
+    }
+
+    #[test]
+    fn tool_mode_defaults_to_code_only_and_is_global() {
+        use ash_app::ToolMode;
+        for args in [vec!["ash", "web"], vec!["ash", "run", "test"]] {
+            assert_eq!(
+                Cli::try_parse_from(args).unwrap().tool_mode,
+                ToolMode::CodeModeOnly
+            );
+        }
+        assert_eq!(
+            Cli::try_parse_from(["ash", "web", "--tool-mode", "direct"])
+                .unwrap()
+                .tool_mode,
+            ToolMode::Direct
+        );
+        assert_eq!(
+            Cli::try_parse_from(["ash", "--tool-mode", "code-mode", "run", "test"])
+                .unwrap()
+                .tool_mode,
+            ToolMode::CodeMode
+        );
+        assert_eq!(
+            Cli::try_parse_from(["ash", "web", "--tool-mode", "code-mode-only"])
+                .unwrap()
+                .tool_mode,
+            ToolMode::CodeModeOnly
+        );
+        assert!(Cli::try_parse_from(["ash", "--tool-mode", "other"]).is_err());
     }
 
     #[test]

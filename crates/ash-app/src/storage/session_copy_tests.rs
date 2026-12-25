@@ -329,9 +329,9 @@ fn session_copy_remaps_provider_call_strings_and_keeps_recovered_reservations_pr
     let reservation = ItemId::from(Uuid::from_u128(112));
     let receipt = json!({"kind":"edit","path":"/trusted/file"}).to_string();
     let call = "call_1/任意文本";
-    let body = json!({"call_id":call,"name":"calculator","member":{"index":0,"count":1},"detail":{"input":{"call_id":call}, "result":{"kind":"output","text":"2"}}}).to_string();
+    let body = json!({"call_id":call,"name":"calculator","member":{"background":false,"index":0,"count":1,"parent_tool_id":null},"detail":{"input":{"call_id":call}, "result":{"kind":"output","text":"2"}}}).to_string();
     let preview =
-        json!({"call_id":call,"name":"calculator","preview":"2","phase":"finished"}).to_string();
+        json!({"call_id":call,"name":"calculator","parent_tool_id":null,"preview":"2","phase":"finished"}).to_string();
     let slots = json!([{"kind":"text","text":"first"},{"kind":"image","media_type":"image/png"}])
         .to_string();
     f.db.execute(

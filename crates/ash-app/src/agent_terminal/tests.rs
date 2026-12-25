@@ -1,8 +1,8 @@
 use super::*;
 use crate::{App, AppConfig, Models, SessionArchiveTarget};
 use ash_core::{
-    ItemId, ModelClient, ModelEvent, ModelRequest, ModelStream, PartId, ProjectId, ProtocolError,
-    StopReason, ToolCallId, TurnId,
+    ItemId, ModelClient, ModelEvent, ModelRequest, ModelStream, ProjectId, ProtocolError,
+    StopReason, ToolCallId,
 };
 use serde_json::{json, Value};
 use tokio::sync::Notify;
@@ -15,6 +15,8 @@ type ToolResult = Result<Value, String>;
 struct FixtureModel {
     results: Mutex<HashMap<ItemId, ToolResult>>,
     held: Notify,
+    notifications: Mutex<Vec<String>>,
+    notified: Notify,
     tools: Mutex<HashMap<ItemId, Vec<String>>>,
     launch_context: Mutex<Option<String>>,
 }
@@ -31,6 +33,20 @@ impl ModelClient for FixtureModel {
     fn stream(&self, request: ModelRequest) -> Result<ModelStream, ProtocolError> {
         let (input, items) = request.context.current().unwrap();
         let text = input.content.last().unwrap().display_text();
+        if input
+            .content
+            .first()
+            .unwrap()
+            .display_text()
+            .starts_with("[command_finished ")
+        {
+            self.notifications.lock().push(text.to_string());
+            self.notified.notify_one();
+            return Ok(Box::pin(futures::stream::iter([
+                Ok(ModelEvent::Text("received completion".into())),
+                Ok(ModelEvent::Stop(StopReason::EndTurn)),
+            ])));
+        }
         let request_data: Request = serde_json::from_str(&text).unwrap();
         self.tools.lock().insert(
             request_data.key,
@@ -97,28 +113,15 @@ struct Fixture {
 
 impl Fixture {
     async fn open() -> Self {
+        Self::with_mode(crate::ToolMode::Direct).await
+    }
+
+    async fn with_mode(mode: crate::ToolMode) -> Self {
         let temp = tempfile::tempdir().unwrap();
         let directory = temp.path().join("workspace");
         std::fs::create_dir_all(directory.join("subdir")).unwrap();
         let model = Arc::new(FixtureModel::default());
-        let models = Models::from_config(
-            serde_json::from_value(json!({"providers":{"test":{
-                "api_key":"test", "models":{"model":{"protocol":"openai","context_window":200000}}
-            }}}))
-            .unwrap(),
-        )
-        .unwrap()
-        .with_client("test/model", model.clone())
-        .unwrap();
-        let app = App::open(
-            AppConfig {
-                data_dir: temp.path().join("store"),
-                ..Default::default()
-            },
-            Arc::new(models),
-        )
-        .await
-        .unwrap();
+        let app = Self::host(temp.path(), model.clone(), mode).await;
         let project = app
             .create_project(directory.clone(), None)
             .await
@@ -131,6 +134,28 @@ impl Fixture {
             directory,
             _temp: temp,
         }
+    }
+
+    async fn host(root: &Path, model: Arc<FixtureModel>, mode: crate::ToolMode) -> App {
+        let models = Models::from_config(
+            serde_json::from_value(json!({"providers":{"test":{
+                "api_key":"test", "models":{"model":{"protocol":"openai","context_window":200000}}
+            }}}))
+            .unwrap(),
+        )
+        .unwrap()
+        .with_client("test/model", model.clone())
+        .unwrap();
+        App::open_with_harness(
+            AppConfig {
+                data_dir: root.join("store"),
+                ..Default::default()
+            },
+            Arc::new(models),
+            crate::Harness::default().with_tool_mode(mode),
+        )
+        .await
+        .unwrap()
     }
 
     async fn create_session(&self) -> SessionId {
@@ -187,13 +212,11 @@ impl Fixture {
     }
 
     async fn exec(&self, session: SessionId, args: Value) -> Value {
-        self.call(session, "terminal_exec", args).await.unwrap()
+        self.call(session, "exec_command", args).await.unwrap()
     }
 
-    async fn list(&self, session: SessionId) -> Value {
-        self.call(session, "terminal_list", json!({}))
-            .await
-            .unwrap()
+    async fn write(&self, session: SessionId, args: Value) -> Value {
+        self.call(session, "write_stdin", args).await.unwrap()
     }
 }
 
@@ -223,12 +246,14 @@ async fn history_preserves_commands_and_confirmed_edit_counts() {
     let shell = fixture
         .exec(
             owner,
-            json!({"command":"pwd","cwd":"subdir","background":true}),
+            json!({"cmd":"pwd; sleep 30","cwd":"subdir","yield_time_ms":250}),
         )
         .await;
-    fixture.list(owner).await;
     fixture
-        .exec(owner, json!({"id":shell["id"],"close":true}))
+        .write(
+            owner,
+            json!({"session_id":shell["session_id"],"close":true}),
+        )
         .await;
     let page = fixture
         .app
@@ -247,9 +272,8 @@ async fn history_preserves_commands_and_confirmed_edit_counts() {
         [
             "a.txt:1–2",
             "a.txt · +2 −1",
-            "pwd",
-            "",
-            &format!("关闭 · {}", shell["id"].as_str().unwrap())
+            "pwd; sleep 30",
+            &format!("关闭 · {}", shell["session_id"].as_str().unwrap())
         ]
     );
     fixture.app.shutdown().await.unwrap();
@@ -261,58 +285,71 @@ async fn first_model_request_reports_the_executable_used_for_new_sessions() {
     let owner = fixture.create_session().await;
     let shell = crate::config::terminal_shell("ASH_AGENT_TERMINAL_SHELL").unwrap();
     let opened = fixture
-        .exec(owner, json!({"command":"printf '%s\\n' \"$0\""}))
+        .exec(owner, json!({"cmd":"printf '%s\\n' \"$0\""}))
         .await;
     let context = fixture.model.launch_context.lock().take().unwrap();
-    assert!(
-        context.contains(&format!("New terminal_exec sessions launch {shell:?}.")),
-        "{context}"
-    );
-    assert_eq!(
-        context.contains("Use Bash syntax."),
-        shell.file_name().is_some_and(|name| name == "bash")
-    );
-    assert_eq!(opened["stdout"], format!("{}\n", shell.display()));
-    assert_eq!(opened["launch_shell"], shell.to_str().unwrap());
-    assert_eq!(
-        fixture.list(owner).await[0]["launch_shell"],
-        opened["launch_shell"]
-    );
+    assert!(context.contains(&format!("{shell:?}")));
+    assert_eq!(opened["output"], format!("{}\n", shell.display()));
     fixture.app.shutdown().await.unwrap();
 }
 
 #[tokio::test]
-async fn bash_state_persists_across_turns_but_not_across_terminal_ids() {
+async fn shell_and_login_overrides_are_scoped_to_one_command() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = Fixture::open().await;
+    let owner = fixture.create_session().await;
+    let shell = fixture.directory.join("shell with spaces");
+    std::fs::write(&shell, "#!/bin/sh\nprintf '%s|%s' \"$1\" \"$2\"\n").unwrap();
+    std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o700)).unwrap();
+    for (login, flag) in [(true, "-lc"), (false, "-c")] {
+        let result = fixture
+            .exec(
+                owner,
+                json!({
+                    "shell":shell, "login":login, "cmd":"echo $HOME"
+                }),
+            )
+            .await;
+        assert_eq!(result["output"], format!("{flag}|echo $HOME"));
+    }
+    let error = fixture
+        .call(
+            owner,
+            "exec_command",
+            json!({
+                "shell":"./shell with spaces", "cmd":"echo ignored"
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(error.contains("absolute executable path"));
+    let result = fixture.exec(owner, json!({"cmd":"printf default"})).await;
+    assert_eq!(result["output"], "default");
+    fixture.app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn independent_shells_merge_streams_and_report_real_status() {
     let fixture = Fixture::open().await;
     let owner = fixture.create_session().await;
     let first = fixture
         .exec(
             owner,
-            json!({"command":"cd subdir; answer=kept", "background":true}),
+            json!({"cmd":"cd subdir\nprintf a; printf b >&2; printf c; exit 7"}),
         )
         .await;
-    let reused = fixture
-        .exec(
-            owner,
-            json!({"id":first["id"],"command":"pwd; printf '%s\\n' \"$answer\"; [[ -n $BASH_VERSION ]] && printf bash"}),
-        )
+    assert_eq!(first["output"], "abc");
+    assert_eq!(first["exit_code"], 7);
+    assert!(first.get("session_id").is_none());
+    let next = fixture
+        .exec(owner, json!({"cmd":"pwd; read line || printf eof"}))
         .await;
-    assert_eq!(reused["pid"], first["pid"]);
     assert_eq!(
-        reused["stdout"],
-        format!("{}/subdir\nkept\nbash", fixture.directory.display())
+        next["output"],
+        format!("{}\neof", fixture.directory.display())
     );
-    let second = fixture
-        .exec(
-            owner,
-            json!({"command":"pwd; printf '%s\\n' \"${answer-unset}\""}),
-        )
-        .await;
-    assert_ne!(second["id"], first["id"]);
-    assert_eq!(
-        second["stdout"],
-        format!("{}\nunset\n", fixture.directory.display())
-    );
+    let died = fixture.exec(owner, json!({"cmd":"kill -TERM $$"})).await;
+    assert_eq!(died["signal"], 15);
     fixture.app.shutdown().await.unwrap();
 }
 
@@ -331,9 +368,9 @@ async fn new_sessions_resolve_cwd_with_the_bash_rules() {
         ("linked", fixture._temp.path().to_owned()),
     ] {
         let started = fixture
-            .exec(owner, json!({"command":"pwd; exit", "cwd":cwd}))
+            .exec(owner, json!({"cmd":"pwd; exit", "cwd":cwd}))
             .await;
-        assert_eq!(started["stdout"], format!("{}\n", expected.display()));
+        assert_eq!(started["output"], format!("{}\n", expected.display()));
     }
     fixture.app.shutdown().await.unwrap();
 }
@@ -348,141 +385,107 @@ async fn invalid_cwd_does_not_start_a_session() {
         ("missing", "cannot access working directory"),
     ] {
         let error = fixture
-            .call(owner, "terminal_exec", json!({"command":":", "cwd":cwd}))
+            .call(owner, "exec_command", json!({"cmd":":", "cwd":cwd}))
             .await
             .unwrap_err();
         assert!(error.contains(message), "{error}");
     }
-    assert_eq!(fixture.list(owner).await, json!([]));
     fixture.app.shutdown().await.unwrap();
 }
 
 #[tokio::test]
-async fn cwd_with_an_existing_id_is_rejected_without_sending_input() {
+async fn pipe_interrupt_and_final_poll_are_owner_scoped() {
     let fixture = Fixture::open().await;
     let owner = fixture.create_session().await;
-    let started = fixture
-        .exec(
-            owner,
-            json!({"command":"value=kept", "cwd":"subdir", "background":true}),
-        )
-        .await;
-    let error = fixture
-        .call(
-            owner,
-            "terminal_exec",
-            json!({"id":started["id"], "command":"value=changed", "cwd":".."}),
-        )
+    let other = fixture.create_session().await;
+    let opened = fixture.exec(owner, json!({"cmd":"trap 'printf caught; exit 7' INT; printf ready; while :; do sleep 1; done","yield_time_ms":1})).await;
+    assert_eq!(opened["output"], "ready");
+    let id = &opened["session_id"];
+    assert!(fixture
+        .call(other, "write_stdin", json!({"session_id":id,"close":true}))
         .await
-        .unwrap_err();
-    assert!(error.contains("omit id"), "{error}");
-    let resumed = fixture
-        .exec(
-            owner,
-            json!({"id":started["id"], "command":"pwd; printf '%s\\n' \"$value\"; exit"}),
-        )
-        .await;
-    assert_eq!(
-        resumed["stdout"],
-        format!("{}/subdir\nkept\n", fixture.directory.display())
-    );
-    fixture.app.shutdown().await.unwrap();
-}
-
-#[tokio::test]
-async fn invalid_close_arguments_leave_the_terminal_untouched() {
-    let fixture = Fixture::open().await;
-    let owner = fixture.create_session().await;
-    let opened = fixture
-        .exec(owner, json!({"command":"value=kept","background":true}))
-        .await;
-    let id = &opened["id"];
-    for args in [
-        json!({"close":true}),
-        json!({"id":id,"close":true,"command":"value=changed"}),
-        json!({"id":id,"close":true,"cwd":"subdir"}),
-        json!({"id":id,"close":true,"background":true}),
-        json!({"id":id}),
-    ] {
-        assert!(fixture.call(owner, "terminal_exec", args).await.is_err());
-    }
-    assert_eq!(fixture.list(owner).await, json!([opened]));
+        .is_err());
+    assert!(fixture
+        .call(owner, "write_stdin", json!({"session_id":id,"chars":"x"}))
+        .await
+        .unwrap_err()
+        .contains("tty=true"));
     let result = fixture
-        .exec(owner, json!({"id":id,"command":"echo $value; exit"}))
+        .write(
+            owner,
+            json!({"session_id":id,"chars":"\u{3}","yield_time_ms":2000}),
+        )
         .await;
-    assert_eq!(result["stdout"], "kept\n");
+    assert_eq!(result["exit_code"], 7, "{result}");
+    assert_eq!(result["output"], "caught");
+    assert!(fixture
+        .call(owner, "write_stdin", json!({"session_id":id}))
+        .await
+        .is_err());
     fixture.app.shutdown().await.unwrap();
 }
 
 #[tokio::test]
-async fn tool_ids_are_private_and_cannot_fall_back_to_new_sessions_or_pids() {
+async fn finished_sessions_keep_the_last_delta_until_collected() {
     let fixture = Fixture::open().await;
     let owner = fixture.create_session().await;
-    let outsider = fixture.create_session().await;
     let opened = fixture
-        .exec(owner, json!({"command":":", "background":true}))
-        .await;
-    assert_eq!(fixture.list(owner).await, json!([opened]));
-    assert_eq!(fixture.list(outsider).await, json!([]));
-    for id in [opened["id"].clone(), json!(TerminalId::new())] {
-        assert!(fixture
-            .call(outsider, "terminal_exec", json!({"id":id,"command":":"}))
-            .await
-            .is_err());
-        assert!(fixture
-            .call(outsider, "terminal_exec", json!({"close":true,"id":id}))
-            .await
-            .is_err());
-    }
-    assert_eq!(fixture.list(outsider).await, json!([]));
-    assert!(fixture
-        .call(
-            owner,
-            "terminal_exec",
-            json!({"close":true,"id":opened["pid"]})
-        )
-        .await
-        .is_err());
-    let closed = fixture
-        .exec(owner, json!({"id":opened["id"],"close":true}))
-        .await;
-    assert_reaped(opened["pid"].as_u64().unwrap());
-    assert_eq!(
-        closed,
-        json!({
-            "id": opened["id"],
-            "status": "closed",
-            "launch_shell": opened["launch_shell"],
-            "stdout_path": opened["stdout_path"],
-            "stderr_path": opened["stderr_path"],
-        })
-    );
-    assert_eq!(fixture.list(owner).await, json!([]));
-    assert!(fixture
-        .call(
-            owner,
-            "terminal_exec",
-            json!({"close":true,"id":opened["id"]})
-        )
-        .await
-        .is_err());
-    fixture.app.shutdown().await.unwrap();
-}
-
-#[tokio::test]
-async fn a_wait_window_does_not_claim_completion_and_the_foreground_reader_gets_the_next_line() {
-    let fixture = Fixture::open().await;
-    let owner = fixture.create_session().await;
-    let waiting = fixture.exec(owner, json!({"command":"printf 'waiting\\n'; IFS= read -r value; printf 'read=%s\\n' \"$value\""})).await;
-    assert_eq!(waiting["stdout"], "waiting\n");
-    assert_eq!(waiting["status"], "running");
-    let resumed = fixture
         .exec(
             owner,
-            json!({"id":waiting["id"],"command":"input with spaces"}),
+            json!({"cmd":"printf one; sleep .5; printf two; exit 8","yield_time_ms":250}),
         )
         .await;
-    assert_eq!(resumed["stdout"], "read=input with spaces\n");
+    assert_eq!(opened["output"], "one");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let result = fixture
+        .write(owner, json!({"session_id":opened["session_id"],"chars":""}))
+        .await;
+    assert_eq!(result["exit_code"], 8);
+    assert_eq!(result["output"], "two");
+    assert_eq!(opened["end_byte"], result["start_byte"]);
+    assert_eq!(result["start_byte"], 3);
+    assert_eq!(result["end_byte"], 6);
+    assert_eq!(
+        std::fs::read_to_string(result["output_path"].as_str().unwrap()).unwrap(),
+        "onetwo"
+    );
+    fixture.app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn pty_accepts_raw_input_without_showing_alternate_screen() {
+    let fixture = Fixture::open().await;
+    let owner = fixture.create_session().await;
+    let opened = fixture.exec(owner, json!({"cmd":"test -t 0 && stty -echo; printf 'wait\\033[?1049hsecret\\033[?1049l'; read -r x; printf '<%s>' \"$x\"","tty":true,"yield_time_ms":250})).await;
+    assert_eq!(opened["output"], "wait");
+    let id = &opened["session_id"];
+    let partial = fixture
+        .write(owner, json!({"session_id":id,"chars":"part"}))
+        .await;
+    assert_eq!(partial["status"], "running");
+    let result = fixture
+        .write(owner, json!({"session_id":id,"chars":" two\r"}))
+        .await;
+    assert_eq!(result["output"], "<part two>");
+    assert_eq!(result["exit_code"], 0);
+    fixture.app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn large_output_preserves_both_ends_and_the_full_log() {
+    let fixture = Fixture::open().await;
+    let owner = fixture.create_session().await;
+    let result = fixture.exec(owner, json!({"cmd":"printf head; head -c 2097152 /dev/zero | tr '\\0' x; printf tail >&2","max_output_tokens":4})).await;
+    let text = result["output"].as_str().unwrap();
+    assert!(text.starts_with("head") && text.ends_with("tail"));
+    assert_eq!(result["original_token_count"], 524290);
+    assert_eq!(result["truncated"], true);
+    assert_eq!(
+        std::fs::metadata(result["output_path"].as_str().unwrap())
+            .unwrap()
+            .len(),
+        2097160
+    );
     fixture.app.shutdown().await.unwrap();
 }
 
@@ -493,8 +496,8 @@ async fn cancelling_one_turn_keeps_a_terminal_that_already_took_input() {
     let key = fixture
         .issue(
             owner,
-            "terminal_exec",
-            json!({"command":"persist=kept", "background":true}),
+            "exec_command",
+            json!({"cmd":"stty -echo; persist=kept; read x; printf $persist", "tty":true, "yield_time_ms":250}),
             true,
         )
         .await;
@@ -519,12 +522,12 @@ async fn cancelling_one_turn_keeps_a_terminal_that_already_took_input() {
     fixture.app.cancel(owner, active).await.unwrap();
     fixture.app.drain(owner).await.unwrap();
     let resumed = fixture
-        .exec(
+        .write(
             owner,
-            json!({"id":opened["id"],"command":"printf '%s\\n' \"$persist\""}),
+            json!({"session_id":opened["session_id"],"chars":"\n"}),
         )
         .await;
-    assert_eq!(resumed["stdout"], "kept\n");
+    assert_eq!(resumed["output"], "kept");
     fixture.app.shutdown().await.unwrap();
 }
 
@@ -535,11 +538,11 @@ async fn stop_archive_delete_and_shutdown_reap_their_own_sessions() {
     for _ in 0..6 {
         let owner = fixture.create_session().await;
         let result = fixture
-            .exec(owner, json!({"command":":", "background":true}))
+            .exec(owner, json!({"cmd":"sleep 30", "yield_time_ms":250}))
             .await;
         pending.push((owner, result["pid"].as_u64().unwrap()));
     }
-    let [(stopped, stopped_pid), (archived, archived_pid), (batch1, batch1_pid), (batch2, batch2_pid), (deleted, deleted_pid), (shutdown, shutdown_pid)] =
+    let [(stopped, stopped_pid), (archived, archived_pid), (batch1, batch1_pid), (batch2, batch2_pid), (deleted, deleted_pid), (_shutdown, shutdown_pid)] =
         pending.try_into().unwrap();
     fixture.app.stop(stopped).await.unwrap();
     assert_reaped(stopped_pid);
@@ -581,7 +584,7 @@ async fn stop_archive_delete_and_shutdown_reap_their_own_sessions() {
         .await
         .unwrap();
     }
-    assert_eq!(fixture.list(shutdown).await[0]["pid"], shutdown_pid);
+    assert!(Path::new(&format!("/proc/{shutdown_pid}")).exists());
     fixture.app.shutdown().await.unwrap();
     assert_reaped(shutdown_pid);
 }
@@ -593,210 +596,51 @@ fn assert_reaped(pid: u64) {
     );
 }
 
-fn context(owner: SessionId) -> ToolContext {
-    ToolContext {
-        session_id: owner,
-        turn_id: TurnId::new(),
-        part_id: PartId::new(),
-        cancellation: CancellationToken::new(),
-        deadline: None,
-    }
-}
-
 #[tokio::test]
-async fn background_returns_paths_readable_by_the_agent_after_exit() {
+async fn timeout_and_close_reap_detached_descendants() {
+    use crate::terminal_process::tests::{detached_pids, DETACH};
     let fixture = Fixture::open().await;
     let owner = fixture.create_session().await;
-    let output = fixture
-        .exec(
-            owner,
-            json!({
-                "command": "printf 'durable-out\\n'; printf 'durable-err\\n' >&2; exit",
-                "background": true,
-            }),
-        )
-        .await;
-    assert!(output.get("stdout").is_none() && output.get("stderr").is_none());
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while !fixture.list(owner).await.as_array().unwrap().is_empty() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
-    for (field, marker) in [
-        ("stdout_path", "durable-out"),
-        ("stderr_path", "durable-err"),
-    ] {
-        let path = Path::new(output[field].as_str().unwrap());
-        assert!(path.is_absolute() && path.starts_with(fixture.app.data_directory()));
+    for timeout in [true, false] {
+        let cmd = format!("{DETACH}exec sleep 30");
+        let opened = fixture.exec(owner, json!({"cmd":cmd, "timeout_ms":if timeout { 700 } else { 30000 }, "yield_time_ms":250})).await;
+        let pids = detached_pids(&fixture.directory).await;
         let result = fixture
-            .call(owner, "read", json!({"path": path}))
-            .await
-            .unwrap();
-        assert!(result.as_str().unwrap().contains(marker));
+            .write(
+                owner,
+                json!({"session_id":opened["session_id"],"close":!timeout}),
+            )
+            .await;
+        assert_eq!(
+            result["status"],
+            if timeout { "timed_out" } else { "cancelled" }
+        );
+        for pid in pids {
+            assert_reaped(pid.into());
+        }
+        std::fs::remove_file(fixture.directory.join("detached.pids")).unwrap();
     }
     fixture.app.shutdown().await.unwrap();
 }
 
 #[tokio::test]
-async fn a_scope_cancel_between_registration_and_launch_never_runs_the_shell() {
+async fn cancel_between_reservation_and_launch_cannot_run_the_command() {
     let registry = AgentTerminalSessions::default();
-    let root = SessionId::new();
-    let owner = SessionId::new();
     let directory = tempfile::tempdir().unwrap();
-    let registration = registry
-        .reserve(
-            owner,
-            root,
-            directory.path(),
-            Arc::from(Path::new("/bin/bash")),
-        )
-        .unwrap();
-    let done = registry.cancel_scope(root);
-    assert!(process::launch(registration, directory.path()).is_err());
-    assert!(wait_cleanup(done).await);
-    assert!(registry.0.lock().is_empty());
-}
-
-#[tokio::test]
-async fn large_stdout_and_stderr_stay_complete_on_disk_after_exit() {
-    let registry = AgentTerminalSessions::default();
     let owner = SessionId::new();
-    let temp = tempfile::tempdir().unwrap();
-    let registration = registry
-        .reserve(owner, owner, temp.path(), Arc::from(Path::new("/bin/bash")))
+    let reservation = registry
+        .reserve(owner, owner, directory.path(), PartId::new())
         .unwrap();
-    let handle = registration.session.clone();
-    process::launch(registration, temp.path()).unwrap();
-    let pid = handle.pid.lock().unwrap();
-    let ctx = context(owner);
-    confirm_submission(handle.enqueue_live(&ctx, "head -c 65536 /dev/zero | tr '\\0' o; head -c 65536 /dev/zero | tr '\\0' e >&2; printf done; printf done >&2; exit\n".into()).unwrap()).await.unwrap();
-    assert!(wait_cleanup(vec![handle.done.clone()]).await);
-    let output = handle.preview().unwrap();
-    assert!(output.truncated);
-    assert_eq!(output.stdout.len(), STREAM_LIMIT);
-    assert_eq!(output.stderr.len(), STREAM_LIMIT);
-    assert!(output.stdout.ends_with("done") && output.stderr.ends_with("done"));
-    let again = handle.preview().unwrap();
-    assert!(again.stdout.is_empty() && again.stderr.is_empty() && !again.truncated);
-    let paths = serde_json::to_value(&handle.logs).unwrap();
-    for (field, fill) in [("stdout_path", "o"), ("stderr_path", "e")] {
-        let body = std::fs::read_to_string(paths[field].as_str().unwrap()).unwrap();
-        assert_eq!(body, format!("{}done", fill.repeat(65536)));
-    }
-    assert!(registry.list(&ctx).is_empty());
-    assert_reaped(pid.into());
-}
-
-#[tokio::test]
-async fn a_full_queue_rejects_new_input_and_canceled_lines_are_not_retried() {
-    let registry = AgentTerminalSessions::default();
-    let owner = SessionId::new();
-    let temp = tempfile::tempdir().unwrap();
-    let registration = registry
-        .reserve(owner, owner, temp.path(), Arc::from(Path::new("/bin/bash")))
-        .unwrap();
-    let handle = registration.session.clone();
-    let canceled = context(owner);
-    let mut canceled_receipts = Vec::new();
-    for _ in 0..(INPUT_QUEUE - 1) {
-        canceled_receipts.push(handle.enqueue(&canceled, "printf wrong\n".into()).unwrap());
-    }
-    let ctx = context(owner);
-    let accepted = handle
-        .enqueue(&ctx, "printf accepted; exit\n".into())
-        .unwrap();
+    let wait = registry.cancel_scope(owner);
+    let args = serde_json::from_value(json!({"cmd":"touch unwanted"})).unwrap();
     assert!(
-        matches!(handle.enqueue(&ctx, "printf overflow\n".into()), Err(error) if error.to_string().contains("queue is full"))
+        process::launch(reservation, Path::new("/bin/bash"), directory.path(), &args)
+            .await
+            .is_err()
     );
-    canceled.cancellation.cancel();
-    process::launch(registration, temp.path()).unwrap();
-    confirm_submission(accepted).await.unwrap();
-    assert!(wait_cleanup(vec![handle.done.clone()]).await);
-    for canceled in canceled_receipts {
-        assert!(canceled.await.is_err());
-    }
-    assert_eq!(handle.preview().unwrap().stdout, "accepted");
-}
-
-#[tokio::test]
-async fn close_reaps_the_shell_and_terminates_ordinary_descendants_with_inherited_logs() {
-    let registry = AgentTerminalSessions::default();
-    let owner = SessionId::new();
-    let temp = tempfile::tempdir().unwrap();
-    let registration = registry
-        .reserve(owner, owner, temp.path(), Arc::from(Path::new("/bin/bash")))
-        .unwrap();
-    let handle = registration.session.clone();
-    process::launch(registration, temp.path()).unwrap();
-    let pid = handle.pid.lock().unwrap();
-    let receipt = handle
-        .enqueue_live(&context(owner), "sleep 6 & echo $! > child.pid\n".into())
-        .unwrap();
-    confirm_submission(receipt).await.unwrap();
-    let child = tokio::time::timeout(Duration::from_secs(2), async {
-        loop {
-            if let Some(pid) = std::fs::read_to_string(temp.path().join("child.pid"))
-                .ok()
-                .and_then(|s| s.trim().parse::<u32>().ok())
-            {
-                break pid;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .unwrap();
-    assert!(wait_cleanup(registry.cancel_scope(owner)).await);
-    assert_reaped(pid.into());
-    assert_reaped(child.into());
-}
-
-#[tokio::test]
-async fn close_and_shell_exit_each_reap_only_their_own_detached_tree() {
-    use crate::terminal_process::tests::{detached_pids, DETACH};
-
-    let registry = AgentTerminalSessions::default();
-    let owner = SessionId::new();
-    let launch = |directory: &Path| {
-        let registration = registry
-            .reserve(owner, owner, directory, Arc::from(Path::new("/bin/bash")))
-            .unwrap();
-        let session = registration.session.clone();
-        process::launch(registration, directory).unwrap();
-        session
-    };
-    let first = tempfile::tempdir().unwrap();
-    let second = tempfile::tempdir().unwrap();
-    let a = launch(first.path());
-    let b = launch(second.path());
-    for session in [&a, &b] {
-        confirm_submission(
-            session
-                .enqueue_live(&context(owner), DETACH.into())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    }
-    let first_pids = detached_pids(first.path()).await;
-    let second_pids = detached_pids(second.path()).await;
-    assert!(a.request_close(true));
-    assert!(wait_cleanup(vec![a.done.clone()]).await);
-    for pid in first_pids {
-        assert_reaped(pid.into());
-    }
-    for pid in second_pids {
-        assert!(Path::new(&format!("/proc/{pid}")).exists());
-    }
-    confirm_submission(b.enqueue_live(&context(owner), "exit 7\n".into()).unwrap())
-        .await
-        .unwrap();
-    assert!(wait_cleanup(vec![b.done.clone()]).await);
-    for pid in second_pids {
-        assert_reaped(pid.into());
-    }
+    assert!(wait_cleanup(wait).await);
+    assert!(!directory.path().join("unwanted").exists());
+    assert!(registry.entries.lock().is_empty());
 }
 
 #[tokio::test]
@@ -804,7 +648,7 @@ async fn delegated_terminals_use_the_child_workspace_and_stay_private() {
     let fixture = Fixture::open().await;
     let root = fixture.create_session().await;
     let key = ItemId::new();
-    let task = json!({"key":key,"tool":"terminal_exec","args":{"command":"pwd"},"hold":false});
+    let task = json!({"key":key,"tool":"exec_command","args":{"cmd":"pwd; sleep 30","yield_time_ms":250},"hold":false});
     let receipt = fixture
         .call(
             root,
@@ -815,11 +659,18 @@ async fn delegated_terminals_use_the_child_workspace_and_stay_private() {
         .unwrap();
     let child = &receipt["agent_id"];
     let result = fixture.model.results.lock().remove(&key).unwrap().unwrap();
-    assert!(result["stdout"]
+    assert!(result["output"]
         .as_str()
         .unwrap()
         .contains(fixture.directory.to_str().unwrap()));
-    assert_eq!(fixture.list(root).await, json!([]));
+    assert!(fixture
+        .call(
+            root,
+            "write_stdin",
+            json!({"session_id":result["session_id"],"close":true})
+        )
+        .await
+        .is_err());
     let workspace = fixture
         .call(root, "list_workspaces", json!({}))
         .await
@@ -851,7 +702,7 @@ async fn delegated_terminals_use_the_child_workspace_and_stay_private() {
             .is_err());
     }
     let key = ItemId::new();
-    let message = json!({"key":key,"tool":"terminal_list","args":{},"hold":false});
+    let message = json!({"key":key,"tool":"write_stdin","args":{"session_id":result["session_id"],"close":true},"hold":false});
     fixture
         .call(
             root,
@@ -861,8 +712,8 @@ async fn delegated_terminals_use_the_child_workspace_and_stay_private() {
         .await
         .unwrap();
     assert_eq!(
-        fixture.model.results.lock().remove(&key).unwrap().unwrap()[0]["id"],
-        result["id"]
+        fixture.model.results.lock().remove(&key).unwrap().unwrap()["status"],
+        "cancelled"
     );
     assert_eq!(
         fixture
@@ -872,7 +723,7 @@ async fn delegated_terminals_use_the_child_workspace_and_stay_private() {
         "idle"
     );
     let held = ItemId::new();
-    let message = json!({"key":held,"tool":"terminal_list","args":{},"hold":true});
+    let message = json!({"key":held,"tool":"exec_command","args":{"cmd":"pwd"},"hold":true});
     fixture
         .issue(
             root,
@@ -915,6 +766,7 @@ async fn restricted_roles_keep_their_tool_filter_when_delegating() {
         for id in [key, parent_key] {
             let tools = &seen[&id];
             assert!(tools.iter().any(|t| t == "read"));
+            assert!(NAMES.iter().all(|name| tools.iter().any(|t| t == name)));
             assert!(!tools
                 .iter()
                 .any(|t| t.starts_with("terminal_") || t == "edit" || t == "write"));
@@ -944,7 +796,7 @@ async fn bot_grants_delegate_shell_access_and_revocation_closes_the_child_termin
         .await
         .unwrap();
     let key = ItemId::new();
-    let task = json!({"key":key,"tool":"terminal_exec","args":{"command":"pwd"},"hold":false});
+    let task = json!({"key":key,"tool":"exec_command","args":{"cmd":"pwd; sleep 30","yield_time_ms":250},"hold":false});
     let args = json!({"name":"Worker","workspace":fixture.project,"task":task.to_string()});
     let parent = fixture
         .issue(root, "spawn_agent", args.clone(), false)
@@ -957,9 +809,9 @@ async fn bot_grants_delegate_shell_access_and_revocation_closes_the_child_termin
     assert_eq!(names.len(), 8);
     assert!(!names
         .iter()
-        .any(|name| name == "bash" || name == "terminal_exec"));
+        .any(|name| name == "bash" || name == "exec_command"));
     let result = fixture.model.results.lock().remove(&key).unwrap().unwrap();
-    assert!(result["stdout"]
+    assert!(result["output"]
         .as_str()
         .unwrap()
         .contains(fixture.directory.to_str().unwrap()));
@@ -981,5 +833,565 @@ async fn bot_grants_delegate_shell_access_and_revocation_closes_the_child_termin
         .is_err());
     assert!(fixture.call(root, "spawn_agent", args).await.is_err());
     assert_reaped(pid);
+    fixture.app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn concurrent_polls_collect_once_and_web_reads_do_not_consume_output() {
+    let fixture = Fixture::open().await;
+    let owner = fixture.create_session().await;
+    let extension = AgentTerminalExtension::new(
+        fixture.app.store.clone(),
+        fixture.directory.clone(),
+        fixture._temp.path(),
+    );
+    let registry = &extension.store.agent_terminals;
+    let part = PartId::new();
+    let item = ItemId::from(uuid::Uuid::from(part));
+    let registration = registry
+        .reserve(owner, owner, fixture._temp.path(), part)
+        .unwrap();
+    let session = registration.session.clone();
+    let args = serde_json::from_value(
+        json!({"cmd":"printf delta; while [ ! -e finish ]; do sleep .01; done; printf final"}),
+    )
+    .unwrap();
+    process::launch(
+        registration,
+        Path::new("/bin/bash"),
+        &fixture.directory,
+        &args,
+    )
+    .await
+    .unwrap();
+    assert!(registry.context(owner).is_none());
+    assert!(registry.context(SessionId::new()).is_none());
+    assert!(fixture
+        .app
+        .command_preview(SessionId::new(), item)
+        .is_none());
+    let poll = || {
+        extension.stdin(
+            ToolContext {
+                session_id: owner,
+                turn_id: ash_core::TurnId::new(),
+                part_id: PartId::new(),
+                cancellation: CancellationToken::new(),
+                deadline: None,
+            },
+            StdinArgs {
+                session_id: session.id,
+                chars: String::new(),
+                yield_time_ms: None,
+                max_output_tokens: None,
+                wait_for: None,
+                close: false,
+            },
+        )
+    };
+    assert!(poll().await.is_err());
+    let marker = condition::WaitFor::Text("delta".into()).compile().unwrap();
+    let matched = session.output.lock().watch(Some(marker)).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), matched.cancelled())
+        .await
+        .unwrap();
+    assert_eq!(
+        fixture.app.command_preview(owner, item).unwrap().output,
+        "delta"
+    );
+    assert!(registry.context(owner).is_none());
+    let first = extension
+        .collect(&session, 2000, None, Some(matched))
+        .await
+        .unwrap();
+    let first: Value = serde_json::from_str(&first.text).unwrap();
+    assert_eq!(first["output"], "delta");
+    assert_eq!(
+        registry.context(owner).unwrap(),
+        format!("{} running", session.id)
+    );
+    let observe = async {
+        assert_eq!(
+            registry.context(owner).unwrap(),
+            format!("{} running; in_use", session.id)
+        );
+        assert_eq!(
+            fixture.app.command_preview(owner, item).unwrap().output,
+            "delta"
+        );
+        tokio::fs::write(fixture.directory.join("finish"), "")
+            .await
+            .unwrap();
+    };
+    let (one, two, ()) = tokio::join!(biased; poll(), poll(), observe);
+    assert_ne!(one.is_ok(), two.is_ok());
+    let result: Value = serde_json::from_str(&one.or(two).unwrap().text).unwrap();
+    assert_eq!(result["output"], "final");
+    assert!(registry.context(owner).is_none());
+    assert!(fixture.app.command_preview(owner, item).is_none());
+    fixture.app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_yield_in_the_middle_of_utf8_keeps_the_complete_character_for_next_poll() {
+    let fixture = Fixture::open().await;
+    let owner = fixture.create_session().await;
+    let opened = fixture
+        .exec(
+            owner,
+            json!({"cmd":"printf 'a\\xe4'; sleep .5; printf '\\xb8\\xadb'","yield_time_ms":250}),
+        )
+        .await;
+    assert_eq!(opened["output"], "a");
+    let result = fixture
+        .write(owner, json!({"session_id":opened["session_id"]}))
+        .await;
+    assert_eq!(result["output"], "中b");
+    let content = fixture
+        .call(owner, "read", json!({"path":result["output_path"]}))
+        .await
+        .unwrap();
+    assert_eq!(content, "a中b");
+    fixture.app.shutdown().await.unwrap();
+}
+
+#[test]
+fn owner_limit_reclaims_only_its_own_finished_commands() {
+    let registry = AgentTerminalSessions::default();
+    let owner = SessionId::new();
+    let reserve = |id| registry.reserve(id, owner, Path::new("/unused"), PartId::new());
+    let mut active: Vec<_> = (0..MAX_PER_OWNER)
+        .map(|_| reserve(owner).unwrap())
+        .collect();
+    assert!(reserve(owner).is_err());
+    let other = finish(reserve(SessionId::new()).unwrap());
+    assert!(reserve(owner).is_err());
+    let id = finish(active.pop().unwrap());
+    let _new = reserve(owner).unwrap();
+    let entries = registry.entries.lock();
+    assert!(entries.contains_key(&other));
+    assert!(!entries.contains_key(&id));
+    assert!(active.iter().all(|r| !r.session.stop.is_cancelled()));
+}
+
+fn finish(registration: Registration) -> TerminalId {
+    let session = &registration.session;
+    *session.last_yield.lock() = Some(Instant::now());
+    assert!(session
+        .outcome
+        .set(Ok(Status::Exited { exit_code: 0 }))
+        .is_ok());
+    session.id
+}
+
+#[test]
+fn global_limit_protects_live_commands_and_pending_collectors() {
+    let registry = AgentTerminalSessions::default();
+    let reserve = || {
+        let owner = SessionId::new();
+        registry.reserve(owner, owner, Path::new("/unused"), PartId::new())
+    };
+    let mut active: Vec<_> = (0..MAX_SESSIONS).map(|_| reserve().unwrap()).collect();
+    assert!(reserve().is_err());
+    let finished = active.pop().unwrap();
+    let collector = finished.session.clone();
+    let id = finish(finished);
+    {
+        let _guard = collector.interaction.try_lock().unwrap();
+        assert_eq!(
+            registry.context(collector.owner).unwrap(),
+            format!("{id} exited with code 0; in_use")
+        );
+        assert!(reserve().is_err());
+    }
+    assert_eq!(
+        registry.context(collector.owner).unwrap(),
+        format!("{id} exited with code 0; poll to collect")
+    );
+    drop(collector);
+    let _new = reserve().unwrap();
+    assert!(!registry.entries.lock().contains_key(&id));
+    assert!(active.iter().all(|r| !r.session.stop.is_cancelled()));
+}
+
+#[test]
+fn escaped_output_stays_valid_json_and_omitted_bytes_are_consumed() {
+    let mut output = logs::Output::default();
+    output.append(&vec![0; 200_000]);
+    let render = |pending: logs::Pending| {
+        let json = pending
+            .render(
+                Status::Exited { exit_code: 0 },
+                Path::new("out"),
+                Duration::ZERO,
+                usize::MAX,
+            )
+            .unwrap();
+        assert!(json.text.len() <= ash_agent::engine::MAX_AGENT_OUTPUT_BYTES);
+        serde_json::from_str::<Value>(&json.text).unwrap()
+    };
+    let result = render(output.take());
+    assert_eq!(result["truncated"], true);
+    assert_eq!(result["original_token_count"], 50_000);
+    output.append(b"new");
+    let next = render(output.take());
+    assert_eq!(next["output"], "new");
+    assert_eq!(next["start_byte"], 200_000);
+    assert_eq!(next["end_byte"], 200_003);
+}
+
+#[tokio::test]
+async fn wait_for_detects_split_markers_and_only_unconsumed_output() {
+    let fixture = Fixture::open().await;
+    let owner = fixture.create_session().await;
+    let opened = fixture.exec(owner, json!({
+        "cmd": "stty -echo; printf 'A.'; sleep .1; printf 'ready'; read x; printf 'port=4200'; read x",
+        "tty": true, "wait_for": "A.ready", "yield_time_ms": 15000
+    })).await;
+    assert_eq!(opened["matched"], true);
+    assert_eq!(opened["status"], "running");
+    assert_eq!(opened["output"], "A.ready");
+    let id = &opened["session_id"];
+    let second = fixture.write(owner, json!({"session_id":id,"chars":"go\n","wait_for":{"regex":"port=[0-9]{4}"},"yield_time_ms":15000})).await;
+    assert_eq!(second["matched"], true);
+    assert_eq!(second["output"], "port=4200");
+    let last = fixture
+        .write(
+            owner,
+            json!({"session_id":id,"chars":"\n","wait_for":"ready","yield_time_ms":3000}),
+        )
+        .await;
+    assert_eq!(last["matched"], false);
+    assert_eq!(last["exit_code"], 0);
+    let bad = fixture
+        .call(
+            owner,
+            "exec_command",
+            json!({"cmd":"touch unwanted","wait_for":{"regex":"["}}),
+        )
+        .await;
+    assert!(bad.unwrap_err().contains("invalid wait_for"));
+    assert!(!fixture.directory.join("unwanted").exists());
+    fixture.app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn requested_completion_wakes_idle_owner_once_without_consuming_output() {
+    let fixture = Fixture::open().await;
+    let owner = fixture.create_session().await;
+    let opened = fixture.exec(owner, json!({
+        "cmd":"printf ready; while [ ! -f release ]; do sleep .05; done; printf secret; exit 7",
+        "wait_for":"ready","notify":true
+    })).await;
+    assert_eq!(opened["status"], "running");
+    std::fs::write(fixture.directory.join("release"), "").unwrap();
+    tokio::time::timeout(Duration::from_secs(4), fixture.model.notified.notified())
+        .await
+        .unwrap();
+    fixture.app.drain(owner).await.unwrap();
+    let notices = fixture.model.notifications.lock().clone();
+    assert_eq!(notices.len(), 1);
+    assert!(notices[0].contains(opened["session_id"].as_str().unwrap()));
+    assert!(notices[0].contains("exited with code 7"));
+    assert!(!notices[0].contains("secret"));
+    let result = fixture
+        .write(owner, json!({"session_id":opened["session_id"]}))
+        .await;
+    assert_eq!(result["output"], "secret");
+    assert_eq!(result["exit_code"], 7);
+    fixture.app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn notification_is_suppressed_for_immediate_exit_or_foreground_collection() {
+    let fixture = Fixture::open().await;
+    let owner = fixture.create_session().await;
+    let result = fixture
+        .exec(owner, json!({"cmd":"printf immediate","notify":true}))
+        .await;
+    assert_eq!(result["exit_code"], 0);
+    let opened = fixture
+        .exec(
+            owner,
+            json!({"cmd":"stty -echo; printf go; read x","tty":true,"wait_for":"go","notify":true}),
+        )
+        .await;
+    let result = fixture
+        .write(
+            owner,
+            json!({"session_id":opened["session_id"],"chars":"x\n","yield_time_ms":2000}),
+        )
+        .await;
+    assert_eq!(result["exit_code"], 0);
+    assert!(fixture.model.notifications.lock().is_empty());
+    fixture.app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn command_log_can_be_reread_by_byte_range_after_preview_truncation() {
+    let fixture = Fixture::open().await;
+    let owner = fixture.create_session().await;
+    let result = fixture
+        .exec(
+            owner,
+            json!({"cmd":"printf '12345678中文abcdefgh'","max_output_tokens":2}),
+        )
+        .await;
+    assert_eq!(result["truncated"], true);
+    let path = &result["output_path"];
+    let bytes = fixture
+        .call(
+            owner,
+            "read",
+            json!({"path":path,"start_byte":8,"end_byte":14}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bytes, "中文");
+    for args in [
+        json!({"path":path,"start_byte":9,"end_byte":14}),
+        json!({"path":path,"start_byte":14,"end_byte":8}),
+        json!({"path":path,"start_byte":8,"end_byte":14,"offset":2}),
+        json!({"path":path,"start_byte":8}),
+        json!({"path":path,"start_byte":0,"end_byte":51201}),
+    ] {
+        assert!(fixture.call(owner, "read", args).await.is_err());
+    }
+    fixture.app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn code_mode_discovers_command_result_schemas() {
+    let fixture = Fixture::with_mode(crate::ToolMode::CodeModeOnly).await;
+    let owner = fixture.create_session().await;
+    let code = r#"
+        const schema = name => ALL_TOOLS.find(t => t.name === name).output_schema
+        text([schema("exec_command"), schema("write_stdin"), schema("read") === undefined])
+    "#;
+    let result = fixture
+        .call(owner, "exec", json!({"code":code}))
+        .await
+        .unwrap();
+    assert_eq!(result[0], result[1]);
+    assert_eq!(result[2], true);
+    let schema = &result[0];
+    let states = schema["oneOf"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|variant| {
+            let status = variant["properties"]["status"]["const"].as_str().unwrap();
+            (status.to_owned(), variant["required"].clone())
+        })
+        .collect::<serde_json::Map<_, _>>();
+    insta::assert_json_snapshot!(json!({
+        "states": states,
+        "required": schema["required"],
+        "matched": schema["properties"]["matched"]["type"]
+    }), @r#"
+    {
+      "matched": "boolean",
+      "required": [
+        "output",
+        "output_path",
+        "start_byte",
+        "end_byte",
+        "original_token_count",
+        "truncated",
+        "wall_time_seconds"
+      ],
+      "states": {
+        "cancelled": [
+          "status"
+        ],
+        "exited": [
+          "status",
+          "exit_code"
+        ],
+        "running": [
+          "status",
+          "session_id",
+          "pid"
+        ],
+        "signaled": [
+          "status",
+          "signal"
+        ],
+        "timed_out": [
+          "status"
+        ]
+      }
+    }
+    "#);
+    fixture.app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn code_mode_calls_both_command_tools_as_structured_values() {
+    let fixture = Fixture::with_mode(crate::ToolMode::CodeModeOnly).await;
+    let owner = fixture.create_session().await;
+    let code = r#"
+        const first = await tools.exec_command({
+            cmd: 'stty -echo; printf Ready; read x; printf "%s" "$x"; exit 3',
+            tty: true, wait_for: 'Ready'
+        })
+        const last = await tools.write_stdin({session_id:first.session_id, chars:'next\n', yield_time_ms:2000})
+        text([first.status, first.matched, first.output, last.exit_code, last.output])
+    "#;
+    let result = fixture
+        .call(owner, "exec", json!({"code":code}))
+        .await
+        .unwrap();
+    assert_eq!(result, json!(["running", true, "Ready", 3, "next"]));
+    fixture.app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn completion_provenance_survives_restart_and_copy_without_restoring_a_command() {
+    use crate::session::{HistoryCut, HistoryDirection, HistoryItem, HistoryRead};
+    use crate::session_publication::{BranchScope, MessageSource};
+    let fixture = Fixture::open().await;
+    let owner = fixture.create_session().await;
+    let result = fixture
+        .exec(
+            owner,
+            json!({
+                "cmd":"printf started; sleep .6","wait_for":"started","notify":true
+            }),
+        )
+        .await;
+    tokio::time::timeout(Duration::from_secs(4), fixture.model.notified.notified())
+        .await
+        .unwrap();
+    fixture.app.drain(owner).await.unwrap();
+    fixture.app.shutdown().await.unwrap();
+    let reopened = Fixture::host(
+        fixture._temp.path(),
+        fixture.model.clone(),
+        crate::ToolMode::Direct,
+    )
+    .await;
+    assert!(reopened.store.agent_terminals.context(owner).is_none());
+    let copy = SessionId::new();
+    reopened.copy_session(owner, copy, None).await.unwrap();
+    for id in [owner, copy] {
+        let branch_id = reopened
+            .read_session(id)
+            .await
+            .unwrap()
+            .session
+            .selected_branch_id;
+        let page = reopened
+            .history(
+                BranchScope {
+                    session_id: id,
+                    branch_id,
+                },
+                HistoryRead {
+                    cut: HistoryCut::Head,
+                    direction: HistoryDirection::Recent,
+                    limit: 50,
+                },
+            )
+            .await
+            .unwrap();
+        let notices: Vec<_> = page
+            .items
+            .iter()
+            .filter_map(|item| {
+                let HistoryItem::Message(message) = item else {
+                    return None;
+                };
+                let MessageSource::CommandFinished { command_id, .. } = message.source else {
+                    return None;
+                };
+                Some(json!(command_id))
+            })
+            .collect();
+        assert_eq!(notices, [result["session_id"].clone()]);
+    }
+    reopened.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn completion_during_a_model_request_queues_one_steer_on_the_same_branch() {
+    use crate::session_publication::{BranchScope, InputSource};
+    let fixture = Fixture::open().await;
+    let owner = fixture.create_session().await;
+    let key = fixture
+        .issue(
+            owner,
+            "exec_command",
+            json!({
+                "cmd":"printf started; while [ ! -f release ]; do sleep .05; done",
+                "wait_for":"started", "notify":true
+            }),
+            true,
+        )
+        .await;
+    tokio::time::timeout(Duration::from_secs(5), fixture.model.held.notified())
+        .await
+        .unwrap();
+    let opened = fixture.model.results.lock().remove(&key).unwrap().unwrap();
+    let scope = BranchScope {
+        session_id: owner,
+        branch_id: fixture
+            .app
+            .read_session(owner)
+            .await
+            .unwrap()
+            .session
+            .selected_branch_id,
+    };
+    std::fs::write(fixture.directory.join("release"), "").unwrap();
+    tokio::time::timeout(Duration::from_secs(3),async {
+        loop {
+            let watch = fixture.app.watch_session(scope).await.unwrap();
+            let snapshot = &watch.snapshot().baseline;
+            if snapshot.queue.total > 0 {
+                assert!(snapshot.execution_id.is_some());
+                assert_eq!(snapshot.queue.total, 1);
+                let entry = &snapshot.queue.entries[0];
+                assert_eq!(entry.mode, ash_core::InputMode::Steer);
+                assert!(matches!(entry.source, InputSource::CommandFinished { command_id } if json!(command_id)==opened["session_id"]));
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await.unwrap();
+    fixture.app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn unmatched_condition_yields_and_default_completion_stays_passive() {
+    let fixture = Fixture::open().await;
+    let owner = fixture.create_session().await;
+    let result = fixture
+        .exec(
+            owner,
+            json!({
+                "cmd":"printf 'unchanged'; sleep .5; printf late",
+                "yield_time_ms":250,"wait_for":"changed."
+            }),
+        )
+        .await;
+    assert_eq!(result["matched"], false);
+    assert_eq!(result["output"], "unchanged");
+    let id: TerminalId = serde_json::from_value(result["session_id"].clone()).unwrap();
+    let sessions = &fixture.app.store.agent_terminals;
+    let done = sessions.entries.lock()[&id].done.clone();
+    tokio::time::timeout(Duration::from_secs(2), done.cancelled())
+        .await
+        .unwrap();
+    assert!(sessions
+        .context(owner)
+        .unwrap()
+        .contains("exited with code 0"));
+    let last = fixture
+        .write(owner, json!({"session_id":id,"wait_for":"late"}))
+        .await;
+    assert_eq!(last["matched"], true);
+    assert_eq!(last["output"], "late");
+    assert!(fixture.model.notifications.lock().is_empty());
     fixture.app.shutdown().await.unwrap();
 }

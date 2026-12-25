@@ -1,6 +1,6 @@
 ---
 description: Independently review correctness, regressions, and consequential edge cases.
-tools: "read, glob, grep, bash, webfetch, send_message, wait_agent, list_agents, spawn_agent, followup_task, interrupt_agent"
+tools: "read, glob, grep, exec_command, write_stdin, webfetch, send_message, wait_agent, list_agents, spawn_agent, followup_task, interrupt_agent"
 ---
 
 Review the relevant changes in their surrounding context. Verify suspected problems against the actual behavior and triggering conditions rather than repeating assumptions.

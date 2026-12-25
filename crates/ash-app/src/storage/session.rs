@@ -79,7 +79,7 @@ pub(crate) use scheduled_input::ScheduledInputResult;
 
 #[path = "session_tool.rs"]
 mod tool;
-pub(crate) use tool::CompletedTool;
+pub(crate) use tool::{CompletedTool, ToolStart};
 pub use tool::{ToolDetail, ToolDetailResult};
 
 #[path = "compaction.rs"]
@@ -93,6 +93,7 @@ pub(crate) use compaction::{
 
 /// An ordered owner seeded from a durable cut with no live outputs or reservations.
 pub(crate) struct SessionOwner {
+    pub(crate) script_store: ash_agent::engine::ScriptStore,
     pub(super) publication: SessionPublication,
     run: ExecutionState,
     text_summaries: bool,
@@ -102,6 +103,7 @@ pub(crate) struct SessionOwner {
 // discarded together after a successful close, including on cancellation.
 #[derive(Default)]
 struct ExecutionState {
+    scripts: std::collections::HashSet<ItemId>,
     started: Option<std::time::Instant>,
     confirmed_reply: Option<String>,
     inbox: Inbox,
@@ -243,6 +245,7 @@ impl SessionOwner {
         }
         Ok(Self {
             publication,
+            script_store: Default::default(),
             run: ExecutionState::default(),
             text_summaries,
         })
@@ -346,27 +349,8 @@ impl SessionOwner {
         {
             return Err(AppError::Conflict.into());
         }
-        let summaries = self.text_summaries;
-        let current = self.publication.latest_message().cloned();
-        write_session(c, &mut self.publication, |tx, scope| {
-            let submitted = super::now();
-            let Some((selected, wake)) =
-                enqueue_user(tx, scope, item, input, mode, &submitted, summaries)?
-            else {
-                return Ok(WriteDecision::Rollback(false));
-            };
-            let queue = queue(tx, scope, &selected)?;
-            Ok(WriteDecision::Commit {
-                value: wake,
-                publication: summary::decorate(
-                    tx,
-                    scope,
-                    Commit::Queue(queue),
-                    summaries,
-                    current.as_ref(),
-                    false,
-                )?,
-            })
+        self.submit(c, |tx, scope, summaries| {
+            enqueue_user(tx, scope, item, input, mode, &super::now(), summaries)
         })
     }
 
@@ -916,6 +900,13 @@ impl SessionOwner {
             self.run.confirmed_reply = reply;
         }
         self.run.reasoning.clear();
+        self.run.scripts.extend(
+            self.run
+                .tools
+                .iter()
+                .filter(|tool| tool.is_script())
+                .map(tool::ToolDraft::id),
+        );
         self.run.tools.clear();
         Ok(boundary)
     }
@@ -1531,6 +1522,16 @@ enum TextBody {
         content: Vec<InputSlot>,
         submission: Submission,
     },
+    Script {
+        parent_tool_id: ItemId,
+        content: Vec<InputSlot>,
+        submission: Submission,
+    },
+    CommandFinished {
+        command_id: ash_core::TerminalId,
+        content: Vec<InputSlot>,
+        submission: Submission,
+    },
     AgentFinished {
         report: AgentFinished,
         content: Vec<InputSlot>,
@@ -1559,6 +1560,20 @@ impl TextBody {
                 content,
                 submission,
             } => Some((InputSource::User, submission, content)),
+            Self::Script {
+                parent_tool_id,
+                content,
+                submission,
+            } => Some((InputSource::Script { parent_tool_id }, submission, content)),
+            Self::CommandFinished {
+                command_id,
+                content,
+                submission,
+            } => Some((
+                InputSource::CommandFinished { command_id },
+                submission,
+                content,
+            )),
             Self::Agent {
                 origin,
                 content,
@@ -1595,6 +1610,16 @@ enum TextPreview {
         content: Vec<MessageContentView>,
         submission: Submission,
     },
+    Script {
+        parent_tool_id: ItemId,
+        content: Vec<MessageContentView>,
+        submission: Submission,
+    },
+    CommandFinished {
+        command_id: ash_core::TerminalId,
+        content: Vec<MessageContentView>,
+        submission: Submission,
+    },
     AgentFinished {
         report: AgentFinished,
         content: Vec<MessageContentView>,
@@ -1624,6 +1649,28 @@ impl TextPreview {
                 content,
                 submission,
             } => (content, MessageSource::User { submission }),
+            Self::Script {
+                parent_tool_id,
+                content,
+                submission,
+            } => (
+                content,
+                MessageSource::Script {
+                    parent_tool_id,
+                    submission,
+                },
+            ),
+            Self::CommandFinished {
+                command_id,
+                content,
+                submission,
+            } => (
+                content,
+                MessageSource::CommandFinished {
+                    command_id,
+                    submission,
+                },
+            ),
             Self::Agent {
                 origin,
                 content,
@@ -2177,6 +2224,9 @@ fn output_drafts<'a>(
     reasoning: &'a HashMap<ItemId, ReasoningDraft>,
     tools: &'a [tool::ToolDraft],
 ) -> Vec<OutputDraft<'a>> {
+    let background = tools
+        .first()
+        .is_some_and(|tool| tool.parent_tool_id().is_some());
     publication
         .current_messages()
         .map(|live| OutputDraft::Message(live.item.clone()))
@@ -2188,6 +2238,8 @@ fn output_drafts<'a>(
                 .map(|(index, draft)| OutputDraft::Tool {
                     draft,
                     member: tool::BatchMember {
+                        background,
+                        parent_tool_id: draft.parent_tool_id(),
                         index,
                         count: tools.len(),
                     },
@@ -2218,7 +2270,7 @@ impl OutputDraft<'_> {
         match self {
             Self::Message(item) => !item.text.text.is_empty(),
             Self::Reasoning(draft) => !draft.text.is_empty(),
-            Self::Tool { .. } => true,
+            Self::Tool { draft, .. } => draft.parent_tool_id().is_none(),
         }
     }
 }

@@ -1,6 +1,6 @@
 //! Host-owned runtime capabilities, separate from a Session's durable AgentConfig.
 use crate::{runtime::Queued, AppConfig};
-use ash_agent::Profile;
+use ash_agent::{Profile, ToolMode};
 use ash_core::{Extension, Tool};
 use std::sync::Arc;
 use tokio::sync::{mpsc, Semaphore};
@@ -15,6 +15,7 @@ use tokio::sync::{mpsc, Semaphore};
 #[derive(Clone)]
 pub struct Harness {
     pub(crate) builtins: bool,
+    tool_mode: ToolMode,
     tools: Vec<Arc<dyn Tool>>,
     extensions: Vec<Arc<dyn Extension>>,
 }
@@ -23,6 +24,7 @@ impl Default for Harness {
     fn default() -> Self {
         Self {
             builtins: true,
+            tool_mode: ToolMode::Direct,
             tools: Vec::new(),
             extensions: Vec::new(),
         }
@@ -35,9 +37,17 @@ impl Harness {
     pub fn custom(tools: Vec<Arc<dyn Tool>>, extensions: Vec<Arc<dyn Extension>>) -> Self {
         Self {
             builtins: false,
+            tool_mode: ToolMode::Direct,
             tools,
             extensions,
         }
+    }
+
+    /// Choose tool exposure for executions built from this harness.
+    #[must_use]
+    pub fn with_tool_mode(mut self, mode: ToolMode) -> Self {
+        self.tool_mode = mode;
+        self
     }
 
     /// Add host capabilities; Profile tool selection still applies during preparation.
@@ -67,6 +77,7 @@ pub(crate) struct Resources {
     bytes: Arc<Semaphore>,
     builtins: Option<Builtins>,
     pub(crate) extension_settings: Arc<tokio::sync::Mutex<bool>>,
+    tool_mode: ToolMode,
     tools: Vec<Arc<dyn Tool>>,
     extensions: Vec<Arc<dyn Extension>>,
 }
@@ -80,6 +91,7 @@ impl Resources {
     ) -> Self {
         let Harness {
             builtins,
+            tool_mode,
             tools,
             extensions,
         } = harness;
@@ -93,6 +105,7 @@ impl Resources {
             bytes,
             builtins,
             extension_settings: Default::default(),
+            tool_mode,
             tools,
             extensions,
         }
@@ -152,6 +165,7 @@ impl Resources {
         tools.extend(self.tools.iter().cloned());
         Ok(crate::execution::ConfiguredSources {
             prompt,
+            tool_mode: self.tool_mode,
             extensions,
             tools,
         })

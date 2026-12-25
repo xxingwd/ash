@@ -13,6 +13,7 @@ fn test_estimate(input_tokens: usize) -> RequestEstimate {
 
 mod attempts;
 mod budget;
+mod code_mode;
 mod definition;
 mod handoff;
 mod manual_compaction;
@@ -69,7 +70,9 @@ impl TestReceiver {
                 let _ = reply.send(Ok(()));
                 None
             }
-            EngineEvent::Inbox { .. } | EngineEvent::CloseInbox { .. } => {
+            EngineEvent::Script { .. }
+            | EngineEvent::Inbox { .. }
+            | EngineEvent::CloseInbox { .. } => {
                 panic!("standalone runner has no inbox")
             }
             EngineEvent::Stage { parts, .. } => {
@@ -601,6 +604,7 @@ fn confirmation_runner(
     };
     (
         Runner {
+            background: Default::default(),
             initial_accepted: false,
             initial_permit: None,
             confirmed_tail: None,
@@ -634,6 +638,7 @@ async fn confirmed_receipt_tail_uses_the_last_input_item_and_rejection_keeps_the
     let first = ItemId::new();
     let last = ItemId::new();
     let receipt = Part {
+        parent_tool_id: None,
         id: PartId::new(),
         body: PartBody::Received {
             input_ids: vec![first, last],
@@ -1138,7 +1143,7 @@ async fn manual_compaction_failure_preserves_extension_continuations_without_cur
     let agent = Agent::new(ash_core::ModelId::new("test"), vec![]);
     assert_ne!(
         historical_hash,
-        tools_hash(&Capabilities::new(&agent).definitions()).unwrap()
+        tools_hash(&Capabilities::new(&agent).definitions(Caller::Model)).unwrap()
     );
     let mut context = ModelContext::default().with_baseline(vec![], "frozen system".into());
     context.push(
@@ -2280,6 +2285,7 @@ fn batch_runner(
     };
     (
         Runner {
+            background: Default::default(),
             initial_accepted: false,
             initial_permit: None,
             confirmed_tail: None,
@@ -2353,6 +2359,72 @@ fn mcp_policy_runner(model: &dyn ModelClient, timeout: ToolTimeout) -> (Runner<'
     (runner, receiver)
 }
 
+async fn direct_call(
+    executor: &ToolExecutor<'_>,
+    name: &str,
+    arguments: serde_json::Value,
+) -> Part {
+    let mut part = Part::new(ash_core::ItemBody::Tool {
+        preview: Default::default(),
+        call_id: ash_core::ToolCallId::new(),
+        name: name.into(),
+        progress: ToolProgress::Preparing {
+            input_text: arguments.to_string(),
+        },
+    });
+    executor.run_model_call(&mut part).await.unwrap();
+    part
+}
+
+#[tokio::test]
+async fn invalid_calls_publish_running_and_failed_without_executing() {
+    let model = Fake {
+        calls: Arc::new(AtomicUsize::new(0)),
+        duplicate: false,
+    };
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    let tool = ash_core::define_tool("probe", "test", move |_, _: serde_json::Value| {
+        counter.fetch_add(1, Ordering::SeqCst);
+        async { Ok("ok") }
+    })
+    .unwrap();
+    let (runner, mut events) = batch_runner(&model, tool, CancellationToken::new());
+    let executor = ToolExecutor::new(&runner, &runner.state.capabilities);
+    for (name, raw, error) in [
+        ("probe", "{", "invalid tool arguments"),
+        ("missing", "{}", "unknown tool: missing"),
+    ] {
+        let mut part = Part::new(ash_core::ItemBody::Tool {
+            preview: Default::default(),
+            call_id: ash_core::ToolCallId::new(),
+            name: name.into(),
+            progress: ToolProgress::Preparing {
+                input_text: raw.into(),
+            },
+        });
+        executor.run_model_call(&mut part).await.unwrap();
+        let EngineEvent::Tool { part: running, .. } = events.receiver.try_recv().unwrap() else {
+            panic!("expected running event");
+        };
+        assert_eq!(running.id, part.id);
+        assert!(matches!(
+            running.body.output(),
+            Some(ash_core::ItemBody::Tool {
+                progress: ToolProgress::Running { .. },
+                ..
+            })
+        ));
+        let EngineEvent::Tool { part: finished, .. } = events.receiver.try_recv().unwrap() else {
+            panic!("expected finished event");
+        };
+        assert_eq!(*finished, part);
+        let call = part.tool_call().unwrap();
+        assert!(call.result.unwrap_err().contains(error));
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
 #[tokio::test]
 async fn mcp_calls_apply_the_target_timeout_policy() {
     let model = Fake {
@@ -2364,15 +2436,14 @@ async fn mcp_calls_apply_the_target_timeout_policy() {
         (ToolTimeout::Default, "false"),
     ] {
         let (runner, _receiver) = mcp_policy_runner(&model, timeout);
-        let output = runner
-            .execute_tool(
-                &runner.state.capabilities,
-                PartId::new(),
-                crate::mcp_discovery::CALL,
-                serde_json::json!({"name": "remote_policy", "arguments": {"value": 42}}),
-            )
-            .await
-            .unwrap();
+        let executor = ToolExecutor::new(&runner, &runner.state.capabilities);
+        let part = direct_call(
+            &executor,
+            crate::mcp_discovery::CALL,
+            serde_json::json!({"name": "remote_policy", "arguments": {"value": 42}}),
+        )
+        .await;
+        let output = part.tool_call().unwrap().result.unwrap();
         assert_eq!(output.text, expected);
     }
 }
@@ -2407,7 +2478,10 @@ async fn tool_leaves_non_preparing_parts_unchanged_without_events() {
     }
     let original = parts.clone();
     for part in &mut parts {
-        runner.tool(&runner.state.capabilities, part).await;
+        ToolExecutor::new(&runner, &runner.state.capabilities)
+            .run_model_call(part)
+            .await
+            .unwrap();
     }
     assert_eq!(parts, original);
     assert!(matches!(
@@ -2452,10 +2526,11 @@ async fn all_tools_run_concurrently_and_preserve_part_order() {
     let original = parts.clone();
     tokio::time::timeout(
         Duration::from_secs(2),
-        runner.execute_tool_batches(&runner.state.capabilities, &mut parts),
+        runner.run_tools(&runner.state.capabilities, &mut parts),
     )
     .await
-    .expect("all tools reach the barrier together");
+    .expect("all tools reach the barrier together")
+    .unwrap();
     for (index, (part, original)) in parts.iter().zip(&original).enumerate() {
         assert_eq!(part.id, original.id);
         if matches!(index, 0 | 7) {
@@ -2500,10 +2575,11 @@ async fn tool_batches_finish_all_cancelled_calls() {
         .collect::<Vec<_>>();
     tokio::time::timeout(
         Duration::from_secs(2),
-        runner.execute_tool_batches(&runner.state.capabilities, &mut parts),
+        runner.run_tools(&runner.state.capabilities, &mut parts),
     )
     .await
-    .expect("cancellation finishes all calls");
+    .expect("cancellation finishes all calls")
+    .unwrap();
     assert_eq!(effects.load(Ordering::SeqCst), 1);
     assert!(parts.iter().all(|part| matches!(&part.body,
         PartBody::Output(ash_core::ItemBody::Tool { progress: ToolProgress::Finished { result: Err(error), .. }, .. })

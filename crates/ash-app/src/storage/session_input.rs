@@ -66,7 +66,12 @@ impl Branch {
         let blocked = stopping || self.dispatch.is_paused();
         let mode = match source {
             InputSource::User if stopping => return Err(AppError::Busy.into()),
-            InputSource::Agent { .. } | InputSource::ScheduledTask { .. } if blocked => {
+            InputSource::Agent { .. }
+            | InputSource::Script { .. }
+            | InputSource::CommandFinished { .. }
+            | InputSource::ScheduledTask { .. }
+                if blocked =>
+            {
                 return Err(AppError::Busy.into());
             }
             InputSource::AgentFinished { .. } if blocked => InputMode::Inject,
@@ -133,6 +138,60 @@ impl PendingInput<'_> {
 }
 
 impl SessionOwner {
+    pub(crate) fn script_message(
+        &mut self,
+        c: &mut Connection,
+        execution: ExecutionId,
+        parent_tool_id: ItemId,
+        input: Input,
+    ) -> Result<()> {
+        self.check_streaming(execution)?;
+        if !self.run.scripts.contains(&parent_tool_id)
+            && !self
+                .run
+                .tools
+                .iter()
+                .any(|tool| tool.id() == parent_tool_id && tool.is_script())
+        {
+            return Err(AppError::Conflict.into());
+        }
+        let source = InputSource::Script { parent_tool_id };
+        validate_input_size(&input)?;
+        self.submit(c, |tx, scope, summaries| {
+            let mut selected = active_branch(tx, scope, execution)?;
+            let pending =
+                selected.prepare_input(ItemId::new(), source, &input, InputMode::Steer, false)?;
+            let wake = pending.enqueue(tx, scope, &mut selected, &now(), summaries)?;
+            Ok(Some((selected, wake)))
+        })?;
+        Ok(())
+    }
+
+    pub(super) fn submit(
+        &mut self,
+        c: &mut Connection,
+        enqueue: impl FnOnce(&Transaction<'_>, BranchScope, bool) -> Result<Option<(Branch, bool)>>,
+    ) -> Result<bool> {
+        let summaries = self.text_summaries;
+        let current = self.publication.latest_message().cloned();
+        write_session(c, &mut self.publication, |tx, scope| {
+            let Some((selected, wake)) = enqueue(tx, scope, summaries)? else {
+                return Ok(WriteDecision::Rollback(false));
+            };
+            Ok(WriteDecision::Commit {
+                value: wake,
+                publication: summary::decorate(
+                    tx,
+                    scope,
+                    Commit::Queue(queue(tx, scope, &selected)?),
+                    summaries,
+                    current.as_ref(),
+                    false,
+                )?,
+            })
+        })
+    }
+
     pub(super) fn stage_input(
         &self,
         tx: &Transaction<'_>,
@@ -262,6 +321,30 @@ pub(super) fn insert_submission(
                 submission,
             },
         ),
+        InputSource::Script { parent_tool_id } => (
+            TextBody::Script {
+                parent_tool_id,
+                content,
+                submission: submission.clone(),
+            },
+            TextPreview::Script {
+                parent_tool_id,
+                content: preview_content,
+                submission,
+            },
+        ),
+        InputSource::CommandFinished { command_id } => (
+            TextBody::CommandFinished {
+                command_id,
+                content,
+                submission: submission.clone(),
+            },
+            TextPreview::CommandFinished {
+                command_id,
+                content: preview_content,
+                submission,
+            },
+        ),
         InputSource::AgentFinished { report } => (
             TextBody::AgentFinished {
                 report,
@@ -305,4 +388,65 @@ pub(super) fn insert_submission(
     )
     .map_err(db)?;
     Ok(version)
+}
+
+// Command completion is a host event. It must not acquire user privileges,
+// follow a fork, or resume a stopped or revoked session.
+#[cfg(target_os = "linux")]
+impl crate::storage::Store {
+    pub(crate) async fn notify_command(
+        &self,
+        scope: BranchScope,
+        command_id: ash_core::TerminalId,
+        text: String,
+        cancelled: CancellationToken,
+    ) -> Result<()> {
+        use super::super::{get_session, session_access};
+        let control = self.control.clone();
+        let changes = self.input_changes.clone();
+        self.writer_call(move |c, registry| {
+            let flags = control.read();
+            if flags.shutdown || cancelled.is_cancelled() {
+                return Ok(());
+            }
+            let session = get_session(c, scope.session_id)?;
+            let owners = registry.sessions()?;
+            let route = owners
+                .route
+                .as_deref()
+                .ok_or(AppError::StorageUnavailable)?;
+            if session.selected_branch_id != scope.branch_id
+                || flags.is_stopping(&session)
+                || !session_access::eligible(c, &session, route)?
+            {
+                return Ok(());
+            }
+            let owner = owners.load(c, scope)?;
+            if owner.run.inbox.stopping() {
+                return Ok(());
+            }
+            let wake = owner.submit(c, |tx, scope, summaries| {
+                let mut selected = branch(tx, scope)?;
+                if selected.dispatch.is_paused() {
+                    return Ok(None);
+                }
+                let mode = if selected.execution.is_some() {
+                    InputMode::Steer
+                } else {
+                    InputMode::Followup
+                };
+                let source = InputSource::CommandFinished { command_id };
+                let input = Input::user(text);
+                selected.validate_input_prefix(tx, scope, source, validate_input_size(&input)?)?;
+                let pending = selected.prepare_input(ItemId::new(), source, &input, mode, false)?;
+                let wake = pending.enqueue(tx, scope, &mut selected, &now(), summaries)?;
+                Ok(Some((selected, wake)))
+            })?;
+            if wake {
+                changes.ready.notify_one();
+            }
+            Ok(())
+        })
+        .await
+    }
 }

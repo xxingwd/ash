@@ -679,6 +679,7 @@ async fn interleaved_live_outputs_settle_in_position_order() {
     let second = thought(5);
     let text = message(4, "answer");
     let tool = ToolItem {
+        parent_tool_id: None,
         id: ItemId::new(),
         position: position(6),
         break_before: false,
