@@ -108,6 +108,8 @@ type Result =
   | { kind: 'cancelled' }
   | { kind: 'failed'; text: string; truncated: boolean };
 export type SessionSummary = {
+  worktree?: { branch: string; directory: string };
+  child_model?: string;
   id: string;
   project_id: string;
   parent_id: string | null;

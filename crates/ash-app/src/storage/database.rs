@@ -5,7 +5,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub const SCHEMA_VERSION: i64 = 54;
+#[path = "migrations/mod.rs"]
+pub(crate) mod migrations;
+
+pub const SCHEMA_VERSION: i64 = 61;
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum DatabaseError {
@@ -17,12 +20,21 @@ pub(crate) enum DatabaseError {
     InUse,
     #[error("could not open the SQLite database")]
     Database,
-    #[error("unsupported database schema {0}. Use a new data directory (see MIGRATING.md)")]
+    #[error("unsupported database schema {0} (see MIGRATING.md)")]
     UnsupportedVersion(i64),
     #[error("unrecognized unversioned database schema")]
     Unversioned,
-    #[error("database layout does not match the current schema. Use a new data directory (see MIGRATING.md)")]
-    CurrentSchema,
+    #[error("database layout does not match schema {0} (see MIGRATING.md)")]
+    Layout(i64),
+    #[error("could not save a database backup before migration")]
+    Backup,
+    #[error("migration to schema {target} failed: {source}")]
+    Migration {
+        target: i64,
+        source: rusqlite::Error,
+    },
+    #[error("foreign key violation during database migration")]
+    ForeignKeys,
     #[error("could not initialize the database schema")]
     Initialize,
 }
@@ -36,7 +48,7 @@ pub(crate) fn verify_layout(c: &Connection) -> Result<(), DatabaseError> {
     let expected = Connection::open_in_memory().map_err(|_| DatabaseError::Initialize)?;
     initialize(&expected).map_err(|_| DatabaseError::Initialize)?;
     if schema(c)? != schema(&expected)? {
-        return Err(DatabaseError::CurrentSchema);
+        return Err(DatabaseError::Layout(SCHEMA_VERSION));
     }
     Ok(())
 }
@@ -104,32 +116,44 @@ impl LockedDirectory {
         let path = self.path.join("ash.sqlite3");
         // Even a rejected writable connection can checkpoint a crashed host's WAL on close.
         // Decide whether to initialize or reuse the database under the directory lock, read-only.
-        let create = match fs::symlink_metadata(&path) {
-            Ok(metadata) if metadata.is_file() => needs_initialization(&self.open_read_only()?)?,
+        let plan = match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.is_file() => inspect(&self.open_read_only()?)?,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 create_database_file(&path)?;
-                true
+                OpenPlan::Create
             }
             _ => return Err(DatabaseError::Database),
         };
         let mut connection = open_source(&self.path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-        if create {
-            let tx = connection
-                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-                .map_err(|_| DatabaseError::Database)?;
-            initialize(&tx).map_err(|_| DatabaseError::Initialize)?;
-            tx.commit().map_err(|_| DatabaseError::Initialize)?;
+        match plan {
+            OpenPlan::Current => {}
+            OpenPlan::Upgrade(from) => migrations::upgrade(self, &mut connection, from)?,
+            OpenPlan::Create => {
+                let tx = connection
+                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                    .map_err(|_| DatabaseError::Database)?;
+                initialize(&tx).map_err(|_| DatabaseError::Initialize)?;
+                tx.commit().map_err(|_| DatabaseError::Initialize)?;
+            }
         }
         protect_database(&path)?;
         Ok(connection)
     }
 }
 
-fn needs_initialization(probe: &Connection) -> Result<bool, DatabaseError> {
-    let version = probe
-        .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
-        .map_err(|_| DatabaseError::Database)?;
-    match version {
+enum OpenPlan {
+    Create,
+    Current,
+    Upgrade(i64),
+}
+
+fn version(c: &Connection) -> Result<i64, DatabaseError> {
+    c.pragma_query_value(None, "user_version", |row| row.get(0))
+        .map_err(|_| DatabaseError::Database)
+}
+
+fn inspect(probe: &Connection) -> Result<OpenPlan, DatabaseError> {
+    match version(probe)? {
         0 => {
             let empty: bool = probe
                 .query_row(
@@ -139,14 +163,18 @@ fn needs_initialization(probe: &Connection) -> Result<bool, DatabaseError> {
                 )
                 .map_err(|_| DatabaseError::Database)?;
             if empty {
-                Ok(true)
+                Ok(OpenPlan::Create)
             } else {
                 Err(DatabaseError::Unversioned)
             }
         }
         SCHEMA_VERSION => {
             verify_layout(probe)?;
-            Ok(false)
+            Ok(OpenPlan::Current)
+        }
+        old @ migrations::BASE..SCHEMA_VERSION => {
+            migrations::verify_source(probe, old)?;
+            Ok(OpenPlan::Upgrade(old))
         }
         old => Err(DatabaseError::UnsupportedVersion(old)),
     }

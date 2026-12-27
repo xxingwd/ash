@@ -44,7 +44,8 @@ import type { Command } from './command-palette';
 import { SessionTranscript } from './session-transcript';
 import { PendingInputs } from './pending-inputs';
 import { ScrollArea } from './scroll-area';
-import { ModelPicker } from './model-select';
+import { ModelPicker, type ModelSelection } from './model-select';
+import { BranchPicker } from './branch-picker';
 import { MessageStatusLine } from './message-status';
 import { createClock } from '../clock';
 import { motionOptions } from '../motion';
@@ -114,10 +115,18 @@ export function Conversation(props: Props) {
     const selected = input().model;
     return models?.choices.some(({ id }) => id === selected) ? selected : models?.current;
   };
-  const hasModelChoice = () => props.models()?.choices.some(({ id }) => id !== model());
+  const childModels = createMemo(() => {
+    if (!binding) return { model: input().child_model, members: [] };
+    const root = session();
+    if (!root || root.parent_id) return;
+    return {
+      model: root.child_model,
+      members: state()?.members.filter((row) => row.parent_id === root.id) ?? [],
+    };
+  });
+  const hasModelChoice = () => props.models()?.choices.some(({ id }) => id !== model() || !!childModels());
   const modelDisabledTitle = () => {
     if (!editable()) return '确认本次发送后可切换模型';
-    if (props.bot) return 'Bot 模型由其配置决定';
     if (!binding) return hasModelChoice() ? undefined : '没有其他可用模型';
     const current = state();
     if (modelChange()) return '正在确认模型切换';
@@ -126,8 +135,14 @@ export function Conversation(props: Props) {
       return '确认草稿和撤回状态后可切换模型';
     if (readingFiles() || control() || compacting()) return '当前操作结束后可切换模型';
     if (current.execution_id || current.session.status !== 'idle') return '执行结束后可切换模型';
-    if (current.queue.total || current.session.queued)
-      return '有待执行输入。可在会话概览继续执行，队列清空后可切换模型';
+    const onlyReports =
+      current.queue.total === current.queue.entries.length &&
+      current.session.queued === current.queue.total &&
+      current.queue.entries.every(
+        (entry) => entry.mode === 'inject' && entry.source.kind === 'agent_finished',
+      );
+    if ((current.queue.total || current.session.queued) && !onlyReports)
+      return '待执行的输入处理完毕后可切换模型';
     return hasModelChoice() ? undefined : '没有其他可用模型';
   };
   // Only the session observation supplies the selected model. Success plus a
@@ -139,21 +154,46 @@ export function Conversation(props: Props) {
     if (rpc.identity() !== pending.epoch || BigInt(current.revision) > BigInt(pending.revision))
       setModelChange(undefined);
   });
-  async function chooseModel(next: string) {
-    if (modelDisabledTitle() || next === model() || !props.models()?.choices.some(({ id }) => id === next))
+  async function chooseModel(choice: ModelSelection) {
+    const next = choice.model;
+    if (modelDisabledTitle() || (next !== null && !props.models()?.choices.some(({ id }) => id === next)))
       return;
+    if (choice.target === 'main' && next === model()) return;
     if (!binding) {
-      await save({ ...input(), model: next });
+      if (choice.target === 'main') await save({ ...input(), model: choice.model });
+      if (choice.target === 'child') await save({ ...input(), child_model: choice.model ?? undefined });
       return;
     }
     const current = state();
     const epoch = rpc.identity();
     if (!current || epoch === undefined) return;
+    if (choice.target === 'child' && (current.session.child_model ?? null) === next) return;
+    if (choice.target === 'member' && choice.member.model === next) return;
     const pending = { epoch, revision: current.revision, phase: 'requesting' as const };
     setModelChange(pending);
     setControlError('');
     try {
-      await rpc.call<null>('session/setModel', {
+      if (choice.target === 'member') {
+        const member = await rpc.call<SessionSummary & { revision: string }>('session/read', {
+          session_id: choice.member.id,
+        });
+        if (!alive) return;
+        if (
+          rpc.identity() !== epoch ||
+          member.id !== choice.member.id ||
+          member.parent_id !== current.session.id ||
+          member.model !== choice.member.model
+        )
+          throw new Error('子 Agent 状态已变化，请重新选择');
+        await rpc.call<null>('session/setModel', {
+          session_id: member.id,
+          model: next,
+          expected_revision: member.revision,
+        });
+        if (alive) setModelChange(undefined);
+        return;
+      }
+      await rpc.call<null>(choice.target === 'child' ? 'session/setChildModel' : 'session/setModel', {
         session_id: current.session.id,
         model: next,
         expected_revision: pending.revision,
@@ -163,7 +203,7 @@ export function Conversation(props: Props) {
       if (!alive) return;
       const unknown = !(error instanceof RpcError) || error.kind === 'OutcomeUnknown';
       setControlError(error instanceof Error ? error.message : String(error));
-      setModelChange(unknown ? { ...pending, phase: 'unknown' } : undefined);
+      setModelChange(unknown && choice.target !== 'member' ? { ...pending, phase: 'unknown' } : undefined);
     }
   }
   const hasInput = () =>
@@ -609,7 +649,7 @@ export function Conversation(props: Props) {
                 summary={reader().summary}
                 tool={reader().tool}
                 sessionId={props.session()!.id}
-                directory={props.project()?.directory}
+                directory={props.session()?.worktree?.directory ?? props.project()?.directory}
                 inputReading={draft.inputReading}
                 agentName={agentName}
               />
@@ -685,12 +725,25 @@ export function Conversation(props: Props) {
           onFiles: (files) => void addFiles(files),
         }}
         controls={
-          <ModelPicker
-            current={model()}
-            options={props.models()?.choices ?? []}
-            onChange={(next) => void chooseModel(next)}
-            disabledTitle={modelDisabledTitle()}
-          />
+          <>
+            <Show when={!binding && props.project() && !props.bot}>
+              <BranchPicker
+                branch={input().git_branch}
+                disabled={!editable() || !writable()}
+                onChange={(next) => {
+                  setSendError('');
+                  void save({ ...input(), git_branch: next.kind === 'new' ? next : undefined });
+                }}
+              />
+            </Show>
+            <ModelPicker
+              current={model()}
+              childModels={childModels()}
+              options={props.models()?.choices ?? []}
+              onChange={chooseModel}
+              disabledTitle={modelDisabledTitle()}
+            />
+          </>
         }
         primary={{
           label: stopPrimary()

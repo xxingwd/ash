@@ -91,7 +91,7 @@ impl Fixture {
             VALUES (?1,?2,?1,?3,'original',?4,?5,?5,?6,'resume','done')", params![source.to_string(), project.to_string(), selected.to_string(),config,AT,encode(&Usage::default()).unwrap()]).unwrap();
         let source_key = source.to_string();
         tx.execute(
-            "INSERT INTO session_workspaces VALUES (?1,?2)",
+            "INSERT INTO session_workspaces(session_id,project_id) VALUES (?1,?2)",
             params![source_key, project.to_string()],
         )
         .unwrap();

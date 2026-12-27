@@ -85,7 +85,30 @@ impl ModelClient for Model {
     }
 }
 
+struct CrashOnIdle(u8);
+
+impl ash_app::plugin::Plugin for CrashOnIdle {
+    fn name(&self) -> &'static str {
+        "crash-on-idle"
+    }
+
+    fn setup(&mut self, ctx: &mut ash_app::plugin::Context<'_>) -> Result<(), ash_core::AshError> {
+        let attempt = self.0;
+        ctx.on_idle(move |ctx| async move {
+            if ctx.attempt == attempt {
+                std::process::exit(42);
+            }
+            Ok(None)
+        });
+        Ok(())
+    }
+}
+
 async fn open(path: &Path, model: Arc<Model>) -> App {
+    open_with(path, model, Harness::new()).await
+}
+
+async fn open_with(path: &Path, model: Arc<Model>, host: Harness) -> App {
     let config = json!({"providers":{"fixture":{"models":{
         "model":{"protocol":"openai","context_window":200000}
     }}}});
@@ -99,7 +122,7 @@ async fn open(path: &Path, model: Arc<Model>) -> App {
             ..Default::default()
         },
         Arc::new(models),
-        Harness::custom(vec![], vec![]).with_plugin(TaskPlugin),
+        host.plugin(TaskPlugin),
     )
     .await
     .unwrap()
@@ -146,20 +169,50 @@ async fn continues_only_open_work_and_bounds_repeated_wakeups() {
 
 #[tokio::test]
 async fn recovers_only_the_interrupted_execution() {
+    check_crash("recovers_only_the_interrupted_execution", "crash", None, 1).await;
+}
+
+#[tokio::test]
+async fn recovers_after_settlement_before_the_idle_decision() {
+    check_crash(
+        "recovers_after_settlement_before_the_idle_decision",
+        "start",
+        Some(0),
+        1,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn recovery_preserves_the_continuation_limit() {
+    check_crash(
+        "recovery_preserves_the_continuation_limit",
+        "repeat",
+        Some(3),
+        0,
+    )
+    .await;
+}
+
+async fn check_crash(test: &str, prompt: &str, crash_attempt: Option<u8>, turns: usize) {
     const CHILD: &str = "ASH_TEST_TASK_CRASH_DIR";
     if let Some(path) = std::env::var_os(CHILD) {
         let path = Path::new(&path);
-        let app = open(path, Arc::new(Model::default())).await;
+        let mut host = Harness::new();
+        if let Some(attempt) = crash_attempt {
+            host = host.plugin(CrashOnIdle(attempt));
+        }
+        let app = open_with(path, Arc::new(Model::default()), host).await;
         let project = app.create_project(path.into(), None).await.unwrap();
         let id = SessionId::new();
         app.create_session(id, project.id, None).await.unwrap();
         std::fs::write(path.join("id"), id.to_string()).unwrap();
-        send(&app, id, "crash").await;
+        send(&app, id, prompt).await;
         panic!("fixture should have stopped after task_update");
     }
     let dir = tempfile::tempdir().unwrap();
     let status = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "recovers_only_the_interrupted_execution"])
+        .args(["--exact", test])
         .env(CHILD, dir.path())
         .status()
         .unwrap();
@@ -175,7 +228,10 @@ async fn recovers_only_the_interrupted_execution() {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(*model.turns.lock().unwrap(), ["[plugin continuation]"]);
+        assert_eq!(
+            *model.turns.lock().unwrap(),
+            vec!["[plugin continuation]"; turns]
+        );
         app.shutdown().await.unwrap();
     }
 }
@@ -250,14 +306,14 @@ async fn child_claims_shared_work_and_only_the_owner_continues() {
     .unwrap();
     let body: String = db
         .query_row(
-            "SELECT body FROM plugin_state WHERE plugin='task' AND root_id=?1",
+            "SELECT body FROM plugin_state JOIN plugin_scopes ON scope=id WHERE plugin='task' AND session_id=?1 AND shared=1",
             [root.to_string()],
             |r| r.get(0),
         )
         .unwrap();
     let board: serde_json::Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(board[0]["owner"], child.to_string());
-    assert_eq!(board[0]["status"], "completed");
+    assert_eq!(board["owner"], child.to_string());
+    assert_eq!(board["status"], "completed");
     assert_eq!(model.turns.lock().unwrap().len(), 3);
 }
 

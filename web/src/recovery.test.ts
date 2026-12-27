@@ -171,6 +171,56 @@ describe('recovery records', () => {
     await expect(readRecovery('copy', 'other')).rejects.toMatchObject({ kind: 'corrupt' });
   });
 
+  it('preserves pending start options and rejects malformed choices', async () => {
+    const pending = {
+      item: 'start-item',
+      session: 'start-session',
+      request: {
+        kind: 'start' as const,
+        session_id: 'start-session',
+        project_id: 'project',
+        model: 'test/model',
+        input_item_id: 'start-item',
+        input: { content: [{ kind: 'text' as const, text: 'start' }] },
+        child_model: 'test/other',
+        git_branch: { kind: 'new' as const, name: 'feat/new-session' },
+      },
+    };
+    const value = {
+      ...draft('start'),
+      child_model: 'test/other',
+      git_branch: { kind: 'new' as const, name: 'feat/new-session' },
+      pending,
+    };
+    const record = await readRecovery('flatDraft', 'project:project');
+    await writeRecovery(record, value);
+    expect((await readRecovery('flatDraft', 'project:project')).value).toEqual(value);
+    await writeRecovery(record, { ...draft('current'), git_branch: { kind: 'current' as const } });
+    expect((await readRecovery('flatDraft', 'project:project')).value).toEqual({
+      ...draft('current'),
+      git_branch: { kind: 'current' },
+    });
+    const db = await peer();
+    for (const child_model of [null, 1, '', '  ']) {
+      const invalid = { ...value, child_model };
+      const key = 'ash.flatDraft.project:project';
+      await db.put('recovery', { revision: 'revision', value: invalid }, key);
+      await expect(readRecovery('flatDraft', 'project:project')).rejects.toMatchObject({ kind: 'corrupt' });
+    }
+    for (const git_branch of [
+      { kind: 'new', name: '' },
+      { kind: 'new', name: ' feat/new-session' },
+      { kind: 'current', name: 'extra' },
+      { kind: 'other' },
+    ]) {
+      const saved = { revision: 'revision', value: { ...draft('bad'), git_branch } };
+      const key = 'ash.flatDraft.project:bad';
+      await db.put('recovery', saved, key);
+      await expect(readRecovery('flatDraft', 'project:bad')).rejects.toMatchObject({ kind: 'corrupt' });
+      expect(await db.get('recovery', key)).toEqual(saved);
+    }
+  });
+
   const send = fixtures.flatDraft.pending!;
   const start = {
     ...send,

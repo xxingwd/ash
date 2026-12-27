@@ -1,5 +1,10 @@
 # Ash Web client
 
+New project sessions use the current directory by default. The branch picker can request
+a new Git worktree in the first `session/start`. Retries preserve the selection. Once the
+session exists, its summary supplies the branch label and worktree directory for files and
+Git views, including after reload. History branches remain independent.
+
 Run `npm run check` and `npm run test:flat` from this directory for the current Item client.
 The browser tests use isolated Chromium pages and intercepted RPC. See [Verification](#verification)
 for the tests that also run a real App and SQLite database.
@@ -366,19 +371,22 @@ drafts and copy request while preserving revision markers. Project drafts remain
 Run `npm run test:recovery` to exercise competing writers and deletion in Chromium.
 `src/recovery.test.ts` covers transaction aborts, quota errors, corruption and large attachments.
 
-New-project model selection belongs to that draft (`FlatDraftInput.model`), including an otherwise empty
-draft. It no longer calls `model/setDefault` or changes another project's default. A first submission
-freezes the resolved local-or-global choice in the pending start request; an existing session still uses
-`session/setModel`. Model settings offer separate ordinary and optional child defaults, persisted in
+Project drafts store the main model and optional child model even before the user types.
+The first `session/start` freezes both choices for retries and applies them before any tool runs.
+Successful submission clears the session-specific child choice and keeps the project's main choice.
+Model settings offer separate ordinary and optional child defaults, persisted in
 SQLite preferences through `model/defaults` / `model/setDefault` / `model/setChildDefault`, not duplicated
 in provider YAML. Clearing the child choice follows the ordinary default. Saving defaults does not
 rewrite existing ordinary sessions or children. A new child resolves the child default independently
 of its parent's chosen model.
 
-Bot management uses nullable `model_override`, not the resolved session model, to display and edit
-“跟随普通默认”. Following is resolved at the next execution, while explicit overrides remain independent.
-Generic Bot session model changes set an explicit override.
-Unresolved catalog references stay visible for correction. New invalid settings are rejected.
+The composer opens one model menu. Project drafts, ordinary roots and Bots have adjacent main and child tabs with
+one visible list. The child tab sets the root's default for future agents through
+`session/setChildModel` or targets one existing direct child through `session/setModel` after
+checking its own revision. A null child choice restores the global policy. Changing the Bot's
+main model persists an explicit override. Bot management can reset `configuration.model` to
+null to follow the ordinary default on the next execution. A pending injected completion
+report alone leaves the picker available in idle sessions.
 Creating a view does not import application state; rendering only reads prepared views.
 If transferring an input to its server session fails, the original input and creation request remain
 available; navigation reports the failure and restores the address to the current pane.

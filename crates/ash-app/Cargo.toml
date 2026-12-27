@@ -11,6 +11,7 @@ crash-test-fixture = []
 
 [dependencies]
 ash-core.workspace = true
+ash-code-mode.workspace = true
 uuid.workspace = true
 ash-agent.workspace = true
 ash-protocol.workspace = true
@@ -31,8 +32,10 @@ serde_yaml.workspace = true
 secrecy.workspace = true
 tempfile.workspace = true
 tracing.workspace = true
-rusqlite.workspace = true
+rusqlite = { workspace = true, features = ["backup"] }
 chrono.workspace = true
+chrono-tz = "0.10"
+croner = "2.2.0"
 async-trait.workspace = true
 ts-rs = { workspace = true, optional = true }
 

@@ -93,6 +93,19 @@ impl SessionOwner {
         self.stage_input(tx, selected, pending, false)
     }
 
+    pub(super) fn stage_project_report(
+        &self,
+        tx: &Transaction<'_>,
+        report: AgentFinished,
+        input_id: ItemId,
+        reply: Option<&str>,
+    ) -> Result<(Publication, bool)> {
+        let selected = self.current_branch(tx)?;
+        let input = report.project_input(input_id, reply);
+        let pending = report.project_pending(&selected, &input)?;
+        self.stage_input(tx, selected, pending, false)
+    }
+
     pub(super) fn stage_report(
         &self,
         tx: &Transaction<'_>,
@@ -117,6 +130,52 @@ pub(super) fn report_excerpt(text: &str) -> String {
 }
 
 impl AgentFinished {
+    fn project_input(self, input_id: ItemId, reply: Option<&str>) -> Input {
+        let status = match self.result {
+            ExecutionOutcome::Done => "finished",
+            ExecutionOutcome::Cancelled => "cancelled",
+            ExecutionOutcome::Failed(info) => info.public().1,
+            ExecutionOutcome::Interrupted => "interrupted",
+            ExecutionOutcome::MaxTokens => "output limit reached",
+        };
+        let mut text = format!("Project execution input_id={input_id}: {status}");
+        if matches!(self.result, ExecutionOutcome::Done) {
+            if let Some(reply) = reply {
+                text.push_str("\n\n");
+                text.push_str(reply);
+            }
+        }
+        Input::user(text)
+    }
+
+    fn project_pending<'a>(self, selected: &Branch, input: &'a Input) -> Result<PendingInput<'a>> {
+        selected.prepare_input(
+            ItemId::from(Uuid::new_v5(&self.execution_id.0, b"project-finished")),
+            InputSource::AgentFinished { report: self },
+            input,
+            InputMode::Followup,
+            false,
+        )
+    }
+
+    pub(in crate::storage) fn recover_project_report(
+        self,
+        tx: &Transaction<'_>,
+        dest: BranchScope,
+        input_id: ItemId,
+    ) -> Result<()> {
+        let mut selected = branch(tx, dest)?;
+        let input = self.project_input(input_id, None);
+        self.project_pending(&selected, &input)?.enqueue(
+            tx,
+            dest,
+            &mut selected,
+            &super::super::now(),
+            false,
+        )?;
+        Ok(())
+    }
+
     pub(super) fn pending<'a>(
         self,
         selected: &Branch,

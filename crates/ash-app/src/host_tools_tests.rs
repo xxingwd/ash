@@ -78,8 +78,7 @@ async fn host_tools_delegate_send_and_run_registered_background_work() {
     tokio::time::timeout(Duration::from_secs(5), async {
         let started = Arc::new(Semaphore::new(0));
         let release = Arc::new(Semaphore::new(0));
-        let tools = HostTools::default()
-            .with_collaboration()
+        let tools = Jobs::default()
             .with_job("test_job".into(), {
                 let started = started.clone();
                 let release = release.clone();
@@ -96,7 +95,13 @@ async fn host_tools_delegate_send_and_run_registered_background_work() {
                 }
             })
             .unwrap();
-        let (app, project) = App::tools_fixture(Arc::new(Model), tools).await.unwrap();
+        let (app, project) = App::build_fixture(
+            Arc::new(Model),
+            ash_agent::DEFAULT_MAX_CONTEXT_TOKENS,
+            crate::Harness::new().plugin(Collaboration).plugin(tools),
+        )
+        .await
+        .unwrap();
         let root = app
             .create_session(SessionId::new(), project, None)
             .await

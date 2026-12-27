@@ -1,75 +1,165 @@
-import { Select } from '@kobalte/core/select';
-import { createMemo, Show } from 'solid-js';
-
+import { Listbox } from '@kobalte/core/listbox';
+import { Popover } from '@kobalte/core/popover';
+import { Tabs } from '@kobalte/core/tabs';
+import { createEffect, createMemo, createSignal, Show } from 'solid-js';
 import type { ModelOption } from '../protocol';
+import type { SessionSummary } from '../session-wire';
 import { Icon } from './icon';
 import { ScrollArea } from './scroll-area';
+import { SelectField } from './select-field';
+import styles from './model-select.module.css';
+
+export type ModelSelection =
+  | { target: 'main'; model: string }
+  | { target: 'child'; model: string | null }
+  | { target: 'member'; model: string; member: SessionSummary };
+
+const follow = { id: 'default', name: '跟随默认设置', provider: '', current: false, recent: false };
 
 export function ModelPicker(props: {
   current?: string;
   options: ModelOption[];
   disabledTitle?: string;
-  onOpen?: () => void;
-  onChange?: (model: string) => void;
+  childModels?: { model?: string; members: readonly SessionSummary[] };
+  onChange: (choice: ModelSelection) => Promise<void>;
 }) {
+  const [open, setOpen] = createSignal(false);
+  const [agent, setAgent] = createSignal('');
+  const name = () => props.options.find((option) => option.id === props.current)?.name ?? props.current;
+  const member = () => props.childModels?.members.find((row) => row.id === agent());
+  const targets = createMemo(() => [
+    { value: '', label: '新建子 Agent' },
+    ...(props.childModels?.members ?? []).map((row) => ({ value: row.id, label: row.title || row.name })),
+  ]);
+  createEffect(() => {
+    if (props.disabledTitle || (agent() && !member())) setOpen(false);
+  });
+  async function select(choice: ModelSelection) {
+    if (!props.disabledTitle) await props.onChange(choice);
+    setOpen(false);
+  }
+  const main = () => (
+    <ModelList
+      current={props.current}
+      options={props.options}
+      onChange={(model) => void select({ target: 'main', model })}
+    />
+  );
+  return (
+    <Show when={props.options.length || props.current}>
+      <div class="model-select">
+        <Popover
+          placement="top-start"
+          gutter={8}
+          open={open()}
+          onOpenChange={(next) => {
+            if (next) setAgent('');
+            setOpen(next);
+          }}
+        >
+          <Popover.Trigger
+            class="model-trigger"
+            aria-label="切换模型"
+            title={props.disabledTitle ?? name()}
+            disabled={!!props.disabledTitle}
+          >
+            <span>{name() ?? '选择模型'}</span>
+          </Popover.Trigger>
+          <Popover.Portal>
+            <Popover.Content class="model-menu" aria-label="切换模型">
+              <Show when={props.childModels} fallback={main()}>
+                <Tabs defaultValue="main">
+                  <Tabs.List class={styles.tabs} aria-label="模型用途">
+                    <Tabs.Trigger class={styles.tab} value="main">
+                      主模型
+                    </Tabs.Trigger>
+                    <Tabs.Trigger class={styles.tab} value="child">
+                      子 Agent 模型
+                    </Tabs.Trigger>
+                  </Tabs.List>
+                  <Tabs.Content value="main">{main()}</Tabs.Content>
+                  <Tabs.Content value="child">
+                    <Show when={targets().length > 1}>
+                      <SelectField
+                        class={styles.target}
+                        label="选择子 Agent"
+                        options={targets()}
+                        value={agent()}
+                        onChange={setAgent}
+                      />
+                    </Show>
+                    <Show
+                      when={!member() || (member()?.status === 'idle' && !member()?.queued)}
+                      fallback={<p class={styles.hint}>子 Agent 执行结束且队列清空后可切换模型</p>}
+                    >
+                      <ModelList
+                        current={member()?.model ?? props.childModels?.model ?? follow.id}
+                        options={member() ? props.options : [follow, ...props.options]}
+                        onChange={(model) => {
+                          const selected = member();
+                          void select(
+                            selected
+                              ? { target: 'member', member: selected, model }
+                              : { target: 'child', model: model === follow.id ? null : model },
+                          );
+                        }}
+                      />
+                    </Show>
+                  </Tabs.Content>
+                </Tabs>
+              </Show>
+            </Popover.Content>
+          </Popover.Portal>
+        </Popover>
+      </div>
+    </Show>
+  );
+}
+
+function ModelList(props: { current?: string; options: ModelOption[]; onChange: (model: string) => void }) {
   const choices = createMemo(() => {
-    const options = props.options;
     const current = props.current;
-    return !current || options.some((option) => option.id === current)
-      ? options
+    return !current || props.options.some((option) => option.id === current)
+      ? props.options
       : [
           { id: current, name: current, provider: current.split('/')[0], current: true, recent: false },
-          ...options,
+          ...props.options,
         ];
   });
-  const selected = () => choices().find((choice) => choice.id === props.current);
   return (
-    <Show when={choices().length}>
-      <Select<ModelOption>
-        class="model-select"
-        options={choices()}
-        value={selected()}
-        optionValue="id"
-        optionTextValue="name"
-        allowDuplicateSelectionEvents={false}
-        disabled={!!props.disabledTitle || !props.onChange}
-        onOpenChange={(open) => {
-          if (open) props.onOpen?.();
-        }}
-        onChange={(choice) => {
-          if (choice && choice.id !== props.current) props.onChange?.(choice.id);
-        }}
-        placement="top-start"
-        gutter={8}
-        itemComponent={(props) => (
-          <Select.Item item={props.item} class="model-option">
-            <div class="model-option-text">
-              <Select.ItemLabel class="model-option-name" title={props.item.rawValue.name}>
-                {props.item.rawValue.name}
-              </Select.ItemLabel>
-              <Select.ItemDescription class="model-option-provider" title={props.item.rawValue.provider}>
-                {props.item.rawValue.provider}
-              </Select.ItemDescription>
-            </div>
-            <Select.ItemIndicator class="model-option-indicator">
-              <Icon name="check" />
-            </Select.ItemIndicator>
-          </Select.Item>
-        )}
-      >
-        <Select.Trigger
-          class="model-trigger"
-          aria-label={props.onChange ? '切换模型' : '当前模型'}
-          title={props.disabledTitle ?? selected()?.name}
-        >
-          <Select.Value<ModelOption>>{(value) => value.selectedOption()?.name ?? '选择模型'}</Select.Value>
-        </Select.Trigger>
-        <Select.Portal>
-          <Select.Content class="model-menu">
-            <Select.Listbox as={ScrollArea} class="model-options" aria-label="可用模型" />
-          </Select.Content>
-        </Select.Portal>
-      </Select>
-    </Show>
+    <Listbox
+      as={ScrollArea}
+      class="model-options"
+      aria-label="可用模型"
+      options={choices()}
+      optionValue="id"
+      optionTextValue="name"
+      value={props.current ? [props.current] : []}
+      selectOnFocus={false}
+      disallowEmptySelection
+      allowDuplicateSelectionEvents
+      shouldSelectOnPressUp
+      onChange={(keys) => {
+        const [model] = keys;
+        if (model) props.onChange(model);
+      }}
+      renderItem={(item) => (
+        <Listbox.Item item={item} class="model-option">
+          <div class="model-option-text">
+            <Listbox.ItemLabel class="model-option-name" title={item.rawValue.name}>
+              {item.rawValue.name}
+            </Listbox.ItemLabel>
+            <Show when={item.rawValue.provider}>
+              <Listbox.ItemDescription class="model-option-provider" title={item.rawValue.provider}>
+                {item.rawValue.provider}
+              </Listbox.ItemDescription>
+            </Show>
+          </div>
+          <Listbox.ItemIndicator class="model-option-indicator">
+            <Icon name="check" />
+          </Listbox.ItemIndicator>
+        </Listbox.Item>
+      )}
+    />
   );
 }

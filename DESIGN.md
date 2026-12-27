@@ -1,6 +1,6 @@
 # Ash architecture
 
-The default App uses schema 54 and RPC 25. The [Item session design](docs/flat-session-design.md) describes the current storage and execution model. See [PROTOCOL.md](PROTOCOL.md) for the wire contract and [the data-directory cutover](MIGRATING.md) for the fresh-database requirement.
+The default App uses schema 61 and RPC 25. The [Item session design](docs/flat-session-design.md) describes the current storage and execution model. See [PROTOCOL.md](PROTOCOL.md) for the wire contract and [startup migrations](MIGRATING.md) for supported versions and backups.
 
 App owns one Runtime. The SQLite writer serializes Item admission, completion and publication. Each active execution has a cancellation token and a task. The host waits for committed settlement before acknowledging a stop. Profile selection uses the durable AgentConfig and process-local capabilities supplied by the host.
 
@@ -55,36 +55,26 @@ text attachments share one 64 KiB head/tail budget without reordering images or 
 
 ## Harness assembly
 
-A Session's AgentConfig is its complete durable definition snapshot: a resolved model, optional
-validated Profile and fixed system instructions. `App::create_session_with_config` exposes that
-existing shape to trusted Rust consumers; it does not persist resource handles or change RPC.
-Profile selection is always strict. Schema 42 snapshots no longer store the `strict_tools` marker;
-older snapshots are normalized before Store startup.
-The original builtin-profile create_session API and Bot/child defaults remain unchanged.
+A Session stores an AgentConfig with a resolved model, optional Profile and fixed instructions.
+Hosts supply process-local capabilities again on reopen. Strict profiles fail preparation
+when a required tool is unavailable.
 
-The `App::open_with_harness` entry point accepts App-scoped Tool/Extension capabilities separately from Models and
-Session definitions. Harness::default preserves the built-in tools, Instructions, Skills, MCP and
-Collaboration sources. Harness::custom installs only explicit resources, retaining the project's
-working-directory Environment without constructing optional product sources or reading their files.
-Resources must be reinjected on reopen; missing strict selections fail preparation rather than
-silently selecting a different definition. Role-specific collaboration omissions are only exempt
-when the source declares the role's legal vocabulary and has actually contributed a tool snapshot.
+`Harness::new()` retains the working directory environment and leaves optional capabilities
+to the embedder. `with_settings()` selects product role and model preferences independently.
+`Harness::default()` enables settings, Workspace, WebFetch, Collaboration, Schedules and,
+on Linux, Terminal. Jobs are opt-in, with the host supplying named jobs. The CLI adds Task, ProjectManagement and GitWorktree.
 
-Runtime passes the selected workspace and execution role from admission into the task. Bot admission
-reads effective enablement and the external-thread marker together; Harness does not rediscover
-those facts. Harness reads the selected history once. Ordinary sessions and local Bots revalidate
-the directory and assemble tools and PromptContext on the same blocking worker. External Bot
-threads retain a workspace reference for host metadata, but do not resolve or load it for model
-execution. Setup still races cancellation outside Runtime dispatch; all roles use the same
-engine::run and confirmation path. Injected Arc extensions are shared and must honor per-execution PrepareContext;
-Capabilities and confirmed context still belong to Runner. See [Harness](docs/harness.md) for API,
-resource lifetime, compatibility and the public two-definition example.
+After admission the execution worker resolves the working directory and calls each eligible
+plugin's `prepare`. Stop cancels pending preparation. A failure settles the claim before model
+I/O. Bot roots receive tools enabled for their role and grants. Child sessions use the authorized directory
+and role. Runner remains responsible for Profile checks and dynamic Extension refreshes.
 
 ## Execution workspaces
 
 Session.project_id remains product ownership for lists, subscriptions and navigation;
-parent/root remain the collaboration control domain. Schema 24 stores one session_workspaces row
-per Session, referencing an existing Project resource. Project.directory is the sole durable path.
+parent/root remain the collaboration control domain. Each session_workspaces row references one registered Project.
+The default binding uses Project.directory. An optional pair of git_branch and worktree
+binds the session to a linked checkout created from the project's HEAD.
 Defaults preserve owner-project roots and snapshot inheritance from the parent's bound workspace;
 a trusted App/Collaboration caller can explicitly select another registered resource without changing
 topology or permissions. Model tools may select the current workspace; Bot roots may also select
@@ -98,11 +88,15 @@ Missing or redirected canonical directories fail, with no owner-project fallback
 only the reference; Stop/Delete remain scoped by root and never delete user resource directories.
 
 The Store holds the data-directory lock from the read-only probe through shutdown. A missing or empty
-database is initialized directly from `storage/schema.sql` at schema 54. An existing database must
-match schema 54 exactly before recovery or modification. Any other version or layout fails with the
-original file unchanged. There is no migration entry point or historical schema handling.
-Managed Git resources, repository-generation validation and automatic resource collection remain
-unimplemented. See [Workspaces](docs/workspaces.md) for the D03 audit and remaining ENV boundaries.
+database is initialized directly from `storage/schema.sql` at schema 61. For existing databases the read-only probe
+checks the layout for the declared version. Versions 54 through 60 upgrade from a verified
+baseline in a single immediate transaction. SQLite backs up the committed state, including WAL
+records, before any migration SQL runs. The Store checks the final layout and foreign keys
+before commit and recovery. Unknown versions and mismatched layouts fail at the read-only probe.
+The GitWorktree plugin provisions the checkout outside the Store writer. Execution preparation
+checks its root, common Git directory and branch before invoking the model. Copies and children
+using the same workspace share the checkout. See [Workspaces](docs/workspaces.md) for cleanup
+and recovery boundaries.
 
 New Bots use a stable data/bots/<id>/workspace registered as an internal Project, with ownership
 marked rather than a second durable cwd. Bot configuration contains name, model intent, skill/MCP
@@ -141,34 +135,51 @@ remain independent. Boot clears prior process grants and reauthorizes only eligi
 
 ## Bot schedules
 
-Schedule definitions and bounded run history live in SQLite. The App reads history directly from
-Store. The Store commits schedule updates/deletes and cancels any claimed script; Runtime owns
-live script jobs and a due-scan cursor. The claim transaction advances the interval and stores the
-run; Prompt also commits the existing session queue input in that transaction. Script runs outside
-SQLite; finalization commits its result and any optional notification to the Bot main session's
-selected branch together. The foreground model, Harness, and Extension do not execute scheduled
-scripts. A schedule does not choose the interpreter: all scripts use the host-configured Bash.
+The Schedules plugin enables prompts alone or both prompts and Code Mode. Without it, the host
+retains definitions and history but skips due scans. Runtime owns timers, cancellation and live jobs.
+The Store claims a due interval, one-shot or zoned cron occurrence and records it atomically, advancing
+the cursor or disabling the one-shot. Prompt claims also enqueue a follow-up on the Bot main session.
+Scheduled JavaScript runs outside SQLite without a model. Only the operator-confirmed command tool
+can run Bash, in the Bot workspace. On successful completion the Store commits task-local JSON state,
+run history and any explicit notification together, suppressing stale results after cancellation or edits.
+The Bot decides whether to delegate; a schedule does not select or control another Agent.
 See the [Bot schedule contract](docs/bots.md#bot-定时任务).
 
 ## Plugins and idle sessions
 
-A trusted Rust plugin registers tools and preparation sources in `setup`. The default Workspace
-plugin owns project instructions, Skills and MCP. Extensions still run per execution and keep
+A trusted Rust plugin registers shared tools, extensions and optional idle callbacks in `setup`.
+The Workspace plugin owns file tools, project instructions, Skills and MCP. Extensions still run per execution and keep
 their existing Profile checks. Shutdown closes plugins in reverse order, including partially
 initialized plugins on setup failure. See [Harness](docs/harness.md) for the API.
 
 After execution closes, on explicit resume or during recovery of a live execution, the host
-takes a consistent snapshot of the selected idle branch. Plugins may propose a continuation
+takes a consistent snapshot for subscribed plugins only. Plugins may propose a continuation
 in registration order. The first proposal wins. Hooks run outside the SQLite writer. Before
 enqueueing a typed plugin Followup, the writer verifies session eligibility, branch position,
 queue version, dispatch state and plugin revision. Stop cancels the active worker. Ordinary
 input takes priority. Bot trees and manual compaction do not participate in idle callbacks.
 
-`ash-task` owns the shared task list and continuation policy. Plugins store one revisioned JSON
-document per collaboration root and plugin name. A task can only wake its owner on the branch
-where it was started. Assignment alone grants no execution. Blocked work requires explicit
+For ordinary executions with idle subscribers, settlement commits the pending idle decision,
+outcome and continuation count together. Enqueuing a continuation consumes that marker in the
+same transaction. A decision with no continuation clears it explicitly. A new execution, a queue
+change, Stop, archive or branch switch invalidates the pending decision. Startup recovers the
+remaining decisions and abandoned executions. Hooks can run again after a crash. An already
+queued continuation follows the same restart rules as other Followup inputs.
+
+Each plugin owns keyed JSON records in three separate scopes. Global data belongs to the
+plugin, private data to a session, and shared data to a collaboration root. A scope revision
+protects conditional writes across records. Deleting a session cascades through its scopes. Live typed state belongs to the session
+owner and is isolated by plugin name and Rust type.
+
+`ash-task` owns the continuation policy and stores one task per shared record. A task
+can only wake its owner on the branch where it was started. Assignment alone grants no execution. Blocked work requires explicit
 restart. Copy preserves historical plugin inputs and omits live plugin state. The CLI registers
-Task, while embedders opt in through `Harness::with_plugin`.
+Task, while embedders opt in through `Harness::plugin`.
+
+Idle sessions release live state when the final watch, execution and running job are gone.
+Finished job summaries retain up to 16 entries per session and 128 unloaded sessions.
+Code Mode stores share a 64 MiB process budget including per-store and per-key charges.
+A rejected write preserves the previous value. Task documents remain in SQLite.
 
 ## Turns, Items and branches
 
@@ -531,8 +542,11 @@ provider/model catalog. Runtime resolves the effective ordinary default from the
 current catalog, falling back to the first configured model when the preference is absent or unavailable.
 Saving the catalog validates and resolves that fallback before replacing YAML, without writing a preference;
 the chosen model takes effect again if it returns to the catalog. The same resolution applies at startup.
-Saving a default validates the catalog reference without mutating existing ordinary/child Sessions; a new
-child uses its configured child default or ordinary fallback, never its parent's current model.
+Saving a global default leaves existing ordinary sessions and children unchanged. A root can
+override the model for newly spawned children through session_child_models. Without a root
+override the standard host uses the global child default, then the ordinary default. A Bot's
+root override also applies when it creates an independent project agent. Existing members
+can switch individually using their own session revision.
 The existing explicit CLI model selection behavior remains unchanged.
 
 Bots persist a separate nullable `model_override`. Null follows the ordinary default at
@@ -541,10 +555,8 @@ config holds the resolved model; the original Bot creation spec remains an immut
 not the source of current follow intent. A Bot with an explicit model stores that choice as an override.
 Generic session model changes on a Bot also set that override in the same transaction. Active runs
 retain their prepared Models/session snapshot, and changes reuse continuation invalidation boundaries.
-When a configured model later disappears, execution preparation retains the existing ordinary-default
-fallback without silently converting the child/Bot choice into follow mode. New invalid choices are
-rejected. Model defaults do not broadcast project changes; consumers explicitly refresh the catalog
-and defaults. See [PROTOCOL.md](PROTOCOL.md).
+The host validates new choices against its configured models. Consumers explicitly refresh
+the catalog and global defaults. See [PROTOCOL.md](PROTOCOL.md).
 
 ## Standalone in-memory execution
 

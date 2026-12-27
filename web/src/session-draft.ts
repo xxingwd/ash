@@ -67,7 +67,12 @@ export function createDraft(key: string) {
       .then(async () => {
         const owner = await record;
         const empty =
-          canRestoreInput(value) && !value.model && value.mode === 'followup' && !value.withdrawal;
+          canRestoreInput(value) &&
+          !value.model &&
+          !value.child_model &&
+          value.mode === 'followup' &&
+          !value.withdrawal &&
+          (!value.git_branch || value.git_branch.kind === 'current');
         if (!empty || owner.value !== null) await writeRecovery(owner, empty ? null : value);
       });
     writes = next;
@@ -100,7 +105,7 @@ export function createDraft(key: string) {
         const request = followup(target.branch, payload, draft.edit);
         pending = { session: target.session, item: request.input_item_id, request };
       } else {
-        const request = firstMessage(target.project, target.model, payload);
+        const request = firstMessage(target.project, target.model, payload, draft);
         pending = { session: request.session_id, item: request.input_item_id, request };
       }
     }

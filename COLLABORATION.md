@@ -14,9 +14,11 @@ cargo run -p ash-app --example collaboration --locked
 - `send_agent_message(AgentMessage)` 指定来源、接收方的会话及分支、输入 ID 和内容。宿主从真实会话取得来源，不能从消息正文推导授权。
 - `watch_session(BranchScope)` 观察会话。`history` 按固定上界读已确认的 Item。`App::drain` 用于等待根范围的执行排空。嵌入式宿主退出前调用 `App::shutdown`。
 
+[Task 插件](docs/harness.md#插件与共享任务) 管理根会话和直属子会话共享的工作列表。分配任务只更新列表，向子会话投递新工作仍使用协作输入。`Jobs` 提供宿主注册的后台作业，执行与取消由 Runtime 管理。
+
 ## 模型工具
 
-[HostTools](crates/ash-app/src/host_tools.rs) 启用协作后，工具绑定到调用方的执行上下文。根可用 `spawn_agent`、`followup_task` 和 `interrupt_agent`。根和子都可用 `send_message`、`wait_agent` 和 `list_agents`。工具参数不携带调用方身份。普通子会话继承根角色的工具限制。Bot 根只做协作，子会话使用获准工作区的工具。
+[Collaboration 插件](crates/ash-app/src/host_tools.rs) 在每次执行准备时将工具绑定到调用方的真实身份。根可用 `spawn_agent`、`followup_task` 和 `interrupt_agent`。根和子都可用 `send_message`、`wait_agent` 和 `list_agents`。工具参数不携带调用方身份。普通子会话继承根角色的工具限制。Bot 根只做协作，子会话使用获准工作区的工具。
 
 - `followup_task` 接收 `target` 和 `message`，为直属子会话排入独立的新任务。
 - `wait_agent` 按 `target` 等待直属子会话或父会话，空闲时立即返回，最长等待 30 秒。`interrupt_agent` 只取消直属子会话的当前执行，保留队列和私有终端。两者订阅执行事件，结果中的 `reason` 标明结束原因。
@@ -64,3 +66,22 @@ cargo run -p ash-app --example collaboration --locked
 接收会话的队列和历史包含协作输入。`agent` 标明消息来源，`agent_finished` 携带子会话、执行身份与结果。完成、取消、中断和失败分别呈现。右侧概览只显示协作成员树。打开成员时切换到目标会话自己的观察和历史。
 
 浏览器使用 [RPC 25](PROTOCOL.md) 读取这些事实。前端不能代表任意宿主构造协作来源。新版使用[独立数据目录](MIGRATING.md)。
+
+## 项目 Agent（可选插件）
+
+CLI 注册 [ProjectManagement](crates/ash-project-management/src/lib.rs)，只有 Bot 主会话获得以下工具。普通会话、子 Agent 和未安装插件的宿主不开放这些入口。
+
+- `list_projects({})` 只列出 Bot 明确获准且未归档的业务项目，不包括 Bot 自有工作区。授权为空时结果为空。
+- `create_project_agent({project_id, name, task, git_branch?})` 在已授权项目内创建独立根会话，并原子入队首条任务。默认沿用项目目录。传入 `git_branch: {"kind":"new","name":"feat/example"}` 可从项目 HEAD 创建独立工作树。后续派活和用户对话都使用同一工作树。
+- `list_project_agents({project_id})` 仅返回此 Bot 通过同一插件创建的未归档会话概览，不返回聊天正文。项目授权不会开放其他 Bot 或用户创建的会话。
+- `assign_task({agent_id, message})` 向原会话追加 Followup。与创建一样，返回的 agent_id 和 input_id 表示输入已提交，不表示执行完成或创建了协作 Task。插件按 input_id 另行回报本次执行的终态。
+
+宿主在提交时核对真实执行身份、插件、创建关系和项目授权。撤权阻止新操作，不撤销已提交的工作。删除 Bot 只清除与项目 Agent 的创建关系，项目会话和历史仍保留。原有父子工具不因此获得跨根访问权。项目授权不是文件系统沙箱。
+
+### 项目派活回报
+
+ProjectManagement 在插件装配时显式启用回报。派活入队与记录回报目标同事务提交，首次领取输入时绑定执行 ID。该执行结束时，宿主将终态和一条发往原 Bot 分支的 AgentFinished Followup 同事务提交。Bot 空闲时可被唤醒，忙时排队，无需轮询。回报仅代表本次执行结束，不表示业务目标通过验收。
+
+正常结束时附带已确认的最后回复摘录（最多 2048 个字符，截断有标记）。若执行中接收了额外输入，或执行失败、取消、受输出限制或中断，则只报告状态。普通用户对话不建立回报关系。重启恢复时，已领取但未结算的执行可回报中断，不重跑原任务。
+
+投递需要原插件仍启用、Bot 可用且仍选中原分支、项目授权仍有效。撤权时清除未完成的回报关系，重新授权不会补发。已经入队的回报不会撤回。

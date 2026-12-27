@@ -1,7 +1,10 @@
 //! Bot schedule management and durable run history.
 
 use super::{schedules, Result, Store};
-use crate::{BotSchedule, ScheduleRun, ScheduleRunPage};
+use crate::{
+    schedules::{CodeClaim, Completion},
+    BotSchedule, ScheduleRun, ScheduleRunPage,
+};
 use ash_core::{AppError, SessionId};
 use uuid::Uuid;
 
@@ -44,7 +47,7 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ScheduleAction, ScheduleConfig, ScheduleNotification, ScheduleRunStatus};
+    use crate::{ScheduleAction, ScheduleConfig, ScheduleRunStatus};
     use ash_core::{AshError, ModelClient, ModelRequest, ModelStream, ProtocolError};
     use std::sync::Arc;
 
@@ -77,7 +80,7 @@ mod tests {
         ScheduleConfig {
             name: " reminder ".into(),
             enabled: true,
-            interval_seconds: 60,
+            trigger: crate::ScheduleTrigger::Interval { seconds: 60 },
             action: ScheduleAction::Prompt {
                 prompt: "hello".into(),
             },
@@ -101,10 +104,9 @@ mod tests {
             Err(AshError::App(AppError::Conflict))
         ));
         let mut script = prompt();
-        script.action = ScheduleAction::Script {
-            script: "echo hi".into(),
-            notify: ScheduleNotification::None,
-            timeout_seconds: Some(10),
+        script.action = ScheduleAction::Code {
+            code: "text(1)".into(),
+            timeout_seconds: 10,
         };
         assert!(matches!(
             app.update_bot_schedule_with_confirmation(
@@ -377,7 +379,7 @@ mod due_tests {
                 ScheduleConfig {
                     name: "fixture".into(),
                     enabled: true,
-                    interval_seconds: 60,
+                    trigger: crate::ScheduleTrigger::Interval { seconds: 60 },
                     action: ScheduleAction::Prompt {
                         prompt: "run".into(),
                     },
@@ -526,11 +528,10 @@ mod due_tests {
         let config = ScheduleConfig {
             name: "fixture".into(),
             enabled: true,
-            interval_seconds: 60,
-            action: ScheduleAction::Script {
-                script: "fixture, never executed".into(),
-                notify: crate::ScheduleNotification::Inject,
-                timeout_seconds: Some(1),
+            trigger: crate::ScheduleTrigger::Interval { seconds: 60 },
+            action: ScheduleAction::Code {
+                code: "notify(1)".into(),
+                timeout_seconds: 1,
             },
         };
         store
@@ -547,7 +548,7 @@ mod due_tests {
     }
 
     #[tokio::test]
-    async fn script_claim_settles_durable_occurrence_and_injects_only_after_commit() {
+    async fn script_claim_settles_durable_occurrence_and_wakes_only_after_commit() {
         let (store, worker, scope, schedule) = fixture().await;
         let schedule = script(&store, scope, schedule).await;
         assert!(store
@@ -568,7 +569,12 @@ mod due_tests {
             .await
             .unwrap()
             .start_after_snapshot();
-        let (due, workspace, cancel) = store
+        let crate::schedules::CodeClaim {
+            due,
+            directory: workspace,
+            cancel,
+            ..
+        } = store
             .claim_scheduled_script(schedule.clone(), 61000, Arc::from("fixture/text"))
             .await
             .unwrap()
@@ -584,7 +590,16 @@ mod due_tests {
         let mut run = crate::ScheduleRun::new(due, crate::ScheduleRunStatus::Succeeded);
         run.stdout = "fixture output".into();
         store
-            .finish_scheduled_script(schedule.clone(), run, true, Arc::from("fixture/text"))
+            .finish_scheduled_script(
+                schedule.clone(),
+                crate::schedules::Completion {
+                    run,
+                    state: Some(r#"{"k":1}"#.into()),
+                    notification: "alert".into(),
+                },
+                true,
+                Arc::from("fixture/text"),
+            )
             .await
             .unwrap();
         let Some(Delivery::Batch(batch)) = watch.recv().await else {
@@ -617,8 +632,8 @@ mod due_tests {
                     )
                     .map_err(super::super::db)?;
                 assert_eq!(
-                    dispatch, "idle",
-                    "injected notifications must remain passive"
+                    dispatch, "queued",
+                    "explicit notifications must wake the bot"
                 );
                 Ok(())
             })
@@ -629,10 +644,97 @@ mod due_tests {
     }
 
     #[tokio::test]
+    async fn one_shot_disables_at_claim_and_still_commits_its_notification_and_state() {
+        let (store, worker, scope, original) = fixture().await;
+        let due = crate::schedules::now_ms() + 120_000;
+        let mut config = original.config.clone();
+        config.trigger = crate::ScheduleTrigger::Once { at: due };
+        config.action = ScheduleAction::Code {
+            code: "store('seen',true); notify('alert')".into(),
+            timeout_seconds: 3,
+        };
+        let schedule = store
+            .update_bot_schedule(
+                scope.session_id,
+                original.id,
+                config,
+                original.revision,
+                true,
+                None,
+            )
+            .await
+            .unwrap();
+        let route: Arc<str> = Arc::from("fixture/text");
+        let claim = store
+            .claim_scheduled_script(schedule.clone(), due, route.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(claim.state, "{}");
+        let disabled = store
+            .bot_schedules(scope.session_id)
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert!(!disabled.config.enabled);
+        assert_eq!(disabled.revision, schedule.revision + 1);
+        let run = crate::ScheduleRun::new(due, crate::ScheduleRunStatus::Succeeded);
+        let completion = crate::schedules::Completion {
+            run,
+            notification: "alert".into(),
+            state: Some(r#"{"seen":true}"#.into()),
+        };
+        store
+            .finish_scheduled_script(schedule.clone(), completion, true, route)
+            .await
+            .unwrap();
+        let saved = store
+            .bot_schedule_run(scope.session_id, schedule.id, due)
+            .await
+            .unwrap();
+        assert_eq!(
+            saved.summary.data.notification,
+            ScheduleNotificationResult::Queued
+        );
+        assert!(saved.stdout.is_empty());
+        assert!(store
+            .due_bot_schedules(due + 1, None, true)
+            .await
+            .unwrap()
+            .is_empty());
+        let mut config = disabled.config;
+        config.trigger = crate::ScheduleTrigger::Interval { seconds: 1 };
+        config.enabled = true;
+        let again = store
+            .update_bot_schedule(
+                scope.session_id,
+                schedule.id,
+                config,
+                disabled.revision,
+                true,
+                None,
+            )
+            .await
+            .unwrap();
+        let next = again.next_at;
+        let claim = store
+            .claim_scheduled_script(again, next, Arc::from("fixture/text"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(claim.state, r#"{"seen":true}"#);
+        store.close().await.unwrap();
+        worker.join().unwrap();
+    }
+
+    #[tokio::test]
     async fn changed_schedule_cancels_claim_and_suppresses_late_output() {
         let (store, worker, scope, schedule) = fixture().await;
         let schedule = script(&store, scope, schedule).await;
-        let (due, _, token) = store
+        let crate::schedules::CodeClaim {
+            due, cancel: token, ..
+        } = store
             .claim_scheduled_script(schedule.clone(), 61000, Arc::from("fixture/text"))
             .await
             .unwrap()
@@ -654,7 +756,16 @@ mod due_tests {
         let mut run = crate::ScheduleRun::new(due, crate::ScheduleRunStatus::Succeeded);
         run.stdout = "late output".into();
         store
-            .finish_scheduled_script(schedule.clone(), run, true, Arc::from("fixture/text"))
+            .finish_scheduled_script(
+                schedule.clone(),
+                crate::schedules::Completion {
+                    run,
+                    state: Some(r#"{"k":1}"#.into()),
+                    notification: "alert".into(),
+                },
+                true,
+                Arc::from("fixture/text"),
+            )
             .await
             .unwrap();
         let result = store
@@ -755,7 +866,7 @@ impl Store {
         value: BotSchedule,
         now: i64,
         route: std::sync::Arc<str>,
-    ) -> Result<Option<(i64, std::path::PathBuf, ash_core::CancellationToken)>> {
+    ) -> Result<Option<CodeClaim>> {
         use ash_core::AshError;
         let control = self.control.clone();
         let tokens = self.schedule_tokens.clone();
@@ -764,7 +875,7 @@ impl Store {
             if flags.shutdown {
                 return Err(AppError::StorageUnavailable.into());
             }
-            if !matches!(value.config.action, crate::ScheduleAction::Script { .. }) {
+            if !matches!(value.config.action, crate::ScheduleAction::Code { .. }) {
                 return Err(AppError::Conflict.into());
             }
             let session = match super::get_session(c, value.bot_id) {
@@ -792,14 +903,26 @@ impl Store {
                     crate::ScheduleRun::new(due, crate::ScheduleRunStatus::Running).summary;
                 run.started_at = Some(crate::schedules::now_ms());
                 schedules::insert_run(&tx, value.id, &run)?;
-                Ok(Some((due, workspace)))
+                let state: String = tx
+                    .query_row(
+                        "SELECT code_state FROM bot_schedules WHERE id=?1",
+                        [value.id.to_string()],
+                        |row| row.get(0),
+                    )
+                    .map_err(super::db)?;
+                Ok(Some((due, workspace, state)))
             })();
             match super::commit_staged(tx, staged) {
-                Ok(Some((due, workspace))) => {
+                Ok(Some((due, workspace, state))) => {
                     let token = ash_core::CancellationToken::new();
                     tokens.lock().insert(value.id, token.clone());
                     catalog.schedules_updated(value.bot_id);
-                    Ok(Some((due, workspace, token)))
+                    Ok(Some(CodeClaim {
+                        due,
+                        directory: workspace,
+                        cancel: token,
+                        state,
+                    }))
                 }
                 Ok(None) => Ok(None),
                 Err(error) => {
@@ -817,13 +940,18 @@ impl Store {
     pub(crate) async fn finish_scheduled_script(
         &self,
         started: BotSchedule,
-        mut run: ScheduleRun,
+        completion: Completion,
         allow_notification: bool,
         route: std::sync::Arc<str>,
     ) -> Result<()> {
         use crate::session::ScheduledInputResult;
         use crate::session_publication::BranchScope;
         use ash_core::AshError;
+        let Completion {
+            mut run,
+            state,
+            notification,
+        } = completion;
         let control = self.control.clone();
         let wake = self.input_changes.clone();
         self.writer_call(move |c, owners| {
@@ -842,11 +970,17 @@ impl Store {
                 if !active { return Ok(None); }
                 owners.load_id(&tx,current.bot_id)?.publication.check_valid()?;
                 if run.summary.finished_at.is_none() || run.summary.data.status == crate::ScheduleRunStatus::Running { return Err(AppError::Conflict.into()); }
-                let crate::ScheduleAction::Script { notify, .. } = started.config.action else { return Err(AppError::Conflict.into()); };
+                // Finishing a one-shot claim owns its automatic disable, not any later edit.
+                let revision = started.revision + u64::from(matches!(started.config.trigger, crate::ScheduleTrigger::Once { .. }));
+                let accepted = allow_notification && !flags.shutdown && current.revision == revision
+                    && run.summary.data.status == crate::ScheduleRunStatus::Succeeded;
+                if let Some(state) = state.filter(|_| accepted) {
+                    tx.execute("UPDATE bot_schedules SET code_state=?2 WHERE id=?1",rusqlite::params![started.id.to_string(),state]).map_err(super::db)?;
+                }
                 let mut publication = None;
-                if let Some(mode) = notify.mode() {
-                    run.summary.data.notification = if !allow_notification || !current.config.enabled || current.revision != started.revision { crate::ScheduleNotificationResult::Suppressed } else { crate::ScheduleNotificationResult::NoEligibleOutput };
-                    if run.summary.data.notification != crate::ScheduleNotificationResult::Suppressed && run.summary.data.status == crate::ScheduleRunStatus::Succeeded && !run.stdout.trim().is_empty() {
+                if !notification.trim().is_empty() {
+                    run.summary.data.notification = crate::ScheduleNotificationResult::Suppressed;
+                    if accepted {
                         let session = super::get_session(&tx, current.bot_id)?;
                         let eligible = !flags.is_stopping(&session) && super::session_access::allows_web_bot(&tx, &session, &route, true)?;
                         let branch = if eligible { schedules::destination(&tx, &flags, current.bot_id)? } else { None };
@@ -854,7 +988,7 @@ impl Store {
                             let owner = owners.active.get(&current.bot_id).ok_or(AppError::StorageUnavailable)?;
                             let item = Uuid::new_v5(&current.id, &run.summary.scheduled_at.to_be_bytes()).into();
                             let scope = BranchScope { session_id: current.bot_id, branch_id: branch };
-                            let staged = owner.stage_scheduled_input(&tx, scope, item, current.id, run.summary.scheduled_at, &run.stdout, mode)?;
+                            let staged = owner.stage_scheduled_input(&tx, scope, item, current.id, run.summary.scheduled_at, &notification, ash_core::InputMode::Followup)?;
                             match staged.result {
                                 ScheduledInputResult::Queued(item) => {
                                     run.summary.data.notification = crate::ScheduleNotificationResult::Queued;
@@ -865,7 +999,7 @@ impl Store {
                                 ScheduledInputResult::Coalesced => run.summary.data.notification = crate::ScheduleNotificationResult::Coalesced,
                             }
                             publication = Some(staged);
-                        } else { run.summary.data.notification = crate::ScheduleNotificationResult::Suppressed; }
+                        }
                     }
                 }
                 tx.execute("UPDATE bot_schedule_runs SET finished_at=?3,result=?4,stdout=?5,stderr=?6,started_at=COALESCE(?7,started_at) WHERE schedule_id=?1 AND scheduled_at=?2 AND finished_at IS NULL", rusqlite::params![started.id.to_string(), run.summary.scheduled_at, run.summary.finished_at, super::encode(&run.summary.data)?, run.stdout, run.stderr, run.summary.started_at]).map_err(super::db)?;

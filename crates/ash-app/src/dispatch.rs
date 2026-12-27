@@ -3,7 +3,7 @@
 use super::Runtime;
 use crate::{
     execution::{self, ExecutionRequest},
-    session_publication::{BranchScope, ExecutionId},
+    session_publication::{BranchScope, ExecutionId, ExecutionOutcome},
     storage::Result,
     Session,
 };
@@ -33,8 +33,6 @@ pub(crate) struct RuntimeModel {
     pub route: Arc<str>,
     #[cfg(any(test, feature = "session-test-fixture"))]
     pub injected: Option<(Arc<dyn ModelClient>, usize)>,
-    pub tool: Option<Arc<dyn ash_core::Tool>>,
-    pub tools: crate::HostTools,
 }
 
 impl RuntimeModel {
@@ -79,7 +77,10 @@ impl Runtime {
     pub(super) async fn dispatch(&mut self) -> Result<()> {
         let candidates = self
             .store
-            .dispatch_candidates(self.model.route.clone())
+            .dispatch_candidates(
+                self.model.route.clone(),
+                self.resources.host.settings.then(|| self.catalog.clone()),
+            )
             .await?;
         for (session, input) in candidates {
             if self.at_capacity() {
@@ -152,47 +153,18 @@ impl Runtime {
         } = dispatch;
         let route = session.config.model.to_string();
         let mut config = session.config.clone();
-        let workspace = self.store.execution_workspace(session.id).await?;
+        let mut workspace = self.store.execution_workspace(session.id).await?;
         let bot = workspace.bot;
-        if let Some(role) = workspace.parent_role {
+        if let Some(role) = workspace.parent_role.take() {
             config.profile =
                 Some(role.without_tools(&["spawn_agent", "followup_task", "interrupt_agent"]));
         }
-        let ordinary = session.parent_id.is_none() && !bot;
-        let tool = if ordinary {
-            self.model.tool.clone()
-        } else {
-            None
-        };
-        let host_tools = if self.model.tools.enabled() {
-            let model = &self.model;
-            let tools = if bot {
-                model.tools.without_jobs()
-            } else {
-                model.tools.clone()
-            };
-            tools
-                .enabled()
-                .then(|| (tools, self.resources.host_tool_endpoint()))
-        } else {
-            None
-        };
-        let configured_sources = if !bot || session.parent_id.is_some() {
-            Some(
-                self.resources
-                    .item_sources(
-                        config.profile.as_ref(),
-                        workspace.directory,
-                        #[cfg(target_os = "linux")]
-                        &self.store,
-                    )
-                    .await?,
-            )
-        } else {
-            None
-        };
+        if bot && session.parent_id.is_none() && !self.resources.host.settings {
+            config = ash_agent::AgentConfig::new(session.config.model.clone(), None, None);
+        }
         let control = self.store.control.clone();
         let snapshot = session.clone();
+        let track_idle = !bot && !self.resources.host.sources.idle.is_empty();
         let admitted = execution::admit(&self.store, scope, move |c, repo| {
             let flags = control.read();
             if flags.is_stopping(&snapshot) {
@@ -202,7 +174,11 @@ impl Runtime {
                 return Err(AppError::Forbidden.into());
             }
             authorize(c, &snapshot)?;
-            repo.start_execution(c, scope, input)
+            let result = repo.start_execution(c, scope, input)?;
+            if track_idle {
+                repo.track_idle(result.1.attempt());
+            }
+            Ok(result)
         })
         .await?;
         #[cfg(feature = "crash-test-fixture")]
@@ -219,37 +195,47 @@ impl Runtime {
         if self.is_stopping(&session) {
             cancellation.cancel();
         }
-        let request = ExecutionRequest {
-            root_id: session.root_id,
-            route,
-            config: if bot
-                && session.parent_id.is_none()
-                && !self.resources.has_builtin_extensions()
-            {
-                ash_agent::AgentConfig::new(session.config.model, None, None)
-            } else {
-                config
-            },
-            tool,
-            host_tools,
-            child_models: self
-                .resources
-                .has_builtin_extensions()
-                .then(|| self.catalog.clone()),
-            configured_sources,
-            context_window,
-            limits: self.limits.clone(),
-        };
-        let store = self.store.clone();
         let resources = self.resources.clone();
+        let root_id = session.root_id;
+        let store = self.store.clone();
+        let binding = crate::host_tools::Binding {
+            store: store.clone(),
+            source: crate::ChildSource {
+                scope,
+                item: admitted.source_item,
+            },
+            execution,
+            root: root_id,
+            route: Arc::from(route.as_str()),
+            child_models: resources.host.settings.then(|| self.catalog.clone()),
+            endpoint: resources.endpoint.clone(),
+        };
+        let limits = self.limits.clone();
         let interrupted = cancellation.clone();
         let attempt = admitted.attempt;
         let task = self.tasks.spawn(async move {
-            let result = execution::run(store.clone(), client, request, admitted).await;
+            let prepared = tokio::select! {
+                biased;
+                _ = interrupted.cancelled() => Err(AshError::Cancelled),
+                result = resources.prepare(binding, config, workspace, &admitted) => result,
+            };
+            let result = match prepared {
+                Ok(agent) => {
+                    let request = ExecutionRequest {
+                        root_id,
+                        route,
+                        agent,
+                        context_window,
+                        limits,
+                    };
+                    execution::run(store.clone(), client, request, admitted).await
+                }
+                Err(error) => admitted.fail_preparation(&store, error).await,
+            };
             if let Ok((_, outcome)) = &result {
-                if !bot && *outcome != crate::session_publication::ExecutionOutcome::Cancelled {
+                if track_idle && *outcome != ExecutionOutcome::Cancelled {
                     let reason = crate::plugin::IdleReason::Finished(*outcome);
-                    let idle = crate::harness::on_idle(&resources.plugins, &store, scope, reason, attempt);
+                    let idle = resources.host.decide_idle(&store, scope, reason, attempt, Some(execution));
                     tokio::select! {
                         biased;
                         _ = interrupted.cancelled() => {},
@@ -259,9 +245,15 @@ impl Runtime {
                             }
                         }
                     }
+                    if let Err(error) = store.complete_idle(execution).await {
+                        tracing::error!(%error, session = %scope.session_id, "idle completion failed");
+                    }
                 }
             }
-            TaskOutcome { scope, execution: result.map(|(id, _)| id) }
+            TaskOutcome {
+                scope,
+                execution: result.map(|(id, _)| id),
+            }
         });
         self.active.insert(
             session.id,
@@ -322,8 +314,6 @@ impl Runtime {
     ) {
         let started = if self.has_active(id) || self.at_capacity() {
             Err(AppError::Busy.into())
-        } else if self.model.tool.is_some() {
-            Err(AppError::Forbidden.into())
         } else {
             let resolver = self.model.clone();
             let catalog = self.catalog.clone();

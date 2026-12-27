@@ -4,6 +4,8 @@ mod agent_terminal;
 pub use agent_terminal::CommandPreview;
 mod app;
 mod bots;
+mod worktree;
+pub use worktree::GitBranch;
 
 mod background;
 mod config;
@@ -35,11 +37,12 @@ pub use storage::catalog::ArchivePage;
 pub use storage::database::SCHEMA_VERSION;
 pub use storage::session;
 
-pub use app::{AgentMessage, App, BotView, ChildReceipt, ChildRequest, ChildSource};
+pub use app::{
+    AgentMessage, App, BotView, ChildReceipt, ChildRequest, ChildSource, SessionOptions,
+};
 pub use bots::*;
 pub use config::AppConfig;
 pub use domain::*;
-pub use host_tools::HostTools;
 
 pub use ash_agent::ToolMode;
 pub use harness::Harness;
@@ -51,8 +54,8 @@ pub use models::{
 pub use preview::{StepPhase, StepPreview, StepPreviewBody};
 pub use project::canonical_working_dir;
 pub use schedules::{
-    BotSchedule, ScheduleAction, ScheduleConfig, ScheduleNotification, ScheduleNotificationResult,
-    ScheduleRun, ScheduleRunPage, ScheduleRunResult, ScheduleRunStatus, ScheduleRunSummary,
+    BotSchedule, ScheduleAction, ScheduleConfig, ScheduleNotificationResult, ScheduleRun,
+    ScheduleRunPage, ScheduleRunResult, ScheduleRunStatus, ScheduleRunSummary, ScheduleTrigger,
 };
 pub use settings::{ExtensionConfiguration, McpExtension};
 pub use skills::SkillInstallation;

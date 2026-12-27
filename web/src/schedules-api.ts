@@ -1,17 +1,16 @@
 import { api } from './api';
 
+export type ScheduleTrigger =
+  | { kind: 'interval'; seconds: number }
+  | { kind: 'once'; at: number }
+  | { kind: 'cron'; expression: string; timezone: string };
 export type ScheduleAction =
   | { kind: 'prompt'; prompt: string }
-  | {
-      kind: 'script';
-      script: string;
-      timeout_seconds: number | null;
-      notify: 'none' | 'inject' | 'followup';
-    };
+  | { kind: 'code'; code: string; timeout_seconds: number };
 export type ScheduleConfig = {
   name: string;
   enabled: boolean;
-  interval_seconds: number;
+  trigger: ScheduleTrigger;
   action: ScheduleAction;
 };
 export type RunSummary = {

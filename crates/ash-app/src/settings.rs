@@ -109,10 +109,10 @@ impl App {
                         .map_err(|error| AshError::Config(error.into()))??;
                 let (skills, mcp) = replacement.value;
                 if skills {
-                    resources.refresh_skills();
+                    resources.refresh(crate::plugin::Refresh::Skills);
                 }
                 if mcp {
-                    resources.refresh_mcp();
+                    resources.refresh(crate::plugin::Refresh::Mcp);
                 }
                 replacement.durability.map_err(Into::into)
             })

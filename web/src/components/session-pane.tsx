@@ -17,6 +17,13 @@ export function SessionPane(props: { paneId: PaneId; workspace: SessionWorkspace
     if (session) return sessionLabel(session);
     return workspace.project() ? '新会话' : '工作区';
   };
+  const projectLabel = () => {
+    const project = workspace.project();
+    if (!project) return;
+    const label = project.name || project.directory;
+    const worktree = workspace.session()?.worktree;
+    return worktree ? `${label} · ${worktree.branch}` : label;
+  };
   const domId = (name: string) => paneDomId(props.paneId, name);
   return (
     <div
@@ -29,8 +36,8 @@ export function SessionPane(props: { paneId: PaneId; workspace: SessionWorkspace
       <ConversationHeaderFrame
         shell={props.paneId === 'primary'}
         sidePanel={workspace.sidePanel()}
-        project={workspace.project()?.name || workspace.project()?.directory}
-        directory={workspace.project()?.directory}
+        project={projectLabel()}
+        directory={workspace.session()?.worktree?.directory ?? workspace.project()?.directory}
         title={title()}
         projectId={domId('session-project')}
         titleId={domId('session-title')}

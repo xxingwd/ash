@@ -1,6 +1,9 @@
-(code, catalog, [submit, publish, attach, save, read, send]) => {
+(code, catalog, [submit, publish, attach, save, read, send], scheduled = false) => {
   const AsyncFunction = (async () => {}).constructor
-  const program = new AsyncFunction('tools', 'ALL_TOOLS', 'text', 'image', 'store', 'load', 'exit', 'notify', 'background', code)
+  const parameters = scheduled
+    ? ['tools', 'ALL_TOOLS', 'text', 'store', 'load', 'exit', 'notify']
+    : ['tools', 'ALL_TOOLS', 'text', 'image', 'store', 'load', 'exit', 'notify', 'background']
+  const program = new AsyncFunction(...parameters, code)
   const ALL_TOOLS = JSON.parse(catalog)
   const tools = Object.create(null)
   const pending = new Map()
@@ -43,12 +46,14 @@
   const run = async fn => {
     try { await fn() } catch (err) { if (err !== stop) throw err }
   }
-  const start = () => program(tools, ALL_TOOLS, text, image, store, load, exit, notify, background)
+  const start = () => scheduled
+    ? program(tools, ALL_TOOLS, text, store, load, exit, notify)
+    : program(tools, ALL_TOOLS, text, image, store, load, exit, notify, background)
   const next = () => {
     foreground = false
     if (!jobs.length) return null
     const job = jobs.shift()
     return () => run(job).catch(err => String(err))
   }
-  return [run(start), settle, next]
+  return scheduled ? [run(start), settle] : [run(start), settle, next]
 }

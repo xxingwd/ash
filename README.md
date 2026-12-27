@@ -5,7 +5,15 @@ Responses 的流式模型接口，文件/shell 工具、持久会话、直属子
 
 Ash 使用 SQLite、单 Runtime 和 WebSocket JSON-RPC 25。Session 管理配置和分支，Branch 共享有序的 Item 前缀。执行期间按需装配 Agent。目前提供 Web 与非交互 CLI。
 
-新目录直接创建 schema 54。旧库不支持升级，请按[切换说明](MIGRATING.md)使用新数据目录。
+新目录直接创建 schema 61。已有 schema 54 至 60 的数据库在启动时[自动备份并迁移](MIGRATING.md)，可沿用原数据目录。旧 Bash 定时任务迁移后需审核并重新启用。
+
+在 Web 的 Bot 或普通根会话中，点击输入框下方的模型名。新建普通会话时可在发送第一条消息前选好主模型和子模型。菜单默认打开「主模型」，右侧的「子 Agent 模型」可设置新建 Agent 使用的模型，也能单独切换已有直属子 Agent 的模型。详见[模型选择](docs/bots.md#模型选择)。
+
+## Git 工作树
+
+Web 新建会话默认使用项目当前目录。点「当前分支」并选择「新建分支」，输入分支名后发送首条消息。Ash 从项目的 `HEAD` 创建独立工作树，保留原目录的分支及未提交改动。需要已安装 Git，且项目目录是有提交的仓库根目录。
+
+Bot 的 `create_project_agent` 也支持同样的[工作区选择](docs/workspaces.md)。删除会话会保留工作树和分支。
 
 ## Code Mode
 
@@ -107,7 +115,7 @@ curl -fsSL https://github.com/xxingwd/ash/releases/download/main/version.txt
 会话事实存于 ~/.ash/ash.sqlite3。一个数据目录只能有一个执行宿主；Web 已启动时，独立 CLI
 使用同一目录会明确报错。旧 state.json、sessions/ 和历史 JSONL 不读取、不自动删除。
 可用 `--data-dir /path/to/new-data` 显式选择新的数据起点，配置也从该目录读取。
-切换步骤见 [MIGRATING.md](MIGRATING.md)。
+升级步骤见 [MIGRATING.md](MIGRATING.md)。
 
 ```yaml
 providers:
@@ -175,7 +183,7 @@ Web 域名访问无需额外配置；反向代理须保留浏览器的 Host 和 
 
 Web 使用 `watch/open` 订阅目录和会话，重连后重新读取快照。向上阅读时通过 `session/history` 按固定上界补页，展开详情时再读取工具参数、结果和附件。
 
-启动前先检查数据库版本和结构。重启后的恢复只使用已持久化的事实。版本要求见[切换说明](MIGRATING.md)。
+启动前先检查数据库版本和结构。重启后的恢复只使用已持久化的事实。版本要求见[升级说明](MIGRATING.md)。
 
 ## 项目规则、角色、Skills 与 MCP
 

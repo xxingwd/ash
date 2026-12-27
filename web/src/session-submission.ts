@@ -1,6 +1,6 @@
 import { v4 as newId } from 'uuid';
 import type { Input } from './protocol';
-import type { PendingRequest, Edit } from './recovery';
+import type { PendingRequest, Edit, StartOptions } from './recovery';
 import type { RpcClient } from './rpc-client';
 
 export function followup(branch_id: string, input: Input, edit?: Edit): PendingRequest {
@@ -12,8 +12,18 @@ export function firstMessage(
   project_id: string,
   model: string,
   input: Input,
+  { git_branch, child_model }: StartOptions = {},
 ): Extract<PendingRequest, { kind: 'start' }> {
-  return { kind: 'start', project_id, session_id: newId(), input_item_id: newId(), model, input };
+  return {
+    kind: 'start',
+    project_id,
+    session_id: newId(),
+    input_item_id: newId(),
+    model,
+    input,
+    ...(git_branch?.kind === 'new' ? { git_branch } : {}),
+    ...(child_model ? { child_model } : {}),
+  };
 }
 
 export async function submitMessage(rpc: RpcClient, request: PendingRequest) {

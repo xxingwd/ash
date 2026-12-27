@@ -52,7 +52,7 @@
     "test:panels": "node panels.test.js",
     "test:reconnect": "node history-order.test.js",
     "test:board": "node --test board-browser.test.js flat-workspace-browser.test.js flat-session-menu-browser.test.js",
-    "test:bots": "node flat-bot-browser.test.js",
+    "test:bots": "node flat-bot-browser.test.js && node flat-bot-schedules-browser.test.js",
     "test:control-styles": "node layout.test.js && node mobile-overlays.test.js"
   },
   "dependencies": {

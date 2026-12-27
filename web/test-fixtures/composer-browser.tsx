@@ -1,6 +1,7 @@
 /// <reference types="vite/client" />
 /** @jsxImportSource solid-js */
 import { render } from 'solid-js/web';
+import { Route, Router } from '@solidjs/router';
 import { Conversation } from '../src/components/conversation';
 import { createDraft } from '../src/session-draft';
 import { bindSession } from '../src/session-client';
@@ -19,8 +20,8 @@ Object.assign(window, {
     },
   },
 });
-render(
-  () => (
+function ComposerFixture() {
+  return (
     <main class="center-workspace">
       <div class="conversation-pane">
         <Conversation
@@ -53,6 +54,13 @@ render(
         />
       </div>
     </main>
+  );
+}
+render(
+  () => (
+    <Router>
+      <Route path="*all" component={ComposerFixture} />
+    </Router>
   ),
   document.body,
 );

@@ -58,13 +58,42 @@ CREATE TRIGGER sessions_id_immutable BEFORE UPDATE OF id ON sessions WHEN OLD.id
     SELECT RAISE(ABORT,'session id is immutable');
 END;
 
-CREATE TABLE plugin_state (
-    root_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
-    plugin TEXT NOT NULL,
-    revision INTEGER NOT NULL CHECK (revision > 0),
-    body TEXT NOT NULL CHECK (json_valid(body)),
-    PRIMARY KEY(root_id, plugin)
+CREATE TABLE session_child_models (
+    session_id TEXT PRIMARY KEY NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    model TEXT NOT NULL CHECK (length(model)>0)
 ) STRICT;
+
+CREATE TABLE plugin_scopes (
+    id INTEGER PRIMARY KEY,
+    plugin TEXT NOT NULL,
+    session_id TEXT REFERENCES sessions(id) ON DELETE CASCADE,
+    shared INTEGER NOT NULL CHECK (shared IN (0,1) AND (session_id IS NOT NULL OR shared=0)),
+    revision INTEGER NOT NULL CHECK (revision > 0),
+    UNIQUE(plugin, session_id, shared)
+) STRICT;
+
+CREATE UNIQUE INDEX plugin_global ON plugin_scopes(plugin) WHERE session_id IS NULL;
+
+CREATE TABLE plugin_state (
+    scope INTEGER NOT NULL REFERENCES plugin_scopes(id) ON DELETE CASCADE,
+    key TEXT NOT NULL CHECK (length(key)>0),
+    body TEXT NOT NULL CHECK (json_valid(body)),
+    PRIMARY KEY(scope, key)
+) STRICT;
+
+CREATE TABLE plugin_idle (
+    session_id TEXT PRIMARY KEY NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    execution_id TEXT NOT NULL UNIQUE,
+    reason TEXT NOT NULL CHECK (json_valid(reason)),
+    attempt INTEGER NOT NULL CHECK (attempt BETWEEN 0 AND 255)
+) STRICT;
+
+CREATE TRIGGER discard_idle AFTER UPDATE OF execution_id, selected_branch_id, dispatch_state, archived ON sessions
+WHEN NEW.execution_id IS NOT NULL OR NEW.selected_branch_id<>OLD.selected_branch_id
+    OR NEW.dispatch_state='paused' OR NEW.archived
+BEGIN
+    DELETE FROM plugin_idle WHERE session_id=NEW.id;
+END;
 
 CREATE TABLE branches (
     id TEXT PRIMARY KEY NOT NULL,
@@ -83,6 +112,12 @@ CREATE TABLE branches (
     UNIQUE (id, session_id),
     FOREIGN KEY (head_span_id, session_id) REFERENCES history_spans(id, session_id)
 ) STRICT;
+
+CREATE TRIGGER discard_idle_on_input AFTER UPDATE OF queue_version ON branches
+WHEN NEW.queue_version<>OLD.queue_version
+BEGIN
+    DELETE FROM plugin_idle WHERE session_id=NEW.session_id;
+END;
 
 CREATE TABLE history_spans (
     id TEXT PRIMARY KEY NOT NULL,
@@ -197,7 +232,7 @@ CREATE TABLE session_starts (
     project_id TEXT NOT NULL REFERENCES projects(id),
     model TEXT NOT NULL,
     branch_id TEXT NOT NULL,
-    input_item_id TEXT NOT NULL,
+    input_item_id TEXT NOT NULL, child_model TEXT,
     FOREIGN KEY (input_item_id,branch_id,session_id) REFERENCES items(id,branch_id,session_id)
 ) STRICT;
 
@@ -218,8 +253,13 @@ CREATE INDEX flat_agent_creations_parent ON flat_agent_creations(parent_id, chil
 
 CREATE TABLE session_workspaces (
     session_id TEXT PRIMARY KEY NOT NULL REFERENCES sessions(id),
-    project_id TEXT NOT NULL REFERENCES projects(id)
+    project_id TEXT NOT NULL REFERENCES projects(id),
+    git_branch TEXT,
+    worktree TEXT,
+    CHECK ((git_branch IS NULL) = (worktree IS NULL))
 ) STRICT;
+
+CREATE INDEX session_worktrees ON session_workspaces(worktree) WHERE worktree IS NOT NULL;
 
 CREATE TABLE bots (
     session_id TEXT PRIMARY KEY NOT NULL REFERENCES sessions(id),
@@ -239,10 +279,31 @@ CREATE TABLE bot_allowed_projects (
     PRIMARY KEY (bot_id, project_id)
 ) STRICT;
 
+-- A creation receipt is not a parent edge. Retiring either endpoint removes
+-- the receipt, never the independently owned project session.
+CREATE TABLE project_agent_links (
+    agent_id TEXT PRIMARY KEY NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    creator_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    plugin TEXT NOT NULL,
+    initial_name TEXT NOT NULL
+) STRICT;
+CREATE INDEX project_agent_creator ON project_agent_links(creator_id, plugin);
+
+-- Only an explicitly submitted project assignment can authorize a report.
+CREATE TABLE project_reports (
+    input_id TEXT PRIMARY KEY NOT NULL,
+    agent_id TEXT NOT NULL REFERENCES project_agent_links(agent_id) ON DELETE CASCADE,
+    bot_branch TEXT NOT NULL REFERENCES branches(id) ON DELETE CASCADE,
+    execution_id TEXT UNIQUE,
+    FOREIGN KEY(input_id,agent_id) REFERENCES items(id,session_id) ON DELETE CASCADE
+) STRICT;
+CREATE INDEX project_reports_agent ON project_reports(agent_id);
+
 CREATE TABLE bot_schedules (
     id TEXT PRIMARY KEY NOT NULL,
     bot_id TEXT NOT NULL REFERENCES bots(session_id) ON DELETE CASCADE,
     config TEXT NOT NULL CHECK (json_valid(config)),
+    code_state TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(code_state)),
     next_at INTEGER NOT NULL,
     revision INTEGER NOT NULL CHECK (revision > 0)
 ) STRICT;

@@ -1,12 +1,16 @@
 //! Bot-owned automation. Store admits occurrences; Runtime owns live scripts.
 use crate::{runtime::Runtime, storage::Result, App};
-use ash_core::{AppError, AshError, BranchId, CancellationToken, InputMode, ItemId, SessionId};
+use ash_core::{AppError, AshError, BranchId, CancellationToken, ItemId, SessionId};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, path::PathBuf};
 use tokio::task::{Id, JoinError, JoinSet};
 use uuid::Uuid;
 
+mod code;
 mod script;
+mod trigger;
+pub(crate) use code::Completion;
+pub use trigger::ScheduleTrigger;
 
 #[cfg(test)]
 #[path = "schedule_runtime_tests.rs"]
@@ -22,29 +26,27 @@ pub(crate) const SCAN_LIMIT: u16 = 32;
 pub struct ScheduleConfig {
     pub name: String,
     pub enabled: bool,
-    pub interval_seconds: u32,
+    pub trigger: ScheduleTrigger,
     pub action: ScheduleAction,
 }
 
 impl ScheduleConfig {
     fn validate(&mut self) -> Result<usize> {
         self.name = self.name.trim().to_owned();
-        if self.name.is_empty() || self.name.len() > 120 || self.interval_seconds == 0 {
-            return Err(AshError::Config(
-                "定时任务需要名称（最多 120 字节）和至少一秒的间隔".into(),
-            ));
+        if self.name.is_empty() || self.name.len() > 120 {
+            return Err(AshError::Config("定时任务需要名称（最多 120 字节）".into()));
         }
         let text = match &self.action {
             ScheduleAction::Prompt { prompt } => prompt,
-            ScheduleAction::Script {
-                script,
+            ScheduleAction::Code {
+                code,
                 timeout_seconds,
                 ..
             } => {
-                if *timeout_seconds == Some(0) {
+                if *timeout_seconds == 0 {
                     return Err(AshError::Config("脚本超时必须大于零".into()));
                 }
-                script
+                code
             }
         };
         if text.trim().is_empty() || text.contains('\0') {
@@ -53,11 +55,17 @@ impl ScheduleConfig {
         if text.len() > MAX_TASK_TEXT {
             return Err(AppError::PayloadTooLarge.into());
         }
-        Ok(self.name.len() + text.len())
-    }
-
-    pub(crate) fn interval_ms(&self) -> i64 {
-        i64::from(self.interval_seconds) * 1000
+        let trigger_size = match &self.trigger {
+            ScheduleTrigger::Cron {
+                expression,
+                timezone,
+            } => expression.len() + timezone.len(),
+            _ => 0,
+        };
+        if trigger_size > 1024 {
+            return Err(AppError::PayloadTooLarge.into());
+        }
+        Ok(self.name.len() + text.len() + trigger_size)
     }
 }
 
@@ -67,45 +75,51 @@ pub enum ScheduleAction {
     Prompt {
         prompt: String,
     },
-    Script {
-        script: String,
-        #[serde(default)]
-        notify: ScheduleNotification,
+    Code {
+        code: String,
         #[serde(default = "default_timeout")]
-        timeout_seconds: Option<u32>,
+        timeout_seconds: u32,
     },
 }
 
-fn default_timeout() -> Option<u32> {
-    Some(DEFAULT_TIMEOUT_SECONDS)
+fn default_timeout() -> u32 {
+    DEFAULT_TIMEOUT_SECONDS
 }
 
-pub(crate) fn bash_path() -> Result<PathBuf> {
+/// Prompt scheduling with an optional host-supplied script runner.
+#[derive(Default, Clone, Copy)]
+pub enum Schedules {
+    Prompts,
+    #[default]
+    All,
+}
+
+pub(crate) struct SchedulePolicy {
+    bash: Option<PathBuf>,
+}
+
+impl crate::plugin::Plugin for Schedules {
+    fn name(&self) -> &'static str {
+        "schedules"
+    }
+
+    fn setup(&mut self, ctx: &mut crate::plugin::Context<'_>) -> Result<()> {
+        let bash = match self {
+            Self::Prompts => None,
+            Self::All => Some(bash_path()?),
+        };
+        ctx.sources.schedules = Some(SchedulePolicy { bash });
+        Ok(())
+    }
+}
+
+fn bash_path() -> Result<PathBuf> {
     let path = std::env::var_os("ASH_SCHEDULE_BASH")
         .map_or_else(|| PathBuf::from("/bin/bash"), PathBuf::from);
     if !path.is_absolute() {
         return Err(AshError::Config("ASH_SCHEDULE_BASH 必须是绝对路径".into()));
     }
     Ok(path)
-}
-
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ScheduleNotification {
-    #[default]
-    None,
-    Inject,
-    Followup,
-}
-
-impl ScheduleNotification {
-    pub(crate) fn mode(self) -> Option<InputMode> {
-        match self {
-            Self::None => None,
-            Self::Inject => Some(InputMode::Inject),
-            Self::Followup => Some(InputMode::Followup),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -281,6 +295,13 @@ impl App {
     }
 }
 
+pub(crate) struct CodeClaim {
+    pub due: i64,
+    pub directory: PathBuf,
+    pub cancel: CancellationToken,
+    pub state: String,
+}
+
 struct Running {
     schedule: BotSchedule,
     scheduled_at: i64,
@@ -294,10 +315,9 @@ struct ScheduleScan {
 
 #[derive(Default)]
 pub(crate) struct ScheduleRuns {
-    jobs: JoinSet<ScheduleRun>,
+    jobs: JoinSet<Completion>,
     running: HashMap<Id, Running>,
     scan: Option<ScheduleScan>,
-    pub(crate) bash: Option<PathBuf>,
 }
 
 impl ScheduleRuns {
@@ -309,30 +329,20 @@ impl ScheduleRuns {
         self.running.len() < MAX_RUNNING_SCRIPTS
     }
 
-    fn start(
-        &mut self,
-        schedule: BotSchedule,
-        scheduled_at: i64,
-        directory: PathBuf,
-        bash: PathBuf,
-        cancel: CancellationToken,
-    ) {
-        let ScheduleAction::Script {
-            script,
+    fn start(&mut self, schedule: BotSchedule, claim: CodeClaim, bash: PathBuf) {
+        let ScheduleAction::Code {
+            code,
             timeout_seconds,
             ..
         } = &schedule.config.action
         else {
             return;
         };
-        let job = self.jobs.spawn(script::run(
-            scheduled_at,
-            script.clone(),
-            directory,
-            bash,
-            *timeout_seconds,
-            cancel.clone(),
-        ));
+        let scheduled_at = claim.due;
+        let cancel = claim.cancel.clone();
+        let job = self
+            .jobs
+            .spawn(code::run(claim, code.clone(), bash, *timeout_seconds));
         self.running.insert(
             job.id(),
             Running {
@@ -369,13 +379,16 @@ impl ScheduleRuns {
 
     pub(crate) async fn join(
         &mut self,
-    ) -> Option<std::result::Result<(Id, ScheduleRun), JoinError>> {
+    ) -> Option<std::result::Result<(Id, Completion), JoinError>> {
         self.jobs.join_next_with_id().await
     }
 }
 
 impl Runtime {
     pub(crate) async fn tick_schedules(&mut self) -> Result<Option<tokio::time::Instant>> {
+        let Some(policy) = &self.resources.host.sources.schedules else {
+            return Ok(None);
+        };
         let now = now_ms();
         // Bound a sweep in time so newly due work cannot keep it from wrapping.
         let through = self
@@ -384,8 +397,7 @@ impl Runtime {
             .as_ref()
             .map_or(now, |scan| scan.through.min(now));
         let after = self.bot_schedules.scan.as_ref().map(|scan| scan.after);
-        let include_scripts =
-            self.bot_schedules.bash.is_some() && self.bot_schedules.has_capacity();
+        let include_scripts = policy.bash.is_some() && self.bot_schedules.has_capacity();
         let route = &self.model.route;
         let schedules = self
             .store
@@ -405,20 +417,19 @@ impl Runtime {
                         .queue_scheduled_prompt(schedule, now, route.clone())
                         .await?;
                 }
-                ScheduleAction::Script { .. } if self.bot_schedules.has_capacity() => {
-                    let Some(bash) = self.bot_schedules.bash.clone() else {
+                ScheduleAction::Code { .. } if self.bot_schedules.has_capacity() => {
+                    let Some(bash) = policy.bash.clone() else {
                         continue;
                     };
                     let claim = self
                         .store
                         .claim_scheduled_script(schedule.clone(), now, route.clone())
                         .await?;
-                    if let Some((scheduled_at, directory, cancel)) = claim {
-                        self.bot_schedules
-                            .start(schedule, scheduled_at, directory, bash, cancel);
+                    if let Some(claim) = claim {
+                        self.bot_schedules.start(schedule, claim, bash);
                     }
                 }
-                ScheduleAction::Script { .. } => {}
+                ScheduleAction::Code { .. } => {}
             }
         }
         if self.bot_schedules.scan.is_some() {
@@ -426,7 +437,7 @@ impl Runtime {
         }
         // A due row rejected at claim time waits for an admission change.
         // Do not keep waking on a stale or temporarily blocked occurrence.
-        let scripts = self.bot_schedules.bash.is_some() && self.bot_schedules.has_capacity();
+        let scripts = policy.bash.is_some() && self.bot_schedules.has_capacity();
         let next = self.store.next_schedule(through, scripts).await?;
         Ok(next.map(|at| {
             tokio::time::Instant::now()
@@ -436,7 +447,7 @@ impl Runtime {
 
     pub(crate) async fn finish_schedule(
         &mut self,
-        result: std::result::Result<(Id, ScheduleRun), JoinError>,
+        result: std::result::Result<(Id, Completion), JoinError>,
     ) -> Result<()> {
         let id = match &result {
             Ok((id, _)) => *id,
@@ -448,7 +459,7 @@ impl Runtime {
         self.store.schedule_tokens.lock().remove(&job.schedule.id);
         let run = match result {
             Ok((_, run)) => run,
-            Err(_) => ScheduleRun::new(job.scheduled_at, ScheduleRunStatus::Interrupted),
+            Err(_) => Completion::interrupted(job.scheduled_at),
         };
         let allow_notification = !job.cancel.is_cancelled();
         self.store

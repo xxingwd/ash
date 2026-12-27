@@ -440,10 +440,60 @@ fn stage_archive(
     Ok(Some((id, queued)))
 }
 
+pub(crate) enum ModelChange {
+    Main(ModelId),
+    Child(Option<String>),
+}
+
+pub(super) fn require_idle(c: &Connection, id: SessionId) -> Result<()> {
+    // Passive child reports wait for the next input. They have no model request of their own.
+    let busy: bool = c
+        .query_row(
+            "SELECT s.execution_id IS NOT NULL OR EXISTS(
+                SELECT 1 FROM queue q JOIN items i ON i.id=q.item_id
+                WHERE q.session_id=s.id AND (q.mode<>'inject'
+                    OR json_extract(i.preview,'$.source') IS NOT 'agent_finished')
+             ) FROM sessions s WHERE s.id=?1",
+            [id.to_string()],
+            |row| row.get(0),
+        )
+        .map_err(db)?;
+    if busy {
+        return Err(AppError::Busy.into());
+    }
+    Ok(())
+}
+
+/// The caller owns the revision bump and publishes the combined change.
+pub(super) fn write_main_model(
+    tx: &Transaction<'_>,
+    session: &Session,
+    model: ModelId,
+) -> Result<()> {
+    if session.config.model == model {
+        return Ok(());
+    }
+    let mut config = session.config.clone();
+    config.model = model;
+    tx.execute(
+        "UPDATE sessions SET config=?2 WHERE id=?1",
+        params![session.id.to_string(), super::encode(&config)?],
+    )
+    .map_err(db)?;
+    // Keep public history but stop replaying the previous model's provider atoms.
+    tx.execute(
+        "UPDATE branches SET provider_floor=head_position WHERE session_id=?1",
+        [session.id.to_string()],
+    )
+    .map_err(db)?;
+    Ok(())
+}
+
 #[derive(Default)]
 struct Changes {
     project_visibility: Option<(ProjectId, bool)>,
     projects_changed: bool,
+    bots_changed: bool,
     metadata: Vec<(SessionId, bool)>,
     archives_invalidated: bool,
     restore: bool,
@@ -454,6 +504,7 @@ impl Changes {
         Self {
             project_visibility: None,
             projects_changed: false,
+            bots_changed: false,
             archives_invalidated: !metadata.is_empty(),
             restore: !archived,
             metadata,
@@ -566,12 +617,13 @@ impl super::Store {
                     added,
                     removed,
                     changed.archives_invalidated,
+                    changed.bots_changed,
                     plans,
                     summaries,
                 ))
             })();
             match super::commit_staged(tx, staged) {
-                Ok((value, projects, added, removed, archives, plans, summaries)) => {
+                Ok((value, projects, added, removed, archives, bots_changed, plans, summaries)) => {
                     #[cfg(target_os = "linux")]
                     if !removed.is_empty() || !external.is_empty() {
                         terminals.cancel_owners(&removed.iter().copied().chain(external).collect());
@@ -598,6 +650,9 @@ impl super::Store {
                         owners.changes.insert(row.session.id, row);
                     }
                     catalog.visibility(projects, added, removed, archives);
+                    if bots_changed {
+                        catalog.bots_updated();
+                    }
                     Ok(value)
                 }
                 Err(error) => {
@@ -714,57 +769,54 @@ impl super::Store {
     pub(crate) async fn set_session_model(
         &self,
         id: SessionId,
-        model: ModelId,
+        change: ModelChange,
         expected: u64,
+        route: Arc<str>,
         permit: Option<tokio::sync::OwnedSemaphorePermit>,
     ) -> Result<()> {
         self.mutate_catalog(permit, move |tx, flags, _| {
-            let mut session = get_session(tx, id)?;
-            let allowed = if let Some(parent) = session.parent_id {
-                let parent = get_session(tx, parent)?;
-                session_access::allowed(tx, &parent)?
-                    && super::collaboration::live_child(tx, &parent, &session)?
-            } else {
-                session_access::allowed(tx, &session)?
-            };
-            if !allowed {
-                return Err(AppError::Forbidden.into());
-            }
+            let session = session_access::authorize(tx, id, None, &route, &session_access::Access::Read)?;
             if session.revision != expected {
                 return Err(AppError::Conflict.into());
             }
-            let busy: bool = tx.query_row(
-                "SELECT execution_id IS NOT NULL OR EXISTS(SELECT 1 FROM queue WHERE session_id=?1)
-                 FROM sessions WHERE id=?1",
-                [id.to_string()], |row| row.get(0),
-            ).map_err(db)?;
-            if busy || flags.is_stopping(&session) {
+            if flags.is_stopping(&session) {
                 return Err(AppError::Busy.into());
             }
-            if session.config.model == model {
-                return Ok(((), Changes::default()));
+            require_idle(tx, id)?;
+            let mut changes = Changes::default();
+            match change {
+                ModelChange::Main(model) => {
+                    if session.config.model == model {
+                        return Ok(((), changes));
+                    }
+                    changes.bots_changed = tx.execute(
+                        "UPDATE bots SET model_override=?2 WHERE session_id=?1",
+                        params![id.to_string(), model.as_str()],
+                    ).map_err(db)? > 0;
+                    write_main_model(tx, &session, model)?;
+                }
+                ModelChange::Child(model) => {
+                    if session.parent_id.is_some() {
+                        return Err(AppError::Forbidden.into());
+                    }
+                    let changed = if let Some(model) = model {
+                        tx.execute(
+                            "INSERT INTO session_child_models(session_id,model) VALUES(?1,?2)
+                             ON CONFLICT(session_id) DO UPDATE SET model=excluded.model WHERE model<>excluded.model",
+                            params![id.to_string(), model],
+                        )
+                    } else {
+                        tx.execute("DELETE FROM session_child_models WHERE session_id=?1", [id.to_string()])
+                    }.map_err(db)?;
+                    if changed == 0 {
+                        return Ok(((), changes));
+                    }
+                }
             }
-            session.config.model = model;
-            tx.execute(
-                "UPDATE sessions SET config=?2, revision=revision+1 WHERE id=?1",
-                params![id.to_string(), super::encode(&session.config)?],
-            )
-            .map_err(db)?;
-            // Keep public history but stop replaying the old route's provider atoms.
-            tx.execute(
-                "UPDATE branches SET provider_floor=head_position WHERE session_id=?1",
-                [id.to_string()],
-            )
-            .map_err(db)?;
-            Ok((
-                (),
-                Changes {
-                    metadata: vec![(id, false)],
-                    ..Changes::default()
-                },
-            ))
-        })
-        .await
+            tx.execute("UPDATE sessions SET revision=revision+1 WHERE id=?1", [id.to_string()]).map_err(db)?;
+            changes.metadata.push((id, false));
+            Ok(((), changes))
+        }).await
     }
 
     pub(crate) async fn archived_sessions(&self, after: i64) -> Result<ArchivePage> {

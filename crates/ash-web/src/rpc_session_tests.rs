@@ -635,6 +635,513 @@ async fn catalog_delivers_committed_creation_and_matches_a_fresh_snapshot() {
 }
 
 #[tokio::test]
+async fn child_model_rpc_requires_an_explicit_choice_and_updates_only_the_root_default() {
+    let (app, project) = App::session_fixture(Arc::new(TextModel(Arc::new(Semaphore::new(0)))))
+        .await
+        .unwrap();
+    let id = SessionId::new();
+    app.create_session(id, project, None).await.unwrap();
+    let app = Arc::new(app);
+    let (c, mut out) = connection(app.clone());
+    initialize(&c, &mut out).await;
+    let read = json!({"jsonrpc":"2.0","id":1,"method":"session/read","params":{"session_id":id}});
+    request(&c, read.clone()).await;
+    let before = frame(&mut out).await;
+    let mut set = json!({"jsonrpc":"2.0","id":2,"method":"session/setChildModel","params":{
+        "session_id":id, "expected_revision":before["result"]["revision"]
+    }});
+    request(&c, set.clone()).await;
+    assert_eq!(frame(&mut out).await["error"]["code"], -32602);
+    for choice in [json!("fixture/text"), Value::Null] {
+        set["params"]["model"] = choice.clone();
+        request(&c, set.clone()).await;
+        assert_eq!(frame(&mut out).await.get("result"), Some(&Value::Null));
+        request(&c, read.clone()).await;
+        let updated = frame(&mut out).await;
+        assert_eq!(updated["result"]["model"], before["result"]["model"]);
+        assert_eq!(updated["result"]["child_model"], choice);
+        assert_ne!(
+            updated["result"]["revision"],
+            set["params"]["expected_revision"]
+        );
+        set["params"]["expected_revision"] = updated["result"]["revision"].clone();
+    }
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn session_create_rejects_invalid_git_branch_and_defaults_to_current() {
+    let (app, project) = App::session_fixture(Arc::new(TextModel(Arc::new(Semaphore::new(0)))))
+        .await
+        .unwrap();
+    let app = Arc::new(app);
+    let (c, mut out) = connection(app.clone());
+    initialize(&c, &mut out).await;
+    let create = |id: SessionId, git_branch: Option<Value>| {
+        let mut params = json!({
+            "session_id": id,
+            "project_id": project,
+            "model": "fixture/text"
+        });
+        if let Some(git_branch) = git_branch {
+            params["git_branch"] = git_branch;
+        }
+        json!({"jsonrpc":"2.0","id":1,"method":"session/create","params":params})
+    };
+    for invalid in [
+        json!(null),
+        json!("current"),
+        json!([]),
+        json!({}),
+        json!({"kind": "unknown"}),
+        json!({"kind": "current", "name": "unexpected"}),
+        json!({"kind": "new"}),
+        json!({"kind": "new", "name": 7}),
+        json!({"kind": "new", "name": null}),
+    ] {
+        let id = SessionId::new();
+        request(&c, create(id, Some(invalid.clone()))).await;
+        let reply = frame(&mut out).await;
+        assert_eq!(
+            reply["error"]["code"], -32602,
+            "git_branch {invalid}: {reply}"
+        );
+        request(
+            &c,
+            json!({"jsonrpc":"2.0","id":2,"method":"session/read","params":{"session_id":id}}),
+        )
+        .await;
+        assert_eq!(frame(&mut out).await["error"]["data"]["kind"], "NotFound");
+    }
+    let id = SessionId::new();
+    request(
+        &c,
+        create(id, Some(json!({"kind": "new", "name": "feature"}))),
+    )
+    .await;
+    let reply = frame(&mut out).await;
+    assert_eq!(reply["error"]["data"]["kind"], "InvalidParams");
+    assert!(reply["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("Git worktree 插件未启用"));
+    request(
+        &c,
+        json!({"jsonrpc":"2.0","id":2,"method":"session/read","params":{"session_id":id}}),
+    )
+    .await;
+    assert_eq!(frame(&mut out).await["error"]["data"]["kind"], "NotFound");
+    for git_branch in [None, Some(json!({"kind": "current"}))] {
+        let id = SessionId::new();
+        request(&c, create(id, git_branch)).await;
+        assert_eq!(frame(&mut out).await.get("result"), Some(&Value::Null));
+        request(
+            &c,
+            json!({"jsonrpc":"2.0","id":3,"method":"session/read","params":{"session_id":id}}),
+        )
+        .await;
+        assert_eq!(frame(&mut out).await["result"]["id"], json!(id));
+    }
+    let id = SessionId::new();
+    let mut explicit = create(id, None);
+    explicit["params"]["child_model"] = json!("fixture/text");
+    for _ in 0..2 {
+        request(&c, explicit.clone()).await;
+        assert_eq!(frame(&mut out).await.get("result"), Some(&Value::Null));
+    }
+    assert_eq!(
+        app.read_session(id).await.unwrap().child_model.as_deref(),
+        Some("fixture/text")
+    );
+    request(&c, create(id, None)).await;
+    assert_eq!(frame(&mut out).await["error"]["data"]["kind"], "Conflict");
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn session_start_rejects_invalid_git_branch_and_defaults_to_current() {
+    let (app, project) = App::session_fixture(Arc::new(TextModel(Arc::new(Semaphore::new(2)))))
+        .await
+        .unwrap();
+    let app = Arc::new(app);
+    let (c, mut out) = connection(app.clone());
+    initialize(&c, &mut out).await;
+    let start = |session_id: SessionId, input_item_id: ItemId, git_branch: Option<Value>| {
+        let mut params = json!({
+            "session_id": session_id,
+            "project_id": project,
+            "model": "fixture/text",
+            "input_item_id": input_item_id,
+            "input": crate::dto::Input::from(&mixed_input()),
+        });
+        if let Some(git_branch) = git_branch {
+            params["git_branch"] = git_branch;
+        }
+        json!({"jsonrpc":"2.0","id":1,"method":"session/start","params":params})
+    };
+    for invalid in [
+        json!(null),
+        json!("current"),
+        json!([]),
+        json!({}),
+        json!({"kind": "unknown"}),
+        json!({"kind": "current", "name": "unexpected"}),
+        json!({"kind": "new"}),
+        json!({"kind": "new", "name": 7}),
+        json!({"kind": "new", "name": null}),
+    ] {
+        let session_id = SessionId::new();
+        let input_item_id = ItemId::new();
+        request(&c, start(session_id, input_item_id, Some(invalid.clone()))).await;
+        let reply = frame(&mut out).await;
+        assert_eq!(
+            reply["error"]["code"], -32602,
+            "git_branch {invalid}: {reply}"
+        );
+        request(
+            &c,
+            json!({"jsonrpc":"2.0","id":2,"method":"session/read","params":{"session_id":session_id}}),
+        )
+        .await;
+        assert_eq!(frame(&mut out).await["error"]["data"]["kind"], "NotFound");
+    }
+    for git_branch in [None, Some(json!({"kind": "current"}))] {
+        let session_id = SessionId::new();
+        let input_item_id = ItemId::new();
+        request(&c, start(session_id, input_item_id, git_branch)).await;
+        let reply = frame(&mut out).await;
+        let branch_id = reply["result"]["branch_id"].clone();
+        assert!(branch_id.is_string(), "{reply}");
+        assert_eq!(
+            reply["result"],
+            json!({
+                "session_id": session_id,
+                "branch_id": branch_id,
+                "input_item_id": input_item_id
+            })
+        );
+    }
+    app.shutdown().await.unwrap();
+}
+
+fn git(directory: &std::path::Path, args: &[&str]) {
+    let output = std::process::Command::new("git")
+        .current_dir(directory)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args([
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "user.name=Test",
+            "-c",
+            "core.hooksPath=/dev/null",
+        ])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn git_project() -> (tempfile::TempDir, std::path::PathBuf) {
+    let root = tempfile::tempdir().unwrap();
+    let project_dir = root.path().join("project");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    git(&project_dir, &["init", "-q", "-b", "main"]);
+    git(&project_dir, &["commit", "--allow-empty", "-m", "initial"]);
+    (root, project_dir)
+}
+
+struct WorktreeModel;
+
+impl ModelClient for WorktreeModel {
+    fn stream(&self, request: ModelRequest) -> Result<ModelStream, ProtocolError> {
+        let (input, items) = request.context.current().unwrap();
+        let reply =
+            if input.text() == "spawn" && !items.iter().any(|item| item.tool_call().is_some()) {
+                ModelEvent::ToolCall {
+                    id: ash_core::ToolCallId::from_provider("spawn"),
+                    name: "spawn_agent".into(),
+                    arguments: json!({"name":"child","task":"run the child"}).to_string(),
+                }
+            } else {
+                ModelEvent::Text("completed".into())
+            };
+        Ok(Box::pin(stream::iter([
+            Ok(reply),
+            Ok(ModelEvent::Stop(StopReason::EndTurn)),
+        ])))
+    }
+}
+
+async fn worktree_app(data: &std::path::Path) -> App {
+    let models = ash_app::Models::from_config(
+        serde_json::from_value(json!({
+            "providers": {"test": {"api_key": "fixture", "models": {"model": {"protocol": "openai"}, "other": {"protocol": "openai"}}}}
+        }))
+        .unwrap(),
+    )
+    .unwrap()
+    .with_client("test/model", Arc::new(WorktreeModel))
+    .unwrap()
+    .with_client("test/other", Arc::new(WorktreeModel))
+    .unwrap();
+    App::open_with_harness(
+        ash_app::AppConfig {
+            data_dir: data.into(),
+            ..Default::default()
+        },
+        Arc::new(models),
+        ash_app::Harness::new()
+            .plugin(ash_app::plugin::Collaboration)
+            .plugin(ash_worktree::GitWorktree),
+    )
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn ordinary_start_applies_the_child_model_before_the_first_turn_and_replays_the_original_choice(
+) {
+    let (root, directory) = git_project();
+    let app = Arc::new(worktree_app(&root.path().join("data")).await);
+    let project = app.create_project(directory, None).await.unwrap().id;
+    let (c, mut out) = connection(app.clone());
+    initialize(&c, &mut out).await;
+    let id = SessionId::new();
+    let mut start = json!({"jsonrpc":"2.0","id":1,"method":"session/start","params":{
+        "session_id":id, "project_id":project, "model":"test/model", "child_model":"test/missing",
+        "input_item_id":ItemId::new(), "input":{"content":[{"kind":"text","text":"spawn"}]}
+    }});
+    request(&c, start.clone()).await;
+    assert_eq!(frame(&mut out).await["error"]["data"]["kind"], "Forbidden");
+    assert!(matches!(
+        app.read_session(id).await,
+        Err(ash_core::AshError::App(AppError::NotFound))
+    ));
+
+    start["params"]["child_model"] = json!("test/other");
+    request(&c, start.clone()).await;
+    let receipt = frame(&mut out).await;
+    assert_eq!(receipt["result"]["session_id"], json!(id), "{receipt}");
+    app.drain(id).await.unwrap();
+    let root = app.read_session(id).await.unwrap();
+    assert_eq!(root.session.config.model.as_str(), "test/model");
+    assert_eq!(root.child_model.as_deref(), Some("test/other"));
+    let watch = app
+        .watch_session(ash_app::session_publication::BranchScope {
+            session_id: id,
+            branch_id: root.session.selected_branch_id,
+        })
+        .await
+        .unwrap();
+    let child = watch
+        .snapshot()
+        .members
+        .iter()
+        .find(|m| m.session.parent_id == Some(id))
+        .unwrap();
+    assert_eq!(child.session.config.model.as_str(), "test/other");
+    drop(watch);
+    app.set_child_model(id, None, root.session.revision)
+        .await
+        .unwrap();
+    request(&c, start.clone()).await;
+    assert_eq!(frame(&mut out).await["result"], receipt["result"]);
+    assert_eq!(app.read_session(id).await.unwrap().child_model, None);
+    start["params"]
+        .as_object_mut()
+        .unwrap()
+        .remove("child_model");
+    request(&c, start).await;
+    assert_eq!(frame(&mut out).await["error"]["data"]["kind"], "Conflict");
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn session_rpcs_forward_a_new_git_branch_name() {
+    let (root, project_dir) = git_project();
+    let data = root.path().join("data");
+    let app = Arc::new(worktree_app(&data).await);
+    let project = app
+        .create_project(project_dir.clone(), Some("fixture".into()))
+        .await
+        .unwrap()
+        .id;
+    let (c, mut out) = connection(app.clone());
+    initialize(&c, &mut out).await;
+
+    let created = SessionId::new();
+    request(
+        &c,
+        json!({"jsonrpc":"2.0","id":1,"method":"session/create","params":{
+            "session_id": created,
+            "project_id": project,
+            "model": "test/model",
+            "git_branch": {"kind": "new", "name": "create-branch"}
+        }}),
+    )
+    .await;
+    let reply = frame(&mut out).await;
+    assert_eq!(reply.get("result"), Some(&Value::Null), "{reply}");
+
+    let started = SessionId::new();
+    let input = ItemId::new();
+    request(
+        &c,
+        json!({"jsonrpc":"2.0","id":2,"method":"session/start","params":{
+            "session_id": started,
+            "project_id": project,
+            "model": "test/model",
+            "input_item_id": input,
+            "input": crate::dto::Input::from(&mixed_input()),
+            "git_branch": {"kind": "new", "name": "start-branch"}
+        }}),
+    )
+    .await;
+    let reply = frame(&mut out).await;
+    let branch = reply["result"]["branch_id"].clone();
+    assert!(branch.is_string(), "{reply}");
+    assert_eq!(
+        reply["result"],
+        json!({"session_id": started, "branch_id": branch, "input_item_id": input})
+    );
+
+    app.drain(started).await.unwrap();
+    let dir = data.canonicalize().unwrap().join("worktrees");
+    let path = dir.join(started.to_string());
+    assert_eq!(
+        app.workspace(created).await.unwrap().directory,
+        dir.join(created.to_string())
+    );
+    assert_eq!(
+        app.registered_workspace(path.clone()).await.unwrap().id,
+        project
+    );
+    request(
+        &c,
+        json!({"jsonrpc":"2.0","id":3,"method":"session/read","params":{"session_id":started}}),
+    )
+    .await;
+    let summary = frame(&mut out).await;
+    assert_eq!(
+        summary["result"]["worktree"],
+        json!({"directory":path,"branch":"start-branch"})
+    );
+    assert_eq!(summary["result"]["project_id"], json!(project));
+
+    app.shutdown().await.unwrap();
+    drop(c);
+    drop(app);
+    let app = worktree_app(&data).await;
+    let selected = app
+        .start_session_with_options(
+            started,
+            project,
+            "test/model".into(),
+            input,
+            mixed_input(),
+            ash_app::SessionOptions {
+                git_branch: ash_app::GitBranch::New {
+                    name: "start-branch".into(),
+                },
+                child_model: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(json!(selected), branch);
+    assert_eq!(app.workspace(started).await.unwrap().directory, path);
+    assert!(matches!(
+        app.start_session(started, project, "test/model".into(), input, mixed_input())
+            .await,
+        Err(ash_core::AshError::App(AppError::Conflict))
+    ));
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn git_branch_is_inherited_and_a_switched_worktree_cannot_run() {
+    let (root, project_dir) = git_project();
+    let app = worktree_app(&root.path().join("data")).await;
+    let project = app.create_project(project_dir, None).await.unwrap().id;
+    let started = SessionId::new();
+    let input = ItemId::new();
+    let selected = app
+        .start_session_with_options(
+            started,
+            project,
+            "test/model".into(),
+            input,
+            mixed_input(),
+            ash_app::SessionOptions {
+                git_branch: ash_app::GitBranch::New {
+                    name: "task".into(),
+                },
+                child_model: None,
+            },
+        )
+        .await
+        .unwrap();
+    app.drain(started).await.unwrap();
+    let path = app.workspace(started).await.unwrap().directory;
+    let copy = SessionId::new();
+    app.copy_session(started, copy, None).await.unwrap();
+    assert_eq!(app.workspace(copy).await.unwrap().directory, path);
+    app.send(
+        selected,
+        ItemId::new(),
+        "spawn".into(),
+        ash_core::InputMode::Followup,
+    )
+    .await
+    .unwrap();
+    app.drain(started).await.unwrap();
+    let watch = app
+        .watch_session(ash_app::session_publication::BranchScope {
+            session_id: started,
+            branch_id: selected,
+        })
+        .await
+        .unwrap();
+    let child = watch
+        .snapshot()
+        .members
+        .iter()
+        .find(|m| m.session.parent_id == Some(started))
+        .unwrap();
+    assert_eq!(
+        app.workspace(child.session.id).await.unwrap().directory,
+        path
+    );
+    assert_eq!(
+        child.last_result,
+        Some(ash_app::session_publication::ExecutionResult::Done)
+    );
+    drop(watch);
+    git(&path, &["switch", "-c", "moved"]);
+    app.send(
+        selected,
+        ItemId::new(),
+        "what did I ask?".into(),
+        ash_core::InputMode::Followup,
+    )
+    .await
+    .unwrap();
+    app.drain(started).await.unwrap();
+    assert!(matches!(
+        app.read_session(started).await.unwrap().last_result,
+        Some(ash_app::session_publication::ExecutionResult::Failed(_))
+    ));
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn watch_close_fences_detail_without_closing_catalog_or_stopping_execution() {
     let release = Arc::new(Semaphore::new(0));
     let (app, project) = App::session_fixture(Arc::new(TextModel(release.clone())))

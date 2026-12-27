@@ -56,15 +56,19 @@ pub(super) fn owns_project(c: &Connection, project: ProjectId) -> Result<bool> {
 pub(super) fn admits(
     c: &Connection,
     session: &Session,
-    route: &str,
+    _route: &str,
     dispatch: bool,
 ) -> Result<bool> {
     let Some(bot) = main(c, session.id)? else {
         return Ok(false);
     };
     if (dispatch && !bot.enabled)
-        || bot.model.as_deref().is_some_and(|model| model != route)
-        || session.config != bot_agent_config(route)?
+        || session.config
+            != bot_agent_config(
+                bot.model
+                    .as_deref()
+                    .unwrap_or(session.config.model.as_str()),
+            )?
     {
         return Ok(false);
     }
@@ -76,19 +80,40 @@ pub(super) fn admits(
     .map_err(db)
 }
 
+/// Resolve a following Bot on the writer before preparing its next input.
+/// The subsequent claim checks the new revision against this same snapshot.
+pub(super) fn follow_default(
+    c: &mut Connection,
+    owner: &mut SessionOwner,
+    session: &mut Session,
+    selected: String,
+) -> Result<()> {
+    let model = ash_core::ModelId::new(selected);
+    let tx = c.transaction().map_err(db)?;
+    super::catalog::write_main_model(&tx, session, model.clone())?;
+    tx.execute(
+        "UPDATE sessions SET revision=revision+1 WHERE id=?1",
+        [session.id.to_string()],
+    )
+    .map_err(db)?;
+    let plan = owner.stage_catalog_metadata(&tx, false);
+    let plan = commit_staged(tx, plan).inspect_err(|error| {
+        if matches!(error, AshError::App(AppError::OutcomeUnknown)) {
+            owner.publication.invalidate();
+        }
+    })?;
+    session.config.model = model;
+    session.revision += 1;
+    owner.publication.publish(plan);
+    Ok(())
+}
+
 fn bot_agent_config(route: &str) -> Result<ash_agent::AgentConfig> {
     Ok(ash_agent::AgentConfig::new(
         ash_core::ModelId::new(route),
         Some(ash_agent::Profile::builtin("bot")?),
         None,
     ))
-}
-
-fn validate_model(model: Option<&str>, route: &str) -> Result<()> {
-    if model.is_some_and(|model| model != route) {
-        return Err(AppError::Forbidden.into());
-    }
-    Ok(())
 }
 
 fn save_grants(tx: &Transaction<'_>, bot: SessionId, projects: &[ProjectId]) -> Result<()> {
@@ -108,6 +133,15 @@ fn save_grants(tx: &Transaction<'_>, bot: SessionId, projects: &[ProjectId]) -> 
         )
         .map_err(db)?;
     }
+    // A grant restored later must not revive a previously revoked return route.
+    tx.execute(
+        "DELETE FROM project_reports WHERE agent_id IN (
+        SELECT l.agent_id FROM project_agent_links l JOIN sessions s ON s.id=l.agent_id
+        WHERE l.creator_id=?1 AND NOT EXISTS (SELECT 1 FROM bot_allowed_projects a
+        WHERE a.bot_id=l.creator_id AND a.project_id=s.project_id))",
+        [bot.to_string()],
+    )
+    .map_err(db)?;
     Ok(())
 }
 
@@ -225,13 +259,12 @@ impl Store {
             let project = ProjectId::from(uuid::Uuid::from(id));
             let tx = c.transaction().map_err(db)?;
             let staged = (|| {
-                validate_model(request.config.model.as_deref(), &route)?;
                 let occupied: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1)
                     OR EXISTS(SELECT 1 FROM projects WHERE id=?2 OR directory=?3)",
                     params![id.to_string(), project.to_string(), directory], |r| r.get(0)).map_err(db)?;
                 if occupied || owners.active.contains_key(&id) { return Err(AppError::Conflict.into()); }
                 tx.execute("INSERT INTO projects(id,directory,name,sort_order) VALUES(?1,?2,?3,(SELECT coalesce(max(sort_order),-1)+1 FROM projects))", params![project.to_string(), directory, &request.config.name]).map_err(db)?;
-                let mut session = super::configured_root(id, project, bot_agent_config(&route)?);
+                let mut session = super::configured_root(id, project, bot_agent_config(request.config.model.as_deref().unwrap_or(&route))?);
                 session.title = Some(request.config.name.clone());
                 session_access::insert_root(&tx, &session)?;
                 tx.execute("INSERT INTO bots(session_id,enabled,creation_spec,model_override) VALUES(?1,?2,?3,?4)",
@@ -294,7 +327,11 @@ impl Store {
                     }
                     BotMutation::Configure { config, revision } => {
                         if revision != session.revision { return Err(AppError::Conflict.into()); }
-                        validate_model(config.model.as_deref(), &route)?;
+                        if config.model != bot.model {
+                            super::catalog::require_idle(&tx, id)?;
+                            let model = config.model.as_deref().unwrap_or(&route);
+                            super::catalog::write_main_model(&tx, &session, ash_core::ModelId::new(model))?;
+                        }
                         save_grants(&tx, id, &config.allowed_projects)?;
                         tx.execute("UPDATE sessions SET title=?2,revision=revision+1 WHERE id=?1 AND revision=?3",
                             params![id.to_string(), config.name, integer(revision)?]).map_err(db)?;

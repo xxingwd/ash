@@ -10,7 +10,7 @@ pub use crate::storage::collaboration::{ChildReceipt, ChildRequest, ChildSource}
 
 impl App {
     fn settings_enabled(&self) -> bool {
-        self.resources.has_builtin_extensions()
+        self.resources.host.settings
     }
 
     pub(super) fn validate_model(&self, model: &str) -> Result<()> {
@@ -113,17 +113,36 @@ impl App {
         project: ProjectId,
         model: Option<String>,
     ) -> Result<BranchScope> {
+        self.create_session_with_options(id, project, model, SessionOptions::default())
+            .await
+    }
+
+    pub async fn create_session_with_options(
+        &self,
+        id: SessionId,
+        project: ProjectId,
+        model: Option<String>,
+        options: SessionOptions,
+    ) -> Result<BranchScope> {
         let model = model.unwrap_or_else(|| self.catalog.read().selected.clone());
-        self.create_root(RootRequest {
-            id,
-            project,
-            config: self.root_config(model)?,
-            first: None,
-        })
+        self.create_root(
+            RootRequest {
+                id,
+                project,
+                config: self.root_config(model)?,
+                child_model: options.child_model,
+                first: None,
+            },
+            options.git_branch,
+        )
         .await
     }
 
-    pub(super) async fn create_root(&self, root: RootRequest) -> Result<BranchScope> {
+    pub(super) async fn create_root(
+        &self,
+        root: RootRequest,
+        git_branch: crate::GitBranch,
+    ) -> Result<BranchScope> {
         self.ensure_open()?;
         let mut bytes = serde_json::to_vec(&root.config)
             .map_err(|e| AshError::Config(e.into()))?
@@ -133,8 +152,22 @@ impl App {
             bytes = bytes.saturating_add(input.byte_len());
         }
         self.validate_model(root.config.model.as_str())?;
+        if let Some(model) = &root.child_model {
+            self.validate_model(model)?;
+            bytes = bytes.saturating_add(model.len());
+        }
         let permit = self.write_budget(bytes)?;
-        self.store.create_root(root, permit).await
+        let prepared = self
+            .store
+            .prepare_branch(
+                root.id,
+                root.project,
+                git_branch,
+                self.resources.host.sources.worktrees.as_ref(),
+                |_| Ok(()),
+            )
+            .await?;
+        self.store.create_root(root, prepared, permit).await
     }
 
     pub async fn send(
@@ -471,9 +504,7 @@ impl App {
         Self::build_fixture(
             client,
             ash_agent::DEFAULT_MAX_CONTEXT_TOKENS,
-            None,
-            vec![],
-            crate::HostTools::default(),
+            Harness::new().plugin(crate::plugin::Schedules::Prompts),
         )
         .await
     }
@@ -486,9 +517,7 @@ impl App {
         Self::build_fixture(
             client,
             ash_agent::DEFAULT_MAX_CONTEXT_TOKENS,
-            None,
-            vec![Arc::new(ash_agent::Instructions::workspace())],
-            crate::HostTools::default(),
+            Harness::new().with_extensions(vec![Arc::new(ash_agent::Instructions::workspace())]),
         )
         .await
     }
@@ -532,6 +561,22 @@ impl App {
         completed: Option<[Arc<Semaphore>; 2]>,
         extensions: Vec<Arc<dyn ash_core::Extension>>,
     ) -> Result<(Self, ProjectId)> {
+        struct Arithmetic(Arc<dyn ash_core::Tool>);
+
+        #[async_trait::async_trait]
+        impl crate::plugin::Plugin for Arithmetic {
+            fn name(&self) -> &'static str {
+                "arithmetic"
+            }
+
+            async fn prepare(&self, ctx: &mut crate::plugin::Execution<'_>) -> Result<()> {
+                if !ctx.bot && ctx.session_id() == ctx.root_id() {
+                    ctx.tool(self.0.clone());
+                }
+                Ok(())
+            }
+        }
+
         let tool = ash_core::define_tool_with_options(
             "add",
             "Add two integers",
@@ -578,25 +623,9 @@ impl App {
         Self::build_fixture(
             client,
             ash_agent::DEFAULT_MAX_CONTEXT_TOKENS,
-            Some(tool),
-            extensions,
-            crate::HostTools::default(),
-        )
-        .await
-    }
-
-    /// In-memory fixture with explicitly registered model capabilities.
-    #[doc(hidden)]
-    pub async fn tools_fixture(
-        client: Arc<dyn ash_core::ModelClient>,
-        tools: crate::HostTools,
-    ) -> Result<(Self, ProjectId)> {
-        Self::build_fixture(
-            client,
-            ash_agent::DEFAULT_MAX_CONTEXT_TOKENS,
-            None,
-            vec![],
-            tools,
+            Harness::new()
+                .plugin(Arithmetic(tool))
+                .with_extensions(extensions),
         )
         .await
     }
@@ -604,9 +633,7 @@ impl App {
     pub(crate) async fn build_fixture(
         client: Arc<dyn ash_core::ModelClient>,
         context_window: usize,
-        tool: Option<Arc<dyn ash_core::Tool>>,
-        extensions: Vec<Arc<dyn ash_core::Extension>>,
-        tools: crate::HostTools,
+        mut harness: Harness,
     ) -> Result<(Self, ProjectId)> {
         use crate::storage::db;
         let c = rusqlite::Connection::open_in_memory().map_err(db)?;
@@ -618,27 +645,25 @@ impl App {
         let route: Arc<str> = "fixture/text".into();
         let data_dir = directory.path().to_owned();
         let (store, _) = Store::in_memory(c, directory);
-        store.initialize_host(route.clone()).await?;
+        let config = AppConfig {
+            data_dir,
+            model: None,
+            profile: "fixture".into(),
+            skill: None,
+        };
+        harness.initialize(&store, &config, route.clone()).await?;
         let app = Self::start(
             store,
-            AppConfig {
-                data_dir,
-                model: None,
-                profile: "fixture".into(),
-                skill: None,
-            },
+            config,
             Catalog {
                 models: Arc::default(),
                 selected: route.to_string(),
             },
-            Harness::custom(vec![], extensions),
+            harness,
             RuntimeModel {
                 route,
                 injected: Some((client, context_window)),
-                tool,
-                tools,
             },
-            None,
         );
         let project = app.create_project(workspace, None).await?;
         Ok((app, project.id))

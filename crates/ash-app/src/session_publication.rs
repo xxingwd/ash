@@ -552,7 +552,7 @@ impl QueueEntry {
             }
             InputSource::Agent { .. } => !self.content.iter().all(text_only),
             InputSource::AgentFinished { .. } => {
-                self.submission.original_mode == InputMode::Followup
+                !matches!(self.content.as_slice(), [slot] if text_only(slot))
             }
             InputSource::Plugin { attempt } => {
                 attempt == 0
@@ -724,8 +724,16 @@ pub(crate) struct InputClaim {
     pub break_before: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SessionWorktree {
+    pub branch: String,
+    pub directory: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionSummary {
+    pub worktree: Option<SessionWorktree>,
+    pub child_model: Option<String>,
     pub session: crate::Session,
     pub usage: ash_core::Usage,
     pub queued: usize,
@@ -739,8 +747,13 @@ pub struct SessionSummary {
 impl SessionSummary {
     fn bytes(&self) -> usize {
         self.session.name.len()
+            + self
+                .worktree
+                .as_ref()
+                .map_or(0, |w| w.directory.len() + w.branch.len())
             + self.session.title.as_ref().map_or(0, String::len)
             + self.session.config.model.as_str().len()
+            + self.child_model.as_ref().map_or(0, String::len)
             + self.session.created_at.len()
             + self.session.updated_at.len()
             + self.active_started_at.as_ref().map_or(0, String::len)

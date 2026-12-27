@@ -1,0 +1,16 @@
+[package]
+name = "ash-worktree"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ash-app.workspace = true
+ash-core.workspace = true
+async-trait.workspace = true
+tokio.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile.workspace = true

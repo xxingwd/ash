@@ -319,7 +319,7 @@ fn insert(
             _ => None,
         });
     if let Some(file) = instructions {
-        let (_, directory) = super::super::workspaces::stats_workspace(tx, scope.session_id)?;
+        let directory = super::super::workspaces::workspace_in(tx, scope.session_id)?.directory;
         if directory.join("AGENTS.md") != Path::new(&file.path) {
             return Err(AppError::Forbidden.into());
         }

@@ -2,7 +2,7 @@
 
 ## 项目结构与模块组织
 
-Ash 是位于 `crates/` 下的 Rust 2021 workspace。`ash-core` 定义共享类型；`ash-protocol` 实现模型流式适配器；`ash-tools` 包含文件和 shell 工具；`ash-agent` 负责执行、提示词、技能与 MCP；`ash-app` 负责公开 App 入口、私有 Runtime、SQLite 和协作；`ash-web` 负责 JSON-RPC WebSocket、资源接口与前端；`ash-cli` 构建可执行二进制。初期不包含 TUI crate，未来 TUI 作为普通 RPC 客户端实现。测试与被测模块放在一起。架构约束见 `DESIGN.md`，网络协议见 `PROTOCOL.md`，协作契约见 `COLLABORATION.md`，破坏性切换见 `MIGRATING.md`。
+Ash 是位于 `crates/` 下的 Rust 2021 workspace。`ash-core` 定义共享类型；`ash-protocol` 实现模型流式适配器；`ash-tools` 包含文件和 shell 工具；`ash-agent` 负责执行、提示词、技能与 MCP；`ash-app` 负责公开 App 入口、私有 Runtime、SQLite 和协作；`ash-web` 负责 JSON-RPC WebSocket、资源接口与前端；`ash-cli` 构建可执行二进制。初期不包含 TUI crate，未来 TUI 作为普通 RPC 客户端实现。测试与被测模块放在一起。架构约束见 `DESIGN.md`，网络协议见 `PROTOCOL.md`，协作契约见 `COLLABORATION.md`，数据库迁移见 `MIGRATING.md`。
 
 ## 构建、测试与开发命令
 
@@ -28,11 +28,11 @@ Ash 是位于 `crates/` 下的 Rust 2021 workspace。`ash-core` 定义共享类�
 - 新增抽象之前，先判断它是否真的减少了重复、复杂度或心智负担。
 - 对外结构优先简单、扁平、易导航；不要堆砌多层空目录和空包装。
 
-### 数据库版本与破坏性切换
+### 数据库版本与启动迁移
 
-- 当前 Item 存储以 schema 49 为起点，直接建新库，不支持旧库升级。改动 SQLite 表、索引、约束或持久化配置／JSON 格式时，同批递增 `crates/ash-app/src/storage/database.rs` 的版本，维护 `schema.sql` 和 `MIGRATING.md`。
-- 启动持有数据目录锁，只读检查已有库的 `PRAGMA user_version` 与结构，再打开写连接、恢复或启动任务。版本或结构不符立即拒绝，不改写、不自动重置。
-- 在临时目录测试新建、重启、拒绝版本与结构不匹配的数据库并核对原文件不变。不在真实数据目录试跑。
+- 从 SQLite schema 54 开始支持逐版自动升级。改动表、索引、约束、持久化配置或 JSON 格式时，同批递增 `crates/ash-app/src/storage/database.rs` 的 `SCHEMA_VERSION`，在 `storage/migrations/` 新增以目标版本命名的三位数 SQL 脚本，按顺序追加到 `migrations/mod.rs` 的 `STEPS`。同步维护 `storage/schema.sql` 和 `MIGRATING.md`。保留已发布的基线和迁移脚本原样。
+- 启动持有数据目录锁，只读检查版本和对应结构。新库直接建最新结构。受支持的旧库先备份，在单个事务中逐版迁移，校验最终结构及外键后提交，再恢复或启动任务。脚本不自行管理事务或修改 `user_version`。未知版本或结构不符时拒绝启动，不重置已有库。
+- 用临时目录覆盖新建、每个受支持版本升级、数据保留、重复启动、备份、失败回滚和异常版本／结构拒绝。核对迁移结果与全新库一致，拒绝时原文件不变。不在真实数据目录试跑。
 
 ### 函数式风格
 

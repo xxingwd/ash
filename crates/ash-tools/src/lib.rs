@@ -16,12 +16,14 @@ use crate::path::Workspace;
 
 pub use path::{open_regular, read_limited, resolve_working_directory};
 
-/// Build the default tool set for the given working directory.
+pub use webfetch::tool as webfetch;
+
+/// Build the file tools for the given working directory.
 ///
 /// # Errors
 ///
 /// Returns `ToolError` when the working directory or a built-in tool is invalid.
-pub fn tools(working_dir: impl Into<PathBuf>) -> Result<Vec<Arc<dyn Tool>>, ToolError> {
+pub fn file_tools(working_dir: impl Into<PathBuf>) -> Result<Vec<Arc<dyn Tool>>, ToolError> {
     let workspace = Workspace::new(working_dir.into())?;
     Ok(vec![
         read::tool(Arc::clone(&workspace))?,
@@ -29,7 +31,6 @@ pub fn tools(working_dir: impl Into<PathBuf>) -> Result<Vec<Arc<dyn Tool>>, Tool
         grep::tool(Arc::clone(&workspace))?,
         edit::tool(Arc::clone(&workspace))?,
         write::tool(Arc::clone(&workspace))?,
-        webfetch::tool()?,
     ])
 }
 
@@ -47,6 +48,12 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
+
+    fn tools(directory: &str) -> Result<Vec<Arc<dyn Tool>>, ToolError> {
+        let mut tools = file_tools(directory)?;
+        tools.push(webfetch()?);
+        Ok(tools)
+    }
 
     #[test]
     fn exposes_the_supported_tools_by_default() {

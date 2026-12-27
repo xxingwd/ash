@@ -254,7 +254,7 @@ export function connectWorkspace(
   };
   const resourceDirectory = createMemo(() => {
     const target = project();
-    if (target && !target.archived) return target.directory;
+    if (target && !target.archived) return selected()?.summary.worktree?.directory ?? target.directory;
   });
   const panel = createMemo(
     on([sessionId, projectDraftId, resourceDirectory, instance], ([id, , directory]) =>

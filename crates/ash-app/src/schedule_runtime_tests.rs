@@ -52,7 +52,7 @@ async fn timer_dispatches_prompt_to_its_bot_and_does_not_claim_scripts_without_a
     let config = |name: &str, action| ScheduleConfig {
         name: name.into(),
         enabled: true,
-        interval_seconds: 3600,
+        trigger: ScheduleTrigger::Interval { seconds: 3600 },
         action,
     };
     let prompt = app
@@ -72,10 +72,9 @@ async fn timer_dispatches_prompt_to_its_bot_and_does_not_claim_scripts_without_a
             bot,
             config(
                 "script",
-                ScheduleAction::Script {
-                    script: ":".into(),
-                    notify: ScheduleNotification::None,
-                    timeout_seconds: Some(1),
+                ScheduleAction::Code {
+                    code: "text(0)".into(),
+                    timeout_seconds: 1,
                 },
             ),
         )
@@ -215,7 +214,7 @@ async fn idle_runtime_sleeps_until_the_earliest_enabled_schedule_changes() {
     let config = |seconds| ScheduleConfig {
         name: "clock".into(),
         enabled: true,
-        interval_seconds: seconds,
+        trigger: ScheduleTrigger::Interval { seconds },
         action: ScheduleAction::Prompt {
             prompt: "timer prompt".into(),
         },

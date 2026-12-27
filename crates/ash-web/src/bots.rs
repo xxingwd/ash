@@ -73,9 +73,9 @@ pub(super) async fn create_bot_schedule(
     headers: HeaderMap,
     Json(config): Json<ScheduleConfig>,
 ) -> Result<Json<BotSchedule>, ApiError> {
-    if matches!(config.action, ScheduleAction::Script { .. }) && !script_confirmed(&headers) {
+    if matches!(config.action, ScheduleAction::Code { .. }) && !code_confirmed(&headers) {
         return Err(ApiError::Forbidden(
-            "script schedules require X-Ash-Confirm-Script: true".into(),
+            "code schedules require X-Ash-Confirm-Script: true".into(),
         ));
     }
     state
@@ -108,14 +108,14 @@ pub(super) async fn update_bot_schedule(
                 .map_err(|_| ApiError::BadRequest("invalid schedule id".into()))?,
             request.config,
             request.expected_revision,
-            script_confirmed(&headers),
+            code_confirmed(&headers),
         )
         .await
         .map(Json)
         .map_err(ApiError::from)
 }
 
-fn script_confirmed(headers: &HeaderMap) -> bool {
+fn code_confirmed(headers: &HeaderMap) -> bool {
     let mut values = headers.get_all("x-ash-confirm-script").iter();
     values.next().is_some_and(|value| value == "true") && values.next().is_none()
 }

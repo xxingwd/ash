@@ -15,21 +15,34 @@ impl Store {
     /// Repeated calls on this writer never reseed live owners or rerun recovery.
     #[cfg(test)]
     pub(crate) async fn initialize_sessions(&self) -> Result<()> {
-        self.initialize_owners(None).await.map(drop)
+        self.initialize_owners(None, vec![]).await.map(drop)
     }
 
-    pub(crate) async fn initialize_host(&self, route: Arc<str>) -> Result<Vec<BranchScope>> {
-        self.initialize_owners(Some(route)).await
+    #[cfg(test)]
+    pub(crate) async fn initialize_host(&self, route: Arc<str>) -> Result<Vec<super::PendingIdle>> {
+        self.initialize_with_reports(route, vec![]).await
     }
 
-    async fn initialize_owners(&self, route: Option<Arc<str>>) -> Result<Vec<BranchScope>> {
+    pub(crate) async fn initialize_with_reports(
+        &self,
+        route: Arc<str>,
+        plugins: Vec<&'static str>,
+    ) -> Result<Vec<super::PendingIdle>> {
+        self.initialize_owners(Some(route), plugins).await
+    }
+
+    async fn initialize_owners(
+        &self,
+        route: Option<Arc<str>>,
+        plugins: Vec<&'static str>,
+    ) -> Result<Vec<super::PendingIdle>> {
         let control = self.control.clone();
         self.writer_call(move |c, owners| {
             let flags = control.read();
             if flags.shutdown {
                 return Err(AppError::StorageUnavailable.into());
             }
-            owners.initialize(c, route)
+            owners.initialize(c, route, plugins)
         })
         .await
     }
@@ -78,7 +91,11 @@ impl Store {
     }
 }
 
-fn stage_boot(tx: &Transaction<'_>, text_summaries: bool) -> Result<Vec<BranchScope>> {
+fn stage_boot(
+    tx: &Transaction<'_>,
+    text_summaries: bool,
+    plugins: &[&str],
+) -> Result<Vec<super::PendingIdle>> {
     let scopes = query(
         tx,
         "SELECT id, selected_branch_id FROM sessions WHERE execution_id IS NOT NULL ORDER BY id",
@@ -108,18 +125,41 @@ fn stage_boot(tx: &Transaction<'_>, text_summaries: bool) -> Result<Vec<BranchSc
         } else {
             None
         };
+        if parent.is_none() {
+            if let Some((dest, input)) =
+                super::project_agents::report_target(tx, scope.session_id, plugins)?
+            {
+                let execution_id = tx
+                    .query_row(
+                        "SELECT execution_id FROM sessions WHERE id=?1",
+                        [scope.session_id.to_string()],
+                        |row| id(row, "execution_id"),
+                    )
+                    .map_err(db)?;
+                crate::session_publication::AgentFinished {
+                    session_id: scope.session_id,
+                    execution_id: crate::session_publication::ExecutionId(execution_id),
+                    result: crate::session_publication::ExecutionOutcome::Interrupted,
+                }
+                .recover_project_report(tx, dest, input)?;
+            }
+        }
         SessionOwner::recover_in(tx, scope, parent)?;
     }
-    Ok(scopes)
+    super::PendingIdle::load(tx)
 }
 
-pub(super) fn boot(c: &mut Connection, host: bool) -> Result<Vec<BranchScope>> {
+pub(super) fn boot(
+    c: &mut Connection,
+    host: bool,
+    plugins: &[&str],
+) -> Result<Vec<super::PendingIdle>> {
     let tx = c.transaction().map_err(db)?;
     let staged = (|| {
         if host {
             super::schedules::recover_in(&tx)?;
         }
-        stage_boot(&tx, host)
+        stage_boot(&tx, host, plugins)
     })();
     commit_staged(tx, staged)
 }

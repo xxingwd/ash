@@ -3,6 +3,7 @@
 use crate::{
     app::request,
     background::BackgroundWork,
+    plugin::{Context, Execution, Plugin},
     runtime::{Command, Queued},
     session_publication::{BranchScope, ExecutionId},
     storage::{
@@ -13,7 +14,7 @@ use crate::{
 };
 use ash_core::{
     define_tool, define_tool_with_options, AppError, AshError, CancellationToken, Input, InputMode,
-    ItemId, ProjectId, SessionId, Tool, ToolContext, ToolError, ToolOptions, ToolPreview, TurnId,
+    ItemId, ProjectId, SessionId, ToolContext, ToolError, ToolOptions, ToolPreview, TurnId,
 };
 use std::{collections::BTreeMap, future::Future, pin::Pin, sync::Arc};
 use tokio::sync::{mpsc, Semaphore};
@@ -25,18 +26,14 @@ type Job = Arc<
         + Sync,
 >;
 
-#[derive(Clone, Default)]
-pub struct HostTools {
-    collaboration: bool,
+pub struct Collaboration;
+
+#[derive(Default)]
+pub struct Jobs {
     jobs: BTreeMap<String, Job>,
 }
 
-impl HostTools {
-    pub fn with_collaboration(mut self) -> Self {
-        self.collaboration = true;
-        self
-    }
-
+impl Jobs {
     /// Register a reusable in-process job. Its future must handle cancellation
     /// and finish cleanup before returning. Names are model-visible; no path or
     /// process command is accepted from a model.
@@ -59,114 +56,149 @@ impl HostTools {
             .insert(name, Arc::new(move |token| Box::pin(work(token))));
         Ok(self)
     }
+}
 
-    pub(crate) fn without_jobs(&self) -> Self {
-        Self {
-            collaboration: self.collaboration,
-            jobs: BTreeMap::new(),
-        }
+#[async_trait::async_trait]
+impl Plugin for Collaboration {
+    fn name(&self) -> &'static str {
+        "collaboration"
     }
 
-    pub(crate) fn enabled(&self) -> bool {
-        self.collaboration || !self.jobs.is_empty()
+    fn setup(&mut self, ctx: &mut Context<'_>) -> Result<(), AshError> {
+        ctx.enable_for_bot(&[]);
+        Ok(())
     }
 
-    pub(crate) fn bind(&self, binding: Binding) -> Result<Vec<Arc<dyn Tool>>, ToolError> {
-        let mut tools = Vec::new();
-        if self.collaboration {
-            if binding.root == binding.source.scope.session_id {
-                let host = binding.clone();
-                tools.push(define_tool_with_options(
-                    "spawn_agent",
-                    "Start a direct child in this session's bound workspace, or select an explicitly allowed workspace by project ID.",
-                    ToolOptions::with_preview(|input| ToolPreview::fields(input, &["name", "task"])),
-                    move |ctx, args: SpawnArgs| {
-                        let host = host.clone();
-                        async move { host.spawn(ctx, args).await }
-                    },
-                )?);
-                let host = binding.clone();
-                tools.push(define_tool_with_options(
-                    "followup_task",
-                    "Queue a new task for your direct child after its current execution. Preserves context.",
-                    ToolOptions::with_preview(|input| ToolPreview::fields(input, &["message"])),
-                    move |ctx, args: Followup| {
-                        let host = host.clone();
-                        async move {
-                            let send = SendArgs { target: Some(args.target), message: args.message };
-                            host.send(ctx, send, InputMode::Followup).await
-                        }
-                    },
-                )?);
-                let host = binding.clone();
-                tools.push(define_tool_with_options(
-                    "interrupt_agent",
-                    "Cancel a direct child's current execution and wait for it to end. Does not discard queued work or close its terminals.",
-                    ToolOptions::with_preview(|input| ToolPreview::fields(input, &["target"])),
-                    move |ctx, args: Target| {
-                        let host = host.clone();
-                        async move { host.wait(ctx, args.target, true).await }
-                    },
-                )?);
-            }
+    async fn prepare(&self, ctx: &mut Execution<'_>) -> Result<(), AshError> {
+        let binding = ctx.binding;
+        let tools = &mut ctx.tools;
+        if binding.root == binding.source.scope.session_id {
             let host = binding.clone();
             tools.push(define_tool_with_options(
-                "wait_agent",
-                "Wait up to 30 seconds for the target's active or queued execution to end. Specify a direct child ID, or your parent ID if you are a child. Reports arrive separately.",
+                "spawn_agent",
+                "Start a direct child in this session's bound workspace, or select an \
+                 explicitly allowed workspace by project ID.",
+                ToolOptions::with_preview(|input| ToolPreview::fields(input, &["name", "task"])),
+                move |ctx, args: SpawnArgs| {
+                    let host = host.clone();
+                    async move { host.spawn(ctx, args).await }
+                },
+            )?);
+            let host = binding.clone();
+            tools.push(define_tool_with_options(
+                "followup_task",
+                "Queue a new task for your direct child after its current execution. \
+                 Preserves context.",
+                ToolOptions::with_preview(|input| ToolPreview::fields(input, &["message"])),
+                move |ctx, args: Followup| {
+                    let host = host.clone();
+                    async move {
+                        let send = SendArgs {
+                            target: Some(args.target),
+                            message: args.message,
+                        };
+                        host.send(ctx, send, InputMode::Followup).await
+                    }
+                },
+            )?);
+            let host = binding.clone();
+            tools.push(define_tool_with_options(
+                "interrupt_agent",
+                "Cancel a direct child's current execution and wait for it to end. Does not \
+                 discard queued work or close its terminals.",
                 ToolOptions::with_preview(|input| ToolPreview::fields(input, &["target"])),
                 move |ctx, args: Target| {
                     let host = host.clone();
-                    async move { host.wait(ctx, args.target, false).await }
-                },
-            )?);
-            let host = binding.clone();
-            tools.push(define_tool(
-                "list_agents",
-                "List yourself and your direct collaboration relationships, including agent_id, workspace and status.",
-                move |ctx, _: Empty| {
-                    let host = host.clone();
-                    async move { host.check(&ctx)?; host.agents(None).await.map_err(tool_error) }
-                },
-            )?);
-            let host = binding.clone();
-            tools.push(define_tool(
-                "list_workspaces",
-                "List the current and authorized workspace project IDs, directories and names.",
-                move |ctx, _: Empty| {
-                    let host = host.clone();
-                    async move {
-                        host.check(&ctx)?;
-                        host.workspaces().await.map_err(tool_error)
-                    }
-                },
-            )?);
-            let host = binding.clone();
-            tools.push(define_tool_with_options(
-                "query_workspace_agents",
-                "List visible agents in an authorized workspace in this collaboration tree.",
-                ToolOptions::with_preview(|input| ToolPreview::fields(input, &["workspace"])),
-                move |ctx, args: Workspace| {
-                    let host = host.clone();
-                    async move {
-                        host.check(&ctx)?;
-                        host.agents(Some(args.workspace)).await.map_err(tool_error)
-                    }
-                },
-            )?);
-            let host = binding.clone();
-            tools.push(define_tool_with_options(
-                "send_message",
-                "Send a message to a direct child, or omit target to message your parent. The recipient reads it at the next model request or starts if idle.",
-                ToolOptions::with_preview(|input| ToolPreview::fields(input, &["message"])),
-                move |ctx, args: SendArgs| {
-                    let host = host.clone();
-                    async move { host.send(ctx, args, InputMode::Steer).await }
+                    async move { host.wait(ctx, args.target, true).await }
                 },
             )?);
         }
-        if !self.jobs.is_empty() {
+        let host = binding.clone();
+        tools.push(define_tool_with_options(
+            "wait_agent",
+            "Wait up to 30 seconds for the target's active or queued execution to end. \
+             Specify a direct child ID, or your parent ID if you are a child. Reports \
+             arrive separately.",
+            ToolOptions::with_preview(|input| ToolPreview::fields(input, &["target"])),
+            move |ctx, args: Target| {
+                let host = host.clone();
+                async move { host.wait(ctx, args.target, false).await }
+            },
+        )?);
+        let host = binding.clone();
+        tools.push(define_tool(
+            "list_agents",
+            "List yourself and your direct collaboration relationships, including \
+             agent_id, workspace and status.",
+            move |ctx, _: Empty| {
+                let host = host.clone();
+                async move {
+                    host.check(&ctx)?;
+                    host.agents(None).await.map_err(tool_error)
+                }
+            },
+        )?);
+        let host = binding.clone();
+        tools.push(define_tool(
+            "list_workspaces",
+            "List the current and authorized workspace project IDs, directories and names.",
+            move |ctx, _: Empty| {
+                let host = host.clone();
+                async move {
+                    host.check(&ctx)?;
+                    host.workspaces().await.map_err(tool_error)
+                }
+            },
+        )?);
+        let host = binding.clone();
+        tools.push(define_tool_with_options(
+            "query_workspace_agents",
+            "List visible agents in an authorized workspace in this collaboration tree.",
+            ToolOptions::with_preview(|input| ToolPreview::fields(input, &["workspace"])),
+            move |ctx, args: Workspace| {
+                let host = host.clone();
+                async move {
+                    host.check(&ctx)?;
+                    host.agents(Some(args.workspace)).await.map_err(tool_error)
+                }
+            },
+        )?);
+        let host = binding.clone();
+        tools.push(define_tool_with_options(
+            "send_message",
+            "Send a message to a direct child, or omit target to message your parent. \
+             The recipient reads it at the next model request or starts if idle.",
+            ToolOptions::with_preview(|input| ToolPreview::fields(input, &["message"])),
+            move |ctx, args: SendArgs| {
+                let host = host.clone();
+                async move { host.send(ctx, args, InputMode::Steer).await }
+            },
+        )?);
+        Ok(())
+    }
+}
+
+#[async_trait::async_trait]
+impl Plugin for Jobs {
+    fn name(&self) -> &'static str {
+        "jobs"
+    }
+
+    async fn prepare(&self, ctx: &mut Execution<'_>) -> Result<(), AshError> {
+        if !ctx.bot && !self.jobs.is_empty() {
+            let tools = &mut ctx.tools;
+            let binding = ctx.binding.clone();
             let jobs = self.jobs.clone();
-            let desc = format!("Start a registered local background job. Available jobs: {}. Returns immediately with its task ID.", self.jobs.keys().map(String::as_str).collect::<Vec<_>>().join(", "));
+            let names = self
+                .jobs
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join(", ");
+            let desc = format!(
+                "Start a registered local background job. Available jobs: {names}. \
+                 Returns immediately with its task ID."
+            );
             tools.push(define_tool_with_options(
                 "start_background_task",
                 &desc,
@@ -178,7 +210,7 @@ impl HostTools {
                 },
             )?);
         }
-        Ok(tools)
+        Ok(())
     }
 }
 
@@ -244,7 +276,7 @@ pub(crate) struct Binding {
 }
 
 impl Binding {
-    fn check(&self, ctx: &ToolContext) -> Result<Uuid, ToolError> {
+    pub(crate) fn check(&self, ctx: &ToolContext) -> Result<Uuid, ToolError> {
         if ctx.cancellation.is_cancelled() {
             return Err(ToolError::Cancelled);
         }
@@ -387,7 +419,7 @@ impl Binding {
     }
 }
 
-fn tool_error(error: AshError) -> ToolError {
+pub(crate) fn tool_error(error: AshError) -> ToolError {
     match error {
         AshError::Cancelled => ToolError::Cancelled,
         AshError::App(kind) => ToolError::Execution(kind.to_string()),

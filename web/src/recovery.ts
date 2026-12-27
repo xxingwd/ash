@@ -2,22 +2,24 @@ import { openDB, type DBSchema, type IDBPDatabase } from 'idb';
 import { v4 as newId } from 'uuid';
 import type { ComposerAttachment } from './composer-input';
 import type { InputWithdrawal } from './session-wire';
+import { isGitBranch, type GitBranch } from './git-branch';
 import type { Input, InputMode } from './protocol';
 
 export type Edit = { anchor_item_id: string; expected_head: string };
+export type StartOptions = { git_branch?: GitBranch; child_model?: string };
 export type PendingRequest =
   | ({ kind: 'fork'; branch_id: string; input_item_id: string; input: Input } & Edit)
   | { kind: 'send'; branch_id: string; input_item_id: string; input: Input; mode: InputMode }
-  | {
+  | (StartOptions & {
       kind: 'start';
       session_id: string;
       project_id: string;
       model: string;
       input_item_id: string;
       input: Input;
-    };
+    });
 
-export type DraftInput = {
+export type DraftInput = StartOptions & {
   text: string;
   attachments: ComposerAttachment[];
   model?: string;
@@ -152,6 +154,13 @@ function knownKeys(value: Record<string, unknown>, keys: string[]): boolean {
   return Object.keys(value).every((key) => keys.includes(key));
 }
 
+function validStartOptions(value: Record<string, unknown>): boolean {
+  return (
+    (value.git_branch === undefined || isGitBranch(value.git_branch)) &&
+    (value.child_model === undefined || (typeof value.child_model === 'string' && !!value.child_model.trim()))
+  );
+}
+
 function isInputRequest(value: unknown): value is PendingRequest {
   if (!object(value) || typeof value.kind !== 'string') return false;
   if (value.kind === 'fork') {
@@ -171,9 +180,19 @@ function isInputRequest(value: unknown): value is PendingRequest {
   }
   if (value.kind === 'start') {
     return (
-      knownKeys(value, ['kind', 'session_id', 'project_id', 'model', 'input_item_id', 'input']) &&
+      knownKeys(value, [
+        'kind',
+        'session_id',
+        'project_id',
+        'model',
+        'input_item_id',
+        'input',
+        'git_branch',
+        'child_model',
+      ]) &&
       strings(value, ['session_id', 'project_id', 'model', 'input_item_id']) &&
-      input(value.input)
+      input(value.input) &&
+      validStartOptions(value)
     );
   }
   return false;
@@ -219,6 +238,8 @@ function validateValue<K extends RecoveryKind>(
           'text',
           'attachments',
           'model',
+          'git_branch',
+          'child_model',
           'mode',
           'pending',
           'original',
@@ -228,6 +249,7 @@ function validateValue<K extends RecoveryKind>(
         (value.edit === undefined ||
           (object(value.edit) && strings(value.edit, ['anchor_item_id', 'expected_head']))) &&
         inputMode(value.mode) &&
+        validStartOptions(value) &&
         (value.original === undefined || input(value.original)) &&
         (value.withdrawal === undefined || withdrawal(value.withdrawal)) &&
         (value.pending === undefined || pendingRequest(target, value.pending));

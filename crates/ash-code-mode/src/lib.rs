@@ -1,10 +1,15 @@
 //! A fresh QuickJS runtime per invocation. Only plain data crosses the worker boundary.
+mod scheduled;
 mod state;
-use ash_core::{ToolContext, ToolDefinition, ToolError, ToolInvoker, ToolOutput};
+use ash_core::{
+    CancellationToken, PartId, SessionId, ToolContext, ToolDefinition, ToolError, ToolInvoker,
+    ToolOutput, TurnId,
+};
 use futures::{stream::FuturesUnordered, StreamExt};
 use rquickjs::{
     function::MutFn, CatchResultExt, Context, Ctx, Exception, Function, Promise, Runtime,
 };
+pub use scheduled::{run_scheduled, ExecCommandOutput, ScheduledInvoker, ScheduledOutput};
 pub use state::Store;
 use std::{
     cell::RefCell,
@@ -18,6 +23,15 @@ const MAX_CALLS: u32 = 64;
 const MAX_INPUT: usize = 1024 * 1024;
 const MAX_OUTPUT: usize = 64 * 1024;
 const MEMORY: usize = 32 * 1024 * 1024;
+
+// Leave blocking workers available for nested filesystem and process tools.
+static WORKERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+
+#[derive(Clone, Copy)]
+enum Mode {
+    Full,
+    Scheduled,
+}
 
 pub const NAME: &str = "exec";
 
@@ -75,8 +89,32 @@ impl Script {
     ) -> Result<Self, ToolError> {
         let Arguments { code } = serde_json::from_value(input)
             .map_err(|err| ToolError::Execution(format!("invalid exec arguments: {err}")))?;
-        // Leave blocking workers available for nested filesystem and process tools.
-        static WORKERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+        Self::start_with(context, code, invoker, store, Mode::Full).await
+    }
+
+    pub(crate) async fn start_scheduled(
+        cancel: CancellationToken,
+        code: String,
+        invoker: &dyn ToolInvoker,
+        store: Store,
+    ) -> Result<Self, ToolError> {
+        let context = ToolContext {
+            session_id: SessionId::new(),
+            turn_id: TurnId::new(),
+            part_id: PartId::new(),
+            cancellation: cancel,
+            deadline: None,
+        };
+        Self::start_with(context, code, invoker, store, Mode::Scheduled).await
+    }
+
+    async fn start_with(
+        context: ToolContext,
+        code: String,
+        invoker: &dyn ToolInvoker,
+        store: Store,
+        mode: Mode,
+    ) -> Result<Self, ToolError> {
         let slot = context.run(WORKERS.acquire()).await?.map_err(error)?;
         let catalog = serde_json::to_string(&invoker.definitions()).map_err(error)?;
         let (send, requests) = async_channel::unbounded_channel::<Request>();
@@ -88,7 +126,7 @@ impl Script {
         let worker_context = parent.clone();
         let worker = tokio::task::spawn_blocking(move || {
             let _slot = slot;
-            run(worker_context, code, catalog, send, replies, store)
+            run(worker_context, code, catalog, send, replies, store, mode)
         });
         Ok(Self {
             parent,
@@ -135,6 +173,9 @@ impl Script {
         };
         parent.cancellation.cancel();
         while calls.next().await.is_some() {}
+        if !self.worker.is_finished() {
+            let _ = (&mut self.worker).await;
+        }
         result
     }
 }
@@ -169,39 +210,68 @@ fn run(
     send: async_channel::UnboundedSender<Request>,
     replies: mpsc::Receiver<Reply>,
     store: Store,
+    mode: Mode,
 ) -> Result<ToolOutput, ToolError> {
-    let deadline = context.require_deadline()?;
+    let deadline = match mode {
+        Mode::Full => Some(context.require_deadline()?),
+        Mode::Scheduled => context.deadline,
+    };
     let token = context.cancellation.clone();
     let runtime = Runtime::new().map_err(error)?;
     runtime.set_memory_limit(MEMORY);
     runtime.set_max_stack_size(512 * 1024);
     runtime.set_interrupt_handler(Some(Box::new(move || {
-        token.is_cancelled() || Instant::now() >= deadline
+        token.is_cancelled() || deadline.is_some_and(|deadline| Instant::now() >= deadline)
     })));
     let js = Context::full(&runtime).map_err(error)?;
     let result = js.with(|ctx| {
-        evaluate(&ctx, code, catalog, send, replies, &context, store)
-            .catch(&ctx)
-            .map_err(error)
+        evaluate(
+            &ctx,
+            &context,
+            Evaluate {
+                code,
+                catalog,
+                send,
+                replies,
+                store,
+                mode,
+            },
+        )
+        .catch(&ctx)
+        .map_err(error)
     });
     if context.cancellation.is_cancelled() {
         Err(ToolError::Cancelled)
-    } else if Instant::now() >= deadline {
+    } else if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
         Err(ToolError::DeadlineExceeded)
     } else {
         result
     }
 }
 
-fn evaluate<'js>(
-    ctx: &Ctx<'js>,
+struct Evaluate {
     code: String,
     catalog: String,
     send: async_channel::UnboundedSender<Request>,
     replies: mpsc::Receiver<Reply>,
-    context: &ToolContext,
     store: Store,
+    mode: Mode,
+}
+
+fn evaluate<'js>(
+    ctx: &Ctx<'js>,
+    context: &ToolContext,
+    args: Evaluate,
 ) -> rquickjs::Result<ToolOutput> {
+    let Evaluate {
+        code,
+        catalog,
+        send,
+        replies,
+        store,
+        mode,
+    } = args;
+    let scheduled = matches!(mode, Mode::Scheduled);
     let sent = Rc::new(std::cell::Cell::new(0));
     let counter = sent.clone();
     let mut bytes = 0;
@@ -238,6 +308,12 @@ fn evaluate<'js>(
     })?;
     let images = output.clone();
     let attach = Function::new(ctx.clone(), move |ctx: Ctx<'js>, value: String| {
+        if scheduled {
+            return Err(Exception::throw_message(
+                &ctx,
+                "image is not available in scheduled scripts",
+            ));
+        }
         images
             .borrow_mut()
             .image(value)
@@ -265,10 +341,12 @@ fn evaluate<'js>(
                     "empty notification or notification limit exceeded",
                 ));
             }
-            budget
-                .borrow_mut()
-                .charge(text.len())
-                .map_err(|err| Exception::throw_message(&ctx, err))?;
+            if !scheduled {
+                budget
+                    .borrow_mut()
+                    .charge(text.len())
+                    .map_err(|err| Exception::throw_message(&ctx, err))?;
+            }
             count += 1;
             notifications
                 .send(Request::Notify(text))
@@ -280,15 +358,21 @@ fn evaluate<'js>(
         code,
         catalog,
         vec![submit, publish, attach, save, read, notify],
+        scheduled,
     ))?;
     let mut script: Promise = pair.get(0)?;
     let settle: Function = pair.get(1)?;
-    let next: Function = pair.get(2)?;
+    let next: Option<Function> = if scheduled { None } else { Some(pair.get(2)?) };
     let mut received = 0;
     loop {
         match script.finish::<Option<String>>() {
             Ok(failure) if received == sent.get() => {
                 let result = output.borrow_mut().take();
+                let Some(next) = &next else {
+                    return failure.map_or(Ok(result), |message| {
+                        Err(Exception::throw_message(ctx, &message))
+                    });
+                };
                 let Some(start) = next.call::<_, Option<Function>>(())? else {
                     return failure.map_or(Ok(result), |message| {
                         Err(Exception::throw_message(ctx, &message))
@@ -324,7 +408,7 @@ fn evaluate<'js>(
             }
             Err(mpsc::RecvTimeoutError::Timeout)
                 if !context.cancellation.is_cancelled()
-                    && context.deadline.is_some_and(|time| Instant::now() < time) => {}
+                    && context.deadline.is_none_or(|time| Instant::now() < time) => {}
             Err(_) => return Err(Exception::throw_message(ctx, "tool host stopped")),
         }
     }
@@ -354,6 +438,7 @@ mod tests {
                 send,
                 replies,
                 Store::default(),
+                Mode::Full,
             );
             assert!(matches!(result, Err(ToolError::DeadlineExceeded)));
             if code.starts_with("await") {

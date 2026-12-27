@@ -158,7 +158,7 @@ async fn profiles_isolate_tools_and_creation_retries_require_the_same_definition
     let app = App::open_with_harness(
         config(&dir.path().join("data")),
         models(model.clone()),
-        Harness::custom(tools(), vec![]),
+        Harness::new().with_tools(tools()),
     )
     .await
     .unwrap();
@@ -203,7 +203,7 @@ async fn missing_reinjected_tools_fail_without_model_io_or_input_replay() {
         App::open_with_harness(
             config(&data),
             models(model.clone()),
-            Harness::custom(tools, vec![]),
+            Harness::new().with_tools(tools),
         )
     };
     let app = open(tools()).await.unwrap();
@@ -252,7 +252,7 @@ async fn extension_tools_and_sections_survive_restart_changes_and_revocation() {
         let app = App::open_with_harness(
             config(&directory.path().join("data")),
             models(model.clone()),
-            Harness::custom(vec![], vec![Arc::new(Notes(note))]),
+            Harness::new().with_extensions(vec![Arc::new(Notes(note))]),
         )
         .await
         .unwrap();
@@ -310,7 +310,7 @@ async fn explicit_harness_ignores_broken_product_sources_and_never_starts_unsele
     let app = App::open_with_harness(
         config(&data),
         models(model.clone()),
-        Harness::custom(tools(), vec![]),
+        Harness::new().with_tools(tools()),
     )
     .await
     .unwrap();
@@ -387,8 +387,36 @@ impl Extension for PausedPreparation {
     }
 }
 
+#[async_trait::async_trait]
+impl ash_app::plugin::Plugin for PausedPreparation {
+    fn name(&self) -> &'static str {
+        "paused-plugin"
+    }
+
+    async fn prepare(
+        &self,
+        execution: &mut ash_app::plugin::Execution<'_>,
+    ) -> Result<(), AshError> {
+        if execution.session_id() == self.session {
+            self.started.notify_one();
+            std::future::pending().await
+        } else {
+            Ok(())
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_pending_preparation_does_not_block_other_sessions_or_stop_and_query_commands() {
+    check_pending_preparation(|host, pause| host.with_extensions(vec![Arc::new(pause)])).await;
+}
+
+#[tokio::test]
+async fn a_pending_plugin_setup_for_one_execution_is_cancellable_and_does_not_block_dispatch() {
+    check_pending_preparation(|host, pause| host.plugin(pause)).await;
+}
+
+async fn check_pending_preparation(install: impl FnOnce(Harness, PausedPreparation) -> Harness) {
     let directory = tempfile::tempdir().unwrap();
     let model = Arc::new(RecordingModel::default());
     let blocked = SessionId::new();
@@ -396,12 +424,12 @@ async fn a_pending_preparation_does_not_block_other_sessions_or_stop_and_query_c
     let app = App::open_with_harness(
         config(&directory.path().join("data")),
         models(model.clone()),
-        Harness::custom(
-            tools(),
-            vec![Arc::new(PausedPreparation {
+        install(
+            Harness::new().with_tools(tools()),
+            PausedPreparation {
                 session: blocked,
                 started: started.clone(),
-            })],
+            },
         ),
     )
     .await
@@ -559,7 +587,8 @@ async fn script_children_survive_copy_and_restart_without_entering_model_history
         App::open_with_harness(
             config(&data),
             models(model.clone()),
-            Harness::custom(vec![], vec![Arc::new(Notes(None))])
+            Harness::new()
+                .with_extensions(vec![Arc::new(Notes(None))])
                 .with_tool_mode(ToolMode::CodeModeOnly),
         )
     };
@@ -674,7 +703,9 @@ async fn background_wakes_idle_model_and_replays_as_script_input_once() {
         App::open_with_harness(
             config(&data),
             models(model.clone()),
-            Harness::custom(vec![tool], vec![]).with_tool_mode(ToolMode::CodeModeOnly),
+            Harness::new()
+                .with_tools(vec![tool])
+                .with_tool_mode(ToolMode::CodeModeOnly),
         )
     };
     let app = open().await.unwrap();
@@ -752,7 +783,7 @@ impl ash_app::plugin::Plugin for Probe {
         self.name
     }
 
-    fn setup(&self, _: &mut ash_app::plugin::Context<'_>) -> Result<(), AshError> {
+    fn setup(&mut self, _: &mut ash_app::plugin::Context<'_>) -> Result<(), AshError> {
         self.log
             .lock()
             .unwrap()
@@ -782,9 +813,9 @@ async fn plugins_close_in_reverse_order_even_on_setup_failure() {
             fail,
             log: log.clone(),
         };
-        let harness = Harness::custom(vec![], vec![])
-            .with_plugin(probe("a", false))
-            .with_plugin(probe("b", fail));
+        let harness = Harness::new()
+            .plugin(probe("a", false))
+            .plugin(probe("b", fail));
         let app = App::open_with_harness(
             config(dir.path()),
             models(Arc::new(RecordingModel::default())),
@@ -806,7 +837,6 @@ async fn plugins_close_in_reverse_order_even_on_setup_failure() {
 struct Delayed {
     started: Arc<tokio::sync::Notify>,
     resume: Arc<tokio::sync::Notify>,
-    first: std::sync::atomic::AtomicBool,
 }
 
 #[async_trait::async_trait]
@@ -814,20 +844,24 @@ impl ash_app::plugin::Plugin for Delayed {
     fn name(&self) -> &'static str {
         "delayed"
     }
-    fn setup(&self, _: &mut ash_app::plugin::Context<'_>) -> Result<(), AshError> {
+    fn setup(&mut self, ctx: &mut ash_app::plugin::Context<'_>) -> Result<(), AshError> {
+        let started = self.started.clone();
+        let resume = self.resume.clone();
+        let first = std::sync::atomic::AtomicBool::new(true);
+        ctx.on_idle(move |_| {
+            let started = started.clone();
+            let resume = resume.clone();
+            let first = first.swap(false, std::sync::atomic::Ordering::Relaxed);
+            async move {
+                if !first {
+                    return Ok(None);
+                }
+                started.notify_one();
+                resume.notified().await;
+                Ok(Some(ash_app::plugin::Continuation::new("stale")))
+            }
+        });
         Ok(())
-    }
-
-    async fn on_idle(
-        &self,
-        _: &ash_app::plugin::IdleContext,
-    ) -> Result<Option<ash_app::plugin::Continuation>, AshError> {
-        if !self.first.swap(false, std::sync::atomic::Ordering::Relaxed) {
-            return Ok(None);
-        }
-        self.started.notify_one();
-        self.resume.notified().await;
-        Ok(Some(ash_app::plugin::Continuation::new("stale")))
     }
 }
 
@@ -837,10 +871,9 @@ async fn user_input_supersedes_an_idle_decision_in_flight() {
     let model = Arc::new(RecordingModel::default());
     let started = Arc::new(tokio::sync::Notify::new());
     let resume = Arc::new(tokio::sync::Notify::new());
-    let harness = Harness::custom(vec![], vec![]).with_plugin(Delayed {
+    let harness = Harness::new().plugin(Delayed {
         started: started.clone(),
         resume: resume.clone(),
-        first: true.into(),
     });
     let app = App::open_with_harness(
         config(&dir.path().join("data")),
@@ -884,5 +917,234 @@ async fn user_input_supersedes_an_idle_decision_in_flight() {
             .unwrap()
             .display_text(),
         "next"
+    );
+}
+
+#[tokio::test]
+async fn workspace_and_webfetch_are_independent_of_each_other_and_profile_defaults() {
+    use ash_app::plugin::{WebFetch, Workspace};
+    for (harness, files) in [
+        (Harness::new().plugin(Workspace::default()), true),
+        (Harness::new().plugin(WebFetch), false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let model = Arc::new(RecordingModel::default());
+        let mut options = config(&dir.path().join("data"));
+        options.profile = "does-not-exist".into();
+        let app = App::open_with_harness(options, models(model.clone()), harness)
+            .await
+            .unwrap();
+        let project = app.create_project(dir.path().into(), None).await.unwrap();
+        let id = SessionId::new();
+        app.create_session(id, project.id, None).await.unwrap();
+        assert_eq!(
+            run_task(&app, id).await,
+            ash_app::session_publication::ExecutionResult::Done
+        );
+        app.shutdown().await.unwrap();
+        let requests = model.0.lock().unwrap();
+        let has = |name: &str| requests[0].tools.iter().any(|tool| tool.name == name);
+        for name in ["read", "glob", "grep", "edit", "write"] {
+            assert_eq!(has(name), files, "{name}");
+        }
+        assert_eq!(has("webfetch"), !files);
+        for name in ["spawn_agent", "exec_command", "start_background_task"] {
+            assert!(!has(name), "{name}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn duplicate_plugins_fail_before_any_setup() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = Arc::new(Mutex::new(vec![]));
+    let probe = || Probe {
+        name: "same",
+        fail: false,
+        log: log.clone(),
+    };
+    let result = App::open_with_harness(
+        config(dir.path()),
+        models(Arc::new(RecordingModel::default())),
+        Harness::new().plugin(probe()).plugin(probe()),
+    )
+    .await;
+    assert!(matches!(result, Err(AshError::Config(_))));
+    assert!(log.lock().unwrap().is_empty());
+}
+
+struct FailingPlugin;
+
+#[async_trait::async_trait]
+impl ash_app::plugin::Plugin for FailingPlugin {
+    fn name(&self) -> &'static str {
+        "failing"
+    }
+
+    async fn prepare(&self, _: &mut ash_app::plugin::Execution<'_>) -> Result<(), AshError> {
+        Err(AshError::Config("preparation failed".into()))
+    }
+}
+
+#[tokio::test]
+async fn failed_plugin_preparation_settles_the_claim_and_does_not_replay_on_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = Arc::new(RecordingModel::default());
+    let options = config(&dir.path().join("data"));
+    let app = App::open_with_harness(
+        options.clone(),
+        models(model.clone()),
+        Harness::new().plugin(FailingPlugin),
+    )
+    .await
+    .unwrap();
+    let project = app.create_project(dir.path().into(), None).await.unwrap();
+    let id = SessionId::new();
+    app.create_session(id, project.id, None).await.unwrap();
+    assert!(matches!(
+        run_task(&app, id).await,
+        ash_app::session_publication::ExecutionResult::Failed(_)
+    ));
+    app.shutdown().await.unwrap();
+    let app = App::open_with_harness(options, models(model.clone()), Harness::new())
+        .await
+        .unwrap();
+    app.drain(id).await.unwrap();
+    assert!(model.0.lock().unwrap().is_empty());
+    assert_eq!(
+        run_task(&app, id).await,
+        ash_app::session_publication::ExecutionResult::Done
+    );
+    app.shutdown().await.unwrap();
+}
+
+struct StorageProbe {
+    name: &'static str,
+    global: Arc<std::sync::OnceLock<ash_app::plugin::Storage>>,
+    observations: tokio::sync::mpsc::UnboundedSender<Observation>,
+}
+
+struct Observation {
+    previous: (Option<String>, Option<String>),
+    private: ash_app::plugin::Storage,
+    live: std::sync::Weak<Mutex<usize>>,
+}
+
+#[async_trait::async_trait]
+impl ash_app::plugin::Plugin for StorageProbe {
+    fn name(&self) -> &'static str {
+        self.name
+    }
+
+    fn setup(&mut self, ctx: &mut ash_app::plugin::Context<'_>) -> Result<(), AshError> {
+        assert!(self.global.set(ctx.storage()).is_ok());
+        ctx.on_idle(|ctx| async move {
+            assert_eq!(ctx.session.get::<String>("key")?.unwrap(), "private");
+            assert_eq!(ctx.root.get::<String>("key")?.unwrap(), "shared");
+            Ok(None)
+        });
+        Ok(())
+    }
+
+    async fn prepare(&self, ctx: &mut ash_app::plugin::Execution<'_>) -> Result<(), AshError> {
+        let live = ctx.state::<Mutex<usize>>();
+        assert!(Arc::ptr_eq(&live, &ctx.state::<Mutex<usize>>()));
+        *live.lock().unwrap() += 1;
+        let private = ctx.session();
+        let shared = ctx.root();
+        let previous = (private.get("key").await?, shared.get("key").await?);
+        private.put("key", &"private").await?;
+        shared.put("key", &"shared").await?;
+        self.observations
+            .send(Observation {
+                previous,
+                private,
+                live: Arc::downgrade(&live),
+            })
+            .unwrap();
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn plugin_records_survive_unload_and_restart_while_live_state_follows_the_owner() {
+    use ash_app::session_publication::ExecutionResult;
+    use ash_core::AppError;
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let id = SessionId::new();
+    let (send, mut receive) = tokio::sync::mpsc::unbounded_channel();
+    for restarted in [false, true] {
+        let global = Arc::new(std::sync::OnceLock::new());
+        let other = Arc::new(std::sync::OnceLock::new());
+        let probe = |name, global| StorageProbe {
+            name,
+            global,
+            observations: send.clone(),
+        };
+        let app = App::open_with_harness(
+            config(&data),
+            models(Arc::new(RecordingModel::default())),
+            Harness::new()
+                .plugin(probe("one", global.clone()))
+                .plugin(probe("two", other.clone())),
+        )
+        .await
+        .unwrap();
+        let store = global.get().unwrap();
+        assert_eq!(other.get().unwrap().get::<u32>("key").await.unwrap(), None);
+        if !restarted {
+            let project = app.create_project(dir.path().into(), None).await.unwrap();
+            let scope = app.create_session(id, project.id, None).await.unwrap();
+            let empty = store.snapshot().await.unwrap();
+            store.put_if_unchanged(&empty, "key", &42).await.unwrap();
+            assert!(matches!(
+                store.put_if_unchanged(&empty, "another", &0).await,
+                Err(AshError::App(AppError::Conflict))
+            ));
+            let watch = app.watch_session(scope).await.unwrap();
+            assert_eq!(run_task(&app, id).await, ExecutionResult::Done);
+            let first = receive.recv().await.unwrap();
+            let second = receive.recv().await.unwrap();
+            assert_eq!(first.previous, (None, None));
+            assert_eq!(second.previous, (None, None));
+            assert!(!first.live.ptr_eq(&second.live));
+            assert!(first.private.put("key", &"stale").await.is_err());
+            assert_eq!(run_task(&app, id).await, ExecutionResult::Done);
+            assert!(first.live.ptr_eq(&receive.recv().await.unwrap().live));
+            assert!(second.live.ptr_eq(&receive.recv().await.unwrap().live));
+            assert_eq!(*first.live.upgrade().unwrap().lock().unwrap(), 2);
+            drop(watch);
+            // A writer turn prunes disconnected subscribers and releases the owner.
+            store.put("key", &42).await.unwrap();
+            assert!(first.live.upgrade().is_none());
+        } else {
+            assert_eq!(store.get::<u32>("key").await.unwrap(), Some(42));
+            assert_eq!(run_task(&app, id).await, ExecutionResult::Done);
+            for _ in 0..2 {
+                let seen = receive.recv().await.unwrap();
+                assert_eq!(
+                    seen.previous,
+                    (Some("private".into()), Some("shared".into()))
+                );
+            }
+            let revision = app.read_session(id).await.unwrap().session.revision;
+            app.delete_session(id, revision).await.unwrap();
+            assert_eq!(store.get::<u32>("key").await.unwrap(), Some(42));
+            store.remove("key").await.unwrap();
+            assert_eq!(store.get::<u32>("key").await.unwrap(), None);
+        }
+        app.shutdown().await.unwrap();
+    }
+    let db = rusqlite::Connection::open_with_flags(
+        data.join("ash.sqlite3"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM plugin_state", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
     );
 }

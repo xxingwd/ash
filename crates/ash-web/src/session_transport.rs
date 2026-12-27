@@ -10,7 +10,7 @@ use ash_app::{
         HistoryCut, HistoryDirection, HistoryItem as AppHistoryItem, HistoryPage, HistoryRead,
         ItemDetail, MessageDetail, QueueCursor, SummaryDetail, ToolDetail, HISTORY_PAGE_LIMIT,
     },
-    session_publication as app,
+    session_publication as app, GitBranch, SessionOptions,
 };
 use ash_core::{AppError, BranchId, InputMode, ItemId, QueueOrder, SessionId, Submission};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
@@ -24,6 +24,9 @@ struct CreateSessionParams {
     session_id: SessionId,
     project_id: ash_core::ProjectId,
     model: Option<String>,
+    #[serde(default)]
+    git_branch: GitBranch,
+    child_model: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -34,6 +37,9 @@ struct StartSessionParams {
     model: String,
     input_item_id: ItemId,
     input: super::dto::Input,
+    #[serde(default)]
+    git_branch: GitBranch,
+    child_model: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -388,6 +394,10 @@ impl WatchHead {
 
 #[derive(Serialize)]
 struct SessionSummary<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    worktree: Option<&'a app::SessionWorktree>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    child_model: Option<&'a str>,
     id: ash_core::SessionId,
     project_id: ash_core::ProjectId,
     parent_id: Option<ash_core::SessionId>,
@@ -478,6 +488,8 @@ impl<'a> From<&'a app::SessionSummary> for SessionSummary<'a> {
     fn from(value: &'a app::SessionSummary) -> Self {
         let session = &value.session;
         Self {
+            worktree: value.worktree.as_ref(),
+            child_model: value.child_model.as_deref(),
             id: session.id,
             project_id: session.project_id,
             parent_id: session.parent_id,
@@ -1354,6 +1366,21 @@ pub(super) async fn handle(
                 .map_err(business)?;
             Ok((serde_json::Value::Null, None))
         }
+        "session/setChildModel" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct ChildModel {
+                session_id: ash_core::SessionId,
+                #[serde(deserialize_with = "Option::deserialize")]
+                model: Option<String>,
+                expected_revision: String,
+            }
+            let p: ChildModel = parse(params)?;
+            app.set_child_model(p.session_id, p.model, revision(&p.expected_revision)?)
+                .await
+                .map_err(business)?;
+            Ok((serde_json::Value::Null, None))
+        }
         "session/setModel" => {
             let p: SessionModel = parse(params)?;
             app.set_model(p.session_id, p.model, revision(&p.expected_revision)?)
@@ -1365,7 +1392,17 @@ pub(super) async fn handle(
             let p: StartSessionParams = parse(params)?;
             let input = p.input.try_into().map_err(submission_error)?;
             let branch = app
-                .start_session(p.session_id, p.project_id, p.model, p.input_item_id, input)
+                .start_session_with_options(
+                    p.session_id,
+                    p.project_id,
+                    p.model,
+                    p.input_item_id,
+                    input,
+                    SessionOptions {
+                        git_branch: p.git_branch,
+                        child_model: p.child_model,
+                    },
+                )
                 .await
                 .map_err(submission_error)?;
             let receipt = serde_json::json!({"session_id":p.session_id,"branch_id":branch,"input_item_id":p.input_item_id});
@@ -1411,9 +1448,17 @@ pub(super) async fn handle(
         }
         "session/create" => {
             let p: CreateSessionParams = parse(params)?;
-            app.create_session(p.session_id, p.project_id, p.model)
-                .await
-                .map_err(business)?;
+            app.create_session_with_options(
+                p.session_id,
+                p.project_id,
+                p.model,
+                SessionOptions {
+                    git_branch: p.git_branch,
+                    child_model: p.child_model,
+                },
+            )
+            .await
+            .map_err(business)?;
             Ok((serde_json::Value::Null, None))
         }
         "session/queue" => {

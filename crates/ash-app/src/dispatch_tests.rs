@@ -149,7 +149,7 @@ fn runtime_fixture(store: Store) -> (Runtime, mpsc::Receiver<Queued>, mpsc::Rece
         }),
         commands.downgrade(),
         Arc::new(Semaphore::new(1)),
-        Harness::custom(vec![], vec![]),
+        Harness::new(),
     ));
     let runtime = Runtime::new(
         store.clone(),
@@ -161,8 +161,6 @@ fn runtime_fixture(store: Store) -> (Runtime, mpsc::Receiver<Queued>, mpsc::Rece
         super::RuntimeModel {
             route: "fixture".into(),
             injected: Some((Arc::new(TextModel), 200000)),
-            tool: None,
-            tools: Default::default(),
         },
     );
     (runtime, inbox, control_inbox)

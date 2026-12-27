@@ -21,35 +21,48 @@ use ash_core::{
 use rusqlite::Connection;
 use std::sync::Arc;
 
-pub(crate) struct ConfiguredSources {
-    pub tool_mode: ash_agent::ToolMode,
-    pub tools: Vec<Arc<dyn ash_core::Tool>>,
-    pub prompt: ash_agent::PromptContext,
-    pub extensions: Vec<Arc<dyn ash_core::Extension>>,
-}
-
 pub(crate) struct ExecutionRequest {
     pub root_id: SessionId,
     pub route: String,
-    pub config: ash_agent::AgentConfig,
-    pub tool: Option<Arc<dyn ash_core::Tool>>,
-    pub host_tools: Option<(crate::HostTools, crate::host_tools::Endpoint)>,
-    pub child_models: Option<crate::models::SharedCatalog>,
-    pub configured_sources: Option<ConfiguredSources>,
+    pub agent: Agent,
     pub context_window: usize,
     pub limits: engine::Limits,
 }
 
 pub(crate) struct AdmittedText {
+    pub states: crate::plugin::SessionStates,
     pub attempt: u8,
     script_store: engine::ScriptStore,
     pub execution: ExecutionId,
     pub cancellation: CancellationToken,
     scope: BranchScope,
     position: Position,
-    source_item: ItemId,
+    pub source_item: ItemId,
     input: Input,
     prefix: ModelContext,
+}
+
+impl AdmittedText {
+    pub(crate) async fn fail_preparation(
+        self,
+        store: &Store,
+        error: AshError,
+    ) -> Result<(ExecutionId, ExecutionOutcome)> {
+        if !self.cancellation.is_cancelled() {
+            tracing::error!(%error, session = %self.scope.session_id, "execution preparation failed");
+        }
+        let outcome = store
+            .finish_execution(
+                self.scope,
+                self.execution,
+                ExecutionOutcome::Failed(public_failure(Some(&error))),
+                Default::default(),
+                false,
+                self.cancellation,
+            )
+            .await?;
+        Ok((self.execution, outcome))
+    }
 }
 
 pub(crate) async fn admit(
@@ -66,10 +79,8 @@ pub(crate) async fn admit(
         .with_session(scope, move |c, session| {
             let (execution, claim, input, prefix) = admit(c, session)?;
             Ok(AdmittedText {
-                attempt: match claim.source {
-                    crate::session_publication::InputSource::Plugin { attempt } => attempt,
-                    _ => 0,
-                },
+                attempt: claim.attempt(),
+                states: session.plugin_states.clone(),
                 script_store: session.script_store.clone(),
                 execution,
                 cancellation: session.cancellation(),
@@ -92,22 +103,19 @@ pub(crate) async fn run(
     let ExecutionRequest {
         root_id,
         route,
-        config,
-        tool,
-        host_tools,
-        child_models,
-        configured_sources,
+        agent,
         context_window,
         limits,
     } = request;
     let AdmittedText {
+        states: _,
         attempt: _,
         script_store,
         execution,
         cancellation,
         scope,
         position,
-        source_item,
+        source_item: _,
         input,
         prefix,
     } = admitted;
@@ -117,47 +125,7 @@ pub(crate) async fn run(
     // or persisted, and this is the exact same UUID as the flat execution.
     let turn_id = TurnId::from(execution.0);
     let (sender, receiver) = engine::channel(16);
-    let mut tools: Vec<_> = tool.into_iter().collect();
-    if let Some((host_tools, endpoint)) = host_tools {
-        let bound = host_tools.bind(crate::host_tools::Binding {
-            store: store.clone(),
-            source: crate::ChildSource {
-                scope,
-                item: source_item,
-            },
-            execution,
-            root: root_id,
-            route: Arc::from(route.as_str()),
-            child_models,
-            endpoint,
-        });
-        match bound {
-            Ok(bound) => tools.extend(bound),
-            Err(_) => {
-                let finish = store
-                    .finish_execution(
-                        scope,
-                        execution,
-                        ExecutionOutcome::Failed(ErrorInfo::ExecutionFailed),
-                        Default::default(),
-                        false,
-                        requested_stop,
-                    )
-                    .await?;
-                return Ok((execution, finish));
-            }
-        }
-    }
     let has_baseline = prefix.baseline().is_some();
-    let agent = if let Some(sources) = configured_sources {
-        tools.extend(sources.tools);
-        Agent::from_config(config, tools)
-            .with_tool_mode(sources.tool_mode)
-            .with_prompt_context(sources.prompt)
-            .with_extensions(sources.extensions)
-    } else {
-        Agent::from_config(config, tools)
-    };
     let run = engine::run_with_failure(
         model,
         agent.with_max_context_tokens(context_window),

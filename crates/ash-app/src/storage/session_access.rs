@@ -21,21 +21,35 @@ pub(crate) struct RootRequest {
     pub id: SessionId,
     pub project: ProjectId,
     pub config: ash_agent::AgentConfig,
+    pub child_model: Option<String>,
     pub first: Option<(ItemId, Input)>,
 }
 
 fn start_receipt(
     tx: &Transaction<'_>,
-    session: SessionId,
-    project: ProjectId,
-    model: &str,
+    proposed: &Session,
+    child_model: Option<&str>,
     item: ItemId,
     input: &Input,
 ) -> Result<BranchScope> {
-    let branch = tx.query_row("SELECT branch_id FROM session_starts WHERE session_id=?1 AND project_id=?2 AND model=?3 AND input_item_id=?4",
-        params![session.to_string(), project.to_string(), model, item.to_string()], |r| id(r, "branch_id")).optional().map_err(db)?.ok_or(AppError::Conflict)?;
+    let branch = tx
+        .query_row(
+            "SELECT branch_id FROM session_starts
+             WHERE session_id=?1 AND project_id=?2 AND model=?3 AND input_item_id=?4 AND child_model IS ?5",
+            params![
+                proposed.id.to_string(),
+                proposed.project_id.to_string(),
+                proposed.config.model.as_str(),
+                item.to_string(),
+                child_model
+            ],
+            |r| id(r, "branch_id"),
+        )
+        .optional()
+        .map_err(db)?
+        .ok_or(AppError::Conflict)?;
     let scope = BranchScope {
-        session_id: session,
+        session_id: proposed.id,
         branch_id: branch,
     };
     // The receipt's FK points to the original immutable submission, even if
@@ -181,7 +195,7 @@ pub(super) fn insert_root(tx: &Transaction<'_>, session: &Session) -> Result<()>
     workspaces::bind_in(tx, session.id, session.project_id)
 }
 
-fn authorize(
+pub(super) fn authorize(
     c: &Connection,
     session: SessionId,
     expected_branch: Option<BranchId>,
@@ -210,7 +224,7 @@ pub(super) enum Access {
 
 impl super::writer::Sessions {
     /// Publish only after the new branch and any input have committed.
-    fn publish_root(
+    pub(super) fn publish_root(
         &mut self,
         catalog: &mut CatalogPublication,
         owner: SessionOwner,
@@ -231,12 +245,14 @@ impl Store {
     pub(crate) async fn create_root(
         &self,
         request: RootRequest,
+        prepared: crate::worktree::PreparedBranch,
         permit: Option<tokio::sync::OwnedSemaphorePermit>,
     ) -> Result<BranchScope> {
         let RootRequest {
             id,
             project,
             config,
+            child_model,
             first,
         } = request;
         let control = self.control.clone();
@@ -258,15 +274,19 @@ impl Store {
                 let requested_model = proposed.config.model.as_str();
                 match get_session(&tx, id) {
                     Ok(existing) => {
-                        let owner=owners.load(&tx,scope(&existing))?;
+                        super::workspaces::check_branch(&tx, id, &prepared)?;
+                        let owner = owners.load(&tx, scope(&existing))?;
                         owner.publication.check_valid()?;
                         if let Some((item, input)) = &first {
-                            return Ok((start_receipt(&tx, id, project, requested_model, *item, input)?, None));
+                            let receipt = start_receipt(&tx, &proposed, child_model.as_deref(), *item, input)?;
+                            return Ok((receipt, None));
                         }
                         if get_project(&tx, project)?.archived || bot_management::owns_project(&tx, project)? {
                             return Err(AppError::Forbidden.into());
                         }
-                        if !workspaces::same_creation(&tx, &existing, &proposed, project)? {
+                        if !workspaces::same_creation(&tx, &existing, &proposed, project)?
+                            || super::collaboration::child_model(&tx, id)?.as_ref().map(|m| m.as_str()) != child_model.as_deref()
+                        {
                             return Err(AppError::Conflict.into());
                         }
                         let existing = scope(&existing);
@@ -280,13 +300,22 @@ impl Store {
                             return Err(AppError::StorageUnavailable.into());
                         }
                         insert_root(&tx, &proposed)?;
+                        if let Some(model) = &child_model {
+                            tx.execute("INSERT INTO session_child_models(session_id,model) VALUES(?1,?2)",
+                                params![id.to_string(), model]).map_err(db)?;
+                        }
+                        super::workspaces::install_branch(&tx, id, project, &prepared)?;
                         let target = scope(&proposed);
                         if let Some((item, input)) = &first {
                             if enqueue_user(&tx, target, *item, input, InputMode::Followup, &proposed.created_at, true)?.is_none() {
                                 return Err(AppError::Conflict.into());
                             }
-                            tx.execute("INSERT INTO session_starts (session_id,project_id,model,branch_id,input_item_id) VALUES (?1,?2,?3,?4,?5)",
-                                params![id.to_string(), project.to_string(), requested_model, target.branch_id.to_string(), item.to_string()]).map_err(db)?;
+                            tx.execute(
+                                "INSERT INTO session_starts (session_id,project_id,model,branch_id,input_item_id,child_model)
+                                 VALUES (?1,?2,?3,?4,?5,?6)",
+                                params![id.to_string(), project.to_string(), requested_model,
+                                    target.branch_id.to_string(), item.to_string(), child_model],
+                            ).map_err(db)?;
                         }
                         let owner = SessionOwner::boot_in(&tx, target, true)?;
                         let row = session::summary::stored(&tx, id)?;
@@ -629,24 +658,33 @@ impl Store {
     pub(crate) async fn dispatch_candidates(
         &self,
         route: Arc<str>,
+        catalog: Option<crate::models::SharedCatalog>,
     ) -> Result<Vec<(Session, ItemId)>> {
         self.writer_call(move |c, owners| {
-            owners.sessions()?;
+            let owners = owners.sessions()?;
             let sessions = query(
                 c,
                 &format!(
-                    "SELECT {} FROM sessions s
+                    "SELECT {}, b.session_id IS NOT NULL AND b.model_override IS NULL AS follows_default
+                FROM sessions s LEFT JOIN bots b ON b.session_id=s.id
                 WHERE s.dispatch_state IN ('queued','resume') AND s.execution_id IS NULL
                 ORDER BY s.updated_at, s.id",
                     super::SESSION_FIELDS
                 ),
                 [],
-                super::session,
+                |row| Ok((super::session(row)?, row.get::<_, bool>("follows_default")?)),
             )?;
             let mut candidates = Vec::new();
-            for session in sessions {
+            for (mut session, follows_default) in sessions {
                 if eligible(c, &session, &route)? {
                     if let Some(entry) = first_start_input(c, scope(&session))? {
+                        if let Some(catalog) = catalog.as_ref().filter(|_| follows_default) {
+                            let selected = catalog.read().selected.clone();
+                            if selected != session.config.model.as_str() {
+                                let owner = owners.load(c, scope(&session))?;
+                                bot_management::follow_default(c, owner, &mut session, selected)?;
+                            }
+                        }
                         candidates.push((session, entry.id));
                     }
                 }

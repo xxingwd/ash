@@ -7,7 +7,7 @@ use crate::{
 use ash_core::{AppError, SessionId};
 use rusqlite::{Connection, OptionalExtension};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     sync::Arc,
 };
 use tokio::sync::{mpsc, oneshot};
@@ -66,14 +66,35 @@ pub(super) struct Writer {
     catalog: Option<CatalogPublication>,
 }
 
+// Finished jobs are a process-local display history. Running jobs stay live.
+const RECENT_SESSIONS: usize = 128;
+
+#[derive(Default)]
+struct RecentJobs(VecDeque<(SessionId, Arc<[TaskSummary]>)>);
+
+impl RecentJobs {
+    fn take(&mut self, id: &SessionId) -> Option<Arc<[TaskSummary]>> {
+        let index = self.0.iter().position(|(session, _)| session == id)?;
+        self.0.remove(index).map(|(_, tasks)| tasks)
+    }
+
+    fn remember(&mut self, id: SessionId, tasks: Arc<[TaskSummary]>) {
+        if self.0.len() == RECENT_SESSIONS {
+            self.0.pop_front();
+        }
+        self.0.push_back((id, tasks));
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Sessions {
     pub(super) active: HashMap<SessionId, SessionOwner>,
     pub(super) changes: BTreeMap<SessionId, Arc<SessionSummary>>,
     pub(super) member_roots: BTreeSet<SessionId>,
-    recent: HashMap<SessionId, Arc<[TaskSummary]>>,
+    recent: RecentJobs,
     scripts: HashMap<SessionId, (ash_core::BranchId, ash_agent::engine::ScriptStore)>,
     pub(super) route: Option<Arc<str>>,
+    pub(super) project_reports: Vec<&'static str>,
 }
 
 impl Sessions {
@@ -98,7 +119,7 @@ impl Sessions {
                         owner.script_store = store;
                     }
                 }
-                if let Some(tasks) = self.recent.remove(&scope.session_id) {
+                if let Some(tasks) = self.recent.take(&scope.session_id) {
                     owner.publication.restore_tasks(tasks);
                 }
                 entry.insert(owner)
@@ -135,7 +156,7 @@ impl Sessions {
 
     pub(super) fn remove(&mut self, id: &SessionId) -> Option<SessionOwner> {
         self.scripts.remove(id);
-        self.recent.remove(id);
+        self.recent.take(id);
         self.active.remove(id)
     }
 
@@ -159,7 +180,7 @@ impl Sessions {
             }
             let tasks = owner.publication.tasks();
             if !tasks.is_empty() {
-                self.recent.insert(id, tasks);
+                self.recent.remember(id, tasks);
             }
             false
         });
@@ -171,14 +192,16 @@ impl Writer {
         &mut self,
         c: &mut Connection,
         route: Option<Arc<str>>,
-    ) -> Result<Vec<BranchScope>> {
+        project_reports: Vec<&'static str>,
+    ) -> Result<Vec<super::PendingIdle>> {
         if self.sessions.is_some() {
             return Ok(vec![]);
         }
-        let recovered = super::startup::boot(c, route.is_some())?;
+        let recovered = super::startup::boot(c, route.is_some(), &project_reports)?;
         self.catalog = route.as_ref().map(|_| CatalogPublication::new());
         self.sessions = Some(Sessions {
             route,
+            project_reports,
             ..Sessions::default()
         });
         Ok(recovered)
@@ -284,4 +307,17 @@ impl Store {
         })
         .await
     }
+}
+
+#[test]
+fn idle_job_history_keeps_only_the_most_recent_sessions() {
+    let mut jobs = RecentJobs::default();
+    let ids: Vec<_> = (0..=RECENT_SESSIONS).map(|_| SessionId::new()).collect();
+    for &id in &ids {
+        jobs.remember(id, Arc::from([]));
+    }
+    assert!(jobs.take(&ids[0]).is_none());
+    assert!(jobs.take(&ids[1]).is_some());
+    assert!(jobs.take(&ids[1]).is_none());
+    assert!(jobs.take(&ids[RECENT_SESSIONS]).is_some());
 }

@@ -9,6 +9,8 @@ members = [
     "crates/ash-cli",
     "crates/ash-app",
     "crates/ash-task",
+    "crates/ash-project-management",
+    "crates/ash-worktree",
     "crates/ash-web",
 ]
 
@@ -21,6 +23,8 @@ license = "MIT"
 # Internal
 ash-app = { path = "crates/ash-app" }
 ash-task = { path = "crates/ash-task" }
+ash-project-management = { path = "crates/ash-project-management" }
+ash-worktree = { path = "crates/ash-worktree" }
 ash-core = { path = "crates/ash-core" }
 ash-protocol = { path = "crates/ash-protocol" }
 ash-tools = { path = "crates/ash-tools" }

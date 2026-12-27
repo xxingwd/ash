@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 ash-core.workspace = true
+async-trait.workspace = true
 base64.workspace = true
 futures.workspace = true
 rquickjs = "0.15.0"

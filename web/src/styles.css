@@ -149,7 +149,8 @@ html[data-keyboard] .app-shell {
 .icon-button,
 .copy-button,
 .step-action,
-.model-trigger {
+.model-trigger,
+.branch-trigger {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -169,11 +170,13 @@ html[data-keyboard] .app-shell {
   height: var(--control-height-compact);
   padding: var(--control-radius);
 }
-:is(.icon-button, .copy-button, .step-action, .model-trigger):is(:hover, :focus-visible):not(:disabled) {
+:is(.icon-button, .copy-button, .step-action, .model-trigger, .branch-trigger):is(:hover, :focus-visible):not(
+    :disabled
+  ) {
   background: var(--surface-2);
   color: var(--text);
 }
-:is(.copy-button, .step-action, .model-trigger) svg {
+:is(.copy-button, .step-action, .model-trigger, .branch-trigger) svg {
   width: 0.9375rem;
   height: 0.9375rem;
 }
@@ -1411,12 +1414,18 @@ html[data-keyboard] .app-shell {
   min-width: 0;
   max-width: 100%;
 }
-.model-trigger {
+.model-trigger,
+.branch-trigger {
   height: var(--composer-control);
   max-width: min(230px, 100%);
   padding: 4px 7px;
 }
-.model-trigger > span {
+.branch-trigger {
+  flex-shrink: 1;
+  min-width: 0;
+}
+.model-trigger > span,
+.branch-trigger > span {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1443,7 +1452,7 @@ html[data-keyboard] .app-shell {
   min-width: min(280px, calc(100vw - 24px));
   max-width: min(360px, calc(100vw - 24px));
 }
-.model-menu ul,
+.model-options,
 .font-menu ul {
   list-style: none;
   margin: 0;
@@ -1466,7 +1475,7 @@ html[data-keyboard] .app-shell {
   outline: none;
   font-size: var(--font-size-label);
 }
-.model-option[data-highlighted] {
+.model-option:is(:hover, :focus-visible) {
   background: var(--surface-2);
 }
 .model-option-text {
@@ -1855,6 +1864,7 @@ kbd {
     .secondary-button,
     .text-button,
     .model-trigger,
+    .branch-trigger,
     .sidebar-search,
     .mode-tab,
     .model-option,

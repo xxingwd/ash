@@ -468,22 +468,22 @@ impl SessionOwner {
     pub(in crate::storage) fn continue_if_idle(
         &mut self,
         c: &mut Connection,
-        ctx: crate::plugin::IdleContext,
+        guard: super::super::plugins::IdleGuard,
         text: String,
     ) -> Result<bool> {
         self.submit(c, |tx, scope, summaries| {
             let mut selected = branch(tx, scope)?;
             if selected.execution.is_some()
                 || selected.dispatch.is_paused()
-                || selected.next_position.get() != ctx.next_position
-                || selected.queue_version != ctx.queue_version
+                || selected.next_position.get() != guard.next_position
+                || selected.queue_version != guard.queue_version
                 || first_start_input(tx, scope)?.is_some()
             {
                 return Ok(None);
             }
             let input = Input::user(text);
             let source = InputSource::Plugin {
-                attempt: ctx.attempt.checked_add(1).ok_or(AppError::Overloaded)?,
+                attempt: guard.attempt.checked_add(1).ok_or(AppError::Overloaded)?,
             };
             selected.validate_input_prefix(tx, scope, source, validate_input_size(&input)?)?;
             let pending = selected.prepare_input(

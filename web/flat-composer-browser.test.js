@@ -264,6 +264,8 @@ await test('idle session model switching waits for the observed revision without
   const { browser, page, serve } = await launchBrowser('test-fixtures/composer-browser.tsx');
   try {
     await serve();
+    const errors = [];
+    page.on('pageerror', (error) => errors.push(error.message));
     const mutations = [];
     let socket;
     let result;
@@ -302,7 +304,9 @@ await test('idle session model switching waits for the observed revision without
                 ...execution(null),
               },
             });
+          case 'session/setChildModel':
           case 'session/setModel':
+            assert.equal(call.method, mutations.length < 2 ? 'session/setModel' : 'session/setChildModel');
             mutations.push(call.params);
             result = reply;
             return;
@@ -390,7 +394,48 @@ await test('idle session model switching waits for the observed revision without
     notify({ type: 'queue.updated', queue: { ...emptyQueue, version: '2' } });
     await page.waitForFunction(() => !document.querySelector('.model-trigger')?.disabled);
     assert.equal(await input.inputValue(), 'Preserve an unsent draft');
-    assert.equal(mutations.length, 2);
+    const report = {
+      ...queued,
+      id: 'completion',
+      source: {
+        kind: 'agent_finished',
+        session_id: 'child',
+        execution_id: 'child-run',
+        result: { kind: 'stopped', reason: 'end_turn' },
+      },
+      submission: { ...queued.submission, original_mode: 'inject', queue_order: '2' },
+      mode: 'inject',
+    };
+    const idle = { ...session, queued: 1 };
+    notify(
+      { type: 'session.updated', session: idle, revision: '6' },
+      { type: 'queue.updated', queue: queue(report, '3') },
+    );
+    await page.getByRole('region', { name: '待执行消息' }).waitFor();
+    for (const [index, name, model] of [
+      [0, 'Other model', 'fixture/other'],
+      [1, '跟随默认设置', null],
+    ]) {
+      await picker.click();
+      await page.getByRole('tab', { name: '子 Agent 模型' }).click();
+      await page.getByRole('option', { name }).click();
+      await waitForMutation(3 + index);
+      assert.deepEqual(mutations[2 + index], {
+        session_id: scope.session_id,
+        model,
+        expected_revision: String(6 + index),
+      });
+      result(null);
+      notify({
+        type: 'session.updated',
+        session: model ? { ...idle, child_model: model } : idle,
+        revision: String(7 + index),
+      });
+      await page.waitForFunction(() => !document.querySelector('.model-trigger')?.disabled);
+      assert.equal(await picker.textContent(), 'Fixture model');
+    }
+    assert.equal(await input.inputValue(), 'Preserve an unsent draft');
+    assert.deepEqual(errors, []);
   } finally {
     await browser.close();
   }

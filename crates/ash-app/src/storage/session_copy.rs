@@ -657,6 +657,13 @@ pub(in crate::storage) fn copy_in(
         SELECT ?2,project_id,?2,?3,name,?7,config,?4,?5,?5,coalesce(?6,usage),'paused',CASE WHEN ?6 IS NULL THEN last_result END FROM sessions WHERE id=?1",
         params![source_key, destination_key, selected.to_string(), encode(&origin)?, now(),anchor.map(|_|encode(&ash_core::Usage::default())).transpose()?, original.title]).map_err(db)?;
     workspaces::bind_in(tx, destination, workspaces::project_in(tx, source)?)?;
+    workspaces::inherit(tx, source, destination)?;
+    tx.execute(
+        "INSERT INTO session_child_models(session_id,model)
+         SELECT ?2,model FROM session_child_models WHERE session_id=?1",
+        params![source_key, destination_key],
+    )
+    .map_err(db)?;
     write_history(tx, &ids, &source_key, &branches, &spans, anchor.is_some())?;
     Ok(Some(BranchScope {
         session_id: destination,

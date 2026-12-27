@@ -117,12 +117,13 @@ async fn main() -> anyhow::Result<()> {
         }),
     )?;
     let app = Arc::new(
-        App::open(
+        App::open_with_harness(
             AppConfig {
                 data_dir: data_dir.clone(),
                 ..Default::default()
             },
             Arc::new(models),
+            ash_app::Harness::default().plugin(ash_worktree::GitWorktree),
         )
         .await?,
     );

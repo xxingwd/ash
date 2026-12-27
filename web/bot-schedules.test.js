@@ -66,22 +66,23 @@ try {
     await page.getByRole('tab', { name: '信息', exact: true }).click();
     const section = page.getByRole('region', { name: '定时任务', exact: true });
     await section.getByRole('button', { name: '添加任务' }).click();
-    await section.getByRole('textbox', { name: '名称', exact: true }).fill('Browser script');
+    await section.getByRole('textbox', { name: '名称', exact: true }).fill('Browser code');
     await section.getByRole('spinbutton', { name: '间隔（秒）' }).fill('1');
-    await section.getByRole('button', { name: '任务类型' }).click();
-    await page.getByRole('option', { name: '脚本', exact: true }).click();
-    await section
-      .getByRole('textbox', { name: '脚本', exact: true })
-      .fill("printf 'schedule fixture stdout'; printf 'schedule fixture stderr' >&2");
+    await section.getByRole('button', { name: '动作类型' }).click();
+    await page.getByRole('option', { name: '代码', exact: true }).click();
+    await section.getByRole('textbox', { name: '代码', exact: true }).fill("text('schedule fixture stdout')");
     await section.getByRole('button', { name: '保存', exact: true }).click();
-    await section.getByRole('alert').filter({ hasText: '确认脚本风险' }).waitFor();
-    assert.equal(writes.length, 0, 'Unconfirmed script never reaches REST');
-    await section.getByText('我确认以宿主权限执行此脚本及其通知设置', { exact: true }).click();
+    await section.getByRole('alert').filter({ hasText: '确认代码执行风险' }).waitFor();
+    assert.equal(writes.length, 0, 'Unconfirmed code never reaches REST');
+    await section.getByText('我确认此代码可使用宿主权限执行命令', { exact: true }).click();
     await section.getByRole('button', { name: '保存', exact: true }).click();
-    const row = section.locator('li').filter({ hasText: 'Browser script' });
+    const row = section.locator('li').filter({ hasText: 'Browser code' });
     await row.waitFor();
     assert.equal(writes[0].headers['x-ash-confirm-script'], 'true');
-    assert.equal('interpreter' in writes[0].body.action, false);
+    assert.deepEqual(writes[0].body.trigger, { kind: 'interval', seconds: 1 });
+    assert.equal(writes[0].body.action.kind, 'code');
+    assert.equal(writes[0].body.action.timeout_seconds, 30);
+    assert.equal('notify' in writes[0].body.action, false);
     const path = `/api/bots/${id}/schedules/${(await json(page.request, `/api/bots/${id}/schedules`)).schedules[0].id}`;
     const runPage = await waitForRun(page.request, path);
     assert.equal('stdout' in runPage.runs[0], false, 'History list does not contain outputs');
@@ -92,7 +93,6 @@ try {
     await row.getByRole('button', { name: '历史' }).click();
     await section.getByRole('button', { name: '查看输出' }).first().click();
     await section.getByText('schedule fixture stdout', { exact: true }).waitFor();
-    await section.getByText('schedule fixture stderr', { exact: true }).waitFor();
     assert.ok(await section.getByText('通知：未请求通知（入队不代表 AI 已处理）').isVisible());
     await page.screenshot({ path: `../tmp/ui-review/schedules-${viewport.width}.png` });
     assert.equal(
@@ -101,20 +101,17 @@ try {
       'No horizontal page overflow',
     );
     await row.getByRole('button', { name: '编辑' }).click();
-    await section.getByRole('textbox', { name: '名称', exact: true }).fill('Edited browser script');
+    await section.getByRole('textbox', { name: '名称', exact: true }).fill('Edited browser code');
     await section.getByRole('button', { name: '保存', exact: true }).click();
-    await section.getByRole('alert').filter({ hasText: '确认脚本风险' }).waitFor();
-    await section.getByText('我确认以宿主权限执行此脚本及其通知设置', { exact: true }).click();
+    await section.getByRole('alert').filter({ hasText: '确认代码执行风险' }).waitFor();
+    await section.getByText('我确认此代码可使用宿主权限执行命令', { exact: true }).click();
     await section.getByRole('button', { name: '保存', exact: true }).click();
-    const edited = section.locator('li').filter({ hasText: 'Edited browser script' });
+    const edited = section.locator('li').filter({ hasText: 'Edited browser code' });
     await edited.waitFor();
     assert.equal(writes[1].headers['x-ash-confirm-script'], 'true');
     assert.equal(writes[1].body.expected_revision, 1);
-    assert.equal('interpreter' in writes[1].body.config.action, false);
-    assert.equal(
-      writes[1].body.config.action.script,
-      "printf 'schedule fixture stdout'; printf 'schedule fixture stderr' >&2",
-    );
+    assert.equal(writes[1].body.config.action.kind, 'code');
+    assert.equal(writes[1].body.config.action.code, "text('schedule fixture stdout')");
     await edited.getByRole('button', { name: '删除' }).click();
     await section.getByText(/同时删除运行记录/).waitFor();
     await section.getByRole('button', { name: '确认删除' }).click();

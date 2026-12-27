@@ -54,8 +54,8 @@ Code Mode 的每次子调用都有独立的工具 Item、进度和详情。实�
 
 | 方法 | 参数及结果 |
 | --- | --- |
-| `session/start` | `session_id, project_id, model, input_item_id, input`。创建会话并提交首条输入，返回 `session_id, branch_id, input_item_id` |
-| `session/create` | `session_id, project_id`，可选 `model`。只创建会话 |
+| `session/start` | `session_id, project_id, model, input_item_id, input`，可选 `git_branch, child_model`。创建会话并提交首条输入，返回 `session_id, branch_id, input_item_id` |
+| `session/create` | `session_id, project_id`，可选 `model, git_branch, child_model`。只创建会话 |
 | `session/send` | `branch_id, input_item_id, input, mode`。接纳成功返回 `null` |
 | `session/input` | `session_id, branch_id, anchor_item_id`。只读返回该轮首条用户输入的完整 `{content}`，保留文字和图片顺序。单独调用，不能批量请求 |
 | `session/fork` | `branch_id, anchor_item_id, expected_head, input_item_id, input`。从该轮用户输入之前继续，原子切换历史并按 `followup` 入队，返回 `null` |
@@ -67,6 +67,8 @@ Code Mode 的每次子调用都有独立的工具 Item、进度和详情。实�
 | `session/stop`、`session/resume` | `session_id`。停止或恢复调度 |
 | `session/compact` | `session_id, expected_revision`。请求压缩上下文 |
 
+`git_branch` 仅在创建会话时指定。省略或传 `{"kind":"current"}` 使用项目当前目录。传 `{"kind":"new","name":"feat/example"}` 从项目 HEAD 创建新分支及独立工作树。禁止指定已有分支或目标路径。重试须沿用原选择和名称。创建回执保持不变。绑定到工作树的会话摘要包含 `worktree: {branch, directory}`，普通会话省略该字段。Git 分支与会话历史的 `selected_branch_id` 相互独立。
+
 `input.content` 是有序文字和图片数组。`mode` 取 `followup`、`steer` 或 `inject`。接纳成功后仍需观察消费和执行结果。断线时在途写入结果未知，重试首发或发送必须复用原身份和原参数。相同身份携带不同内容会被拒绝。
 
 编辑历史仅限普通根会话。客户端用用户消息的 Item ID 定位，用打开编辑时的 `history_head` 十进制字符串作为 `expected_head`。提交时原路径和历史末尾必须仍匹配，执行已结束且队列为空。相同请求可原样重试。目录通知中的 `selected_branch_id` 改变后重新打开会话观察，旧观察终止。旧记录仍保留，工作区和工具产生的外部效果不随之回滚。
@@ -76,6 +78,9 @@ Code Mode 的每次子调用都有独立的工具 Item、进度和详情。实�
 - 项目操作包括 `project/create`、`project/rename`、`project/remove` 和 `project/reorder`。项目列表随目录观察提供。
 - `session/rename`、`session/setArchived`、`session/delete` 和 `session/setModel` 携带目标及期望版本。`session/archiveBatch` 逐项提供版本。`session/archived` 支持按 `after` 补页。
 - `session/copy {source_session_id, session_id, anchor_item_id?}` 使用独立的目标会话 ID。省略锚点时复制整个会话。传入已结束一轮的末条完整助手回复 ID 时，仅复制当前路径到该回复及其收尾记录，不带后续消息和队列。新会话初始暂停。重试复用同一目标和锚点。
+- `session/setModel {session_id, model, expected_revision}` 在目标会话空闲时切换主模型。支持普通会话、Bot 和已有直属子 Agent。对 Bot 的修改同时更新显式模型配置。修改指定成员时使用该成员自己的 `session/read` 版本。
+- 创建普通会话时，`child_model` 可指定新建子 Agent 的模型，从首轮开始生效。省略或传入 `null` 时跟随默认设置。`session/start` 重试时校验创建时的模型选择，后续切换不改变原回执。
+- `session/setChildModel {session_id, model, expected_revision}` 设置根会话新建 Agent 的模型，`model` 必填，显式 `null` 清除本会话设置。会话摘要的可选 `child_model` 仅在设置覆盖时出现。空闲会话队列中仅有等待附加的 `agent_finished` 完成报告时仍可切换。两个切换方法成功均返回 `null`，新版本和模型选择由会话观察推送。
 - `model/list` 提供可选模型。Web 使用 `model/defaults`、`model/setDefault` 和 `model/setChildDefault` 管理默认值。Bot 和定时任务的请求由 [Web 客户端](web/src/bot-management.ts) 定义。
 
 ## 文件预览与原始下载资源

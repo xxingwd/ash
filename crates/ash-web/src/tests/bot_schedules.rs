@@ -53,7 +53,7 @@ async fn schedules_support_scoped_crud_and_revision_conflicts() {
         json(request(&routes, "GET", &path, Value::Null).await).await,
         json!({"schedules": []})
     );
-    let config = json!({"name":"Check", "enabled":false, "interval_seconds":60, "action":{"kind":"prompt", "prompt":"hello"}});
+    let config = json!({"name":"Check", "enabled":false, "trigger":{"kind":"interval","seconds":60}, "action":{"kind":"prompt", "prompt":"hello"}});
     let response = request(&routes, "POST", &path, config.clone()).await;
     assert_eq!(response.status(), StatusCode::OK);
     let created = json(response).await;
@@ -115,7 +115,7 @@ async fn schedules_support_scoped_crud_and_revision_conflicts() {
         .status()
         .is_client_error());
     let other_item = format!("/api/bots/{other}/schedules/{schedule}");
-    let replacement = json!({"name":"Script", "enabled":false, "interval_seconds":120, "action":{"kind":"script", "script":"echo hello", "notify":"inject"}});
+    let replacement = json!({"name":"Code", "enabled":false, "trigger":{"kind":"interval","seconds":120}, "action":{"kind":"code", "code":"echo hello", "timeout_seconds":45}});
     let update = json!({"config":replacement, "expected_revision":revision});
     assert_eq!(
         confirmed(&routes, "PUT", &other_item, update.clone())
@@ -143,7 +143,12 @@ async fn schedules_support_scoped_crud_and_revision_conflicts() {
     let response = confirmed(&routes, "PUT", &item, update.clone()).await;
     assert_eq!(response.status(), StatusCode::OK);
     let updated = json(response).await;
-    assert_eq!(updated["config"]["action"]["script"], "echo hello");
+    assert_eq!(updated["config"]["action"]["code"], "echo hello");
+    assert_eq!(updated["config"]["action"]["timeout_seconds"], json!(45));
+    assert_eq!(
+        updated["config"]["trigger"],
+        json!({"kind":"interval","seconds":120})
+    );
     let new_revision = updated["revision"].as_u64().unwrap();
     assert_ne!(new_revision, revision);
     assert_eq!(
@@ -180,6 +185,15 @@ async fn schedules_support_scoped_crud_and_revision_conflicts() {
         json(request(&routes, "GET", &path, Value::Null).await).await,
         json!({"schedules": []})
     );
+    for trigger in [
+        json!({"kind":"once","at":4102444800000i64}),
+        json!({"kind":"cron","expression":"0 9 * * *","timezone":"Asia/Shanghai"}),
+    ] {
+        let config = json!({"name":"Trigger", "enabled":false, "trigger":trigger, "action":{"kind":"prompt", "prompt":"hello"}});
+        let response = request(&routes, "POST", &path, config.clone()).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(json(response).await["config"], config);
+    }
     app.shutdown().await.unwrap();
 }
 
@@ -202,30 +216,34 @@ async fn schedules_reject_invalid_requests_and_missing_bots() {
     .unwrap();
     let routes = router(app.clone());
     let path = format!("/api/bots/{bot}/schedules");
-    let config = json!({"name":"Check", "enabled":false, "interval_seconds":60, "action":{"kind":"prompt", "prompt":"hello"}});
+    let config = json!({"name":"Check", "enabled":false, "trigger":{"kind":"interval","seconds":60}, "action":{"kind":"prompt", "prompt":"hello"}});
     let mut invalid = config.clone();
-    invalid["interval_seconds"] = json!(0);
+    invalid["trigger"]["seconds"] = json!(0);
     assert!(request(&routes, "POST", &path, invalid)
         .await
         .status()
         .is_client_error());
     let mut invalid = config.clone();
-    invalid["action"] = json!({"kind":"script", "script":"echo", "notify":"invalid"});
+    invalid["action"] = json!({"kind":"script", "script":"echo"});
     assert!(request(&routes, "POST", &path, invalid)
         .await
         .status()
         .is_client_error());
-    let script = json!({"name":"Script", "enabled":false, "interval_seconds":60, "action":{"kind":"script", "script":"echo hello"}});
-    let mut legacy_script = script.clone();
-    legacy_script["action"]["interpreter"] = json!("sh");
-    assert!(confirmed(&routes, "POST", &path, legacy_script.clone())
+    let mut invalid = config.clone();
+    invalid["action"] = json!({"kind":"code", "code":"echo", "timeout_seconds":0});
+    assert!(confirmed(&routes, "POST", &path, invalid)
+        .await
+        .status()
+        .is_client_error());
+    let code = json!({"name":"Code", "enabled":false, "trigger":{"kind":"interval","seconds":60}, "action":{"kind":"code", "code":"echo hello"}});
+    let mut legacy = code.clone();
+    legacy["action"]["interpreter"] = json!("sh");
+    assert!(confirmed(&routes, "POST", &path, legacy.clone())
         .await
         .status()
         .is_client_error());
     assert_eq!(
-        request(&routes, "POST", &path, script.clone())
-            .await
-            .status(),
+        request(&routes, "POST", &path, code.clone()).await.status(),
         StatusCode::FORBIDDEN
     );
     for value in ["false", "TRUE", "true, true"] {
@@ -237,7 +255,7 @@ async fn schedules_reject_invalid_requests_and_missing_bots() {
                     .uri(&path)
                     .header("content-type", "application/json")
                     .header("x-ash-confirm-script", value)
-                    .body(Body::from(script.to_string()))
+                    .body(Body::from(code.to_string()))
                     .unwrap(),
             )
             .await
@@ -254,38 +272,38 @@ async fn schedules_reject_invalid_requests_and_missing_bots() {
                 .header("host", "localhost:3000")
                 .header("origin", "https://example.com")
                 .header("x-ash-confirm-script", "true")
-                .body(Body::from(script.to_string()))
+                .body(Body::from(code.to_string()))
                 .unwrap(),
         )
         .await
         .unwrap();
     assert_eq!(cross_origin.status(), StatusCode::FORBIDDEN);
-    let mut enabled_script = script;
-    enabled_script["enabled"] = json!(true);
-    let response = confirmed(&routes, "POST", &path, enabled_script).await;
+    let mut enabled_code = code;
+    enabled_code["enabled"] = json!(true);
+    let response = confirmed(&routes, "POST", &path, enabled_code).await;
     assert_eq!(response.status(), StatusCode::OK);
-    let script = json(response).await;
-    assert_eq!(script["config"]["action"]["notify"], "none");
-    let item = format!("{path}/{}", script["id"].as_str().unwrap());
+    let code = json(response).await;
+    assert_eq!(code["config"]["action"]["timeout_seconds"], json!(30));
+    let item = format!("{path}/{}", code["id"].as_str().unwrap());
     assert!(confirmed(
         &routes,
         "PUT",
         &item,
-        json!({"config":legacy_script,"expected_revision":script["revision"]})
+        json!({"config":legacy,"expected_revision":code["revision"]})
     )
     .await
     .status()
     .is_client_error());
-    let mut disabled = script["config"].clone();
+    let mut disabled = code["config"].clone();
     disabled["enabled"] = json!(false);
     let mut changed = disabled.clone();
-    changed["action"]["script"] = json!("echo changed");
+    changed["action"]["code"] = json!("echo changed");
     assert_eq!(
         request(
             &routes,
             "PUT",
             &item,
-            json!({"config":changed,"expected_revision":script["revision"]})
+            json!({"config":changed,"expected_revision":code["revision"]})
         )
         .await
         .status(),
@@ -296,7 +314,7 @@ async fn schedules_reject_invalid_requests_and_missing_bots() {
             &routes,
             "PUT",
             &item,
-            json!({"config":disabled,"expected_revision":script["revision"]})
+            json!({"config":disabled,"expected_revision":code["revision"]})
         )
         .await
         .status(),

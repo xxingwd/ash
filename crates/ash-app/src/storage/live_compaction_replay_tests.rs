@@ -30,7 +30,7 @@ fn live_compaction_replays_exact_provider_tailed_cut_and_its_copy() {
     )
     .unwrap();
     tx.execute(
-        "INSERT INTO session_workspaces VALUES (?1,?2)",
+        "INSERT INTO session_workspaces(session_id,project_id) VALUES (?1,?2)",
         params![scope.session_id.to_string(), project],
     )
     .unwrap();

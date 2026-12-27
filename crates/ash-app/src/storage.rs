@@ -12,6 +12,8 @@ pub(crate) mod database;
 use database::LockedDirectory;
 mod members;
 mod plugins;
+pub(crate) mod project_agents;
+pub(crate) use plugins::PendingIdle;
 mod schedule_runs;
 mod schedules;
 pub mod session;
@@ -20,7 +22,7 @@ mod session_controls;
 mod session_retirement;
 mod startup;
 pub(crate) mod transaction;
-mod workspaces;
+pub(crate) mod workspaces;
 mod writer;
 use crate::{Project, Session};
 use ash_core::{AppError, AshError, BranchId, ProjectId, SessionId};
@@ -393,11 +395,14 @@ impl Store {
         let directory = directory.to_string_lossy().into_owned();
         self.read(move |c| {
             c.query_row(
-                "SELECT p.* FROM projects p LEFT JOIN bot_workspaces w ON w.project_id=p.id
+                "SELECT p.id,p.name,p.directory,p.archived FROM projects p LEFT JOIN bot_workspaces w ON w.project_id=p.id
                  WHERE p.directory=?1 AND (w.project_id IS NULL OR w.bot_id IS NOT NULL OR EXISTS (
                      SELECT 1 FROM sessions s WHERE s.project_id=p.id AND s.parent_id IS NULL
                      AND NOT EXISTS (SELECT 1 FROM bots b WHERE b.session_id=s.id)
-                 ))",
+                 ))
+                 UNION ALL
+                 SELECT p.id,p.name,w.worktree,p.archived FROM session_workspaces w
+                 JOIN projects p ON p.id=w.project_id WHERE w.worktree=?1 LIMIT 1",
                 [directory],
                 project,
             )

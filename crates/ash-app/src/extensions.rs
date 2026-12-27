@@ -15,6 +15,68 @@ use std::{
 };
 use tokio::sync::Mutex;
 
+#[derive(Default)]
+pub struct Workspace {
+    sources: Option<(Arc<Skills>, Arc<Mcp>)>,
+}
+
+#[async_trait::async_trait]
+impl crate::plugin::Plugin for Workspace {
+    fn name(&self) -> &'static str {
+        "workspace"
+    }
+
+    fn setup(&mut self, ctx: &mut crate::plugin::Context<'_>) -> Result<(), AshError> {
+        let config = Arc::new(ctx.config.clone());
+        let skills = Arc::new(Skills::new(config.clone()));
+        let mcp = Arc::new(Mcp::new(config));
+        self.sources = Some((skills.clone(), mcp.clone()));
+        ctx.sources
+            .refresh
+            .push(Box::new(move |change| match change {
+                crate::plugin::Refresh::Skills => skills.refresh(),
+                crate::plugin::Refresh::Mcp => mcp.refresh(),
+            }));
+        Ok(())
+    }
+
+    async fn prepare(&self, ctx: &mut crate::plugin::Execution<'_>) -> Result<(), AshError> {
+        let (skills, mcp) = self
+            .sources
+            .as_ref()
+            .ok_or_else(|| AshError::Config("workspace not initialized".into()))?;
+        let directory = ctx.working_directory()?.to_owned();
+        let files = tokio::task::spawn_blocking(move || ash_tools::file_tools(directory))
+            .await
+            .map_err(|error| AshError::Config(error.into()))??;
+        ctx.tools.extend(files);
+        ctx.extension(Arc::new(ash_agent::Instructions::workspace()));
+        ctx.extension(Arc::new(skills.with_profile(ctx.profile)));
+        ctx.extension(Arc::new(mcp.with_profile(ctx.profile)));
+        Ok(())
+    }
+
+    async fn shutdown(&self) -> Result<(), AshError> {
+        if let Some((_, mcp)) = &self.sources {
+            mcp.close().await;
+        }
+        Ok(())
+    }
+}
+
+pub struct WebFetch;
+
+impl crate::plugin::Plugin for WebFetch {
+    fn name(&self) -> &'static str {
+        "webfetch"
+    }
+
+    fn setup(&mut self, ctx: &mut crate::plugin::Context<'_>) -> Result<(), AshError> {
+        ctx.tool(ash_tools::webfetch()?);
+        Ok(())
+    }
+}
+
 type Snapshots = Mutex<BTreeMap<PathBuf, (u64, PrepareOutput)>>;
 
 pub(crate) struct Skills {

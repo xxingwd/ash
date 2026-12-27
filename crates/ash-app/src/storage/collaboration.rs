@@ -56,6 +56,16 @@ pub(super) fn workspace_permitted(
     }
 }
 
+pub(super) fn child_model(c: &Connection, root: SessionId) -> Result<Option<ash_core::ModelId>> {
+    c.query_row(
+        "SELECT model FROM session_child_models WHERE session_id=?1",
+        [root.to_string()],
+        |row| row.get::<_, String>(0).map(ash_core::ModelId::new),
+    )
+    .optional()
+    .map_err(db)
+}
+
 pub(super) fn allows_managed_root(
     c: &Connection,
     root: &Session,
@@ -160,6 +170,7 @@ fn insert_child(
     )
     .map_err(db)?;
     workspaces::bind_in(tx, session.id, workspace)?;
+    workspaces::inherit(tx, parent.id, session.id)?;
     Ok(session)
 }
 
@@ -247,7 +258,22 @@ impl Store {
                     };
                     owner.check_scope(scope)?;
                     let stopping = flags.is_stopping_scope(parent, parent);
-                    if owner.finish_reported(c, execution, outcome, usage, provider_bound, Some((parent_owner, stopping)))? {
+                    if owner.finish_reported(c, execution, outcome, usage, provider_bound, Some((parent_owner,session::ReportKind::Child { stopping })))? {
+                        wake.ready.notify_one();
+                    }
+                    return Ok(outcome);
+                }
+            }
+            if let Some((dest,input)) = super::project_agents::report_target(c,source.id,&owners.project_reports)? {
+                let bot=dest.session_id;
+                if !flags.is_stopping_scope(bot,bot) && !flags.shutdown {
+                    owners.load(c,dest)?;
+                    let [Some(owner),Some(recipient)] = owners.active.get_disjoint_mut([&source.id,&bot]) else {
+                        return Err(AppError::StorageUnavailable.into());
+                    };
+                    owner.check_scope(scope)?;
+                    let kind=session::ReportKind::Project {input};
+                    if owner.finish_reported(c,execution,outcome,usage,provider_bound,Some((recipient,kind)))? {
                         wake.ready.notify_one();
                     }
                     return Ok(outcome);
@@ -309,7 +335,9 @@ impl Store {
                 if count >= MAX_CHILDREN { return Err(AppError::Overloaded.into()); }
                 let workspace = request.workspace.unwrap_or(workspaces::project_in(&tx, parent_id)?);
                 if !workspace_permitted(&tx, &parent, workspace)? { return Err(AppError::Forbidden.into()); }
-                let model = if let Some(models) = &models {
+                let model = if let Some(model) = child_model(&tx, parent.id)? {
+                    model
+                } else if let Some(models) = &models {
                     let preferred: Option<String> = tx.query_row(
                         "SELECT value FROM preferences WHERE key='child_model'", [], |row| row.get(0)
                     ).optional().map_err(db)?;

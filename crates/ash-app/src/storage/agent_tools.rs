@@ -9,7 +9,7 @@ use rusqlite::{Connection, OptionalExtension};
 use serde_json::json;
 
 impl Binding {
-    fn caller(&self, c: &Connection) -> Result<Session> {
+    pub(super) fn caller(&self, c: &Connection) -> Result<Session> {
         let source = c.query_row(
             &format!("SELECT {SESSION_FIELDS} FROM sessions s WHERE id=?1 AND execution_id=?2 AND dispatch_state<>'paused'"),
             [self.source.scope.session_id.to_string(), self.execution.0.to_string()],
@@ -31,10 +31,10 @@ impl Binding {
                 let current = workspaces::project_in(c, caller.id)?;
                 let projects = query(
                     c,
-                    "SELECT p.* FROM projects p JOIN session_workspaces w ON w.project_id=p.id
+                    "SELECT p.id, COALESCE(w.worktree,p.directory) AS directory,p.name,p.archived FROM projects p JOIN session_workspaces w ON w.project_id=p.id
                  WHERE w.session_id=?1 AND NOT p.archived
                  UNION ALL
-                 SELECT p.* FROM bot_allowed_projects a JOIN projects p ON p.id=a.project_id
+                 SELECT p.id,p.directory,p.name,p.archived FROM bot_allowed_projects a JOIN projects p ON p.id=a.project_id
                  WHERE a.bot_id=?1 AND p.id<>?2 AND NOT p.archived
                  AND NOT EXISTS(SELECT 1 FROM bot_workspaces b WHERE b.project_id=p.id)
                  ORDER BY id",

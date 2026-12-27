@@ -29,13 +29,13 @@ Ash 将手填或扫码取得的凭证保存在宿主 SQLite 中（Unix 数据库
 
 ### 模型选择
 
-`configuration.model`
-（null／string）与 `session.config.model` 分别表达跟随意图和已解析实际模型；
-通用会话切模型对 Bot 同时保存显式覆盖，不能被下一轮跟随悄悄覆盖。
-普通与子默认唯一保存在 SQLite preferences，模型 YAML 只保存目录；子默认空时跟随普通默认，
-Bot 跟随普通默认，不采用子默认。已有子 Agent 不随父或 Bot 切模型批量改变。
-模型目录后来删掉覆盖引用时，执行准备沿用普通默认回退，但保留覆盖选择供管理页核对；新保存的
-无效引用拒绝。跟随／覆盖的变更不改变渠道 request_id 和运行资格。
+普通会话和 Bot 都可以点输入框下方的模型名。新建普通会话时可以先选好两种模型，首轮即生效。菜单默认显示「主模型」，右侧是「子 Agent 模型」。每次只显示当前选项卡的一份模型列表。
+
+- **主模型**控制当前会话。Bot 切换后会保存显式模型选择。要恢复跟随普通默认模型，打开「信息 → 编辑 Bot 配置」，选择「跟随普通默认」。下次执行前解析最新默认模型。
+- **子 Agent 模型**默认设置当前根会话新建 Agent 使用的模型，也适用于 Bot 通过 `create_project_agent` 创建的独立项目会话。选择「跟随默认设置」清除本会话的选择。此时 `spawn_agent` 使用全局子 Agent 默认模型，未设时使用普通默认模型。独立项目 Agent 使用普通默认模型。
+- 已有直属子 Agent 时，可在子模型页的下拉框中选择具体成员，再为它切换模型。选择「新建子 Agent」可以继续调整未来的默认值。已有项目 Agent 在其独立会话内切换。修改默认值不会批量修改已有成员。
+
+模型切换保留历史和草稿。目标会话执行中、停止中或有待执行输入时暂停切换。普通会话或 Bot 空闲且队列里只有等待附加到下一轮的子 Agent 完成报告时，允许切换并保留报告。
 
 ## 内部 Profile 与托管工作区范围
 
@@ -108,22 +108,34 @@ SQLite 保存 Bot 启用状态和队列调度资格；Runtime 只按 Stop 屏障
 
 定时任务归 Bot 管理，**只投递到该 Bot 的 Web 主会话**。不跟随当前打开的会话，不创建新的平级会话，也不发往外部渠道。定时器不选项目或派活；主会话可用现有 `spawn_agent` 在获准的工作区创建直属子 Agent，或用 `followup_task` 继续原工作。
 
-在 Bot 的「信息 → 定时任务」管理。固定间隔以秒计；停用任务可保留历史。脚本保存或重新启用前需要确认权限、解释器和通知方式。任务不依赖 Agent 在线或 Harness 装配。
+在 Bot 的「信息 → 定时任务」管理。支持固定间隔、指定时间和带时区的 Cron。停用保留历史。保存或重新启用代码任务需要确认宿主执行权限。定时任务独立于会话执行。默认宿主启用 `Schedules::All`，自定义宿主可只注册 `Schedules::Prompts`。未安装插件时保留定义和历史，暂停调度。
 
 可信本地 REST：
 
 - `GET /api/bots/{bot_id}/schedules` 列出配置、下次触发、在途和最近结果摘要。
-- `POST /api/bots/{bot_id}/schedules` 创建，提交配置（例如 `{"name":"检查项目","enabled":true,"interval_seconds":300,"action":{"kind":"prompt","prompt":"检查是否有值得委派的新工作。"}}`）。
-- `PUT /api/bots/{bot_id}/schedules/{id}` 提交 `{"config":{...},"expected_revision":1}`；改变间隔或重新启用从保存时重新计时。创建、更新脚本须带 `X-Ash-Confirm-Script: true`，只有不改其它配置的停用可省略。这是本地操作者确认，不是独立身份认证；不要把可信本地端口暴露给不受信的客户端。
+- `POST /api/bots/{bot_id}/schedules` 创建，提交配置（例如 `{"name":"检查项目","enabled":true,"trigger":{"kind":"interval","seconds":300},"action":{"kind":"prompt","prompt":"检查是否有值得委派的新工作。"}}`）。
+- `PUT /api/bots/{bot_id}/schedules/{id}` 提交 `{"config":{...},"expected_revision":1}`；改变触发规则或重新启用时重新计算下次触发。创建、更新脚本须带 `X-Ash-Confirm-Script: true`，只有不改其它配置的停用可省略。这是本地操作者确认，不是独立身份认证；不要把可信本地端口暴露给不受信的客户端。
 - `GET /api/bots/{bot_id}/schedules/{id}/runs?before={scheduled_at}` 倒序分页，每页最多 20 条摘要，用 `next_before` 继续。
 - `GET /api/bots/{bot_id}/schedules/{id}/runs/{scheduled_at}` 查单次详情与 stdout／stderr。
 - `DELETE /api/bots/{bot_id}/schedules/{id}?expected_revision=1` 删除任务及其运行记录。每个任务保留最近 100 条已结束的运行；不撤回已提交会话输入。
 
-Prompt 用 `Followup` 请求现有会话推进，空闲且获准时唤醒、忙时排队。脚本由宿主直接运行，**不是由模型或模型的 Shell 工具执行**。脚本统一使用 Bash，解释器路径可在启动前用绝对路径 `ASH_SCHEDULE_BASH` 配置（默认 `/bin/bash`）。脚本定义示例：`{"kind":"script","script":"printf 'ready\n'","notify":"none","timeout_seconds":30}`。省略超时默认 30 秒，`null` 不设超时，仍可取消。
+触发规则 `trigger`：
 
-宿主在 Bot 工作目录非交互执行，不继承宿主环境变量，只提供固定 `PATH`。脚本仍以宿主账户权限运行，不是沙箱，不可信脚本不可使用。退出状态 `0` 为成功，非零或意外信号为失败；stdout 和 stderr 各保留最多 16 KiB，超限继续排空并标记，不改变成功状态。超时和取消记录已读取的有界输出，清理原进程组；主动脱离进程组的子进程不保证随停止退出。
+- `{"kind":"interval","seconds":300}`：从保存时刻起，每 300 秒运行。
+- `{"kind":"once","at":1893456000000}`：未来的 Unix 毫秒时间。认领后自动停用并保留历史，再次启用须选未来时间。
+- `{"kind":"cron","expression":"0 9 * * 1-5","timezone":"Asia/Shanghai"}`：五段表达式，显式指定 IANA 时区。
 
-`notify` 默认 `none`（只记结果）。`inject` / `followup` 只有成功且 stdout 非空白时，才把有界 stdout 作为 `ScheduledTask` 数据写到 Bot 主会话；`inject` 不唤醒，`followup` 使用既有准入。stderr 不投递；stdout 不是授权或系统指令。已有该任务的待处理输入时合并。动作结束、通知入队和模型已处理是不同事实。
+Prompt 以 `Followup` 入队，空闲且获准时唤醒 Bot，忙时排队。代码动作示例：
+
+```json
+{"kind":"code","timeout_seconds":30,"code":"const r = await tools.exec_command({cmd: 'test -f ready'}); text(r); if (r.exit_code !== 0) notify('请检查工作区是否就绪')"}
+```
+
+宿主直接运行 QuickJS，不请求模型。默认超时 30 秒，仅支持正整数秒。与普通会话的 Code Mode 不同：
+
+- `text(value)` 只写本次历史的 stdout；只有显式 `notify(value)` 才请求唤醒 Bot。多次通知合并成一条 Followup，已有同任务的待处理输入时合并。通知是数据，不是授权或系统指令。通知入队不等于模型已处理。
+- `store(key,value)` 和 `load(key)` 按任务隔离，跨重启保留。替换动作或修改代码、超时会重置状态。只有成功且配置仍有效的运行才提交状态和通知。可用 `exit()` 提前结束，不支持后台回调或图片。
+- 唯一工具 `await tools.exec_command({cmd})` 在 Bot 工作目录用宿主指定的 Bash 执行（默认 /bin/bash，可用 `ASH_SCHEDULE_BASH` 指定绝对路径），仅提供固定 PATH。返回 `{output,stderr,exit_code}`，由代码判断退出码；stdout 或 stderr 超过 16 KiB 则拒绝调用。Shell 使用宿主账户权限，**不是沙箱**。不要执行不可信代码。停止会清理进程组，但不能保证清理脱离进程组的后代。
 
 同一任务不重叠。Stop、停用 Bot／任务或替换配置取消相应在途脚本并抑制迟到通知；不可撤销脚本已做的事。宿主恢复时跳过较早的漏过周期，只处理最近一期；中途退出的脚本标为中断，已认领的触发不重跑。
 

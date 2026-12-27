@@ -70,7 +70,7 @@ fn fixture() -> (Connection, BranchScope) {
     )
     .unwrap();
     tx.execute(
-        "INSERT INTO session_workspaces VALUES (?1,?2)",
+        "INSERT INTO session_workspaces(session_id,project_id) VALUES (?1,?2)",
         params![scope.session_id.to_string(), project],
     )
     .unwrap();
@@ -283,11 +283,10 @@ async fn provider_replays_exact_private_atom_to_fake_provider_but_not_the_copy()
             ExecutionRequest {
                 root_id: scope.session_id,
                 route: ROUTE.into(),
-                config: ash_agent::AgentConfig::new(ModelId::new(ROUTE), None, None),
-                tool: None,
-                host_tools: None,
-                child_models: None,
-                configured_sources: None,
+                agent: ash_agent::Agent::from_config(
+                    ash_agent::AgentConfig::new(ModelId::new(ROUTE), None, None),
+                    vec![],
+                ),
                 context_window: ash_agent::DEFAULT_MAX_CONTEXT_TOKENS,
                 limits: Limits {
                     models: Arc::new(Semaphore::new(1)),
@@ -497,11 +496,10 @@ async fn mixed_batch_journey(reasoning: Option<&'static str>) {
             ExecutionRequest {
                 root_id: scope.session_id,
                 route: ROUTE.into(),
-                config: ash_agent::AgentConfig::new(ModelId::new(ROUTE), None, None),
-                tool: Some(tool.clone()),
-                host_tools: None,
-                child_models: None,
-                configured_sources: None,
+                agent: ash_agent::Agent::from_config(
+                    ash_agent::AgentConfig::new(ModelId::new(ROUTE), None, None),
+                    vec![tool.clone()],
+                ),
                 context_window: ash_agent::DEFAULT_MAX_CONTEXT_TOKENS,
                 limits: Limits {
                     models: Arc::new(Semaphore::new(1)),
@@ -766,11 +764,10 @@ async fn provider_interleaves_text_thoughts_and_tools_in_live_history_then_repla
             ExecutionRequest {
                 root_id: scope.session_id,
                 route: ROUTE.into(),
-                config: ash_agent::AgentConfig::new(ModelId::new(ROUTE), None, None),
-                tool: Some(tool.clone()),
-                host_tools: None,
-                child_models: None,
-                configured_sources: None,
+                agent: ash_agent::Agent::from_config(
+                    ash_agent::AgentConfig::new(ModelId::new(ROUTE), None, None),
+                    vec![tool.clone()],
+                ),
                 context_window: ash_agent::DEFAULT_MAX_CONTEXT_TOKENS,
                 limits: Limits {
                     models: Arc::new(Semaphore::new(1)),

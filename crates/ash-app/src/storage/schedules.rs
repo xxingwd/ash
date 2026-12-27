@@ -77,12 +77,6 @@ fn require_bot(c: &Connection, bot: SessionId) -> Result<()> {
     Ok(())
 }
 
-fn next_occurrence(schedule: &BotSchedule, now: i64) -> (i64, i64) {
-    let interval = schedule.config.interval_ms();
-    let latest = now - (now - schedule.next_at) % interval;
-    (latest, latest + interval)
-}
-
 pub(super) fn destination(
     c: &Connection,
     flags: &LiveControl,
@@ -117,10 +111,12 @@ pub(super) fn advance(
     let Some(branch) = destination(tx, flags, value.bot_id)? else {
         return Ok(None);
     };
-    let (due, next) = next_occurrence(value, now);
+    let (due, next) = value.config.trigger.occurrence(value.next_at, now)?;
     let changed = tx
         .execute(
-            "UPDATE bot_schedules SET next_at=?2 WHERE id=?1 AND next_at=?3 AND revision=?4
+            "UPDATE bot_schedules SET next_at=COALESCE(?2,next_at),
+          config=CASE WHEN ?2 IS NULL THEN json_set(config,'$.enabled',json('false')) ELSE config END,
+          revision=revision+(?2 IS NULL) WHERE id=?1 AND next_at=?3 AND revision=?4
          AND json_extract(config,'$.enabled')=1 AND NOT EXISTS (
              SELECT 1 FROM bot_schedule_runs r WHERE r.schedule_id=?1 AND r.finished_at IS NULL)",
             params![
@@ -284,7 +280,7 @@ impl Store {
             let tx = c.transaction().map_err(db)?;
             let staged = (|| {
             require_bot(&tx, bot)?;
-            let value = BotSchedule { id: Uuid::new_v4(), bot_id: bot, revision: 1, next_at: now_ms() + config.interval_ms(), config, last_run: None, running_at: None };
+            let value = BotSchedule { id: Uuid::new_v4(), bot_id: bot, revision: 1, next_at: config.trigger.first(now_ms())?, config, last_run: None, running_at: None };
             tx.execute("INSERT INTO bot_schedules(id,bot_id,config,next_at,revision) VALUES(?1,?2,?3,?4,1)",
                 params![value.id.to_string(), bot.to_string(), encode(&value.config)?, value.next_at]).map_err(db)?;
             Ok(value)
@@ -315,30 +311,31 @@ impl Store {
             let tx = c.transaction().map_err(db)?;
             let staged = (|| {
                 let mut value = check_revision(&tx, bot, id, revision)?;
-                if !script_confirmed && matches!(config.action, ScheduleAction::Script { .. }) {
+                if !script_confirmed && matches!(config.action, ScheduleAction::Code { .. }) {
                     let disabling_only = value.config.enabled
                         && !config.enabled
                         && value.config.action == config.action
-                        && value.config.interval_seconds == config.interval_seconds
+                        && value.config.trigger == config.trigger
                         && value.config.name == config.name;
                     if !disabling_only {
                         return Err(AppError::Forbidden.into());
                     }
                 }
-                if value.config.interval_seconds != config.interval_seconds
+                if value.config.trigger != config.trigger
                     || (!value.config.enabled && config.enabled)
                 {
-                    value.next_at = now_ms() + config.interval_ms();
+                    value.next_at = config.trigger.first(now_ms())?;
                 }
+                let reset_state = value.config.action != config.action;
                 value.config = config;
                 value.revision += 1;
                 tx.execute(
-                    "UPDATE bot_schedules SET config=?2,next_at=?3,revision=?4 WHERE id=?1",
+                    "UPDATE bot_schedules SET config=?2,next_at=?3,revision=?4,code_state=CASE WHEN ?5 THEN '{}' ELSE code_state END WHERE id=?1",
                     params![
                         id.to_string(),
                         encode(&value.config)?,
                         value.next_at,
-                        integer(value.revision)?
+                        integer(value.revision)?,reset_state
                     ],
                 )
                 .map_err(db)?;

@@ -28,6 +28,13 @@ use tokio::{
     task::JoinHandle,
 };
 
+/// Options applied atomically when creating an ordinary root session.
+#[derive(Default)]
+pub struct SessionOptions {
+    pub git_branch: crate::GitBranch,
+    pub child_model: Option<String>,
+}
+
 pub struct App {
     pub(crate) terminals: Arc<crate::terminal::Terminals>,
     instance_id: uuid::Uuid,
@@ -67,7 +74,6 @@ impl App {
         catalog: Catalog,
         harness: Harness,
         model: crate::runtime::dispatch::RuntimeModel,
-        schedule_bash: Option<PathBuf>,
     ) -> Self {
         let config = Arc::new(config);
         let (sender, receiver) = mpsc::channel(128);
@@ -81,8 +87,7 @@ impl App {
         ));
         let catalog = Arc::new(parking_lot::RwLock::new(catalog));
         let model_route = model.route.clone();
-        let mut runtime = Runtime::new(store.clone(), resources.clone(), catalog.clone(), model);
-        runtime.bot_schedules.bash = schedule_bash;
+        let runtime = Runtime::new(store.clone(), resources.clone(), catalog.clone(), model);
         let executor = Handle::current();
         let task = executor.spawn(runtime.run(receiver, controls));
         Self {
@@ -162,12 +167,36 @@ impl App {
         item_id: ItemId,
         input: Input,
     ) -> Result<BranchId> {
-        self.create_root(crate::storage::session_access::RootRequest {
+        self.start_session_with_options(
             id,
-            project: project_id,
-            config: self.root_config(model)?,
-            first: Some((item_id, input)),
-        })
+            project_id,
+            model,
+            item_id,
+            input,
+            SessionOptions::default(),
+        )
+        .await
+    }
+
+    pub async fn start_session_with_options(
+        &self,
+        id: SessionId,
+        project_id: ProjectId,
+        model: String,
+        item_id: ItemId,
+        input: Input,
+        options: SessionOptions,
+    ) -> Result<BranchId> {
+        self.create_root(
+            crate::storage::session_access::RootRequest {
+                id,
+                project: project_id,
+                config: self.root_config(model)?,
+                child_model: options.child_model,
+                first: Some((item_id, input)),
+            },
+            options.git_branch,
+        )
         .await
         .map(|scope| scope.branch_id)
     }
@@ -186,12 +215,16 @@ impl App {
             .profile
             .map(ash_agent::Profile::validate_configuration)
             .transpose()?;
-        self.create_root(crate::storage::session_access::RootRequest {
-            id,
-            project: project_id,
-            config,
-            first: None,
-        })
+        self.create_root(
+            crate::storage::session_access::RootRequest {
+                id,
+                project: project_id,
+                config,
+                child_model: None,
+                first: None,
+            },
+            crate::GitBranch::default(),
+        )
         .await
         .map(drop)
     }
@@ -243,14 +276,18 @@ impl App {
             .resume_root(root_id, self.model_route.clone())
             .await?;
         for scope in scopes {
-            crate::harness::on_idle(
-                &self.resources.plugins,
+            let decision = self.resources.host.decide_idle(
                 &self.store,
                 scope,
                 crate::plugin::IdleReason::Resumed,
                 0,
-            )
-            .await?;
+                None,
+            );
+            tokio::select! {
+                biased;
+                _ = self.store.shutdown.cancelled() => return Err(AppError::StorageUnavailable.into()),
+                result = decision => result?,
+            }
         }
         Ok(())
     }
@@ -275,8 +312,32 @@ impl App {
         self.store
             .set_session_model(
                 session_id,
-                ash_core::ModelId::new(model),
+                crate::storage::catalog::ModelChange::Main(ash_core::ModelId::new(model)),
                 expected_revision,
+                self.model_route.clone(),
+                permit,
+            )
+            .await
+    }
+
+    /// Override the model used for new agents of this root only.
+    pub async fn set_child_model(
+        &self,
+        session_id: SessionId,
+        model: Option<String>,
+        expected_revision: u64,
+    ) -> Result<()> {
+        self.ensure_open()?;
+        if let Some(value) = &model {
+            self.validate_model(value)?;
+        }
+        let permit = self.write_budget(model.as_ref().map_or(0, String::len))?;
+        self.store
+            .set_session_model(
+                session_id,
+                crate::storage::catalog::ModelChange::Child(model),
+                expected_revision,
+                self.model_route.clone(),
                 permit,
             )
             .await
@@ -326,7 +387,7 @@ impl App {
     }
     pub async fn reload_skills(&self) -> Result<()> {
         self.ensure_open()?;
-        self.resources.refresh_skills();
+        self.resources.refresh(crate::plugin::Refresh::Skills);
         Ok(())
     }
     /// Read the authoritative ordinary and optional child defaults.

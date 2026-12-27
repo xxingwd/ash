@@ -1,4 +1,4 @@
-# Session 工作区引用（已有 Project 首版）
+# Session 工作区与 Git 分支
 
 同一协作树可在不同已注册项目目录执行。产品归属、协作控制域与执行资源分别表达：
 
@@ -6,13 +6,19 @@
 | --- | --- | --- |
 | `Session.project_id` | Session／Store | 产品列表、项目快照、订阅与导航归属 |
 | `parent_id`／`root_id` | Session／Runtime | 直属关系权限、Stop／Resume／删除范围 |
-| `session_workspaces.project_id` | Store，schema 24 | 创建时固定的执行资源引用 |
-| `Project.directory` | 被引用 Project | 唯一持久目录真值，注册时 canonicalize |
+| `session_workspaces.project_id` | Store | 创建时固定的执行资源引用 |
+| `Project.directory` | 被引用 Project | 默认执行目录，注册时 canonicalize |
+| `session_workspaces.git_branch` 和 `worktree` | Store，schema 59 | 可选的新分支名和独立工作树绝对路径 |
 | Environment／工具目录 | 执行准备快照 | 模型环境投影和具体能力使用的位置 |
 
-不靠修改 Session.project_id 实现跨目录，不允许跨产品归属的父子关系，也没有新增目录注册表或
-持久 cwd 副本。Bot 自有工作位置和其它已有 Project 都使用相同引用。Git 受管资源、仓库身份／
-提交验证、资源租约及自动清理**未实现**，不能把已有目录引用当成受管 worktree 所有权。
+## Git 工作树
+
+Web 新建项目会话和 Bot 的 `create_project_agent` 均默认使用项目目录，允许非 Git 项目。选择「新建分支」或传入 `git_branch: {"kind":"new","name":"feat/example"}` 时，项目必须是已有提交的 Git 工作树根目录。插件从当前 HEAD 新建分支，签出到 `<数据目录>/worktrees/<创建会话 ID>`。原目录不切分支，也不会把暂存区、未提交或未跟踪文件带入新工作树。
+
+- 宿主在执行 Git 前检查项目权限，在会话提交时重新检查。Git 操作在 SQLite 写事务外完成。复用同一创建身份和参数会返回已接纳的结果，改用其他分支会冲突。
+- 执行前校验工作树根目录、与项目共享的 Git 公共目录及当前分支。工作树缺失、已切换分支或插件未启用都会阻止执行。允许分支上的提交继续前进。
+- 复制会话和使用同一项目资源的子 Agent 共享工作树及未提交改动。要并行隔离修改，请新建会话并选择另一新分支。
+- 删除会话只释放数据库引用。创建期间若 Git 已成功而进程中断或数据库提交失败，也可能遗留分支和工作树。可在项目中用 `git worktree list` 核对，确认没有会话引用并保存改动后再手动处理。
 
 ## 同项目假设盘点（D03）
 
@@ -33,33 +39,21 @@ schema24 首版不更改前端归属；schema25／RPC13 的 Bot 管理与导航�
 ## 可信 Rust API
 
 ```rust,no_run
-use ash_agent::AgentConfig;
-use ash_app::{App, CreateAgent, OperationId};
-use ash_core::{ItemId, ProjectId, SessionId};
+use ash_app::{App, GitBranch, SessionOptions};
+use ash_core::{AshError, ProjectId, SessionId};
 
-async fn bind(
-    app: &App,
-    owner_project: ProjectId,
-    resource_project: ProjectId,
-    config: AgentConfig,
-    source: ItemId,
-    child_task: CreateAgent,
-) -> Result<(), ash_core::AshError> {
-    let root = SessionId::new();
-    app.create_session_in_workspace(root, owner_project, config, resource_project).await?;
-    let branch = app.session(root).await?.session.selected_branch_id;
-    app.followup(branch, source, "Accepted task for this root".into(), None).await?;
-    let host = app.collaboration(root, source).await?;
-    let child = host.create_in_workspace(OperationId::new(), child_task, resource_project).await?;
-    let workspace = app.workspace(child.agent_id).await?;
-    assert_eq!(workspace.id, resource_project);
+async fn bind(app: &App, project: ProjectId) -> Result<(), AshError> {
+    let id = SessionId::new();
+    let branch = GitBranch::New { name: "feat/example".into() };
+    let options = SessionOptions { git_branch: branch, child_model: None };
+    app.create_session_with_options(id, project, None, options).await?;
+    let workspace = app.workspace(id).await?;
+    assert_eq!(workspace.id, project);
     Ok(())
 }
 ```
 
-以上片段说明类型和调用关系；source 是通过 App 实际接受的输入，不凭一个已知 ID 推导授权。
-`App::workspace(session)` 返回固定引用的 Project 元数据，不做文件 IO，也不
-授予执行资格，目录失效时仍可用于诊断。持有 App 是可信边界，非 RPC 宿主身份参数。
+`App::workspace(session)` 保留资源项目 ID，返回会话实际绑定的目录。读取元数据无需文件 IO，不授予执行资格，目录失效时仍可用于诊断。
 
 - 原 `create_session`／`create_session_with_config` 根会话默认使用归属 Project，默认行为不变。
 - 模型 `spawn_agent` 和可信 `Collaboration::create` 省略资源时，复制父已绑定引用；不是动态
@@ -70,7 +64,6 @@ async fn bind(
 - 新根／子创建、Branch／首输入／Bot 原请求关联、绑定和宿主操作收据各在原创建事务中完成。
   失败不留下半个 Session／绑定／操作收据；显式资源进入完整操作指纹，换资源重试为 Conflict。
 - 绑定没有动态 setter。父或 Project 的名称／归档变化不改子执行位置；产品目录目前没有更新接口。
-  如果以后开放可变目录或受管 Git 绑定，须另外定义资源版本与迁移，不能从“引用”推导热切换。
 
 ## 重试与文件预检
 
@@ -94,10 +87,9 @@ async fn bind(
 
 ## 同一解析环境
 
-Runtime 准入时通过 `Store::workspace(session)` 取得固定资源。普通会话和本地 Bot 由 Harness 在同一
-阻塞任务中用 `workspace::validate_directory` 复验目录，并在该目录装配文件／搜索／Shell 工具和
-PromptContext。Instructions、Skills、MCP 都接收 Runner 同一 `PrepareContext.working_directory`；
-模型 Environment 也由同一 PromptContext 生成。外部 Bot 会话保留资源引用，但不读取该目录或装入本地能力。
+Runtime 通过 `Store::execution_workspace` 取得绑定目录和角色。普通会话和获准的子会话在认领输入后构建
+`PromptContext`。Workspace 和 Terminal 插件使用它解析出的目录装配文件、搜索和命令工具。
+Instructions、Skills、MCP 和模型 Environment 使用同一目录。Bot 根会话仅装配协作工具，不读取工作区。
 自定义 Harness 的显式工具若自行捕获另一位置，属于宿主提供的差异，不能宣称由 App 自动重写。
 
 活动执行持有本次绑定与目录，不因另一个会话选择资源而漂移；资源内容可按原准备边界刷新。
@@ -109,7 +101,7 @@ read权限要求；non-Unix使用same-file原生句柄，本轮未验证其平�
 
 身份读取与进程按路径启动不是文件系统事务，不宣称解决并发替换的原子绑定，也不让活动执行
 自动切换到另一个目录。此缓存不是沙箱或持久恢复依据。AGENTS发现范围、Skills刷新边界与
-整批旧工具阻止行为保留；Git受管资源及其仓库代际仍待对应功能实现与验收。
+整批旧工具阻止行为保留。Git 检查只覆盖当次执行准备，不锁定后续文件操作。
 
 ## Copy、观察与释放
 
@@ -120,18 +112,14 @@ Copy 在原复制事务内复制工作区引用到独立根，不复制子树、
 - A 树的子在 B 目录执行，仍出现在 A 的项目快照、root 会话订阅及导航树中，不出现在 B 的列表。
 - Stop／删除 A 根只处理 A 控制域，不停止或删除 B 产品下无关 Session。
 - 删除 Session 级联释放其工作区 SQL 引用；不删除已有 Project、用户文件、未提交改动或 worktree。
-- 项目归档不是目录删除；尚无自动创建或回收受管 Git 资源的路径。
+- 归档项目保留目录，工作树由用户手动回收。
 - 删除 Bot 时保留工作区目录和文件。
 
-Web 文件侧栏仍以产品归属 Project 为范围，未新增跨目录文件树。RPC v13 的 Session DTO
-以 workspace_id 明确执行资源；模型的 list_workspaces/query_workspace_agents 查询有界元数据，
-不授予跨根控制。Bot 的额外项目在管理页选择，普通 Session 仍无任意资源重绑定入口。
-可信调用方可用 App::workspace 和已确认 Environment 核对实际位置；订阅 Scope 形状不变。
-Bot 内部 owner 通过会话视图元数据恢复导航，不偷偷混入业务 Project 列表。
+Web 从会话摘要的 `worktree` 读取独立工作树的分支和目录，文件树和 Git 面板使用该目录。会话列表和导航仍按产品项目归属组织。执行资源引用不扩大 Bot 的项目授权或会话控制范围。
 
 ## 历史验证范围
 
-当前版本直接使用[新数据目录](../MIGRATING.md)。
+数据库版本及启动升级流程见[迁移说明](../MIGRATING.md)。
 
 公开回归 `tests/workspaces.rs` 现 **12 项**，覆盖归属／权限／订阅隔离、双位置并行真实工具／规则／Skills、
 Copy／重开、接纳幂等、目录缺失、Stop／删除，以及占满阻塞线程池时的查询响应。后续新增：
@@ -157,4 +145,4 @@ PID／token／工具输出，证明同目录旧／新连接复用、跨目录隔
 以上共 **17 项公开回归**，独立复核门闩与 drain 证据后通过。离线迁移与真实 App 升级链另有
 原回归；正常关闭后的重开不是新的 kill/crash 故障注入。ENV-12 在已有 Project 范围完成验收，
 不宣称 Git 资源恢复／版本／释放、任意刷新竞争、浏览器交互、其它平台或真实 Provider 已验证。
-受管 Git 工作区及 Workflow／Git 流程仍暂缓，见[功能路线图](../ROADMAP.md)。
+工作树回收及后续 Git 流程，见[功能路线图](../ROADMAP.md)。

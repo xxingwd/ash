@@ -1,0 +1,18 @@
+[package]
+name = "ash-project-management"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ash-app.workspace = true
+ash-core.workspace = true
+async-trait.workspace = true
+schemars.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+ash-worktree = { path = "../ash-worktree" }
+futures.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio.workspace = true

@@ -515,8 +515,8 @@ function BotEditor(props: { manager: Manager }) {
   const disabled = () => manager.blocked() || manager.frozen();
   const modelOptions = createMemo(() => {
     const models = manager.models();
-    const model = models?.choices.find(({ id }) => id === models.current);
-    const options = model ? [{ value: model.id, label: `${model.name} · ${model.provider}` }] : [];
+    const options =
+      models?.choices.map((model) => ({ value: model.id, label: `${model.name} · ${model.provider}` })) ?? [];
     const bound = config().model;
     if (bound && !options.some(({ value }) => value === bound))
       options.unshift({ value: bound, label: bound });

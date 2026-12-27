@@ -4,28 +4,28 @@ import { loadRun, loadSchedules, saveSchedule, type Schedule, type ScheduleConfi
 
 afterEach(() => vi.unstubAllGlobals());
 
-const script: ScheduleConfig = {
+const code: ScheduleConfig = {
   name: 'fixture',
   enabled: true,
-  interval_seconds: 60,
-  action: { kind: 'script', script: 'fixture only', notify: 'followup', timeout_seconds: 5 },
+  trigger: { kind: 'interval', seconds: 60 },
+  action: { kind: 'code', code: 'text("fixture only")', timeout_seconds: 5 },
 };
 const existing: Schedule = {
   id: 'task/one',
   bot_id: 'bot/one',
-  config: script,
+  config: code,
   revision: 8,
   next_at: 100,
   running_at: null,
   last_run: null,
 };
 
-it('does not imply script confirmation and surfaces revision conflicts without retrying', async () => {
+it('does not imply code confirmation and surfaces revision conflicts without retrying', async () => {
   const fetcher = vi.fn().mockResolvedValue(new Response('{"error":"stale revision"}', { status: 409 }));
   vi.stubGlobal('fetch', fetcher);
   const signal = new AbortController().signal;
   await expect(
-    saveSchedule('bot/one', { ...script, enabled: false }, existing, false, signal),
+    saveSchedule('bot/one', { ...code, enabled: false }, existing, false, signal),
   ).rejects.toMatchObject({
     status: 409,
     message: 'stale revision',
@@ -35,7 +35,7 @@ it('does not imply script confirmation and surfaces revision conflicts without r
   expect(url).toBe('/api/bots/bot%2Fone/schedules/task%2Fone');
   expect(init.method).toBe('PUT');
   expect(init.headers).not.toHaveProperty('X-Ash-Confirm-Script');
-  expect(JSON.parse(init.body)).toEqual({ config: { ...script, enabled: false }, expected_revision: 8 });
+  expect(JSON.parse(init.body)).toEqual({ config: { ...code, enabled: false }, expected_revision: 8 });
 });
 
 it('forwards each resource lifetime abort signal for lists and occurrence details', async () => {

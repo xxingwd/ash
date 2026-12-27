@@ -91,7 +91,7 @@ async fn main() -> anyhow::Result<()> {
             ..Default::default()
         },
         Arc::new(models),
-        Harness::custom(vec![inspect, summarize], vec![]),
+        Harness::new().with_tools(vec![inspect, summarize]),
     )
     .await?;
     let project = app

@@ -306,6 +306,10 @@ impl ModelClient for TreeModel {
                 self.start.add_permits(1);
                 Ok(Box::pin(stream::pending()))
             }
+            "Child execution was cancelled." => Ok(Box::pin(stream::iter([
+                Ok(ModelEvent::Text("noted".into())),
+                Ok(ModelEvent::Stop(StopReason::EndTurn)),
+            ]))),
             "queued at root" | "inherited next" | "granted next" => {
                 self.resumed.fetch_add(1, Ordering::SeqCst);
                 Ok(Box::pin(stream::iter([
@@ -476,5 +480,143 @@ async fn bot_tree_pauses_every_member_and_resumes_only_current_workspace_grants(
             .total,
         0
     );
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn bot_routes_main_and_child_independently_and_keeps_overrides_on_restart() {
+    use super::super::collaboration::{ChildRequest, ChildSource};
+    use crate::{AppConfig, Models};
+
+    let dir = tempfile::tempdir().unwrap();
+    let client = || {
+        Arc::new(TreeModel {
+            start: Semaphore::new(0),
+            resumed: AtomicUsize::new(0),
+        })
+    };
+    let first = client();
+    let second = client();
+    let models = Arc::new(Models::from_config(serde_json::from_value(serde_json::json!({
+        "providers":{"fixture":{"models":{"a":{"protocol":"openai"},"b":{"protocol":"openai"}}}}
+    })).unwrap()).unwrap()
+        .with_client("fixture/a", first.clone()).unwrap()
+        .with_client("fixture/b", second.clone()).unwrap());
+    let config = AppConfig {
+        data_dir: dir.path().to_owned(),
+        model: Some("fixture/a".into()),
+        ..Default::default()
+    };
+    let app = App::open(config.clone(), models.clone()).await.unwrap();
+    let req = request(true, vec![]);
+    let bot = app.create_bot(req.clone()).await.unwrap();
+    let scope = session_access::scope(&bot.session.session);
+    let rev = bot.session.session.revision;
+    assert!(matches!(
+        app.set_model(req.id, "fixture/missing".into(), rev).await,
+        Err(AshError::App(AppError::Forbidden))
+    ));
+    app.set_model(req.id, "fixture/b".into(), rev)
+        .await
+        .unwrap();
+    assert!(matches!(
+        app.set_child_model(req.id, Some("fixture/a".into()), rev)
+            .await,
+        Err(AshError::App(AppError::Conflict))
+    ));
+    app.set_child_default_model(Some("fixture/b".into()))
+        .await
+        .unwrap();
+    app.set_child_model(req.id, Some("fixture/a".into()), rev + 1)
+        .await
+        .unwrap();
+    app.shutdown().await.unwrap();
+
+    let app = App::open(config, models).await.unwrap();
+    let saved = app.bot(req.id).await.unwrap();
+    assert_eq!(saved.configuration.model.as_deref(), Some("fixture/b"));
+    assert_eq!(saved.session.child_model.as_deref(), Some("fixture/a"));
+    assert_eq!(
+        app.model_defaults().await.unwrap().child_model.as_deref(),
+        Some("fixture/b")
+    );
+    let source = ChildSource {
+        scope,
+        item: ItemId::new(),
+    };
+    app.send(
+        scope.branch_id,
+        source.item,
+        Input::user("root source"),
+        InputMode::Followup,
+    )
+    .await
+    .unwrap();
+    tree_started(&second, 1).await;
+    let child = app
+        .create_child(ChildRequest {
+            source,
+            child: SessionId::new(),
+            input_item: ItemId::new(),
+            name: "Reviewer".into(),
+            input: Input::user("inherited child"),
+            workspace: None,
+        })
+        .await
+        .unwrap()
+        .scope
+        .session_id;
+    tree_started(&first, 1).await;
+    let running = app.read_session(child).await.unwrap();
+    assert!(matches!(
+        app.set_model(child, "fixture/b".into(), running.session.revision)
+            .await,
+        Err(AshError::App(AppError::Busy))
+    ));
+    app.stop(req.id).await.unwrap();
+    let idle = app.read_session(child).await.unwrap();
+    app.set_model(child, "fixture/b".into(), idle.session.revision)
+        .await
+        .unwrap();
+    assert_eq!(
+        app.read_session(child)
+            .await
+            .unwrap()
+            .session
+            .config
+            .model
+            .as_str(),
+        "fixture/b"
+    );
+    let parent = app.bot(req.id).await.unwrap();
+    assert_eq!(parent.session.queued, 1);
+    assert_eq!(parent.session.child_model.as_deref(), Some("fixture/a"));
+    app.set_child_model(req.id, None, parent.session.session.revision)
+        .await
+        .unwrap();
+    let parent = app.bot(req.id).await.unwrap();
+    assert_eq!(parent.session.child_model, None);
+    assert_eq!(parent.session.queued, 1);
+    let mut edit = parent.configuration;
+    edit.model = None;
+    edit.enabled = true;
+    let updated = app
+        .update_bot(req.id, edit, parent.session.session.revision)
+        .await
+        .unwrap();
+    assert_eq!(updated.session.session.config.model.as_str(), "fixture/a");
+    tree_drained(&app, req.id).await;
+    app.set_default_model("fixture/b".into()).await.unwrap();
+    app.send(
+        scope.branch_id,
+        ItemId::new(),
+        Input::user("queued at root"),
+        InputMode::Followup,
+    )
+    .await
+    .unwrap();
+    tree_drained(&app, req.id).await;
+    assert_eq!(second.resumed.load(Ordering::SeqCst), 1);
+    assert_eq!(app.bot(req.id).await.unwrap().configuration.model, None);
     app.shutdown().await.unwrap();
 }

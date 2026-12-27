@@ -1,6 +1,4 @@
-use crate::{
-    runtime::dispatch::RuntimeModel, storage::Store, App, AppConfig, Harness, HostTools, Models,
-};
+use crate::{runtime::dispatch::RuntimeModel, storage::Store, App, AppConfig, Harness, Models};
 use ash_core::AshError;
 use std::sync::Arc;
 
@@ -28,51 +26,16 @@ impl App {
         models: Arc<Models>,
         mut harness: Harness,
     ) -> Result<Self, AshError> {
-        let bash = crate::schedules::bash_path()?;
         let store = Store::open_item(config.data_dir.clone()).await?;
         let catalog = Self::select_model(&store, &config, models).await?;
         let route: Arc<str> = catalog.selected.as_str().into();
-        harness.setup(&store, &config).await?;
-        let recovered = match store.initialize_host(route.clone()).await {
-            Ok(scopes) => scopes,
-            Err(error) => {
-                let _ = crate::plugin::shutdown(&harness.plugins).await;
-                return Err(error);
-            }
-        };
-        for scope in recovered {
-            if let Err(error) = crate::harness::on_idle(
-                &harness.plugins,
-                &store,
-                scope,
-                crate::plugin::IdleReason::Recovered,
-                0,
-            )
-            .await
-            {
-                let _ = crate::plugin::shutdown(&harness.plugins).await;
-                return Err(error);
-            }
-        }
+        harness.initialize(&store, &config, route.clone()).await?;
         let model = RuntimeModel {
             route,
             #[cfg(any(test, feature = "session-test-fixture"))]
             injected: None,
-            tool: None,
-            tools: if harness.builtins {
-                HostTools::default().with_collaboration()
-            } else {
-                HostTools::default()
-            },
         };
-        Ok(Self::start(
-            store,
-            config,
-            catalog,
-            harness,
-            model,
-            Some(bash),
-        ))
+        Ok(Self::start(store, config, catalog, harness, model))
     }
 }
 
@@ -185,26 +148,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn item_host_upgrades_existing_projects_before_loading_the_catalog() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ash.sqlite3");
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(include_str!("storage/migrations/054.sql"))
+            .unwrap();
+        db.pragma_update(None, "user_version", 54).unwrap();
+        let project = ash_core::ProjectId::new();
+        db.execute(
+            "INSERT INTO projects(id,directory) VALUES(?1,?2)",
+            rusqlite::params![project.to_string(), dir.path().to_str().unwrap()],
+        )
+        .unwrap();
+        drop(db);
+
+        let app = start(dir.path().to_owned()).await.unwrap();
+        assert_eq!(
+            app.listed_project(project).await.unwrap().directory,
+            dir.path()
+        );
+        app.shutdown().await.unwrap();
+        let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        verify_layout(&db).unwrap();
+    }
+
+    #[tokio::test]
     async fn refuses_incompatible_databases_before_recovery_without_rewriting_them() {
-        for version in [
-            0,
-            13,
-            47,
-            48,
-            49,
-            50,
-            51,
-            52,
-            53,
-            crate::SCHEMA_VERSION,
-            crate::SCHEMA_VERSION + 1,
-        ] {
+        use crate::storage::database::migrations::BASE;
+        for version in [0, 13, BASE - 1, crate::SCHEMA_VERSION + 1]
+            .into_iter()
+            .chain(BASE..=crate::SCHEMA_VERSION)
+        {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("ash.sqlite3");
             let db = Connection::open(&path).unwrap();
             crate::storage::database::initialize(&db).unwrap();
             db.pragma_update(None, "user_version", version).unwrap();
-            if version == crate::SCHEMA_VERSION {
+            if (BASE..=crate::SCHEMA_VERSION).contains(&version) {
                 db.execute("DROP TRIGGER sessions_no_reuse", []).unwrap();
             }
             drop(db);
@@ -212,7 +193,7 @@ mod tests {
             let error = start(dir.path().to_owned()).await.err().unwrap();
             let reason = match version {
                 0 => "unversioned".to_owned(),
-                crate::SCHEMA_VERSION => "layout".to_owned(),
+                BASE..=crate::SCHEMA_VERSION => "layout".to_owned(),
                 _ => format!("unsupported database schema {version}"),
             };
             assert!(error.to_string().contains(&reason), "{error}");
@@ -223,7 +204,7 @@ mod tests {
 
     #[tokio::test]
     async fn item_host_runs_a_due_bot_script_and_records_its_output() {
-        use crate::{ScheduleAction, ScheduleConfig, ScheduleNotification, ScheduleRunStatus};
+        use crate::{ScheduleAction, ScheduleConfig, ScheduleRunStatus, ScheduleTrigger};
         use std::time::Duration;
 
         let dir = tempfile::tempdir().unwrap();
@@ -258,11 +239,10 @@ mod tests {
                     ScheduleConfig {
                         name: format!("test script {n}"),
                         enabled: true,
-                        interval_seconds: 3600,
-                        action: ScheduleAction::Script {
-                            script: "sleep 0.1; printf 'fixture output'".into(),
-                            notify: ScheduleNotification::None,
-                            timeout_seconds: Some(5),
+                        trigger: ScheduleTrigger::Interval { seconds: 3600 },
+                        action: ScheduleAction::Code {
+                            code: r#"text((await tools.exec_command({cmd: "sleep 0.1; printf 'fixture output'"})).output)"#.into(),
+                            timeout_seconds: 5,
                         },
                     },
                 )
@@ -368,7 +348,7 @@ mod tests {
                 ..Default::default()
             },
             models,
-            Harness::custom(vec![], vec![]),
+            Harness::new(),
         )
         .await
         .unwrap();

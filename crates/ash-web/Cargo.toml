@@ -34,6 +34,7 @@ tracing.workspace = true
 yawc = { version = "0.5", default-features = false, features = ["axum"] }
 
 [dev-dependencies]
+ash-worktree.workspace = true
 flate2 = "1"
 ash-app = { workspace = true, features = ["session-test-fixture"] }
 insta.workspace = true

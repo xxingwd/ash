@@ -93,6 +93,7 @@ pub(crate) use compaction::{
 
 /// An ordered owner seeded from a durable cut with no live outputs or reservations.
 pub(crate) struct SessionOwner {
+    pub(crate) plugin_states: crate::plugin::SessionStates,
     pub(crate) script_store: ash_agent::engine::ScriptStore,
     pub(super) publication: SessionPublication,
     run: ExecutionState,
@@ -103,6 +104,8 @@ pub(crate) struct SessionOwner {
 // discarded together after a successful close, including on cancellation.
 #[derive(Default)]
 struct ExecutionState {
+    received_additional_input: bool,
+    idle_attempt: Option<u8>,
     scripts: std::collections::HashSet<ItemId>,
     started: Option<std::time::Instant>,
     confirmed_reply: Option<String>,
@@ -139,6 +142,15 @@ pub(crate) struct ClaimedInput {
     pub id: ItemId,
     pub position: Position,
     pub mode: InputMode,
+}
+
+impl ClaimedInput {
+    pub(crate) fn attempt(&self) -> u8 {
+        match self.source {
+            InputSource::Plugin { attempt } => attempt,
+            _ => 0,
+        }
+    }
 }
 
 pub(crate) use crate::session_publication::ExecutionOutcome;
@@ -208,6 +220,12 @@ pub(super) fn watch(
         .with_summary(summary)?)
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum ReportKind {
+    Child { stopping: bool },
+    Project { input: ItemId },
+}
+
 impl SessionOwner {
     /// Cold load on the writer. Do not replace a live owner to refresh its queue.
     #[cfg(test)]
@@ -246,6 +264,7 @@ impl SessionOwner {
         }
         Ok(Self {
             publication,
+            plugin_states: Default::default(),
             script_store: Default::default(),
             run: ExecutionState::default(),
             text_summaries,
@@ -279,6 +298,13 @@ impl SessionOwner {
                 ExecutionOutcome::Interrupted,
                 None,
             )?;
+            super::PendingIdle {
+                scope,
+                execution,
+                reason: crate::plugin::IdleReason::Recovered,
+                attempt: 0,
+            }
+            .save(tx)?;
             if let Some(parent) = report_to {
                 let report = AgentFinished {
                     session_id: scope.session_id,
@@ -485,6 +511,10 @@ impl SessionOwner {
         Ok((execution, claim, input))
     }
 
+    pub(crate) fn track_idle(&mut self, attempt: u8) {
+        self.run.idle_attempt = Some(attempt);
+    }
+
     pub(crate) fn start_execution(
         &mut self,
         c: &mut Connection,
@@ -606,14 +636,14 @@ impl SessionOwner {
             .map(drop)
     }
 
-    pub(crate) fn finish_reported(
+    pub(super) fn finish_reported(
         &mut self,
         c: &mut Connection,
         execution: ExecutionId,
         outcome: ExecutionOutcome,
         usage: Usage,
         provider_bound: bool,
-        parent: Option<(&mut SessionOwner, bool)>,
+        parent: Option<(&mut SessionOwner, ReportKind)>,
     ) -> Result<bool> {
         self.finish_inner(c, execution, outcome, Some(usage), provider_bound, parent)
     }
@@ -625,7 +655,7 @@ impl SessionOwner {
         outcome: ExecutionOutcome,
         usage: Option<Usage>,
         provider_bound: bool,
-        parent: Option<(&mut SessionOwner, bool)>,
+        parent: Option<(&mut SessionOwner, ReportKind)>,
     ) -> Result<bool> {
         self.check_execution(execution)?;
         if self.has_live_compaction() {
@@ -652,6 +682,19 @@ impl SessionOwner {
         let elapsed_ms = self.execution_elapsed_ms()?;
         let settled = write_session(c, &mut self.publication, |tx, scope| {
             let commit = finish(tx, scope, execution, drafts, outcome, elapsed_ms)?;
+            if let Some(attempt) = self
+                .run
+                .idle_attempt
+                .filter(|_| outcome != ExecutionOutcome::Cancelled)
+            {
+                super::PendingIdle {
+                    scope,
+                    execution,
+                    reason: crate::plugin::IdleReason::Finished(outcome),
+                    attempt,
+                }
+                .save(tx)?;
+            }
             if provider_bound {
                 // Record the private boundary, not the provider's opaque bytes.
                 tx.execute("UPDATE branches SET provider_floor=COALESCE(provider_floor, head_position) WHERE session_id=?1 AND id=?2",
@@ -665,13 +708,26 @@ impl SessionOwner {
             let publication = summary::decorate(tx, scope, commit, summaries, None, false)?;
             let report = parent
                 .as_ref()
-                .map(|(owner, stopping)| {
+                .map(|(owner, kind)| {
                     let report = AgentFinished {
                         session_id: scope.session_id,
                         execution_id: execution,
                         result: outcome,
                     };
-                    owner.stage_report(tx, report, self.run.confirmed_reply.as_deref(), *stopping)
+                    let reply = self.run.confirmed_reply.as_deref();
+                    match *kind {
+                        ReportKind::Child { stopping } => {
+                            owner.stage_report(tx, report, reply, stopping)
+                        }
+                        ReportKind::Project { input } => {
+                            let reply = if self.run.received_additional_input {
+                                None
+                            } else {
+                                reply
+                            };
+                            owner.stage_project_report(tx, report, input, reply)
+                        }
+                    }
                 })
                 .transpose()?;
             Ok(WriteDecision::Commit {
@@ -1186,6 +1242,7 @@ impl SessionOwner {
                 )?,
             })
         })?;
+        self.run.received_additional_input = true;
         self.run.inbox = Inbox::Open;
         Ok(())
     }
@@ -2034,6 +2091,10 @@ fn start<T>(
         position: branch.next_position,
         mode: entry.mode,
     };
+    if matches!(entry.source, InputSource::Agent { .. }) {
+        tx.execute("UPDATE project_reports SET execution_id=?1 WHERE input_id=?2 AND agent_id=?3 AND execution_id IS NULL",
+            params![execution.0.to_string(),item.to_string(),scope.session_id.to_string()]).map_err(db)?;
+    }
     let inputs = position_inputs(tx, scope, &mut branch, std::iter::once(entry))?;
     let publication = Commit::Execution {
         id: execution,
@@ -2474,6 +2535,11 @@ fn finish(
     elapsed_ms: Option<u64>,
 ) -> Result<Commit> {
     let mut branch = active_branch(tx, scope, execution)?;
+    tx.execute(
+        "DELETE FROM project_reports WHERE execution_id=?1",
+        [execution.0.to_string()],
+    )
+    .map_err(db)?;
     let items = persist_output(
         tx,
         scope,

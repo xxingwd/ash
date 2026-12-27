@@ -56,6 +56,9 @@ pub(super) fn record_usage(c: &Connection, scope: BranchScope, execution: Usage)
 // visit the parent if this span has no public assistant reply.
 pub(in crate::storage) const FIELDS: &str = "
     s.usage, s.started_at, s.last_result,
+    (SELECT model FROM session_child_models WHERE session_id=s.id) AS child_model,
+    (SELECT json_object('branch',w.git_branch,'directory',w.worktree)
+     FROM session_workspaces w WHERE w.session_id=s.id AND w.worktree IS NOT NULL) AS worktree,
     (SELECT count(*) FROM queue q WHERE q.session_id=s.id AND q.branch_id=b.id) AS queued,
     (SELECT count(*) FROM sessions child WHERE child.root_id=s.id AND child.parent_id=s.id AND NOT child.archived
         AND EXISTS(SELECT 1 FROM flat_agent_creations a WHERE a.child_id=child.id AND a.parent_id=s.id)) AS child_count,
@@ -201,6 +204,13 @@ fn from_row(
     };
     let summary = SessionSummary {
         session,
+        child_model: row.get("child_model").map_err(db)?,
+        worktree: row
+            .get::<_, Option<String>>("worktree")
+            .map_err(db)?
+            .map(decode)
+            .transpose()
+            .map_err(db)?,
         usage: decode(row.get("usage").map_err(db)?).map_err(db)?,
         queued: usize::try_from(row.get::<_, i64>("queued").map_err(db)?).map_err(db)?,
         child_count: row.get("child_count").map_err(db)?,

@@ -29,8 +29,13 @@ const schedule = {
   id: 'schedule',
   bot_id: session.id,
   revision: 1,
-  config: { name: '日报', enabled: true, interval_seconds: 3600, action: { kind: 'prompt', prompt: '日报' } },
-  next_at: 1780000000,
+  config: {
+    name: '日报',
+    enabled: true,
+    trigger: { kind: 'interval', seconds: 3600 },
+    action: { kind: 'prompt', prompt: '日报' },
+  },
+  next_at: 1780000000000,
   running_at: null,
   last_run: null,
 };
@@ -40,6 +45,20 @@ await test('the real Bot route reuses the rail and information panel with flat B
   try {
     const errors = [];
     const writes = [];
+    const models = [
+      { id: session.model, name: 'First', provider: 'fixture', current: true, recent: false },
+      { id: 'fixture/other', name: 'Other', provider: 'fixture', current: false, recent: false },
+    ];
+    const modelWrites = [];
+    const child = {
+      ...session,
+      parent_id: session.id,
+      id: 'child',
+      name: 'Reviewer',
+      selected_branch_id: 'review',
+    };
+    let applied = session;
+    let revision = 2;
     const requests = [];
     let pushSession;
     let pushCatalog;
@@ -84,8 +103,21 @@ await test('the real Bot route reuses the rail and information panel with flat B
           case 'initialize':
             return reply({ instance_id: 'bot-fixture', protocol_version: 25 });
           case 'model/list':
-            return reply({ current: session.model, choices: [] });
+            return reply({ current: session.model, choices: models });
+          case 'session/setChildModel':
+          case 'session/setModel': {
+            const { session_id, model, expected_revision } = call.params;
+            modelWrites.push([call.method, session_id, model, expected_revision]);
+            if (session_id === child.id) return reply(null);
+            applied =
+              call.method === 'session/setModel'
+                ? { ...applied, model }
+                : { ...applied, child_model: model ?? undefined };
+            reply(null);
+            return pushSession(applied, String(++revision));
+          }
           case 'session/read':
+            if (call.params.session_id === child.id) return reply({ ...child, revision: '12' });
             assert.deepEqual(call.params, { session_id: session.id });
             return reply(session);
           case 'watch/close':
@@ -127,6 +159,7 @@ await test('the real Bot route reuses the rail and information panel with flat B
               session_id: session.id,
               branch_id: session.selected_branch_id,
             });
+            sequence = 0;
             pushSession = (session, revision) =>
               socket.send(
                 JSON.stringify({
@@ -148,7 +181,7 @@ await test('the real Bot route reuses the rail and information panel with flat B
                 revision: '2',
                 history_head: null,
                 tail_closed: true,
-                members: [],
+                members: [child],
                 tasks: [],
                 queue: { paused: false, total: 0, version: '0', next: null, entries: [] },
                 execution_id: null,
@@ -215,6 +248,8 @@ await test('the real Bot route reuses the rail and information panel with flat B
     await edit.click();
     const dialog = page.getByRole('dialog', { name: '编辑 Bot' });
     await dialog.getByRole('textbox', { name: 'Bot 名称' }).fill('Edited Bot');
+    await dialog.locator('.select-trigger[aria-label=模型]').click();
+    await page.getByRole('option', { name: 'Other · fixture' }).click();
     await dialog.getByText(projects[0].name, { exact: true }).click();
     assert.ok(await dialog.getByRole('checkbox', { name: projects[0].name }).isChecked());
     await dialog.getByRole('button', { name: '保存 Bot' }).click();
@@ -224,7 +259,7 @@ await test('the real Bot route reuses the rail and information panel with flat B
     assert.deepEqual(writes, [
       {
         expected_revision: 2,
-        config: { name: 'Edited Bot', model: null, allowed_projects: ['project'], enabled: true },
+        config: { name: 'Edited Bot', model: 'fixture/other', allowed_projects: ['project'], enabled: true },
       },
     ]);
     assert.equal(await page.locator('form.composer textarea').inputValue(), '留在 Bot 会话的草稿');
@@ -298,6 +333,61 @@ await test('the real Bot route reuses the rail and information panel with flat B
     await page.waitForURL('**/sessions/bot');
     await drawer.waitFor({ state: 'hidden' });
     assert.equal(await page.locator('form.composer textarea').inputValue(), '留在 Bot 会话的草稿');
+    const picker = page.getByRole('button', { name: '切换模型' });
+    const input = await page.locator('form.composer textarea').elementHandle();
+    const sub = page.getByRole('tab', { name: '子 Agent 模型' });
+    const main = page.getByRole('tab', { name: '主模型' });
+    const other = page.getByRole('option', { name: 'Other' });
+    for (const [width, height] of [
+      [1440, 960],
+      [812, 375],
+      [320, 568],
+      [375, 812],
+    ]) {
+      await page.setViewportSize({ width, height });
+      await page.emulateMedia({ colorScheme: width === 375 ? 'dark' : 'light' });
+      await picker.click();
+      await main.waitFor();
+      assert.equal(await main.getAttribute('aria-selected'), 'true');
+      assert.equal(await page.getByRole('listbox', { name: '可用模型' }).count(), 1);
+      const a = await main.boundingBox();
+      const b = await sub.boundingBox();
+      assert.ok(a.x + a.width <= b.x + 1 && b.x + b.width <= width && a.y === b.y);
+      if (width <= 1050) assert.ok(b.height >= 44);
+      await main.focus();
+      await page.keyboard.press('ArrowRight');
+      await page.getByRole('option', { name: '跟随默认设置' }).waitFor();
+      assert.equal(await page.getByRole('listbox', { name: '可用模型' }).count(), 1);
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+      await page.keyboard.press('Escape');
+      await sub.waitFor({ state: 'hidden' });
+      await page.waitForFunction(() => document.activeElement === document.querySelector('.model-trigger'));
+    }
+    await picker.click();
+    await other.click();
+    await page.waitForFunction(() => document.querySelector('.model-trigger')?.textContent === 'Other');
+    await picker.click();
+    await sub.click();
+    await other.click();
+    await page.waitForFunction(() => !document.querySelector('.model-trigger').disabled);
+    await picker.click();
+    await sub.click();
+    assert.equal(await other.getAttribute('aria-selected'), 'true');
+    await page.locator('.select-trigger[aria-label="选择子 Agent"]').click();
+    await page.getByRole('option', { name: 'Reviewer' }).click();
+    await other.click();
+    await page.waitForFunction(() => !document.querySelector('.model-trigger').disabled);
+    await picker.click();
+    await sub.click();
+    await page.getByRole('option', { name: '跟随默认设置' }).click();
+    await page.waitForFunction(() => !document.querySelector('.model-trigger').disabled);
+    assert.deepEqual(modelWrites, [
+      ['session/setModel', 'bot', 'fixture/other', '2'],
+      ['session/setChildModel', 'bot', 'fixture/other', '3'],
+      ['session/setModel', 'child', 'fixture/other', '12'],
+      ['session/setChildModel', 'bot', null, '4'],
+    ]);
+    assert.ok(await input.evaluate((node) => node.isConnected && node.value === '留在 Bot 会话的草稿'));
     assert.deepEqual(errors, []);
   } finally {
     await browser.close();

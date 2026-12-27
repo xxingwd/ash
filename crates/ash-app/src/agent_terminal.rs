@@ -22,6 +22,30 @@ mod retention;
 #[cfg(test)]
 mod tests;
 
+pub struct Terminal;
+
+#[async_trait::async_trait]
+impl crate::plugin::Plugin for Terminal {
+    fn name(&self) -> &'static str {
+        "terminal"
+    }
+
+    async fn prepare(&self, ctx: &mut crate::plugin::Execution<'_>) -> Result<(), AshError> {
+        if ctx
+            .profile
+            .and_then(ash_agent::Profile::tools)
+            .is_none_or(|names| names.iter().any(|name| NAMES.contains(&name.as_str())))
+        {
+            ctx.extension(Arc::new(AgentTerminalExtension::new(
+                ctx.binding.store.clone(),
+                ctx.working_directory()?.to_owned(),
+                &ctx.config.data_dir,
+            )));
+        }
+        Ok(())
+    }
+}
+
 const MAX_SESSIONS: usize = 64;
 const MAX_PER_OWNER: usize = 16;
 pub(crate) const NAMES: [&str; 2] = ["exec_command", "write_stdin"];

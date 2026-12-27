@@ -21,9 +21,30 @@ fn config_bytes(value: &impl serde::Serialize) -> Result<usize> {
 }
 
 impl App {
+    fn bot_default_model(&self) -> std::sync::Arc<str> {
+        if self.resources.host.settings {
+            self.catalog.read().selected.as_str().into()
+        } else {
+            self.model_route.clone()
+        }
+    }
+
+    fn bot_view(&self, mut view: BotView) -> BotView {
+        self.resources
+            .host
+            .extend_bot_tools(&mut view.configuration.profile.tools);
+        view
+    }
+
     pub async fn bots(&self) -> Result<Vec<BotView>> {
         self.ensure_open()?;
-        self.store.read_bots(None).await
+        Ok(self
+            .store
+            .read_bots(None)
+            .await?
+            .into_iter()
+            .map(|view| self.bot_view(view))
+            .collect())
     }
 
     pub async fn bot(&self, id: SessionId) -> Result<BotView> {
@@ -32,6 +53,7 @@ impl App {
             .read_bots(Some(id))
             .await?
             .pop()
+            .map(|view| self.bot_view(view))
             .ok_or(AppError::NotFound.into())
     }
 
@@ -39,10 +61,14 @@ impl App {
     pub async fn create_bot(&self, mut request: CreateBot) -> Result<BotView> {
         self.ensure_open()?;
         request.config = validate_config(request.config)?;
+        if let Some(model) = &request.config.model {
+            self.validate_model(model)?;
+        }
         let permit = self.write_budget(config_bytes(&request)?)?;
         self.store
-            .create_bot(request, self.model_route.clone(), permit)
+            .create_bot(request, self.bot_default_model(), permit)
             .await
+            .map(|view| self.bot_view(view))
     }
 
     pub async fn update_bot(
@@ -53,6 +79,9 @@ impl App {
     ) -> Result<BotView> {
         self.ensure_open()?;
         let config = validate_config(config)?;
+        if let Some(model) = &config.model {
+            self.validate_model(model)?;
+        }
         let permit = self.write_budget(config_bytes(&config)?)?;
         self.store
             .mutate_bot(
@@ -61,10 +90,11 @@ impl App {
                     config: Box::new(config),
                     revision: expected_revision,
                 },
-                self.model_route.clone(),
+                self.bot_default_model(),
                 permit,
             )
             .await
+            .map(|view| self.bot_view(view))
     }
 
     /// Permanently remove a disabled, settled Web Bot and its managed children, not their files.
@@ -84,5 +114,6 @@ impl App {
                 None,
             )
             .await
+            .map(|view| self.bot_view(view))
     }
 }

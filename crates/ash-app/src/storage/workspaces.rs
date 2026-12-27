@@ -1,17 +1,10 @@
 //! Durable resource references, separate from product ownership and control topology.
 use super::{db, get_project, id, project, Result, Store};
+use crate::worktree::{GitBranch, PreparedBranch, Worktrees};
 use crate::{Project, Session};
 use ash_core::{AppError, ProjectId, SessionId};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use std::path::PathBuf;
-
-pub(super) fn stats_workspace(c: &Connection, session: SessionId) -> Result<(ProjectId, PathBuf)> {
-    c.query_row(
-        "SELECT p.id, p.directory FROM session_workspaces sw JOIN projects p ON p.id=sw.project_id WHERE sw.session_id=?1",
-        [session.to_string()],
-        |r| Ok((id(r, "id")?, PathBuf::from(r.get::<_, String>("directory")?))),
-    ).map_err(db)
-}
 
 pub(super) fn project_in(c: &Connection, session: SessionId) -> Result<ProjectId> {
     c.query_row(
@@ -47,9 +40,22 @@ pub(super) fn same_creation(
 }
 
 pub(crate) struct ExecutionWorkspace {
-    pub directory: PathBuf,
+    project: PathBuf,
+    worktree: Option<(PathBuf, String)>,
     pub bot: bool,
     pub parent_role: Option<ash_agent::Profile>,
+}
+
+impl ExecutionWorkspace {
+    pub async fn directory(self, provider: Option<&Worktrees>) -> Result<PathBuf> {
+        let Some((path, name)) = self.worktree else {
+            return Ok(self.project);
+        };
+        Worktrees::required(provider)?
+            .verify(&self.project, &path, &name)
+            .await?;
+        Ok(path)
+    }
 }
 
 impl Store {
@@ -60,7 +66,7 @@ impl Store {
         self.call(move |c| {
             c.query_row(
                 "SELECT p.directory, bot.session_id IS NOT NULL,
-                        CASE WHEN s.parent_id IS NOT NULL AND bot.session_id IS NULL THEN root.config END
+                        CASE WHEN s.parent_id IS NOT NULL AND bot.session_id IS NULL THEN root.config END, w.worktree, w.git_branch
                  FROM sessions s JOIN sessions root ON root.id=s.root_id
                  JOIN session_workspaces w ON w.session_id=s.id JOIN projects p ON p.id=w.project_id
                  LEFT JOIN bots bot ON bot.session_id=root.id WHERE s.id=?1",
@@ -68,7 +74,8 @@ impl Store {
                 |row| {
                     let parent = row.get::<_,Option<String>>(2)?.map(super::decode::<ash_agent::AgentConfig>).transpose()?;
                     Ok(ExecutionWorkspace {
-                        directory: PathBuf::from(row.get::<_,String>(0)?),
+                        project: PathBuf::from(row.get::<_,String>(0)?),
+                        worktree: row.get::<_,Option<String>>(3)?.map(|path| row.get(4).map(|name|(PathBuf::from(path),name))).transpose()?,
                         bot: row.get(1)?,
                         parent_role: parent.and_then(|config|config.profile),
                     })
@@ -84,7 +91,116 @@ impl Store {
 
 pub(super) fn workspace_in(c: &rusqlite::Connection, session: SessionId) -> Result<Project> {
     c.query_row(
-        "SELECT p.* FROM session_workspaces w JOIN projects p ON p.id=w.project_id WHERE w.session_id=?1",
+        "SELECT p.id, COALESCE(w.worktree,p.directory) AS directory, p.name, p.archived FROM session_workspaces w JOIN projects p ON p.id=w.project_id WHERE w.session_id=?1",
         [session.to_string()], project,
     ).optional().map_err(db)?.ok_or(AppError::NotFound.into())
+}
+
+impl Store {
+    /// Git runs outside the writer. Serialize provisioning through the commit so
+    /// concurrent replays of one session never try to add the same branch twice.
+    pub(crate) async fn prepare_branch(
+        &self,
+        id: SessionId,
+        project: ProjectId,
+        branch: GitBranch,
+        worktrees: Option<&Worktrees>,
+        authorize: impl FnOnce(&Connection) -> Result<()> + Send + 'static,
+    ) -> Result<PreparedBranch> {
+        let GitBranch::New { name } = branch else {
+            return Ok(PreparedBranch::Current);
+        };
+        let worktrees = Worktrees::required(worktrees)?;
+        let guard = worktrees.gate.clone().lock_owned().await;
+        let dir = self
+            .read(move |c| {
+                authorize(c)?;
+                super::ensure_session_id_available(c, id)?;
+                if c.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1)",
+                    [id.to_string()],
+                    |r| r.get::<_, bool>(0),
+                )
+                .map_err(db)?
+                {
+                    return Ok(None);
+                }
+                let p = get_project(c, project)?;
+                if p.archived || super::bot_management::owns_project(c, project)? {
+                    return Err(AppError::Forbidden.into());
+                }
+                Ok(Some(p.directory))
+            })
+            .await?;
+        match dir {
+            None => Ok(PreparedBranch::Replay(name)),
+            Some(dir) => worktrees.create(dir, id, name, guard).await,
+        }
+    }
+}
+
+pub(super) fn check_branch(
+    c: &Connection,
+    id: SessionId,
+    requested: &PreparedBranch,
+) -> Result<()> {
+    let existing: Option<String> = c
+        .query_row(
+            "SELECT git_branch FROM session_workspaces WHERE session_id=?1",
+            [id.to_string()],
+            |r| r.get(0),
+        )
+        .map_err(db)?;
+    let expected = match requested {
+        PreparedBranch::Current => None,
+        PreparedBranch::Replay(name) | PreparedBranch::New { name, .. } => Some(name),
+    };
+    if existing.as_ref() != expected {
+        return Err(AppError::Conflict.into());
+    }
+    Ok(())
+}
+
+pub(super) fn install_branch(
+    tx: &Transaction<'_>,
+    id: SessionId,
+    project_id: ProjectId,
+    prepared: &PreparedBranch,
+) -> Result<()> {
+    match prepared {
+        PreparedBranch::Current => Ok(()),
+        PreparedBranch::Replay(_) => Err(AppError::Conflict.into()),
+        PreparedBranch::New {
+            project,
+            name,
+            path,
+            ..
+        } => {
+            if get_project(tx, project_id)?.directory != *project {
+                return Err(AppError::Conflict.into());
+            }
+            tx.execute(
+                "UPDATE session_workspaces SET git_branch=?2,worktree=?3 WHERE session_id=?1",
+                params![
+                    id.to_string(),
+                    name,
+                    path.to_str().ok_or(AppError::Forbidden)?
+                ],
+            )
+            .map_err(db)?;
+            Ok(())
+        }
+    }
+}
+
+pub(super) fn inherit(tx: &Transaction<'_>, from: SessionId, to: SessionId) -> Result<()> {
+    tx.execute(
+        "UPDATE session_workspaces AS dest SET (git_branch,worktree)=(
+            SELECT git_branch,worktree FROM session_workspaces
+            WHERE session_id=?1 AND project_id=dest.project_id
+         ) WHERE session_id=?2",
+        params![from.to_string(), to.to_string()],
+    )
+    .map_err(db)?;
+    Ok(())
 }

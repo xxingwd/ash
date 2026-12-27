@@ -91,7 +91,7 @@ async fn bot_delete_requires_stop_and_retires_exact_history_while_preserving_wor
         .start_after_snapshot();
     let schedule = Uuid::new_v4();
     app.store.call(move |c| {
-        c.execute("INSERT INTO bot_schedules VALUES(?1,?2,'{}',0,1)", params![schedule.to_string(), id.to_string()]).map_err(db)?;
+        c.execute("INSERT INTO bot_schedules(id,bot_id,config,next_at,revision) VALUES(?1,?2,'{}',0,1)", params![schedule.to_string(), id.to_string()]).map_err(db)?;
         c.execute("INSERT INTO bot_schedule_runs(schedule_id,scheduled_at,started_at,result) VALUES(?1,1,1,'{}')", [schedule.to_string()]).map_err(db)?;
         Ok(())
     }).await.unwrap();

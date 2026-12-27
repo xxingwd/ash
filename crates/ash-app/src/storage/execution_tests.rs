@@ -111,14 +111,13 @@ async fn journey(end: End) {
         store.clone(),
         Arc::new(GatedModel(end, Mutex::new(Some(gated)))),
         ExecutionRequest {
-            tool: None,
-            host_tools: None,
-            child_models: None,
-            configured_sources: None,
             context_window: ash_agent::DEFAULT_MAX_CONTEXT_TOKENS,
             root_id: selected.session_id,
             route: "fixture".into(),
-            config: ash_agent::AgentConfig::new(ModelId::new("fixture"), None, None),
+            agent: ash_agent::Agent::from_config(
+                ash_agent::AgentConfig::new(ModelId::new("fixture"), None, None),
+                vec![],
+            ),
             limits: Limits {
                 models: Arc::new(Semaphore::new(1)),
             },
@@ -480,7 +479,7 @@ async fn built_in_edit_publishes_and_persists_the_resolved_target() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("fixture.txt");
     std::fs::write(&path, "old").unwrap();
-    let tool = ash_tools::tools(directory.path())
+    let tool = ash_tools::file_tools(directory.path())
         .unwrap()
         .into_iter()
         .find(|tool| tool.name() == "edit")
@@ -515,14 +514,13 @@ async fn built_in_edit_publishes_and_persists_the_resolved_target() {
         store.clone(),
         Arc::new(EditModel),
         ExecutionRequest {
-            tool: Some(tool),
-            host_tools: None,
-            child_models: None,
-            configured_sources: None,
             context_window: ash_agent::DEFAULT_MAX_CONTEXT_TOKENS,
             root_id: scope.session_id,
             route: "fixture".into(),
-            config: ash_agent::AgentConfig::new(ModelId::new("fixture"), None, None),
+            agent: ash_agent::Agent::from_config(
+                ash_agent::AgentConfig::new(ModelId::new("fixture"), None, None),
+                vec![tool],
+            ),
             limits: Limits {
                 models: Arc::new(Semaphore::new(1)),
             },
