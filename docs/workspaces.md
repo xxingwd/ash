@@ -19,7 +19,7 @@ Web 新建项目会话和 Bot 的 `create_project_agent` 均默认使用项目�
 - 宿主在执行 Git 前检查项目权限，在会话提交时重新检查。Git 操作在 SQLite 写事务外完成。复用同一创建身份和参数会返回已接纳的结果，更改新分支名或基准引用会冲突。
 - 执行前校验工作树根目录、与项目共享的 Git 公共目录及当前分支。工作树缺失、已切换分支或插件未启用都会阻止执行。允许分支上的提交继续前进。
 - 复制会话和使用同一项目资源的子 Agent 共享工作树及未提交改动。要并行隔离修改，请新建会话并选择另一新分支。
-- 删除会话只释放数据库引用。创建期间若 Git 已成功而进程中断或数据库提交失败，也可能遗留分支和工作树。可在项目中用 `git worktree list` 核对，确认没有会话引用并保存改动后再手动处理。
+- 删除会话只释放数据库引用。创建期间若 Git 已成功而进程中断或数据库提交失败，也可能遗留分支和工作树。在项目右键菜单选择「清理工作树」，按分支和目录逐个确认。只列出 Ash 数据目录中无会话或项目引用的附着工作树（不含锁定或可修剪条目）。有项目终端、未提交改动、未跟踪或被忽略文件时拒绝移除，保留分支。其他情况用 `git worktree list` 核对。
 
 ## 同项目假设盘点（D03）
 
@@ -45,7 +45,7 @@ use ash_core::{AshError, ProjectId, SessionId};
 
 async fn bind(app: &App, project: ProjectId) -> Result<(), AshError> {
     let id = SessionId::new();
-    let branch = GitBranch::New { name: "feat/example".into() };
+    let branch = GitBranch::New { name: "feat/example".into(), base: None };
     let options = SessionOptions { git_branch: branch, child_model: None };
     app.create_session_with_options(id, project, None, options).await?;
     let workspace = app.workspace(id).await?;

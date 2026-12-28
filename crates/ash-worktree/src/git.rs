@@ -36,6 +36,34 @@ pub(super) async fn create(
     Err(git_failure("git worktree add", &output))
 }
 
+pub(super) async fn list(project: &Path) -> Result<Vec<(PathBuf, String)>, AshError> {
+    let project = canonical_project_root(project).await?;
+    let output = run_git(&project, &["worktree", "list", "--porcelain", "-z"]).await?;
+    if !output.status.success() {
+        return Err(git_failure("git worktree list", &output));
+    }
+    // Only attached, present secondary worktrees have a branch we can safely retain.
+    let mut result = Vec::new();
+    let mut path = None;
+    let mut branch = None;
+    for field in output.stdout.split(|byte| *byte == 0) {
+        if let Some(value) = field.strip_prefix(b"worktree ") {
+            path = std::str::from_utf8(value).ok().map(PathBuf::from);
+        } else if let Some(value) = field.strip_prefix(b"branch refs/heads/") {
+            branch = std::str::from_utf8(value).ok().map(str::to_owned);
+        } else if field.starts_with(b"prunable") || field.starts_with(b"locked") {
+            path = None;
+        } else if field.is_empty() {
+            if let (Some(directory), Some(name)) = (path.take(), branch.take()) {
+                if directory != project {
+                    result.push((directory, name));
+                }
+            }
+        }
+    }
+    Ok(result)
+}
+
 pub(super) async fn remove(project: &Path, directory: &Path, branch: &str) -> Result<(), AshError> {
     verify(project, directory, branch).await?;
     if directory == project

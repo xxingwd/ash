@@ -22,6 +22,10 @@ impl WorktreeProvider for GitWorktree {
         git::create(project, directory, branch, base).await
     }
 
+    async fn list(&self, project: &Path) -> Result<Vec<(std::path::PathBuf, String)>, AshError> {
+        git::list(project).await
+    }
+
     async fn remove(&self, project: &Path, directory: &Path, branch: &str) -> Result<(), AshError> {
         git::remove(project, directory, branch).await
     }

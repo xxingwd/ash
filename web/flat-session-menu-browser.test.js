@@ -148,6 +148,15 @@ await test('sidebar and board share exact session menu actions without replacing
             notification(catalogWatch, [{ type: 'sessions.updated', sessions: [], removed: [first.id] }]);
             return;
           }
+          case 'worktree/unused':
+            return reply([{ worktree_id: 'orphan', branch: 'feat/unused', directory: '/worktrees/orphan' }]);
+          case 'worktree/remove':
+            assert.deepEqual(call.params, {
+              project_id: project.id,
+              worktree_id: 'orphan',
+              branch: 'feat/unused',
+            });
+            return reply(null);
           case 'session/setArchived': {
             archived.resolve(call.params);
             await sendArchive.promise;
@@ -170,6 +179,17 @@ await test('sidebar and board share exact session menu actions without replacing
     const heading = sidebar.locator('[data-project-label="/fixture"]');
     await heading.waitFor();
     assert.equal(await sidebar.locator('[data-session]').count(), 0);
+    await heading.click({ button: 'right' });
+    await page.getByRole('menuitem', { name: '清理工作树' }).click();
+    const cleanup = page.getByRole('dialog', { name: '清理工作树' });
+    await cleanup.getByRole('button', { name: '选择工作树' }).click();
+    await page.getByRole('option', { name: 'feat/unused' }).click();
+    await cleanup.getByText(/worktrees\/orphan/).waitFor();
+    assert.equal(requests.filter((c) => c.method === 'worktree/remove').length, 0);
+    await cleanup.getByRole('button', { name: '确认移除工作树' }).click();
+    await cleanup.getByText('没有可清理的工作树').waitFor();
+    await cleanup.getByRole('button', { name: '关闭' }).click();
+    await cleanup.waitFor({ state: 'hidden' });
     await heading.press('ArrowRight');
     const mounted = await firstRow.elementHandle();
     await heading.press('ArrowLeft');

@@ -1,7 +1,7 @@
 import { sessionLabel } from './store';
 import { Link } from '@kobalte/core/link';
 import { useLocation, useNavigate } from '@solidjs/router';
-import { createEffect, createMemo, on, onMount, onCleanup, Show } from 'solid-js';
+import { createEffect, createMemo, createSignal, on, onMount, onCleanup, Show } from 'solid-js';
 import { closeContextMenu } from './components/context-menu';
 import { createSessionActions } from './components/session-actions';
 import { createProjectMenu } from './components/project-menu';
@@ -9,6 +9,7 @@ import { Sidebar } from './components/sidebar';
 import { SessionLayout } from './components/session-layout';
 import { BoardLayout } from './components/agent-board';
 import { WorkspaceShell } from './components/workspace-shell';
+import { WorktreeCleanup } from './components/worktree-cleanup';
 import { ProjectDialog } from './components/dialogs';
 import { SettingsDialog } from './components/settings-dialog';
 import { CommandPalette, type Command } from './components/command-palette';
@@ -69,7 +70,8 @@ export function App() {
     workspace.open(workspace.board() ? boardProjectPath(project.id) : projectPath(project.id));
   const openSession = (id: string) => workspace.open(workspace.board() ? boardPath(id) : sessionPath(id));
   const sessionActions = createSessionActions(workspace, () => location.pathname);
-  const projectMenu = createProjectMenu(workspace);
+  const [cleanup, setCleanup] = createSignal<{ project: Project; focus: HTMLElement | null }>();
+  const projectMenu = createProjectMenu(workspace, (project, focus) => setCleanup({ project, focus }));
   const unread = workspace.unread;
   const directory = {
     projects: workspace.projects,
@@ -249,6 +251,16 @@ export function App() {
           openProject(project);
         }}
       />
+      <Show when={cleanup()} keyed>
+        {(target) => (
+          <WorktreeCleanup
+            project={target.project}
+            focus={target.focus}
+            rpc={workspace.rpc}
+            close={() => setCleanup(undefined)}
+          />
+        )}
+      </Show>
       {sessionActions.dialog()}
       <BotDialogs manager={botManagement} />
       <SettingsDialog

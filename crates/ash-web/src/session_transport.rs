@@ -1319,6 +1319,13 @@ pub(super) async fn handle(
                 None,
             ))
         }
+        "worktree/unused" => {
+            let p: ProjectParam = parse(params)?;
+            Ok((
+                value(app.unused_worktrees(p.project_id).await.map_err(business)?)?,
+                None,
+            ))
+        }
         "worktree/remove" => {
             let p: super::RemoveWorktree = parse(params)?;
             app.remove_worktree(p.project_id, p.worktree_id, &p.branch)

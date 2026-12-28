@@ -7,7 +7,10 @@ import { writeProject } from '../projects';
 import { toast } from './feedback';
 import { boardPath, boardProjectPath, projectPath } from '../navigation';
 
-export function createProjectMenu(workspace: SessionWorkspace) {
+export function createProjectMenu(
+  workspace: SessionWorkspace,
+  cleanup: (project: Project, focus: HTMLElement | null) => void,
+) {
   const [busy, setBusy] = createSignal(false);
   const unavailable = () => busy() || workspace.orderBusy() || !workspace.ready();
   async function remove(project: Project) {
@@ -46,6 +49,12 @@ export function createProjectMenu(workspace: SessionWorkspace) {
         label: '下移项目',
         disabled: disabled || index >= rows.length - 1,
         run: () => void workspace.reorderProject(project.id, rows[index + 2]?.id ?? null),
+      },
+      {
+        id: 'worktrees',
+        label: '清理工作树',
+        disabled,
+        run: (focus) => cleanup(project, focus),
       },
       {
         id: 'copy-path',

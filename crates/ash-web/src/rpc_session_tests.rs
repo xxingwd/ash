@@ -1123,6 +1123,61 @@ async fn session_rpcs_forward_a_new_git_branch_name() {
 }
 
 #[tokio::test]
+async fn only_unused_managed_worktrees_can_be_cleaned_up() {
+    let (root, project_dir) = git_project();
+    let data = root.path().join("data");
+    let app = worktree_app(&data).await;
+    let project = app
+        .create_project(project_dir.clone(), None)
+        .await
+        .unwrap()
+        .id;
+    let id = SessionId::new();
+    app.create_session_with_options(
+        id,
+        project,
+        None,
+        ash_app::SessionOptions {
+            git_branch: ash_app::GitBranch::New {
+                name: "owned".into(),
+                base: None,
+            },
+            child_model: None,
+        },
+    )
+    .await
+    .unwrap();
+    let copy = SessionId::new();
+    app.copy_session(id, copy, None).await.unwrap();
+    let external = root.path().join("external");
+    git(
+        &project_dir,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "external",
+            external.to_str().unwrap(),
+        ],
+    );
+    for session in [id, copy] {
+        assert!(app.unused_worktrees(project).await.unwrap().is_empty());
+        assert!(app.remove_worktree(project, id, "owned").await.is_err());
+        let rev = app.read_session(session).await.unwrap().session.revision;
+        app.delete_session(session, rev).await.unwrap();
+    }
+    let unused = app.unused_worktrees(project).await.unwrap();
+    assert_eq!(unused.len(), 1);
+    assert_eq!(unused[0].worktree_id, id);
+    assert_eq!(unused[0].branch, "owned");
+    app.remove_worktree(project, id, "owned").await.unwrap();
+    assert!(app.unused_worktrees(project).await.unwrap().is_empty());
+    assert!(external.exists());
+    git(&project_dir, &["show-ref", "--verify", "refs/heads/owned"]);
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn git_branch_is_inherited_and_a_switched_worktree_cannot_run() {
     let (root, project_dir) = git_project();
     let app = worktree_app(&root.path().join("data")).await;

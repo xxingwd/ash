@@ -36,6 +36,7 @@ pub trait WorktreeProvider: Send + Sync {
         branch: &str,
         base: Option<&str>,
     ) -> Result<(), AshError>;
+    async fn list(&self, project: &Path) -> Result<Vec<(PathBuf, String)>, AshError>;
     async fn remove(&self, project: &Path, directory: &Path, branch: &str) -> Result<(), AshError>;
     async fn verify(&self, project: &Path, directory: &Path, branch: &str) -> Result<(), AshError>;
 }
@@ -116,7 +117,46 @@ impl Worktrees {
     }
 }
 
+#[derive(serde::Serialize)]
+pub struct UnusedWorktree {
+    pub worktree_id: SessionId,
+    pub directory: PathBuf,
+    pub branch: String,
+}
+
 impl crate::App {
+    pub async fn unused_worktrees(
+        &self,
+        project: ash_core::ProjectId,
+    ) -> Result<Vec<UnusedWorktree>, AshError> {
+        let trees = Worktrees::required(self.resources.host.sources.worktrees.as_ref())?;
+        let project = self.listed_project(project).await?;
+        let root = tokio::fs::canonicalize(&trees.data)
+            .await?
+            .join("worktrees");
+        let existing = trees.provider.list(&project.directory).await?;
+        let used = self.store.workspace_paths().await?;
+        Ok(existing
+            .into_iter()
+            .filter_map(|(directory, branch)| {
+                if directory.parent() != Some(root.as_path())
+                    || used.iter().any(|p| p.starts_with(&directory))
+                {
+                    return None;
+                }
+                let worktree_id: SessionId = directory.file_name()?.to_str()?.parse().ok()?;
+                if directory != root.join(worktree_id.to_string()) {
+                    return None;
+                }
+                Some(UnusedWorktree {
+                    worktree_id,
+                    directory,
+                    branch,
+                })
+            })
+            .collect())
+    }
+
     /// Accept only an Ash creation ID. A client cannot supply a removal path.
     pub async fn remove_worktree(
         &self,

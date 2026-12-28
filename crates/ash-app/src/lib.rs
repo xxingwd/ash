@@ -5,7 +5,7 @@ pub use agent_terminal::CommandPreview;
 mod app;
 mod bots;
 mod worktree;
-pub use worktree::GitBranch;
+pub use worktree::{GitBranch, UnusedWorktree};
 
 mod background;
 mod config;
