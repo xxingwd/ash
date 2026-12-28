@@ -373,6 +373,11 @@ await test('a project draft starts on a new branch and recovers its retry after 
     assert.ok(top.y + top.height <= bottom.y && top.x === bottom.x && top.width === bottom.width);
     assert.equal((await base.textContent()).trim(), '分支main');
     assert.equal(await base.getAttribute('title'), 'main · 当前');
+    await base.press('ArrowRight');
+    await page.getByRole('option', { name: 'release' }).waitFor();
+    await page.keyboard.press('ArrowLeft');
+    await menu.locator('.select-menu').waitFor({ state: 'detached' });
+    assert.equal(await base.getAttribute('title'), 'main · 当前');
     await base.click();
     const flyout = menu.locator('.select-menu');
     await flyout.waitFor();
@@ -382,7 +387,7 @@ await test('a project draft starts on a new branch and recovers its retry after 
     assert.ok(Math.abs(side.y + side.height - menuBox.y - menuBox.height) <= 1);
     await page.getByRole('option', { name: 'origin/main · 远端' }).click();
     await flyout.waitFor({ state: 'detached' });
-    await create.click();
+    await name.waitFor();
     await page.waitForFunction(() => document.activeElement?.getAttribute('placeholder') === '新分支名称');
     assert.equal((await base.textContent()).trim(), '分支origin/main');
     const save = page.getByRole('button', { name: '确认新分支' });
@@ -411,6 +416,7 @@ await test('a project draft starts on a new branch and recovers its retry after 
     await branch.click();
     await menu.getByRole('button', { name: '改用当前分支' }).waitFor();
     assert.equal(await name.inputValue(), 'feat/new-session');
+    assert.ok(await name.evaluate((node) => node === document.activeElement));
     await base.waitFor();
     assert.equal((await base.textContent()).trim(), '分支origin/main');
     await base.click();

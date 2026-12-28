@@ -4,8 +4,7 @@ New project sessions use the current directory by default. The branch and model 
 share a non-modal popover layout. The first row of the branch menu starts a new worktree
 and becomes an inline branch name field. The second row selects the base from local and
 remote-tracking refs loaded on open. Its submenu opens to the right, aligned to the
-bottom of the parent menu, or above it when space is tight. Choosing a base returns
-focus to the first row. The base defaults to the current branch, or HEAD in a detached
+bottom of the parent menu, or above it when space is tight. Choosing a base opens the name editor and focuses it. Right and left arrows open and close the submenu without selecting. The base defaults to the current branch, or HEAD in a detached
 checkout. Enter or the check button stores the base and new name in the draft.
 Only drafts with a new branch show the action to return to the current branch. A missing saved base requires an explicit replacement.
 Escape or clicking outside discards unsaved edits. The first `session/start` requests

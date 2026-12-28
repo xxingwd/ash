@@ -40,7 +40,13 @@ export function BranchPicker(props: {
         <span>{branchLabel(props.branch)}</span>
       </Popover.Trigger>
       <Popover.Portal>
-        <Popover.Content class={`picker-menu ${styles.menu}`} aria-label="新会话分支">
+        <Popover.Content
+          class={`picker-menu ${styles.menu}`}
+          aria-label="新会话分支"
+          onOpenAutoFocus={(event) => {
+            if (props.branch?.kind === 'new') event.preventDefault();
+          }}
+        >
           <ScrollArea>
             <NewBranchForm
               directory={props.directory}
@@ -82,11 +88,13 @@ function NewBranchForm(props: {
   const value = () => name().trim();
   const duplicate = () => available()?.branches.includes(`refs/heads/${value()}`);
   const canSave = () => !!available() && !missing() && !!value() && !duplicate();
-  let action!: HTMLButtonElement;
   let nameInput!: HTMLInputElement;
   let baseChanged = false;
   createEffect(() => {
-    if (editing()) nameInput.select();
+    if (editing()) {
+      nameInput.focus({ preventScroll: true });
+      nameInput.select();
+    }
   });
 
   function submit(event: SubmitEvent) {
@@ -101,7 +109,7 @@ function NewBranchForm(props: {
       <Show
         when={editing()}
         fallback={
-          <Button ref={action} class={styles.action} type="button" onClick={() => setEditing(true)}>
+          <Button class={styles.action} type="button" onClick={() => setEditing(true)}>
             <Icon name="plus" />
             新建工作树
           </Button>
@@ -176,12 +184,13 @@ function NewBranchForm(props: {
           onChange={(ref) => {
             baseChanged = true;
             setBase(ref);
+            setEditing(true);
           }}
           onCloseAutoFocus={(event) => {
             if (!baseChanged) return;
             baseChanged = false;
             event.preventDefault();
-            (editing() ? nameInput : action).focus({ preventScroll: true });
+            nameInput.focus({ preventScroll: true });
           }}
         />
       </Show>

@@ -25,7 +25,18 @@ export function SelectField(props: {
   const submenu = children(() => props.submenu);
   let field!: HTMLDivElement;
   let listbox: HTMLDivElement | undefined;
-  let open = false;
+  const [open, setOpen] = createSignal(false);
+  // Capture before Select.Trigger interprets horizontal arrows as immediate selection.
+  function bindSubmenuKeys(node: HTMLElement) {
+    if (submenu()) node.addEventListener('keydown', navigateSubmenu, true);
+  }
+  function navigateSubmenu(event: KeyboardEvent) {
+    if (event.isComposing || event.altKey || event.ctrlKey || event.metaKey) return;
+    if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
+    event.preventDefault();
+    event.stopPropagation();
+    setOpen(event.key === 'ArrowRight');
+  }
   const [dialogMount, setDialogMount] = createSignal<HTMLElement>();
   // Kobalte 0.13 rebuilds option nodes on catalog changes. Capture focus before its collection updates,
   // then restore only a lost menu focus through the public listbox ref, retaining its keyboard delegate.
@@ -35,7 +46,7 @@ export function SelectField(props: {
       () => {
         const focused = listbox?.contains(document.activeElement);
         queueMicrotask(() => {
-          if (focused && open && listbox?.isConnected && document.activeElement === document.body)
+          if (focused && open() && listbox?.isConnected && document.activeElement === document.body)
             listbox.focus({ preventScroll: true });
         });
       },
@@ -57,8 +68,9 @@ export function SelectField(props: {
       ref={field}
       class={`select-field ${styles.root}${props.fieldLabel ? ' form-field' : ''}${props.class ? ` ${props.class}` : ''}`}
       disabled={props.disabled}
+      open={open()}
       onOpenChange={(next) => {
-        open = next;
+        setOpen(next);
         props.onOpenChange?.(next);
       }}
       options={options()}
@@ -68,7 +80,7 @@ export function SelectField(props: {
       optionTextValue="label"
       allowDuplicateSelectionEvents={!!submenu()}
       onChange={(option) => {
-        if (option && option.value !== props.value) props.onChange(option.value);
+        if (option && (submenu() || option.value !== props.value)) props.onChange(option.value);
       }}
       gutter={4}
       sameWidth={false}
@@ -99,6 +111,7 @@ export function SelectField(props: {
           [styles.outlined]: props.variant === 'outlined',
           [styles.submenu]: !!submenu(),
         }}
+        ref={bindSubmenuKeys}
         aria-label={props.label}
         title={props.valueLabel ? selected()?.label : undefined}
       >
@@ -115,6 +128,7 @@ export function SelectField(props: {
       </Select.Trigger>
       <Select.Portal mount={dialogMount()}>
         <Select.Content
+          ref={bindSubmenuKeys}
           class="select-menu"
           classList={{ [styles.flyout]: !!submenu() }}
           onCloseAutoFocus={props.onCloseAutoFocus}
