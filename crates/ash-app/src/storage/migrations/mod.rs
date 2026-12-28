@@ -13,6 +13,7 @@ const STEPS: [&str; (SCHEMA_VERSION - BASE) as usize] = [
     include_str!("059.sql"),
     include_str!("060.sql"),
     include_str!("061.sql"),
+    include_str!("062.sql"),
 ];
 
 fn apply(c: &Connection, from: i64, to: i64) -> Result<(), DatabaseError> {

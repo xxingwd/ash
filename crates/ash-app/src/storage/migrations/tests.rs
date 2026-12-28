@@ -89,6 +89,29 @@ fn seed_bot(c: &Connection) {
 }
 
 #[test]
+fn existing_worktrees_keep_their_binding_without_an_explicit_base() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = seed(dir.path(), 61);
+    seed_root(&old);
+    old.execute(
+        "UPDATE session_workspaces SET git_branch='feature',worktree='/worktree'",
+        [],
+    )
+    .unwrap();
+    drop(old);
+    let lock = LockedDirectory::acquire(dir.path()).unwrap();
+    let c = lock.open_database().unwrap();
+    assert_eq!(
+        number(
+            &c,
+            "SELECT count(*) FROM session_workspaces
+        WHERE git_branch='feature' AND worktree='/worktree' AND git_base IS NULL"
+        ),
+        1
+    );
+}
+
+#[test]
 fn old_start_receipts_stay_unset_even_if_the_session_has_a_child_model() {
     let dir = tempfile::tempdir().unwrap();
     let old = seed(dir.path(), 60);

@@ -26,6 +26,12 @@ export function readTree(directory: string, path: string, signal: AbortSignal) {
 export function readGit(directory: string, signal: AbortSignal, path = '') {
   return api<GitStatus>(resourceUrl('git', directory, path), { signal });
 }
+export function readGitBranches(directory: string, signal: AbortSignal) {
+  return api<{ current: string | null; branches: string[] }>(
+    `/api/workspace/git/branches?${new URLSearchParams({ directory })}`,
+    { signal },
+  );
+}
 export function readGitLog(directory: string, cursor: string | null, signal: AbortSignal) {
   const query = new URLSearchParams({ directory, limit: '50' });
   if (cursor !== null) query.set('cursor', cursor);

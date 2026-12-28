@@ -27,9 +27,8 @@ import {
   assignScroll,
   bindTailPause,
   isPlacedScroll,
-  nearScrollTail,
+  atScrollTail,
   preserveSelection,
-  readingAnchorBox,
   restoreReadingAnchor,
   visibleReadingAnchor,
   scrollEnd,
@@ -120,6 +119,7 @@ export function Conversation(props: Props) {
     const root = session();
     if (!root || root.parent_id) return;
     return {
+      rootName: root.title || root.name,
       model: root.child_model,
       members: state()?.members.filter((row) => row.parent_id === root.id) ?? [],
     };
@@ -446,20 +446,19 @@ export function Conversation(props: Props) {
   let alive = true;
   function prepend(apply: () => void) {
     if (!alive) return;
-    const anchor = visibleReadingAnchor(viewport);
-    const box = anchor && readingAnchorBox(viewport, anchor.item);
+    const visible = visibleReadingAnchor(viewport);
     preserveSelection(viewport, apply);
-    if (box?.isConnected && anchor)
+    if (visible?.element.isConnected)
       assignScroll(
         viewport,
         viewport.scrollTop +
-          box.getBoundingClientRect().top -
+          visible.element.getBoundingClientRect().top -
           viewport.getBoundingClientRect().top -
-          anchor.offset,
+          visible.anchor.offset,
       );
     if (placed) {
       reading.top = viewport.scrollTop;
-      reading.anchor = visibleReadingAnchor(viewport);
+      reading.anchor = visibleReadingAnchor(viewport)?.anchor;
     }
   }
   async function loadOlder() {
@@ -496,7 +495,7 @@ export function Conversation(props: Props) {
         placed = true;
       }
       reading.top = viewport.scrollTop;
-      reading.anchor = visibleReadingAnchor(viewport);
+      reading.anchor = visibleReadingAnchor(viewport)?.anchor;
       const nearStart = reading.following
         ? scrollEnd(viewport) <= 1
         : viewport.scrollTop <= Math.min(480, height / 2);
@@ -589,15 +588,15 @@ export function Conversation(props: Props) {
           onSizeChange={scheduleReading}
           onScroll={(event) => {
             if (event.target !== viewport || isPlacedScroll(viewport)) return;
+            placed = true;
             reading.top = viewport.scrollTop;
-            reading.following = !dragging && nearScrollTail(viewport, 24);
-            reading.anchor = visibleReadingAnchor(viewport);
-            scheduleReading();
+            reading.following = !dragging && atScrollTail(viewport);
+            if (!dragging) scheduleReading();
           }}
           onScrollDragChange={(active) => {
             dragging = active;
-            if (active) reading.following = false;
-            else scheduleReading();
+            reading.following = !active && atScrollTail(viewport);
+            if (!active) scheduleReading();
           }}
           aria-label="会话历史"
           tabIndex={0}
@@ -728,6 +727,7 @@ export function Conversation(props: Props) {
           <>
             <Show when={!binding && props.project() && !props.bot}>
               <BranchPicker
+                directory={props.project()!.directory}
                 branch={input().git_branch}
                 disabled={!editable() || !writable()}
                 onChange={(next) => {

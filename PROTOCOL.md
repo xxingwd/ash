@@ -67,7 +67,7 @@ Code Mode 的每次子调用都有独立的工具 Item、进度和详情。实�
 | `session/stop`、`session/resume` | `session_id`。停止或恢复调度 |
 | `session/compact` | `session_id, expected_revision`。请求压缩上下文 |
 
-`git_branch` 仅在创建会话时指定。省略或传 `{"kind":"current"}` 使用项目当前目录。传 `{"kind":"new","name":"feat/example"}` 从项目 HEAD 创建新分支及独立工作树。禁止指定已有分支或目标路径。重试须沿用原选择和名称。创建回执保持不变。绑定到工作树的会话摘要包含 `worktree: {branch, directory}`，普通会话省略该字段。Git 分支与会话历史的 `selected_branch_id` 相互独立。
+`git_branch` 仅在创建会话时指定。省略或传 `{"kind":"current"}` 使用项目当前目录。传 `{"kind":"new","name":"feat/example","base":"refs/heads/main"}` 从指定的本地分支或远端跟踪分支创建新分支及独立工作树。`base` 为完整的 `refs/heads/…` 或 `refs/remotes/…` 引用，省略时使用项目 HEAD。创建时从本机解析起点，不执行 fetch。新分支名必须未被使用，禁止指定目标路径。重试须沿用原选择、名称和基准引用。创建回执保持不变。绑定到工作树的会话摘要包含 `worktree: {branch, directory}`，普通会话省略该字段。Git 分支与会话历史的 `selected_branch_id` 相互独立。
 
 `input.content` 是有序文字和图片数组。`mode` 取 `followup`、`steer` 或 `inject`。接纳成功后仍需观察消费和执行结果。断线时在途写入结果未知，重试首发或发送必须复用原身份和原参数。相同身份携带不同内容会被拒绝。
 
@@ -84,6 +84,8 @@ Code Mode 的每次子调用都有独立的工具 Item、进度和详情。实�
 - `model/list` 提供可选模型。Web 使用 `model/defaults`、`model/setDefault` 和 `model/setChildDefault` 管理默认值。Bot 和定时任务的请求由 [Web 客户端](web/src/bot-management.ts) 定义。
 
 ## 文件预览与原始下载资源
+
+`GET /api/workspace/git/branches?directory=...` 返回已注册项目的 `{current, branches}`。列表包含本地和远端跟踪分支的完整引用，排除符号别名和标签。分离 HEAD 时 `current` 为 `null`。
 
 `GET /api/workspace/file?directory=...&path=...` 返回原始字节，不再返回 FilePreview JSON／Base64；
 `download=1` 返回浏览器 attachment。二者共用注册项目校验、路径解析和普通文件安全打开，保留

@@ -203,8 +203,7 @@ await test('the Web entry keeps navigation and settings on the catalog and sessi
     );
     const resume = page.locator('.right-rail').getByRole('button', { name: '继续待执行输入' });
     await resume.waitFor();
-    assert.ok(await model.isDisabled());
-    assert.match(await model.getAttribute('title'), /会话概览继续执行/);
+    assert.ok(await model.isEnabled(), 'an injected completion report alone allows model selection');
     assert.equal(await page.getByRole('button', { name: '撤回排队消息' }).count(), 0);
     await page.keyboard.press('Control+k');
     await palette.getByRole('combobox').fill('恢复队列');
@@ -212,14 +211,17 @@ await test('the Web entry keeps navigation and settings on the catalog and sessi
     await page.keyboard.press('Escape');
     await resume.click();
     assert.deepEqual(await resumed.promise, { root_id: session.id });
-    assert.ok(await model.isDisabled(), 'resume acknowledgment alone does not unlock the picker');
+    await model.click();
+    const choices = page.getByRole('listbox', { name: '可用模型' });
+    await choices.waitFor();
     notify(
       { type: 'session.updated', session: { ...session, status: 'running' }, revision: '3' },
       { type: 'execution.updated', execution_id: 'execution', held_input_ids: [], retry: null },
       { type: 'queue.updated', queue: { ...emptyQueue, version: '2' } },
     );
     await resume.waitFor({ state: 'hidden' });
-    assert.ok(await model.isDisabled(), 'the running execution still blocks a model switch');
+    await choices.waitFor({ state: 'detached' });
+    assert.ok(await model.isDisabled(), 'the running execution blocks a model switch');
     notify(
       { type: 'session.updated', session, revision: '4' },
       { type: 'execution.updated', execution_id: null, held_input_ids: [], retry: null },

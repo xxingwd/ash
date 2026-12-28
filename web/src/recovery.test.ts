@@ -183,13 +183,13 @@ describe('recovery records', () => {
         input_item_id: 'start-item',
         input: { content: [{ kind: 'text' as const, text: 'start' }] },
         child_model: 'test/other',
-        git_branch: { kind: 'new' as const, name: 'feat/new-session' },
+        git_branch: { kind: 'new' as const, name: 'feat/new-session', base: 'refs/heads/release' },
       },
     };
     const value = {
       ...draft('start'),
       child_model: 'test/other',
-      git_branch: { kind: 'new' as const, name: 'feat/new-session' },
+      git_branch: { kind: 'new' as const, name: 'feat/new-session', base: 'refs/heads/release' },
       pending,
     };
     const record = await readRecovery('flatDraft', 'project:project');
@@ -209,6 +209,8 @@ describe('recovery records', () => {
     }
     for (const git_branch of [
       { kind: 'new', name: '' },
+      { kind: 'new', name: 'feature', base: 'refs/tags/test' },
+      { kind: 'new', name: 'feature', base: null },
       { kind: 'new', name: ' feat/new-session' },
       { kind: 'current', name: 'extra' },
       { kind: 'other' },

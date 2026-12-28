@@ -966,6 +966,11 @@ async fn ordinary_start_applies_the_child_model_before_the_first_turn_and_replay
 #[tokio::test]
 async fn session_rpcs_forward_a_new_git_branch_name() {
     let (root, project_dir) = git_project();
+    git(&project_dir, &["branch", "release"]);
+    git(
+        &project_dir,
+        &["commit", "--allow-empty", "-m", "main only"],
+    );
     let data = root.path().join("data");
     let app = Arc::new(worktree_app(&data).await);
     let project = app
@@ -1000,7 +1005,7 @@ async fn session_rpcs_forward_a_new_git_branch_name() {
             "model": "test/model",
             "input_item_id": input,
             "input": crate::dto::Input::from(&mixed_input()),
-            "git_branch": {"kind": "new", "name": "start-branch"}
+            "git_branch": {"kind": "new", "name": "start-branch", "base":"refs/heads/release"}
         }}),
     )
     .await;
@@ -1015,6 +1020,8 @@ async fn session_rpcs_forward_a_new_git_branch_name() {
     app.drain(started).await.unwrap();
     let dir = data.canonicalize().unwrap().join("worktrees");
     let path = dir.join(started.to_string());
+    git(&path, &["merge-base", "--is-ancestor", "HEAD", "release"]);
+    git(&project_dir, &["branch", "-D", "release"]);
     assert_eq!(
         app.workspace(created).await.unwrap().directory,
         dir.join(created.to_string())
@@ -1035,6 +1042,19 @@ async fn session_rpcs_forward_a_new_git_branch_name() {
     );
     assert_eq!(summary["result"]["project_id"], json!(project));
 
+    request(
+        &c,
+        json!({"jsonrpc":"2.0","id":4,"method":"session/start","params":{
+            "session_id": started,
+            "project_id": project,
+            "model": "test/model",
+            "input_item_id": input,
+            "input": crate::dto::Input::from(&mixed_input()),
+            "git_branch": {"kind":"new", "name":"start-branch", "base":"refs/heads/main"}
+        }}),
+    )
+    .await;
+    assert_eq!(frame(&mut out).await["error"]["data"]["kind"], "Conflict");
     app.shutdown().await.unwrap();
     drop(c);
     drop(app);
@@ -1049,6 +1069,7 @@ async fn session_rpcs_forward_a_new_git_branch_name() {
             ash_app::SessionOptions {
                 git_branch: ash_app::GitBranch::New {
                     name: "start-branch".into(),
+                    base: Some("refs/heads/release".into()),
                 },
                 child_model: None,
             },
@@ -1082,6 +1103,7 @@ async fn git_branch_is_inherited_and_a_switched_worktree_cannot_run() {
             ash_app::SessionOptions {
                 git_branch: ash_app::GitBranch::New {
                     name: "task".into(),
+                    base: None,
                 },
                 child_model: None,
             },

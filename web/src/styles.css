@@ -448,6 +448,12 @@ html[data-keyboard] .app-shell {
   background: var(--surface-3);
   outline: none;
 }
+.picker-menu,
+.select-menu {
+  display: flex;
+  flex-direction: column;
+  max-height: var(--kb-popper-content-available-height, 100dvh);
+}
 .select-menu {
   min-width: var(--kb-popper-anchor-width);
   max-width: calc(100vw - 24px);
@@ -1430,7 +1436,7 @@ html[data-keyboard] .app-shell {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.model-menu,
+.picker-menu,
 .select-menu,
 .context-menu,
 .font-menu {
@@ -1442,13 +1448,15 @@ html[data-keyboard] .app-shell {
   color: var(--text);
   box-shadow: var(--shadow);
 }
-.model-menu[data-expanded],
+.picker-menu[data-expanded],
 .select-menu[data-expanded],
 .context-menu[data-expanded],
 .font-menu[data-expanded] {
   animation: var(--motion-fade-in);
 }
-.model-menu {
+.picker-menu {
+  /* Shared row size for menus that reserve a fixed number of visible options. */
+  --picker-row-height: calc(var(--control-height) + var(--space-2));
   min-width: min(280px, calc(100vw - 24px));
   max-width: min(360px, calc(100vw - 24px));
 }
@@ -1459,7 +1467,9 @@ html[data-keyboard] .app-shell {
   padding: 0;
   outline: none;
 }
-.model-options,
+.model-options {
+  overflow-y: auto;
+}
 .font-options {
   max-height: min(320px, 50dvh);
   overflow-y: auto;
@@ -1469,7 +1479,8 @@ html[data-keyboard] .app-shell {
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 9px 30px 9px 9px;
+  height: var(--picker-row-height);
+  padding-inline: 9px 30px;
   border-radius: 5px;
   cursor: pointer;
   outline: none;
@@ -1485,11 +1496,17 @@ html[data-keyboard] .app-shell {
   flex: 1;
   min-width: 0;
 }
+.model-option-name,
+.model-option-provider {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .model-option-name {
   flex: 1;
-  overflow-wrap: anywhere;
 }
 .model-option-provider {
+  max-width: 45%;
   color: var(--quiet);
   font-size: var(--font-size-caption);
 }
@@ -1867,7 +1884,6 @@ kbd {
     .branch-trigger,
     .sidebar-search,
     .mode-tab,
-    .model-option,
     .context-menu button,
     .rail-link,
     .suggestion,
@@ -1875,6 +1891,9 @@ kbd {
     .font-option
   ) {
     min-height: var(--control-height-touch);
+  }
+  .picker-menu {
+    --picker-row-height: var(--control-height-touch);
   }
   .mode-tab {
     min-width: var(--control-height-touch);

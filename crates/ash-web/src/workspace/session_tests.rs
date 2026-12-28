@@ -52,7 +52,7 @@ async fn workspace_reads_registered_projects() {
         .await
         .unwrap();
     let file = directory.path().join("notes.txt");
-    git_fixture(directory.path(), &["init", "--quiet"]);
+    git_fixture(directory.path(), &["init", "--quiet", "-b", "main"]);
     std::fs::write(&file, "original\n").unwrap();
     git_fixture(directory.path(), &["add", "notes.txt"]);
     git_fixture(
@@ -112,6 +112,29 @@ async fn workspace_reads_registered_projects() {
     );
     let status = read_json(send(&router, "GET", &route("git", ""), Body::empty()).await).await;
     assert_eq!(status["files"][0]["path"], "notes.txt");
+    git_fixture(directory.path(), &["branch", "release"]);
+    git_fixture(directory.path(), &["tag", "v1"]);
+    git_fixture(
+        directory.path(),
+        &["update-ref", "refs/remotes/origin/main", "HEAD"],
+    );
+    git_fixture(
+        directory.path(),
+        &[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/main",
+        ],
+    );
+    let branches =
+        read_json(send(&router, "GET", &route("git/branches", ""), Body::empty()).await).await;
+    assert_eq!(
+        branches,
+        json!({
+            "current":"refs/heads/main",
+            "branches":["refs/heads/main", "refs/heads/release", "refs/remotes/origin/main"]
+        })
+    );
     let log = read_json(send(&router, "GET", &route("git/log", ""), Body::empty()).await).await;
     let hash = log["commits"][0]["hash"].as_str().unwrap();
     let commit = read_json(

@@ -1,5 +1,20 @@
+.panels,
+.panel {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+.list,
+.hint {
+  height: calc(6 * var(--picker-row-height));
+  min-height: 0;
+}
+.list {
+  display: grid;
+}
 .tabs {
   display: flex;
+  flex: none;
   gap: var(--space-1);
   padding-bottom: var(--space-1);
   border-bottom: 1px solid var(--line);
@@ -24,15 +39,30 @@
 .tab[data-selected] {
   font-weight: 600;
 }
+.rootName,
 .target {
+  flex: none;
   margin-bottom: var(--space-1);
 }
+.rootName {
+  padding-inline: var(--space-2);
+  line-height: var(--control-height);
+  font-size: var(--font-size-label);
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .hint {
+  margin: 0;
   padding: var(--space-2);
   color: var(--muted);
   font-size: var(--font-size-label);
 }
 @media (pointer: coarse), (max-width: 1050px) {
+  .rootName {
+    line-height: var(--control-height-touch);
+  }
   .tab {
     min-height: var(--control-height-touch);
   }

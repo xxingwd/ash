@@ -13,7 +13,12 @@ use tokio::sync::{Mutex, OwnedMutexGuard};
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum GitBranch {
     Current {},
-    New { name: String },
+    New {
+        name: String,
+        /// Full local or remote-tracking branch ref. Omit to use the project's HEAD.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base: Option<String>,
+    },
 }
 
 impl Default for GitBranch {
@@ -24,7 +29,13 @@ impl Default for GitBranch {
 
 #[async_trait::async_trait]
 pub trait WorktreeProvider: Send + Sync {
-    async fn create(&self, project: &Path, directory: &Path, branch: &str) -> Result<(), AshError>;
+    async fn create(
+        &self,
+        project: &Path,
+        directory: &Path,
+        branch: &str,
+        base: Option<&str>,
+    ) -> Result<(), AshError>;
     async fn verify(&self, project: &Path, directory: &Path, branch: &str) -> Result<(), AshError>;
 }
 
@@ -37,10 +48,14 @@ pub(crate) struct Worktrees {
 
 pub(crate) enum PreparedBranch {
     Current,
-    Replay(String),
+    Replay {
+        name: String,
+        base: Option<String>,
+    },
     New {
         project: PathBuf,
         name: String,
+        base: Option<String>,
         path: PathBuf,
         _guard: OwnedMutexGuard<()>,
     },
@@ -64,28 +79,32 @@ impl Worktrees {
         project: PathBuf,
         id: SessionId,
         name: String,
+        base: Option<String>,
         guard: OwnedMutexGuard<()>,
     ) -> Result<PreparedBranch, AshError> {
-        let base = tokio::fs::canonicalize(&self.data)
+        let root = tokio::fs::canonicalize(&self.data)
             .await
             .map_err(|e| AshError::Config(e.into()))?
             .join("worktrees");
-        tokio::fs::create_dir_all(&base)
+        tokio::fs::create_dir_all(&root)
             .await
             .map_err(|e| AshError::Config(e.into()))?;
-        if tokio::fs::canonicalize(&base)
+        if tokio::fs::canonicalize(&root)
             .await
             .map_err(|e| AshError::Config(e.into()))?
-            != base
+            != root
         {
             return Err(AppError::Forbidden.into());
         }
-        let path = base.join(id.to_string());
-        self.provider.create(&project, &path, &name).await?;
+        let path = root.join(id.to_string());
+        self.provider
+            .create(&project, &path, &name, base.as_deref())
+            .await?;
         self.provider.verify(&project, &path, &name).await?;
         Ok(PreparedBranch::New {
             project,
             name,
+            base,
             path,
             _guard: guard,
         })

@@ -90,7 +90,7 @@ async fn verifies_branch_even_when_a_tag_has_the_same_name() {
     git_ok(&repo, &["tag", "feature"]);
     let directory = worktree_parent(&temp).join("session-1");
     GitWorktree
-        .create(&repo, &directory, "feature")
+        .create(&repo, &directory, "feature", None)
         .await
         .unwrap();
     GitWorktree
@@ -110,7 +110,7 @@ async fn creates_independent_worktree_from_head_without_switching_project() {
 
     let directory = worktree_parent(&temp).join("session-1");
     GitWorktree
-        .create(&repo, &directory, "feature/new")
+        .create(&repo, &directory, "feature/new", None)
         .await
         .unwrap();
 
@@ -145,6 +145,44 @@ async fn creates_independent_worktree_from_head_without_switching_project() {
 }
 
 #[tokio::test]
+async fn creates_from_an_exact_remote_tracking_ref_without_changing_the_checkout() {
+    let (temp, repo) = make_repo();
+    let original = git_ok(&repo, &["rev-parse", "HEAD"]);
+    git_ok(&repo, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    git_ok(&repo, &["commit", "--allow-empty", "-m", "local only"]);
+    git_ok(&repo, &["tag", "origin/main"]);
+    let directory = worktree_parent(&temp).join("session-1");
+    GitWorktree
+        .create(&repo, &directory, "topic", Some("refs/remotes/origin/main"))
+        .await
+        .unwrap();
+    assert_eq!(git_ok(&directory, &["rev-parse", "HEAD"]), original);
+    assert_ne!(git_ok(&repo, &["rev-parse", "HEAD"]), original);
+}
+
+#[tokio::test]
+async fn missing_or_invalid_base_never_creates_a_branch() {
+    let (temp, repo) = make_repo();
+    git_ok(&repo, &["tag", "v1"]);
+    let directory = worktree_parent(&temp).join("session-1");
+    for base in [
+        "refs/heads/gone",
+        "refs/heads/main~0",
+        "refs/tags/v1",
+        "HEAD",
+        "--detach",
+        "",
+    ] {
+        assert!(GitWorktree
+            .create(&repo, &directory, "topic", Some(base))
+            .await
+            .is_err());
+        assert!(!directory.exists());
+        assert!(!branch_exists(&repo, "topic"));
+    }
+}
+
+#[tokio::test]
 async fn rejects_existing_branch_without_deleting_it_or_creating_directory() {
     let (temp, repo) = make_repo();
     git_ok(&repo, &["branch", "existing"]);
@@ -152,7 +190,7 @@ async fn rejects_existing_branch_without_deleting_it_or_creating_directory() {
     let directory = worktree_parent(&temp).join("session-1");
 
     let error = GitWorktree
-        .create(&repo, &directory, "existing")
+        .create(&repo, &directory, "existing", None)
         .await
         .unwrap_err();
 
@@ -176,7 +214,7 @@ async fn rejects_existing_directory_without_touching_contents_or_branch() {
     fs::write(directory.join("keep.txt"), "user work\n").unwrap();
 
     let error = GitWorktree
-        .create(&repo, &directory, "new-branch")
+        .create(&repo, &directory, "new-branch", None)
         .await
         .unwrap_err();
 
@@ -196,7 +234,7 @@ async fn rejects_project_subdirectory_and_non_repository() {
     let directory = worktree_parent(&temp).join("session-1");
 
     let error = GitWorktree
-        .create(&subdir, &directory, "new-branch")
+        .create(&subdir, &directory, "new-branch", None)
         .await
         .unwrap_err();
     assert!(error.to_string().contains("repository root"));
@@ -206,7 +244,7 @@ async fn rejects_project_subdirectory_and_non_repository() {
     let plain = temp.path().join("plain");
     fs::create_dir(&plain).unwrap();
     assert!(GitWorktree
-        .create(&plain, &directory, "new-branch")
+        .create(&plain, &directory, "new-branch", None)
         .await
         .is_err());
     assert!(!directory.exists());
@@ -247,7 +285,7 @@ async fn rejects_dangerous_branch_names() {
     ];
     for (index, name) in names.into_iter().enumerate() {
         let directory = parent.join(format!("branch-{index}"));
-        let result = GitWorktree.create(&repo, &directory, name).await;
+        let result = GitWorktree.create(&repo, &directory, name, None).await;
         assert!(result.is_err(), "branch {name:?} should be rejected");
         assert!(!directory.exists(), "branch {name:?} created a directory");
     }
@@ -263,45 +301,45 @@ async fn rejects_dangerous_worktree_paths() {
     let parent = worktree_parent(&temp);
 
     assert!(GitWorktree
-        .create(&repo, Path::new("relative-worktree"), "branch-a")
+        .create(&repo, Path::new("relative-worktree"), "branch-a", None)
         .await
         .is_err());
 
     let traversal = parent.join("nested").join("..").join("escape");
     assert!(GitWorktree
-        .create(&repo, &traversal, "branch-b")
+        .create(&repo, &traversal, "branch-b", None)
         .await
         .is_err());
     assert!(!parent.join("escape").exists());
 
     let git_metadata = repo.join(".git").join("ash-worktree");
     assert!(GitWorktree
-        .create(&repo, &git_metadata, "branch-c")
+        .create(&repo, &git_metadata, "branch-c", None)
         .await
         .is_err());
     assert!(!git_metadata.exists());
 
     let error = GitWorktree
-        .create(&repo, &repo, "branch-d")
+        .create(&repo, &repo, "branch-d", None)
         .await
         .unwrap_err();
     assert!(matches!(error, AshError::App(AppError::Conflict)));
 
     let missing_parent = temp.path().join("missing").join("session");
     assert!(GitWorktree
-        .create(&repo, &missing_parent, "branch-e")
+        .create(&repo, &missing_parent, "branch-e", None)
         .await
         .is_err());
     assert!(!missing_parent.exists());
 
     assert!(GitWorktree
-        .create(&repo, Path::new("/"), "branch-f")
+        .create(&repo, Path::new("/"), "branch-f", None)
         .await
         .is_err());
 
     let directory = parent.join("valid");
     assert!(GitWorktree
-        .create(Path::new("repo"), &directory, "branch-g")
+        .create(Path::new("repo"), &directory, "branch-g", None)
         .await
         .is_err());
     assert!(!directory.exists());
@@ -442,7 +480,7 @@ async fn ignores_git_environment_and_disables_hooks() {
 
     let directory = worktree_parent(&temp).join("env-safe");
     GitWorktree
-        .create(&repo, &directory, "env-safe")
+        .create(&repo, &directory, "env-safe", None)
         .await
         .unwrap();
 
@@ -471,7 +509,7 @@ async fn verifies_repository_branch_and_directory() {
     let parent = worktree_parent(&temp);
     let directory = parent.join("session-1");
     GitWorktree
-        .create(&repo, &directory, "feature/verify")
+        .create(&repo, &directory, "feature/verify", None)
         .await
         .unwrap();
 
@@ -549,7 +587,7 @@ async fn rejects_symlink_redirection_for_worktree_paths() {
     let parent = worktree_parent(&temp);
     let directory = parent.join("session-1");
     GitWorktree
-        .create(&repo, &directory, "feature/symlink")
+        .create(&repo, &directory, "feature/symlink", None)
         .await
         .unwrap();
 
@@ -566,7 +604,7 @@ async fn rejects_symlink_redirection_for_worktree_paths() {
     symlink(&real_parent, &linked_parent).unwrap();
     let nested = linked_parent.join("session-2");
     assert!(GitWorktree
-        .create(&repo, &nested, "feature/symlink-2")
+        .create(&repo, &nested, "feature/symlink-2", None)
         .await
         .is_err());
     assert!(!real_parent.join("session-2").exists());

@@ -56,6 +56,7 @@ await test('older history uses a fixed Item cut and preserves the visible anchor
     const errors = [];
     page.on('pageerror', (error) => errors.push(error.message));
     let notify;
+    let seq = 0;
     await serve();
     await page.routeWebSocket('**/rpc', (socket) => {
       notify = (...events) =>
@@ -63,7 +64,7 @@ await test('older history uses a fixed Item cut and preserves the visible anchor
           JSON.stringify({
             jsonrpc: '2.0',
             method: 'watch.events',
-            params: { watch_id: 'session', seq: '1', events },
+            params: { watch_id: 'session', seq: String(++seq), events },
           }),
         );
       socket.onMessage((raw) => {
@@ -126,6 +127,21 @@ await test('older history uses a fixed Item cut and preserves the visible anchor
       const node = document.querySelector('#conversation');
       return node.scrollTop > 0 && node.scrollHeight - node.clientHeight - node.scrollTop < 2;
     });
+    const bounds = await port.boundingBox();
+    await page.mouse.move(bounds.x + 12, bounds.y + bounds.height / 2);
+    const end = await port.evaluate((node) => node.scrollTop);
+    for (let i = 0; i < 3; i++) await page.mouse.wheel(0, -4);
+    await page.waitForFunction((end) => document.querySelector('#conversation').scrollTop < end, end);
+    const settledTop = () =>
+      port.evaluate(async (node) => {
+        await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        return node.scrollTop;
+      });
+    assert.equal(
+      await settledTop(),
+      end - 12,
+      'small upward steps accumulate without being pulled back to the tail',
+    );
     // Select a reading position near the older boundary, but leave an assistant paragraph visible.
     await port.evaluate((node) => {
       node.scrollTop = 160;
@@ -178,6 +194,21 @@ await test('older history uses a fixed Item cut and preserves the visible anchor
       Math.abs(after.offset - anchor.offset) < 2,
       'prepending leaves the same reading anchor at the same screen offset',
     );
+    await port.evaluate((node) => {
+      node.scrollTop = node.scrollHeight;
+    });
+    const resumed = await settledTop();
+    notify({
+      type: 'message.delta',
+      item_id: 'item-42',
+      index: 0,
+      from_bytes: 9,
+      delta: ' continued'.repeat(200),
+    });
+    await page.waitForFunction((previous) => {
+      const node = document.querySelector('#conversation');
+      return node.scrollTop > previous && node.scrollHeight - node.clientHeight - node.scrollTop < 1;
+    }, resumed);
     assert.equal(requests.filter(({ method }) => method === 'session/history').length, 2);
     assert.deepEqual(errors, []);
   } finally {

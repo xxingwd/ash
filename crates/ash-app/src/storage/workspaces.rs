@@ -107,7 +107,7 @@ impl Store {
         worktrees: Option<&Worktrees>,
         authorize: impl FnOnce(&Connection) -> Result<()> + Send + 'static,
     ) -> Result<PreparedBranch> {
-        let GitBranch::New { name } = branch else {
+        let GitBranch::New { name, base } = branch else {
             return Ok(PreparedBranch::Current);
         };
         let worktrees = Worktrees::required(worktrees)?;
@@ -133,8 +133,8 @@ impl Store {
             })
             .await?;
         match dir {
-            None => Ok(PreparedBranch::Replay(name)),
-            Some(dir) => worktrees.create(dir, id, name, guard).await,
+            None => Ok(PreparedBranch::Replay { name, base }),
+            Some(dir) => worktrees.create(dir, id, name, base, guard).await,
         }
     }
 }
@@ -144,18 +144,20 @@ pub(super) fn check_branch(
     id: SessionId,
     requested: &PreparedBranch,
 ) -> Result<()> {
-    let existing: Option<String> = c
+    let existing: (Option<String>, Option<String>) = c
         .query_row(
-            "SELECT git_branch FROM session_workspaces WHERE session_id=?1",
+            "SELECT git_branch,git_base FROM session_workspaces WHERE session_id=?1",
             [id.to_string()],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .map_err(db)?;
     let expected = match requested {
-        PreparedBranch::Current => None,
-        PreparedBranch::Replay(name) | PreparedBranch::New { name, .. } => Some(name),
+        PreparedBranch::Current => (None, None),
+        PreparedBranch::Replay { name, base } | PreparedBranch::New { name, base, .. } => {
+            (Some(name), base.as_ref())
+        }
     };
-    if existing.as_ref() != expected {
+    if (existing.0.as_ref(), existing.1.as_ref()) != expected {
         return Err(AppError::Conflict.into());
     }
     Ok(())
@@ -169,10 +171,11 @@ pub(super) fn install_branch(
 ) -> Result<()> {
     match prepared {
         PreparedBranch::Current => Ok(()),
-        PreparedBranch::Replay(_) => Err(AppError::Conflict.into()),
+        PreparedBranch::Replay { .. } => Err(AppError::Conflict.into()),
         PreparedBranch::New {
             project,
             name,
+            base,
             path,
             ..
         } => {
@@ -180,11 +183,12 @@ pub(super) fn install_branch(
                 return Err(AppError::Conflict.into());
             }
             tx.execute(
-                "UPDATE session_workspaces SET git_branch=?2,worktree=?3 WHERE session_id=?1",
+                "UPDATE session_workspaces SET git_branch=?2,worktree=?3,git_base=?4 WHERE session_id=?1",
                 params![
                     id.to_string(),
                     name,
-                    path.to_str().ok_or(AppError::Forbidden)?
+                    path.to_str().ok_or(AppError::Forbidden)?,
+                    base
                 ],
             )
             .map_err(db)?;
@@ -195,8 +199,8 @@ pub(super) fn install_branch(
 
 pub(super) fn inherit(tx: &Transaction<'_>, from: SessionId, to: SessionId) -> Result<()> {
     tx.execute(
-        "UPDATE session_workspaces AS dest SET (git_branch,worktree)=(
-            SELECT git_branch,worktree FROM session_workspaces
+        "UPDATE session_workspaces AS dest SET (git_branch,worktree,git_base)=(
+            SELECT git_branch,worktree,git_base FROM session_workspaces
             WHERE session_id=?1 AND project_id=dest.project_id
          ) WHERE session_id=?2",
         params![from.to_string(), to.to_string()],

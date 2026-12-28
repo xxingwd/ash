@@ -9,13 +9,14 @@
 | `session_workspaces.project_id` | Store | 创建时固定的执行资源引用 |
 | `Project.directory` | 被引用 Project | 默认执行目录，注册时 canonicalize |
 | `session_workspaces.git_branch` 和 `worktree` | Store，schema 59 | 可选的新分支名和独立工作树绝对路径 |
+| `session_workspaces.git_base` | Store，schema 62 | 创建时指定的基准分支完整引用，重试时核对 |
 | Environment／工具目录 | 执行准备快照 | 模型环境投影和具体能力使用的位置 |
 
 ## Git 工作树
 
-Web 新建项目会话和 Bot 的 `create_project_agent` 均默认使用项目目录，允许非 Git 项目。选择「新建分支」或传入 `git_branch: {"kind":"new","name":"feat/example"}` 时，项目必须是已有提交的 Git 工作树根目录。插件从当前 HEAD 新建分支，签出到 `<数据目录>/worktrees/<创建会话 ID>`。原目录不切分支，也不会把暂存区、未提交或未跟踪文件带入新工作树。
+Web 新建项目会话和 Bot 的 `create_project_agent` 均默认使用项目目录，允许非 Git 项目。在「当前分支」菜单中确认新分支名或传入 `git_branch: {"kind":"new","name":"feat/example"}` 时，项目必须是已有提交的 Git 工作树根目录。可用 `base` 指定本地分支（如 `refs/heads/main`）或远端跟踪分支（如 `refs/remotes/origin/main`）。插件在创建时读取该引用在本机的提交，不执行 fetch。省略 `base` 时使用项目 HEAD。新分支签出到 `<数据目录>/worktrees/<创建会话 ID>`。原目录不切分支，也不会把暂存区、未提交或未跟踪文件带入新工作树。
 
-- 宿主在执行 Git 前检查项目权限，在会话提交时重新检查。Git 操作在 SQLite 写事务外完成。复用同一创建身份和参数会返回已接纳的结果，改用其他分支会冲突。
+- 宿主在执行 Git 前检查项目权限，在会话提交时重新检查。Git 操作在 SQLite 写事务外完成。复用同一创建身份和参数会返回已接纳的结果，更改新分支名或基准引用会冲突。
 - 执行前校验工作树根目录、与项目共享的 Git 公共目录及当前分支。工作树缺失、已切换分支或插件未启用都会阻止执行。允许分支上的提交继续前进。
 - 复制会话和使用同一项目资源的子 Agent 共享工作树及未提交改动。要并行隔离修改，请新建会话并选择另一新分支。
 - 删除会话只释放数据库引用。创建期间若 Git 已成功而进程中断或数据库提交失败，也可能遗留分支和工作树。可在项目中用 `git worktree list` 核对，确认没有会话引用并保存改动后再手动处理。

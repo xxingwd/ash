@@ -554,6 +554,12 @@ await test(
       assert.ok(dimensions.height <= dimensions.viewport * 0.54 + 1);
       assert.ok(dimensions.content - dimensions.height - dimensions.top < 2);
       assert.ok((await port.locator('[data-item]').count()) < 40);
+      const paused = await port.evaluate(async (node) => {
+        node.scrollTop -= 4;
+        await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        return node.scrollHeight - node.clientHeight - node.scrollTop;
+      });
+      assert.equal(paused, 4, 'a small step up pauses the running process');
       const focused = port.locator('[data-item="tool-4999"] button');
       await focused.focus();
       await focused.evaluate((node) => {

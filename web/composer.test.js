@@ -126,6 +126,13 @@ await test('a project draft starts exactly one ordinary session with separate ma
       choices: [
         { id: 'fixture/first', name: 'First model', provider: 'fixture', current: true, recent: false },
         { id: 'fixture/other', name: 'Other model', provider: 'fixture', current: false, recent: false },
+        ...Array.from({ length: 6 }, (_, index) => ({
+          id: `fixture/extra-${index}`,
+          name: `Extra model ${index}${index === 0 ? ' with a very long display name'.repeat(3) : ''}`,
+          provider: 'fixture',
+          current: false,
+          recent: false,
+        })),
       ],
     });
     const picker = page.getByRole('button', { name: '切换模型' });
@@ -135,6 +142,15 @@ await test('a project draft starts exactly one ordinary session with separate ma
     assert.equal(await main.getAttribute('aria-selected'), 'true');
     assert.equal(await page.getByRole('listbox').count(), 1);
     assert.equal(await page.getByRole('option', { name: '跟随默认设置' }).count(), 0);
+    const list = page.getByRole('listbox', { name: '可用模型' });
+    const rows = list.getByRole('option');
+    const menu = page.getByRole('dialog', { name: '切换模型' });
+    const mainBox = await menu.boundingBox();
+    const listBox = await list.boundingBox();
+    assert.equal(listBox.height, (await rows.first().boundingBox()).height * 6);
+    assert.equal((await rows.nth(6).boundingBox()).y, listBox.y + listBox.height);
+    // Scroll back to an earlier option on click without moving the row between press and release.
+    await rows.last().scrollIntoViewIfNeeded();
     await page.getByRole('option', { name: 'Other model' }).click();
     await page.waitForFunction(() => document.querySelector('.model-trigger')?.textContent === 'Other model');
     await picker.click();
@@ -144,7 +160,17 @@ await test('a project draft starts exactly one ordinary session with separate ma
       await page.getByRole('option', { name: '跟随默认设置' }).getAttribute('aria-selected'),
       'true',
     );
-    await page.getByRole('option', { name: 'First model' }).click();
+    assert.equal((await menu.boundingBox()).height, mainBox.height);
+    assert.equal((await list.boundingBox()).height, listBox.height);
+    await list.hover();
+    await page.mouse.wheel(0, listBox.height);
+    await page.waitForFunction(() => {
+      const list = document.querySelector('[role="listbox"]');
+      return list.scrollTop > 0 && list.scrollTop + list.clientHeight >= list.scrollHeight;
+    });
+    assert.ok((await rows.last().boundingBox()).y < listBox.y + listBox.height);
+    await rows.last().click();
+    await list.waitFor({ state: 'detached' });
     assert.equal(await picker.textContent(), 'Other model');
     assert.equal(await input.inputValue(), 'Keep my project draft');
     await send.click();
@@ -156,7 +182,7 @@ await test('a project draft starts exactly one ordinary session with separate ma
       session_id: session.id,
       project_id: project.id,
       model: 'fixture/other',
-      child_model: 'fixture/first',
+      child_model: 'fixture/extra-5',
       input_item_id: startedInput.id,
       input: { content: [{ kind: 'text', text: 'Keep my project draft' }] },
     });
@@ -181,6 +207,11 @@ await test('a project draft starts exactly one ordinary session with separate ma
   }
 });
 
+const branchRefs = {
+  current: 'refs/heads/main',
+  branches: ['refs/heads/main', 'refs/heads/release', 'refs/remotes/origin/main'],
+};
+
 await test('a project draft starts on a new branch and recovers its retry after conflict and reload', async () => {
   const { browser, page, serve } = await launchBrowser('src/main.tsx');
   try {
@@ -200,6 +231,10 @@ await test('a project draft starts on a new branch and recovers its retry after 
     let startedInput;
     page.on('pageerror', (error) => errors.push(error.message));
     await serve();
+    await page.route('**/api/workspace/git/branches?*', (route) => {
+      assert.equal(new URL(route.request().url()).searchParams.get('directory'), '/fixture');
+      return route.fulfill({ json: branchRefs });
+    });
     await page.routeWebSocket('**/rpc', (socket) => {
       socket.onMessage((raw) => {
         const call = JSON.parse(raw);
@@ -311,7 +346,7 @@ await test('a project draft starts on a new branch and recovers its retry after 
     await picker.click();
     await page.getByRole('tab', { name: '子 Agent 模型' }).click();
     await page.getByRole('option', { name: 'Fixture model' }).click();
-    await page.locator('.model-menu').waitFor({ state: 'detached' });
+    await page.getByRole('listbox', { name: '可用模型' }).waitFor({ state: 'detached' });
     await page.reload();
     await picker.click();
     await page.getByRole('tab', { name: '子 Agent 模型' }).click();
@@ -321,22 +356,43 @@ await test('a project draft starts on a new branch and recovers its retry after 
     await branch.waitFor();
     assert.equal((await branch.textContent()).trim(), '当前分支');
     await branch.click();
-    const dialog = page.getByRole('dialog', { name: '新会话分支' });
-    await dialog.waitFor();
-    await dialog.getByText('沿用项目当前 Git 分支和目录。').waitFor();
-    const mode = dialog.getByRole('button', { name: '分支' });
-    assert.equal((await mode.textContent()).trim(), '当前分支');
-    await mode.click();
-    await page.getByRole('option', { name: '新建分支', exact: true }).click();
-    await dialog
-      .getByText('基于项目当前 HEAD 创建独立 worktree，不切换原目录，也不包含未提交改动。')
-      .waitFor();
-    await dialog.getByRole('button', { name: '保存' }).click();
-    await dialog.getByRole('alert').getByText('请输入分支名称。').waitFor();
-    const name = dialog.getByLabel('分支名称');
+    const menu = page.getByRole('dialog', { name: '新会话分支' });
+    await menu.waitFor();
+    assert.equal(await page.locator('.dialog-overlay, [aria-modal="true"]').count(), 0);
+    const buttonBox = await branch.boundingBox();
+    const menuBox = await menu.boundingBox();
+    assert.ok(Math.abs(buttonBox.x - menuBox.x) < 10 && menuBox.y + menuBox.height < buttonBox.y);
+    assert.equal(await menu.getByRole('button', { name: '改用当前分支' }).count(), 0);
+    const name = page.getByRole('textbox', { name: '分支名称' });
+    const create = menu.getByRole('button', { name: '新建工作树' });
+    const base = page.getByRole('button', { name: '基准分支' });
+    await base.waitFor();
+    assert.equal(await name.count(), 0);
+    const top = await create.boundingBox();
+    const bottom = await base.boundingBox();
+    assert.ok(top.y + top.height <= bottom.y && top.x === bottom.x && top.width === bottom.width);
+    assert.equal((await base.textContent()).trim(), '分支main');
+    assert.equal(await base.getAttribute('title'), 'main · 当前');
+    await base.click();
+    const flyout = menu.locator('.select-menu');
+    await flyout.waitFor();
+    const side = await flyout.boundingBox();
+    assert.equal(side.width, menuBox.width);
+    assert.ok(side.x >= menuBox.x + menuBox.width);
+    assert.ok(Math.abs(side.y + side.height - menuBox.y - menuBox.height) <= 1);
+    await page.getByRole('option', { name: 'origin/main · 远端' }).click();
+    await flyout.waitFor({ state: 'detached' });
+    await create.click();
+    await page.waitForFunction(() => document.activeElement?.getAttribute('placeholder') === '新分支名称');
+    assert.equal((await base.textContent()).trim(), '分支origin/main');
+    const save = page.getByRole('button', { name: '确认新分支' });
+    assert.ok(await save.isDisabled());
+    await page.keyboard.type('main');
+    assert.ok(await save.isDisabled());
+    await page.getByRole('alert').getByText('本地已存在同名分支。').waitFor();
     await name.fill(' feat/new-session ');
-    await dialog.getByRole('button', { name: '保存' }).click();
-    await dialog.waitFor({ state: 'detached' });
+    await save.click();
+    await menu.waitFor({ state: 'detached' });
     assert.equal((await branch.textContent()).trim(), '新分支 feat/new-session');
     await page.waitForFunction(() => document.activeElement?.getAttribute('aria-label') === '选择新会话分支');
     const input = page.locator('.composer textarea');
@@ -347,22 +403,35 @@ await test('a project draft starts on a new branch and recovers its retry after 
     assert.equal((await branch.textContent()).trim(), '新分支 feat/new-session');
     assert.ok(await branch.isEnabled());
     assert.equal(startCalls.length, 1);
-    assert.deepEqual(startCalls[0].git_branch, { kind: 'new', name: 'feat/new-session' });
+    assert.deepEqual(startCalls[0].git_branch, {
+      kind: 'new',
+      name: 'feat/new-session',
+      base: 'refs/remotes/origin/main',
+    });
     await branch.click();
-    const retryDialog = page.getByRole('dialog', { name: '新会话分支' });
-    await retryDialog.waitFor();
-    assert.equal((await retryDialog.getByRole('button', { name: '分支' }).textContent()).trim(), '新建分支');
-    assert.equal(await retryDialog.getByLabel('分支名称').inputValue(), 'feat/new-session');
-    await retryDialog.getByLabel('分支名称').fill('feat/retry');
-    await retryDialog.getByRole('button', { name: '保存' }).click();
-    await retryDialog.waitFor({ state: 'detached' });
+    await menu.getByRole('button', { name: '改用当前分支' }).waitFor();
+    assert.equal(await name.inputValue(), 'feat/new-session');
+    await base.waitFor();
+    assert.equal((await base.textContent()).trim(), '分支origin/main');
+    await base.click();
+    await page.getByRole('option', { name: 'release' }).click();
+    await page.waitForFunction(() => document.activeElement?.getAttribute('placeholder') === '新分支名称');
+    await name.fill('feat/retry');
+    await name.press('Enter');
+    await menu.waitFor({ state: 'detached' });
+    assert.equal(startCalls.length, 1);
+    assert.equal(await input.inputValue(), 'Start on a new branch');
     assert.equal((await branch.textContent()).trim(), '新分支 feat/retry');
     await page.getByRole('button', { name: '发送消息' }).click();
     const retry = page.getByRole('button', { name: '确认上次发送' });
     await retry.waitFor();
     assert.equal(startCalls.length, 2);
     assert.equal(startCalls[1].child_model, 'fixture/model');
-    assert.deepEqual(startCalls[1].git_branch, { kind: 'new', name: 'feat/retry' });
+    assert.deepEqual(startCalls[1].git_branch, {
+      kind: 'new',
+      name: 'feat/retry',
+      base: 'refs/heads/release',
+    });
     const startedId = startCalls[1].session_id;
     await page.reload();
     await retry.waitFor();
@@ -388,7 +457,7 @@ await test('a project draft starts on a new branch and recovers its retry after 
 });
 
 await test('branch picker stays reachable on narrow dark layouts and restores focus', async () => {
-  const { browser, page, serve } = await launchBrowser('src/main.tsx');
+  const { browser, page, serve } = await launchBrowser('src/main.tsx', { hasTouch: true });
   try {
     const project = { id: 'project', directory: '/fixture', name: 'Fixture project', archived: false };
     const models = {
@@ -400,6 +469,12 @@ await test('branch picker stays reachable on narrow dark layouts and restores fo
     const errors = [];
     page.on('pageerror', (error) => errors.push(error.message));
     await serve();
+    let requests = 0;
+    let refs = branchRefs;
+    await page.route('**/api/workspace/git/branches?*', (route) => {
+      if (++requests === 1) return route.fulfill({ status: 400, json: { error: '读取失败' } });
+      return route.fulfill({ json: refs });
+    });
     await page.routeWebSocket('**/rpc', (socket) => {
       socket.onMessage((raw) => {
         const call = JSON.parse(raw);
@@ -425,19 +500,78 @@ await test('branch picker stays reachable on narrow dark layouts and restores fo
     await trigger.waitFor();
     assert.ok((await trigger.boundingBox()).height >= 44);
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth), false);
-    await trigger.click();
-    const dialog = page.getByRole('dialog', { name: '新会话分支' });
-    await dialog.waitFor();
-    const box = await dialog.boundingBox();
+    assert.equal(requests, 0);
+    await trigger.press('Enter');
+    const menu = page.getByRole('dialog', { name: '新会话分支' });
+    await menu.waitFor();
+    const box = await menu.boundingBox();
     assert.ok(box.x >= 0 && box.x + box.width <= 375 && box.y >= 0 && box.y + box.height <= 812);
+    const create = menu.getByRole('button', { name: '新建工作树' });
+    await create.press('Enter');
+    const confirm = menu.getByRole('button', { name: '确认新分支' });
+    assert.ok((await confirm.boundingBox()).height >= 44);
+    const name = page.getByRole('textbox', { name: '分支名称' });
+    await name.fill('feat/discard');
+    await page.getByText('读取失败').waitFor();
+    assert.ok(await confirm.isDisabled());
+    await page.getByRole('button', { name: '重新读取分支' }).click();
+    const base = page.getByRole('button', { name: '基准分支' });
+    await base.click();
+    await page.getByRole('option', { name: 'release' }).waitFor();
+    const above = await menu.locator('.select-menu').boundingBox();
+    const recovered = await menu.boundingBox();
+    assert.equal(above.width, recovered.width);
+    assert.ok(above.x >= 0 && above.x + above.width <= 375 && above.y >= 0);
+    assert.ok(above.y + above.height <= recovered.y);
     await page.keyboard.press('Escape');
-    await dialog.waitFor({ state: 'detached' });
+    await page.getByRole('option', { name: 'release' }).waitFor({ state: 'hidden' });
+    assert.equal(await name.inputValue(), 'feat/discard');
+    await page.keyboard.press('Escape');
+    await menu.waitFor({ state: 'detached' });
     await page.waitForFunction(() => document.activeElement?.getAttribute('aria-label') === '选择新会话分支');
+    assert.equal((await trigger.textContent()).trim(), '当前分支');
+    await trigger.tap();
+    await create.tap();
+    assert.equal(await name.inputValue(), '');
+    await base.waitFor();
+    assert.equal((await menu.boundingBox()).width, box.width);
+    const [source, input, check] = await Promise.all([base, name, confirm].map((item) => item.boundingBox()));
+    assert.ok(input.y + input.height <= source.y);
+    assert.equal(input.y, check.y);
+    assert.ok(input.x + input.width <= check.x);
+    await name.fill('feat/new');
+    await name.press('Enter');
+    await menu.waitFor({ state: 'detached' });
+    assert.equal((await trigger.textContent()).trim(), '新分支 feat/new');
+    refs = { current: 'refs/heads/release', branches: ['refs/heads/release'] };
     await trigger.click();
-    await dialog.waitFor();
-    await dialog.getByRole('button', { name: '分支' }).click();
-    await page.getByRole('option', { name: '新建分支', exact: true }).click();
-    await dialog.getByLabel('分支名称').waitFor();
+    assert.match(await trigger.getAttribute('title'), /main/);
+    await page.getByText(/基准分支 main 已不存在/).waitFor();
+    assert.equal((await base.textContent()).trim(), '分支选择');
+    assert.ok(await confirm.isDisabled());
+    await base.click();
+    await page.getByRole('option', { name: 'release · 当前' }).click();
+    assert.ok(await confirm.isEnabled());
+    await name.fill('feat/unsaved');
+    await page.getByRole('button', { name: '切换模型' }).click();
+    await page.getByRole('listbox', { name: '可用模型' }).waitFor();
+    await menu.waitFor({ state: 'detached' });
+    assert.equal((await trigger.textContent()).trim(), '新分支 feat/new');
+    await page.setViewportSize({ width: 320, height: 568 });
+    await page.evaluate(() => document.documentElement.style.setProperty('--text-scale', '150%'));
+    const longRef = 'refs/heads/feature/long-name-for-the-current-branch';
+    refs = { current: longRef, branches: [longRef, 'refs/heads/main'] };
+    await trigger.click();
+    await base.waitFor();
+    await base.click();
+    await page.getByRole('option', { name: /long-name/ }).click();
+    const narrowInput = await name.boundingBox();
+    const narrowBase = await base.boundingBox();
+    assert.ok(narrowInput.y + narrowInput.height <= narrowBase.y && narrowInput.width >= 120);
+    assert.ok(await menu.evaluate((node) => node.scrollWidth <= node.clientWidth));
+    await menu.getByRole('button', { name: '改用当前分支' }).click();
+    await menu.waitFor({ state: 'detached' });
+    assert.equal((await trigger.textContent()).trim(), '当前分支');
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth), false);
     assert.deepEqual(errors, []);
   } finally {

@@ -1,12 +1,12 @@
 # Ash 启动时自动迁移数据库
 
-当前使用 **SQLite schema 61 和 RPC 25**。停止旧宿主后，用新版 Ash 和原来的数据目录启动即可。Web、非交互 CLI 及嵌入式 App 共用[数据库入口](crates/ash-app/src/storage/database.rs)。迁移脚本随程序编译，无需单独运行。
+当前使用 **SQLite schema 62 和 RPC 25**。停止旧宿主后，用新版 Ash 和原来的数据目录启动即可。Web、非交互 CLI 及嵌入式 App 共用[数据库入口](crates/ash-app/src/storage/database.rs)。迁移脚本随程序编译，无需单独运行。
 
 | 启动时的数据库 | 处理方式 |
 | --- | --- |
 | 缺失或空白 | 直接按 [schema.sql](crates/ash-app/src/storage/schema.sql) 建库 |
-| schema 54 至 60 | 校验旧结构，备份并逐版迁到 61 |
-| schema 61 | 校验后直接打开，不重复迁移或备份 |
+| schema 54 至 61 | 校验旧结构，备份并逐版迁到 62 |
+| schema 62 | 校验后直接打开，不重复迁移或备份 |
 | 未标版本的非空库、其他版本或结构不匹配 | 停止启动并保留原库。请使用匹配的 Ash 版本核对，勿手改 `user_version` |
 
 ## 备份和恢复
@@ -29,6 +29,7 @@
 | [059.sql](crates/ash-app/src/storage/migrations/059.sql) | 增加 Git 分支和工作树绑定及目录索引。已有会话继续使用原项目目录 |
 | [060.sql](crates/ash-app/src/storage/migrations/060.sql) | 新增 `session_child_models` 保存每个根会话的新 Agent 模型选择。原有会话和 Bot 均沿用原默认策略 |
 | [061.sql](crates/ash-app/src/storage/migrations/061.sql) | 在首条消息回执中记录创建时的子模型。旧回执保留空值，已切换的会话模型保持不变 |
+| [062.sql](crates/ash-app/src/storage/migrations/062.sql) | 在 `session_workspaces` 记录创建分支时选择的基准引用。已有工作树绑定不变，基准引用留空 |
 
 **旧 Bash 定时任务迁移后默认停用。** 原命令转换为 Code Mode 的 `tools.exec_command` 调用，原启用状态、通知策略和超时写在代码注释中。原无限超时改为 30 秒。旧通知模式无法精确复现，默认只记录结果。请在 Bot 的「信息 → 定时任务」检查代码、超时和所需的 `notify(...)` 后重新启用。
 

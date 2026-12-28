@@ -14,7 +14,7 @@ import {
   assignScroll,
   bindTailPause,
   isPlacedScroll,
-  nearScrollTail,
+  atScrollTail,
   scrollEnd,
   tailFollowBlocked,
 } from '../reading';
@@ -233,7 +233,7 @@ export function ExecutionProcess(props: {
           onScroll={(event) => {
             const port = event.currentTarget;
             if (event.target !== port || isPlacedScroll(port)) return;
-            following = running() && !dragging && nearScrollTail(port, 24);
+            following = running() && !dragging && atScrollTail(port);
             record(port);
           }}
         >

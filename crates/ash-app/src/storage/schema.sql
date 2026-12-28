@@ -255,7 +255,7 @@ CREATE TABLE session_workspaces (
     session_id TEXT PRIMARY KEY NOT NULL REFERENCES sessions(id),
     project_id TEXT NOT NULL REFERENCES projects(id),
     git_branch TEXT,
-    worktree TEXT,
+    worktree TEXT, git_base TEXT CHECK (git_base IS NULL OR git_branch IS NOT NULL),
     CHECK ((git_branch IS NULL) = (worktree IS NULL))
 ) STRICT;
 

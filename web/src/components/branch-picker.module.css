@@ -1,3 +1,45 @@
-.select {
-  margin-top: var(--space-3);
+.menu {
+  width: min-content;
+}
+.editor {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-1);
+}
+.row,
+.action {
+  display: flex;
+  align-items: center;
+  min-height: var(--control-height);
+  gap: var(--space-2);
+}
+.row > div {
+  flex: 1;
+}
+.action {
+  border: 0;
+  border-radius: var(--control-radius);
+  background: transparent;
+  padding: var(--control-padding);
+  font-size: var(--font-size-label);
+  cursor: pointer;
+}
+.action svg {
+  width: var(--space-4);
+  height: var(--space-4);
+}
+.status {
+  margin-inline-start: auto;
+  color: var(--muted);
+}
+.action:is(:hover, :focus-visible) {
+  outline-offset: -2px;
+  background: var(--surface-2);
+}
+@media (pointer: coarse), (max-width: 1050px) {
+  .row,
+  .action {
+    min-height: var(--control-height-touch);
+    font-size: var(--font-size-title);
+  }
 }

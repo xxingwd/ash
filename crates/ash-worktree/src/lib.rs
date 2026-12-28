@@ -12,8 +12,14 @@ pub struct GitWorktree;
 
 #[async_trait::async_trait]
 impl WorktreeProvider for GitWorktree {
-    async fn create(&self, project: &Path, directory: &Path, branch: &str) -> Result<(), AshError> {
-        git::create(project, directory, branch).await
+    async fn create(
+        &self,
+        project: &Path,
+        directory: &Path,
+        branch: &str,
+        base: Option<&str>,
+    ) -> Result<(), AshError> {
+        git::create(project, directory, branch, base).await
     }
 
     async fn verify(&self, project: &Path, directory: &Path, branch: &str) -> Result<(), AshError> {

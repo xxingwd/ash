@@ -1,8 +1,16 @@
 # Ash Web client
 
-New project sessions use the current directory by default. The branch picker can request
-a new Git worktree in the first `session/start`. Retries preserve the selection. Once the
-session exists, its summary supplies the branch label and worktree directory for files and
+New project sessions use the current directory by default. The branch and model pickers
+share a non-modal popover layout. The first row of the branch menu starts a new worktree
+and becomes an inline branch name field. The second row selects the base from local and
+remote-tracking refs loaded on open. Its submenu opens to the right, aligned to the
+bottom of the parent menu, or above it when space is tight. Choosing a base returns
+focus to the first row. The base defaults to the current branch, or HEAD in a detached
+checkout. Enter or the check button stores the base and new name in the draft.
+Only drafts with a new branch show the action to return to the current branch. A missing saved base requires an explicit replacement.
+Escape or clicking outside discards unsaved edits. The first `session/start` requests
+the new Git worktree from the selected ref without fetching. Retries preserve the selection.
+Once the session exists, its summary supplies the branch label and worktree directory for files and
 Git views, including after reload. History branches remain independent.
 
 Run `npm run check` and `npm run test:flat` from this directory for the current Item client.
@@ -95,8 +103,8 @@ a window of rows while retaining focused content.
 
 The main transcript and process viewport each own their reading position.
 Load older content at the relevant reading boundary. Preserve the visible anchor
-when prepending history. Offer a retry on failure. Returning to the latest reply
-resumes following. A background update must preserve the selected text and draft.
+when prepending history. Offer a retry on failure. Even a small scroll away from the
+bottom pauses following. Returning to the bottom resumes it. A background update must preserve the selected text and draft.
 
 ## Components
 
@@ -145,7 +153,8 @@ Bot feedback and input-source labels own CSS Modules;
 they do not consume settings-private classes.
 
 `SelectField` owns its trigger in `select-field.module.css`: default fields, filled `filter`
-controls and `outlined` compact selectors are semantic variants; caller classes only arrange its root.
+controls, submenu triggers and `outlined` compact selectors are semantic variants.
+Caller classes only arrange its root.
 The shared busy-text effect in `motion.css` serves execution, tool and summary labels with the same
 reduced-motion and forced-color fallback. Icon buttons use their ordinary shared dimensions in settings,
 without settings-ancestor appearance overrides. `IconButton.class` is additive and only arranges its
@@ -381,7 +390,9 @@ rewrite existing ordinary sessions or children. A new child resolves the child d
 of its parent's chosen model.
 
 The composer opens one model menu. Project drafts, ordinary roots and Bots have adjacent main and child tabs with
-one visible list. The child tab sets the root's default for future agents through
+one visible list. Both tabs reserve six option rows, capped by the available viewport height.
+Only the list scrolls. When there are existing children, the session name and the child selector
+occupy the same space above their respective lists. The child tab sets the root's default for future agents through
 `session/setChildModel` or targets one existing direct child through `session/setModel` after
 checking its own revision. A null child choice restores the global policy. Changing the Bot's
 main model persists an explicit override. Bot management can reset `configuration.model` to

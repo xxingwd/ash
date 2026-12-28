@@ -26,6 +26,7 @@ pub(super) fn routes(router: Router<WebState>) -> Router<WebState> {
         .route("/api/workspace/path", get(path_info))
         .route("/api/workspace/file", get(file))
         .route("/api/workspace/git", get(git_status))
+        .route("/api/workspace/git/branches", get(git_branches))
         .route("/api/workspace/git/log", get(git_log))
         .route("/api/workspace/git/commit", get(git_commit))
         .route("/api/workspace/git/diff", get(git_diff))
@@ -521,6 +522,69 @@ pub(super) async fn git_status(
         files: parse_status(&output),
     }))
 }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BranchRequest {
+    directory: PathBuf,
+}
+
+#[derive(Serialize)]
+struct GitBranches {
+    current: Option<String>,
+    branches: Vec<String>,
+}
+
+async fn git_branches(
+    State(state): State<WebState>,
+    Query(query): Query<BranchRequest>,
+) -> Result<Json<GitBranches>, ApiError> {
+    let directory = registered_project(&state.app, query.directory)
+        .await?
+        .directory;
+    if git_root(&state, &directory).await? != directory {
+        return Err(read_error("请从 Git 仓库根目录新建分支"));
+    }
+    let output = git(
+        &state,
+        &directory,
+        &[
+            "for-each-ref",
+            "--format=%(HEAD)%(refname)%00%(symref)",
+            "refs/heads",
+            "refs/remotes",
+        ],
+        None,
+    )
+    .await?;
+    let mut current = None;
+    let mut branches = Vec::new();
+    for line in std::str::from_utf8(&output).map_err(read_error)?.lines() {
+        // Skip symbolic aliases such as origin/HEAD.
+        let Some(line) = line.strip_suffix('\0') else {
+            continue;
+        };
+        let (marker, reference) = line.split_at(1);
+        if marker == "*" {
+            current = Some(reference.to_owned());
+        }
+        branches.push(reference.to_owned());
+    }
+    if current.is_none()
+        && !git_run(
+            &state,
+            &directory,
+            &["rev-parse", "--verify", "--quiet", "HEAD"],
+            None,
+        )
+        .await?
+        .success
+    {
+        return Err(read_error("当前仓库还没有可用的 HEAD 提交"));
+    }
+    Ok(Json(GitBranches { current, branches }))
+}
+
 const LOG_FORMAT: &str = "--format=%H%x00%P%x00%an%x00%ct%x00%D%x00%s";
 // Bound each response, independently of how far back in history it starts.
 const MAX_LOG_PAGE_SIZE: usize = 1000;

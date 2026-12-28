@@ -1,6 +1,6 @@
 # Ash architecture
 
-The default App uses schema 61 and RPC 25. The [Item session design](docs/flat-session-design.md) describes the current storage and execution model. See [PROTOCOL.md](PROTOCOL.md) for the wire contract and [startup migrations](MIGRATING.md) for supported versions and backups.
+The default App uses schema 62 and RPC 25. The [Item session design](docs/flat-session-design.md) describes the current storage and execution model. See [PROTOCOL.md](PROTOCOL.md) for the wire contract and [startup migrations](MIGRATING.md) for supported versions and backups.
 
 App owns one Runtime. The SQLite writer serializes Item admission, completion and publication. Each active execution has a cancellation token and a task. The host waits for committed settlement before acknowledging a stop. Profile selection uses the durable AgentConfig and process-local capabilities supplied by the host.
 
@@ -74,7 +74,7 @@ and role. Runner remains responsible for Profile checks and dynamic Extension re
 Session.project_id remains product ownership for lists, subscriptions and navigation;
 parent/root remain the collaboration control domain. Each session_workspaces row references one registered Project.
 The default binding uses Project.directory. An optional pair of git_branch and worktree
-binds the session to a linked checkout created from the project's HEAD.
+binds the session to a linked checkout. The optional git_base records the exact local or remote-tracking ref for replay. Creation resolves its tip once, using the project's HEAD when omitted.
 Defaults preserve owner-project roots and snapshot inheritance from the parent's bound workspace;
 a trusted App/Collaboration caller can explicitly select another registered resource without changing
 topology or permissions. Model tools may select the current workspace; Bot roots may also select
@@ -88,8 +88,8 @@ Missing or redirected canonical directories fail, with no owner-project fallback
 only the reference; Stop/Delete remain scoped by root and never delete user resource directories.
 
 The Store holds the data-directory lock from the read-only probe through shutdown. A missing or empty
-database is initialized directly from `storage/schema.sql` at schema 61. For existing databases the read-only probe
-checks the layout for the declared version. Versions 54 through 60 upgrade from a verified
+database is initialized directly from `storage/schema.sql` at schema 62. For existing databases the read-only probe
+checks the layout for the declared version. Versions 54 through 61 upgrade from a verified
 baseline in a single immediate transaction. SQLite backs up the committed state, including WAL
 records, before any migration SQL runs. The Store checks the final layout and foreign keys
 before commit and recovery. Unknown versions and mismatched layouts fail at the read-only probe.

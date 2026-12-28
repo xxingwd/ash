@@ -8,7 +8,7 @@ use std::{
 #[path = "migrations/mod.rs"]
 pub(crate) mod migrations;
 
-pub const SCHEMA_VERSION: i64 = 61;
+pub const SCHEMA_VERSION: i64 = 62;
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum DatabaseError {

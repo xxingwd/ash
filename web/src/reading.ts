@@ -6,8 +6,9 @@ export function scrollEnd(host: HTMLElement) {
   return Math.max(0, host.scrollHeight - host.clientHeight);
 }
 
-export function nearScrollTail(host: HTMLElement, tolerance: number) {
-  return scrollEnd(host) - host.scrollTop <= tolerance;
+/** Only absorb rounding between fractional scrollTop and integer layout dimensions. */
+export function atScrollTail(host: HTMLElement) {
+  return Math.ceil(host.scrollTop) >= scrollEnd(host);
 }
 
 /** Selection and thumb dragging suspend passive following without changing saved intent. */
@@ -125,27 +126,38 @@ export function shouldWaitForReadingAnchor(
   return canLoadOlder && (anchorMissing || savedTop > maxTop);
 }
 
+// Transcript wrappers can use display: contents. Stop at their first rendered box
+// without collecting the entire Markdown or process subtree on every scroll.
+function firstBox(node: Element): { element: Element; rect: DOMRect } | undefined {
+  const rect = node.getBoundingClientRect();
+  if (rect.height > 0) return { element: node, rect };
+  for (const child of node.children) {
+    const box = firstBox(child);
+    if (box) return box;
+  }
+}
+
+function readingRows(viewport: HTMLElement) {
+  return viewport.querySelectorAll<HTMLElement>(':scope > :is([data-item], [data-reading-item])');
+}
+
+function readingId(row: HTMLElement) {
+  return (row.dataset.readingItem ?? row.dataset.item)!;
+}
+
 /** Keep a saved reading offset until older pages can no longer reveal its Item anchor. */
 export function restoreReadingAnchor(
   viewport: HTMLElement,
   saved: { top: number; anchor?: { item: string; offset: number } },
   canLoadOlder: boolean,
 ) {
-  const rows = [...viewport.querySelectorAll<HTMLElement>(':scope > :is([data-item], [data-reading-item])')];
-  const row = saved.anchor && rows.find((candidate) => candidate.dataset.item === saved.anchor?.item);
-  const box =
-    row &&
-    [row, ...row.querySelectorAll<HTMLElement>('*')].find((node) => {
-      const rect = node.getBoundingClientRect();
-      return node.getClientRects().length > 0 && rect.height > 0;
-    });
+  const row =
+    saved.anchor && Array.from(readingRows(viewport)).find((row) => readingId(row) === saved.anchor?.item);
+  const box = row && firstBox(row);
   if (box && saved.anchor) {
     assignScroll(
       viewport,
-      viewport.scrollTop +
-        box.getBoundingClientRect().top -
-        viewport.getBoundingClientRect().top -
-        saved.anchor.offset,
+      viewport.scrollTop + box.rect.top - viewport.getBoundingClientRect().top - saved.anchor.offset,
     );
     return 'restored' as const;
   }
@@ -155,29 +167,11 @@ export function restoreReadingAnchor(
   return 'clamped' as const;
 }
 
-export function readingAnchorBox(viewport: HTMLElement, item: string) {
-  const row = [
-    ...viewport.querySelectorAll<HTMLElement>(':scope > :is([data-item], [data-reading-item])'),
-  ].find((candidate) => (candidate.dataset.readingItem ?? candidate.dataset.item) === item);
-  return (
-    row &&
-    [row, ...row.querySelectorAll<HTMLElement>('*')].find((node) => {
-      const rect = node.getBoundingClientRect();
-      return node.getClientRects().length > 0 && rect.height > 0;
-    })
-  );
-}
-
 export function visibleReadingAnchor(viewport: HTMLElement) {
   const top = viewport.getBoundingClientRect().top;
-  for (const row of viewport.querySelectorAll<HTMLElement>(
-    ':scope > :is([data-item], [data-reading-item])',
-  )) {
-    const box = readingAnchorBox(viewport, (row.dataset.readingItem ?? row.dataset.item)!);
-    if (box && box.getBoundingClientRect().bottom > top)
-      return {
-        item: (row.dataset.readingItem ?? row.dataset.item)!,
-        offset: box.getBoundingClientRect().top - top,
-      };
+  for (const row of readingRows(viewport)) {
+    const box = firstBox(row);
+    if (box && box.rect.bottom > top)
+      return { element: box.element, anchor: { item: readingId(row), offset: box.rect.top - top } };
   }
 }

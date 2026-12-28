@@ -20,7 +20,7 @@ export function ModelPicker(props: {
   current?: string;
   options: ModelOption[];
   disabledTitle?: string;
-  childModels?: { model?: string; members: readonly SessionSummary[] };
+  childModels?: { rootName?: string; model?: string; members: readonly SessionSummary[] };
   onChange: (choice: ModelSelection) => Promise<void>;
 }) {
   const [open, setOpen] = createSignal(false);
@@ -66,9 +66,9 @@ export function ModelPicker(props: {
             <span>{name() ?? '选择模型'}</span>
           </Popover.Trigger>
           <Popover.Portal>
-            <Popover.Content class="model-menu" aria-label="切换模型">
+            <Popover.Content class="picker-menu" aria-label="切换模型">
               <Show when={props.childModels} fallback={main()}>
-                <Tabs defaultValue="main">
+                <Tabs class={styles.panels} defaultValue="main">
                   <Tabs.List class={styles.tabs} aria-label="模型用途">
                     <Tabs.Trigger class={styles.tab} value="main">
                       主模型
@@ -77,8 +77,15 @@ export function ModelPicker(props: {
                       子 Agent 模型
                     </Tabs.Trigger>
                   </Tabs.List>
-                  <Tabs.Content value="main">{main()}</Tabs.Content>
-                  <Tabs.Content value="child">
+                  <Tabs.Content class={styles.panel} value="main">
+                    <Show when={targets().length > 1}>
+                      <div class={styles.rootName} title={props.childModels?.rootName}>
+                        当前会话 · {props.childModels?.rootName}
+                      </div>
+                    </Show>
+                    {main()}
+                  </Tabs.Content>
+                  <Tabs.Content class={styles.panel} value="child">
                     <Show when={targets().length > 1}>
                       <SelectField
                         class={styles.target}
@@ -127,39 +134,48 @@ function ModelList(props: { current?: string; options: ModelOption[]; onChange: 
         ];
   });
   return (
-    <Listbox
-      as={ScrollArea}
-      class="model-options"
-      aria-label="可用模型"
-      options={choices()}
-      optionValue="id"
-      optionTextValue="name"
-      value={props.current ? [props.current] : []}
-      selectOnFocus={false}
-      disallowEmptySelection
-      allowDuplicateSelectionEvents
-      shouldSelectOnPressUp
-      onChange={(keys) => {
-        const [model] = keys;
-        if (model) props.onChange(model);
-      }}
-      renderItem={(item) => (
-        <Listbox.Item item={item} class="model-option">
-          <div class="model-option-text">
-            <Listbox.ItemLabel class="model-option-name" title={item.rawValue.name}>
-              {item.rawValue.name}
-            </Listbox.ItemLabel>
-            <Show when={item.rawValue.provider}>
-              <Listbox.ItemDescription class="model-option-provider" title={item.rawValue.provider}>
-                {item.rawValue.provider}
-              </Listbox.ItemDescription>
-            </Show>
-          </div>
-          <Listbox.ItemIndicator class="model-option-indicator">
-            <Icon name="check" />
-          </Listbox.ItemIndicator>
-        </Listbox.Item>
-      )}
-    />
+    <div class={styles.list}>
+      <Listbox
+        as={ScrollArea}
+        class="model-options"
+        aria-label="可用模型"
+        options={choices()}
+        optionValue="id"
+        optionTextValue="name"
+        value={props.current ? [props.current] : []}
+        selectOnFocus={false}
+        disallowEmptySelection
+        allowDuplicateSelectionEvents
+        shouldSelectOnPressUp
+        onChange={(keys) => {
+          const [model] = keys;
+          if (model) props.onChange(model);
+        }}
+        renderItem={(item) => (
+          <Listbox.Item
+            item={item}
+            class="model-option"
+            // Focusing on press can restore a stale scroll offset before Kobalte handles the click.
+            onMouseDown={(event) => {
+              if (event.button === 0) event.preventDefault();
+            }}
+          >
+            <div class="model-option-text">
+              <Listbox.ItemLabel class="model-option-name" title={item.rawValue.name}>
+                {item.rawValue.name}
+              </Listbox.ItemLabel>
+              <Show when={item.rawValue.provider}>
+                <Listbox.ItemDescription class="model-option-provider" title={item.rawValue.provider}>
+                  {item.rawValue.provider}
+                </Listbox.ItemDescription>
+              </Show>
+            </div>
+            <Listbox.ItemIndicator class="model-option-indicator">
+              <Icon name="check" />
+            </Listbox.ItemIndicator>
+          </Listbox.Item>
+        )}
+      />
+    </div>
   );
 }

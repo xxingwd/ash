@@ -9,17 +9,22 @@ use tokio::process::Command;
 
 const GIT_TIMEOUT: Duration = Duration::from_secs(10);
 
-pub(super) async fn create(project: &Path, directory: &Path, branch: &str) -> Result<(), AshError> {
+pub(super) async fn create(
+    project: &Path,
+    directory: &Path,
+    branch: &str,
+    base: Option<&str>,
+) -> Result<(), AshError> {
     validate_branch(branch)?;
     let project = canonical_project_root(project).await?;
     let directory = prepare_new_directory(&project, directory).await?;
     ensure_branch_absent(&project, branch).await?;
-    ensure_head_exists(&project).await?;
+    let commit = base_commit(&project, base).await?;
     let mut command = git_command(&project);
     command
         .args(["worktree", "add", "-b", branch])
         .arg(&directory)
-        .arg("HEAD");
+        .arg(commit);
     let output = run_process(command, "git worktree add", GIT_TIMEOUT).await?;
     if output.status.success() {
         return Ok(());
@@ -274,13 +279,20 @@ async fn ensure_branch_absent(project: &Path, branch: &str) -> Result<(), AshErr
     }
 }
 
-async fn ensure_head_exists(project: &Path) -> Result<(), AshError> {
-    let output = run_git(project, &["rev-parse", "--verify", "--quiet", "HEAD"]).await?;
-    match output.status.code() {
-        Some(0) => Ok(()),
-        Some(1) => Err(invalid("project has no HEAD commit to branch from")),
-        _ => Err(git_failure("git rev-parse HEAD", &output)),
+async fn base_commit(project: &Path, base: Option<&str>) -> Result<String, AshError> {
+    if let Some(reference) = base {
+        if !(reference.starts_with("refs/heads/") || reference.starts_with("refs/remotes/")) {
+            return Err(invalid("基准分支必须是本地分支或远端跟踪分支"));
+        }
     }
+    // Resolve the exact ref once. A tag with the same short name must never be used.
+    let reference = base.unwrap_or("HEAD");
+    let output = run_git(project, &["show-ref", "--verify", "--hash", reference]).await?;
+    if !output.status.success() {
+        return Err(invalid(format!("无法读取基准分支 {reference}，请重新选择")));
+    }
+    let hash = std::str::from_utf8(&output.stdout).map_err(|_| invalid("invalid Git object id"))?;
+    Ok(hash.trim_end().to_owned())
 }
 
 async fn git_toplevel(base: &Path) -> Result<PathBuf, AshError> {

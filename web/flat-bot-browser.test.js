@@ -350,6 +350,12 @@ await test('the real Bot route reuses the rail and information panel with flat B
       await main.waitFor();
       assert.equal(await main.getAttribute('aria-selected'), 'true');
       assert.equal(await page.getByRole('listbox', { name: '可用模型' }).count(), 1);
+      const menu = page.getByRole('dialog', { name: '切换模型' });
+      const list = page.getByRole('listbox', { name: '可用模型' });
+      const menuBox = await menu.boundingBox();
+      const listBox = await list.boundingBox();
+      assert.ok(menuBox.y >= 0 && menuBox.y + menuBox.height <= height);
+      if (height >= 568) assert.equal(listBox.height, (await other.boundingBox()).height * 6);
       const a = await main.boundingBox();
       const b = await sub.boundingBox();
       assert.ok(a.x + a.width <= b.x + 1 && b.x + b.width <= width && a.y === b.y);
@@ -357,6 +363,8 @@ await test('the real Bot route reuses the rail and information panel with flat B
       await main.focus();
       await page.keyboard.press('ArrowRight');
       await page.getByRole('option', { name: '跟随默认设置' }).waitFor();
+      assert.equal((await menu.boundingBox()).height, menuBox.height);
+      assert.equal((await list.boundingBox()).height, listBox.height);
       assert.equal(await page.getByRole('listbox', { name: '可用模型' }).count(), 1);
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
       await page.keyboard.press('Escape');

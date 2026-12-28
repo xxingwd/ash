@@ -27,19 +27,26 @@ export function ScrollArea(
   let timer: ReturnType<typeof setTimeout> | undefined;
   let frame = 0;
   let placementFrame = 0;
+  let lastContentHeight = 0;
   const measure = () => {
     const height = viewport.clientHeight;
     const style = getComputedStyle(viewport);
     const left = parseFloat(style.paddingLeft) || 0;
     const right = parseFloat(style.paddingRight) || 0;
+    const width = viewport.clientWidth - left - right;
+    const contentHeight = viewport.scrollHeight;
+    // A display: contents wrapper has no box for ResizeObserver to measure when text grows.
+    const resized =
+      height !== geometry().height || width !== geometry().width || contentHeight !== lastContentHeight;
+    lastContentHeight = contentHeight;
     setGeometry({
-      width: viewport.clientWidth - left - right,
+      width,
       height,
       top: parseFloat(style.paddingTop) || 0,
       right,
       gap: style.display === 'flex' && style.flexDirection === 'column' ? parseFloat(style.rowGap) || 0 : 0,
     });
-    const contentHeight = viewport.scrollHeight;
+    if (resized) local.onSizeChange?.();
     const range = contentHeight - height;
     const thumb = Math.min(height, Math.max(28, (height * height) / Math.max(contentHeight, 1)));
     const travel = height - thumb;
@@ -97,10 +104,7 @@ export function ScrollArea(
   };
   onMount(() => {
     if (local.position) assignScroll(viewport, local.position.top);
-    const resize = new ResizeObserver(() => {
-      schedule();
-      local.onSizeChange?.();
-    });
+    const resize = new ResizeObserver(schedule);
     // Observe content sizes too: fonts and async previews can change without DOM mutations.
     const observeContent = () => {
       resize.disconnect();

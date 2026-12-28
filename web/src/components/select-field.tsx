@@ -1,5 +1,5 @@
 import { Select } from '@kobalte/core/select';
-import { createComputed, createMemo, createSignal, on, onMount, Show } from 'solid-js';
+import { children, createComputed, createMemo, createSignal, on, onMount, Show, type JSX } from 'solid-js';
 import { Icon } from './icon';
 import { ScrollArea } from './scroll-area';
 import styles from './select-field.module.css';
@@ -9,7 +9,10 @@ export type SelectOption = { value: string; label: string };
 export function SelectField(props: {
   label: string;
   fieldLabel?: string;
+  valueLabel?: (value: string) => string;
+  placeholder?: string;
   variant?: 'default' | 'filter' | 'outlined';
+  submenu?: JSX.Element;
   options: SelectOption[];
   value: string;
   disabled?: boolean;
@@ -17,7 +20,9 @@ export function SelectField(props: {
   class?: string;
   onChange: (value: string) => void;
   onOpenChange?: (open: boolean) => void;
+  onCloseAutoFocus?: (event: Event) => void;
 }) {
+  const submenu = children(() => props.submenu);
   let field!: HTMLDivElement;
   let listbox: HTMLDivElement | undefined;
   let open = false;
@@ -44,9 +49,11 @@ export function SelectField(props: {
         (option, index) => option.value === next[index].value && option.label === next[index].label,
       ),
   });
+  const selected = createMemo(() => options().find((option) => option.value === props.value));
   onMount(() => setDialogMount(field.closest<HTMLElement>('[role="dialog"]') ?? undefined));
   return (
     <Select<SelectOption>
+      placeholder={props.placeholder}
       ref={field}
       class={`select-field ${styles.root}${props.fieldLabel ? ' form-field' : ''}${props.class ? ` ${props.class}` : ''}`}
       disabled={props.disabled}
@@ -55,19 +62,27 @@ export function SelectField(props: {
         props.onOpenChange?.(next);
       }}
       options={options()}
-      value={options().find((option) => option.value === props.value)}
+      value={selected()}
       // Kobalte reserves the empty key for placeholders; empty domain values are valid options here.
       optionValue={(option) => `option:${option.value}`}
       optionTextValue="label"
-      allowDuplicateSelectionEvents={false}
+      allowDuplicateSelectionEvents={!!submenu()}
       onChange={(option) => {
         if (option && option.value !== props.value) props.onChange(option.value);
       }}
       gutter={4}
       sameWidth={false}
+      placement={submenu() ? 'right-end' : 'bottom'}
+      flip={submenu() ? 'top-start' : true}
+      getAnchorRect={(anchor) => (submenu() ? dialogMount() : anchor)?.getBoundingClientRect()}
       itemComponent={(props) => (
         <Select.Item item={props.item} class="select-option">
-          <Select.ItemLabel>{props.item.rawValue.label}</Select.ItemLabel>
+          <Select.ItemLabel
+            class={styles.optionLabel}
+            title={submenu() ? props.item.rawValue.label : undefined}
+          >
+            {props.item.rawValue.label}
+          </Select.ItemLabel>
           <Select.ItemIndicator class="select-option-indicator">
             <Icon name="check" />
           </Select.ItemIndicator>
@@ -82,16 +97,28 @@ export function SelectField(props: {
         classList={{
           [styles.filter]: props.variant === 'filter',
           [styles.outlined]: props.variant === 'outlined',
+          [styles.submenu]: !!submenu(),
         }}
         aria-label={props.label}
+        title={props.valueLabel ? selected()?.label : undefined}
       >
-        <Select.Value<SelectOption>>{(state) => state.selectedOption()?.label}</Select.Value>
+        {submenu()}
+        <Select.Value<SelectOption> class={styles.value}>
+          {(state) => {
+            const option = state.selectedOption();
+            return option && (props.valueLabel?.(option.value) ?? option.label);
+          }}
+        </Select.Value>
         <Select.Icon class={`select-icon ${styles.icon}`}>
           <Icon name="chevron" />
         </Select.Icon>
       </Select.Trigger>
       <Select.Portal mount={dialogMount()}>
-        <Select.Content class="select-menu">
+        <Select.Content
+          class="select-menu"
+          classList={{ [styles.flyout]: !!submenu() }}
+          onCloseAutoFocus={props.onCloseAutoFocus}
+        >
           <Select.Listbox ref={listbox} as={ScrollArea} class="select-listbox" aria-label={props.label} />
         </Select.Content>
       </Select.Portal>
