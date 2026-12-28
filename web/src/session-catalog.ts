@@ -239,7 +239,7 @@ export function bindCatalog(
     session,
     sessionLabels: (): readonly Pick<
       SessionSummary,
-      'id' | 'project_id' | 'archived' | 'name' | 'title'
+      'id' | 'project_id' | 'archived' | 'name' | 'title' | 'worktree'
     >[] => {
       labels();
       return available() ? rows() : [];

@@ -176,7 +176,13 @@ await test('sidebar and board share exact session menu actions without replacing
     await firstRow.waitFor({ state: 'hidden' });
     await heading.press('ArrowRight');
     assert.ok(await firstRow.evaluate((row, prior) => row === prior, mounted));
-    await firstRow.click();
+    await page.keyboard.press('Control+k');
+    const palette = page.getByRole('dialog', { name: '命令面板' });
+    await palette.getByRole('combobox').fill('工作树 feat/shared /tree');
+    const result = palette.getByRole('option', { name: 'first', exact: true });
+    assert.match(await result.textContent(), /feat\/shared/);
+    await result.click();
+    await page.waitForURL('**/sessions/first');
     const input = page.locator('[data-pane="primary"] .composer textarea');
     await input.fill('Keep the original draft');
     const original = await input.elementHandle();

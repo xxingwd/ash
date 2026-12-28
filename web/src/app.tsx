@@ -180,7 +180,10 @@ export function App() {
     return rows.map((row) => ({
       id: `session:${row.id}`,
       label: sessionLabel(row),
-      detail: `切换会话 · ${names.get(row.project_id)}`,
+      detail: row.worktree
+        ? `工作树 · ${row.worktree.branch} · ${names.get(row.project_id)}`
+        : `切换会话 · ${names.get(row.project_id)}`,
+      keywords: row.worktree?.directory,
       run: () => openSession(row.id),
     }));
   }
