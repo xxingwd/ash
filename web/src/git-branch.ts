@@ -18,6 +18,23 @@ export function isGitBranch(value: unknown): value is GitBranch {
   );
 }
 
+/** Mirror the Git provider's naming rules for inline feedback. Git rechecks on creation. */
+export function branchNameError(name: string, refs: readonly string[]) {
+  if (!name) return;
+  if (name === 'HEAD' || name === '@' || name.startsWith('-')) return '请换一个分支名称。';
+  if (/[\s~^:?*[\]\\]|\.\.|@\{/.test(name) || /\p{Cc}/u.test(name))
+    return '分支名不能包含空格、连续的点或 Git 保留字符。';
+  if (
+    name.endsWith('.') ||
+    name.split('/').some((part) => !part || part.startsWith('.') || /\.lock$/i.test(part))
+  )
+    return '请检查斜杠、点和 .lock 后缀。';
+  const target = 'refs/heads/' + name;
+  if (refs.includes(target)) return '本地已存在同名分支。';
+  if (refs.some((ref) => ref.startsWith(target + '/') || target.startsWith(ref + '/')))
+    return '分支路径与已有本地分支冲突。';
+}
+
 export function branchLabel(branch: GitBranch | undefined): string {
   if (!branch || branch.kind === 'current') return '当前分支';
   return `新分支 ${branch.name}`;

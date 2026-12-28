@@ -395,6 +395,12 @@ await test('a project draft starts on a new branch and recovers its retry after 
     await page.keyboard.type('main');
     assert.ok(await save.isDisabled());
     await page.getByRole('alert').getByText('本地已存在同名分支。').waitFor();
+    for (const invalid of ['feat/bad name', 'feat/../test', 'HEAD', 'foo.lock', 'main/child', 'feat/a[b']) {
+      await name.fill(invalid);
+      assert.ok(await save.isDisabled(), invalid);
+      await name.press('Enter');
+      assert.ok(await menu.isVisible());
+    }
     await name.fill(' feat/new-session ');
     await save.click();
     await menu.waitFor({ state: 'detached' });

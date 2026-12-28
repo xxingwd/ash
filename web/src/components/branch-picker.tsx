@@ -3,7 +3,14 @@ import { Popover } from '@kobalte/core/popover';
 import { TextField } from '@kobalte/core/text-field';
 import { createEffect, createMemo, createSignal, Show } from 'solid-js';
 import type { GitBranch } from '../git-branch';
-import { baseLabel, baseName, branchLabel, branchTitle, currentGitBranch } from '../git-branch';
+import {
+  baseLabel,
+  baseName,
+  branchNameError,
+  branchLabel,
+  branchTitle,
+  currentGitBranch,
+} from '../git-branch';
 import { errorDetails } from '../api';
 import { createAbortableResource } from '../resource';
 import { readGitBranches } from '../workspace-api';
@@ -86,8 +93,8 @@ function NewBranchForm(props: {
     return saved && saved !== 'HEAD' && data && !data.branches.includes(saved) ? saved : undefined;
   };
   const value = () => name().trim();
-  const duplicate = () => available()?.branches.includes(`refs/heads/${value()}`);
-  const canSave = () => !!available() && !missing() && !!value() && !duplicate();
+  const nameError = createMemo(() => branchNameError(value(), available()?.branches ?? []));
+  const canSave = () => !!available() && !missing() && !!value() && !nameError();
   let nameInput!: HTMLInputElement;
   let baseChanged = false;
   createEffect(() => {
@@ -125,7 +132,7 @@ function NewBranchForm(props: {
             class="form-field"
             value={name()}
             onChange={setName}
-            validationState={duplicate() ? 'invalid' : 'valid'}
+            validationState={nameError() ? 'invalid' : 'valid'}
           >
             <TextField.Label class="sr-only">分支名称</TextField.Label>
             <TextField.Input
@@ -194,9 +201,9 @@ function NewBranchForm(props: {
           }}
         />
       </Show>
-      <Show when={duplicate()}>
+      <Show when={nameError()}>
         <span class="form-error" role="alert">
-          本地已存在同名分支。
+          {nameError()}
         </span>
       </Show>
       <Show when={refs.error}>
