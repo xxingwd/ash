@@ -201,6 +201,11 @@ function NewBranchForm(props: {
           }}
         />
       </Show>
+      <Show when={editing() && available()?.dirty}>
+        <span class={styles.hint} role="status">
+          原目录有未提交的改动，新工作树不会包含这些改动。
+        </span>
+      </Show>
       <Show when={nameError()}>
         <span class="form-error" role="alert">
           {nameError()}

@@ -85,7 +85,7 @@ Code Mode 的每次子调用都有独立的工具 Item、进度和详情。实�
 
 ## 文件预览与原始下载资源
 
-`GET /api/workspace/git/branches?directory=...` 返回已注册项目的 `{current, branches}`。列表包含本地和远端跟踪分支的完整引用，排除符号别名和标签。分离 HEAD 时 `current` 为 `null`。
+`GET /api/workspace/git/branches?directory=...` 返回已注册项目的 `{current, branches, dirty}`。`dirty` 表示有暂存、未暂存或未跟踪改动。列表包含本地和远端跟踪分支的完整引用，排除符号别名和标签。分离 HEAD 时 `current` 为 `null`。
 
 `GET /api/workspace/file?directory=...&path=...` 返回原始字节，不再返回 FilePreview JSON／Base64；
 `download=1` 返回浏览器 attachment。二者共用注册项目校验、路径解析和普通文件安全打开，保留

@@ -131,7 +131,7 @@ async fn workspace_reads_registered_projects() {
     assert_eq!(
         branches,
         json!({
-            "current":"refs/heads/main",
+            "current":"refs/heads/main", "dirty":true,
             "branches":["refs/heads/main", "refs/heads/release", "refs/remotes/origin/main"]
         })
     );

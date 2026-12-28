@@ -533,6 +533,7 @@ struct BranchRequest {
 struct GitBranches {
     current: Option<String>,
     branches: Vec<String>,
+    dirty: bool,
 }
 
 async fn git_branches(
@@ -545,18 +546,25 @@ async fn git_branches(
     if git_root(&state, &directory).await? != directory {
         return Err(read_error("请从 Git 仓库根目录新建分支"));
     }
-    let output = git(
-        &state,
-        &directory,
-        &[
-            "for-each-ref",
-            "--format=%(HEAD)%(refname)%00%(symref)",
-            "refs/heads",
-            "refs/remotes",
-        ],
-        None,
-    )
-    .await?;
+    let (output, status) = tokio::try_join!(
+        git(
+            &state,
+            &directory,
+            &[
+                "for-each-ref",
+                "--format=%(HEAD)%(refname)%00%(symref)",
+                "refs/heads",
+                "refs/remotes",
+            ],
+            None,
+        ),
+        git(
+            &state,
+            &directory,
+            &["status", "--porcelain=v1", "-z", "--untracked-files=normal"],
+            None
+        )
+    )?;
     let mut current = None;
     let mut branches = Vec::new();
     for line in std::str::from_utf8(&output).map_err(read_error)?.lines() {
@@ -582,7 +590,11 @@ async fn git_branches(
     {
         return Err(read_error("当前仓库还没有可用的 HEAD 提交"));
     }
-    Ok(Json(GitBranches { current, branches }))
+    Ok(Json(GitBranches {
+        current,
+        branches,
+        dirty: !status.is_empty(),
+    }))
 }
 
 const LOG_FORMAT: &str = "--format=%H%x00%P%x00%an%x00%ct%x00%D%x00%s";

@@ -208,6 +208,7 @@ await test('a project draft starts exactly one ordinary session with separate ma
 });
 
 const branchRefs = {
+  dirty: true,
   current: 'refs/heads/main',
   branches: ['refs/heads/main', 'refs/heads/release', 'refs/remotes/origin/main'],
 };
@@ -388,6 +389,7 @@ await test('a project draft starts on a new branch and recovers its retry after 
     await page.getByRole('option', { name: 'origin/main · 远端' }).click();
     await flyout.waitFor({ state: 'detached' });
     await name.waitFor();
+    await menu.getByText(/原目录有未提交/).waitFor();
     await page.waitForFunction(() => document.activeElement?.getAttribute('placeholder') === '新分支名称');
     assert.equal((await base.textContent()).trim(), '分支origin/main');
     const save = page.getByRole('button', { name: '确认新分支' });
@@ -555,10 +557,11 @@ await test('branch picker stays reachable on narrow dark layouts and restores fo
     await name.press('Enter');
     await menu.waitFor({ state: 'detached' });
     assert.equal((await trigger.textContent()).trim(), '新分支 feat/new');
-    refs = { current: 'refs/heads/release', branches: ['refs/heads/release'] };
+    refs = { dirty: false, current: 'refs/heads/release', branches: ['refs/heads/release'] };
     await trigger.click();
     assert.match(await trigger.getAttribute('title'), /main/);
     await page.getByText(/基准分支 main 已不存在/).waitFor();
+    assert.equal(await menu.getByText(/原目录有未提交/).count(), 0);
     assert.equal((await base.textContent()).trim(), '分支选择');
     assert.ok(await confirm.isDisabled());
     await base.click();
@@ -572,7 +575,7 @@ await test('branch picker stays reachable on narrow dark layouts and restores fo
     await page.setViewportSize({ width: 320, height: 568 });
     await page.evaluate(() => document.documentElement.style.setProperty('--text-scale', '150%'));
     const longRef = 'refs/heads/feature/long-name-for-the-current-branch';
-    refs = { current: longRef, branches: [longRef, 'refs/heads/main'] };
+    refs = { dirty: false, current: longRef, branches: [longRef, 'refs/heads/main'] };
     await trigger.click();
     await base.waitFor();
     await base.click();

@@ -27,7 +27,7 @@ export function readGit(directory: string, signal: AbortSignal, path = '') {
   return api<GitStatus>(resourceUrl('git', directory, path), { signal });
 }
 export function readGitBranches(directory: string, signal: AbortSignal) {
-  return api<{ current: string | null; branches: string[] }>(
+  return api<{ current: string | null; branches: string[]; dirty: boolean }>(
     `/api/workspace/git/branches?${new URLSearchParams({ directory })}`,
     { signal },
   );

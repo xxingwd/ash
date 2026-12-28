@@ -28,6 +28,11 @@
   width: var(--space-4);
   height: var(--space-4);
 }
+.hint {
+  color: var(--muted);
+  font-size: var(--font-size-caption);
+  padding-inline: var(--space-2);
+}
 .status {
   margin-inline-start: auto;
   color: var(--muted);
