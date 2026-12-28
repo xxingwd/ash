@@ -9,6 +9,10 @@ export type SessionMutationRpc = {
   call(method: 'session/copy' | 'session/setArchived', params: object): Promise<null>;
 };
 
+export function sharedWorktreeNotice(branch: string) {
+  return `新会话将与原会话共用工作树「${branch}」，双方都会看到未提交的文件改动。`;
+}
+
 export async function copySession(
   rpc: SessionMutationRpc,
   source_session_id: string,

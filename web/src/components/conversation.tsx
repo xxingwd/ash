@@ -21,7 +21,7 @@ import {
 } from '../session-draft';
 import type { bindSession } from '../session-client';
 import type { SessionSummary, InputWithdrawal } from '../session-wire';
-import { copySession, editHistory } from '../session-actions';
+import { copySession, editHistory, sharedWorktreeNotice } from '../session-actions';
 import type { Models, Project } from '../protocol';
 import {
   assignScroll,
@@ -44,6 +44,7 @@ import { SessionTranscript } from './session-transcript';
 import { PendingInputs } from './pending-inputs';
 import { ScrollArea } from './scroll-area';
 import { ModelPicker, type ModelSelection } from './model-select';
+import { ConfirmDialog } from './confirm-dialog';
 import { BranchPicker } from './branch-picker';
 import { MessageStatusLine } from './message-status';
 import { createClock } from '../clock';
@@ -355,6 +356,14 @@ export function Conversation(props: Props) {
       );
   }
   const canRegenerate = () => canEditHistory() && canRestoreInput(input());
+  const [copyAnchor, setCopyAnchor] = createSignal<string>();
+  let copyTrigger: HTMLElement | undefined;
+  async function copyHistory(item: string) {
+    const session = state()?.session;
+    if (!session || historyBusy()) return;
+    const id = await historyAction('session/copy', (current) => copySession(rpc, session.id, current, item));
+    if (id) props.onStart(id);
+  }
   const historyActions = {
     async edit(item: string, regenerate = false) {
       if (regenerate ? !canRegenerate() : !canEditHistory()) return;
@@ -363,13 +372,11 @@ export function Conversation(props: Props) {
       );
       if (restored) focusDraft();
     },
-    async copy(item: string) {
-      const session = state()?.session;
-      if (!session || historyBusy()) return;
-      const id = await historyAction('session/copy', (current) =>
-        copySession(rpc, session.id, current, item),
-      );
-      if (id) props.onStart(id);
+    copy(item: string) {
+      if (!state()?.session.worktree) return copyHistory(item);
+      copyTrigger = document.activeElement instanceof HTMLElement ? document.activeElement : undefined;
+      setControlError('');
+      setCopyAnchor(item);
     },
     get canEdit() {
       return canEditHistory();
@@ -571,6 +578,24 @@ export function Conversation(props: Props) {
 
   return (
     <>
+      <ConfirmDialog
+        open={!!copyAnchor()}
+        title="从这里新建会话"
+        confirmLabel="新建会话"
+        busyLabel="正在复制…"
+        busy={control() === 'session/copy'}
+        disabled={historyBusy()}
+        error={controlError()}
+        onClose={() => setCopyAnchor(undefined)}
+        onCloseAutoFocus={() => copyTrigger?.focus({ preventScroll: true })}
+        onSubmit={(event) => {
+          event.preventDefault();
+          const item = copyAnchor();
+          if (item) void copyHistory(item);
+        }}
+      >
+        <Show when={state()?.session.worktree}>{(tree) => sharedWorktreeNotice(tree().branch)}</Show>
+      </ConfirmDialog>
       <Show when={controlError()}>
         {(message) => (
           <p class="notice" role="alert">

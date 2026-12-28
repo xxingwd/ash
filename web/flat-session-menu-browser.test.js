@@ -28,7 +28,7 @@ await test('sidebar and board share exact session menu actions without replacing
       active_started_at: null,
       last_result: null,
     });
-    const first = row('first'),
+    const first = { ...row('first'), worktree: { branch: 'feat/shared', directory: '/tree' } },
       second = row('second'),
       third = row('third'),
       fourth = row('fourth');
@@ -263,6 +263,7 @@ await test('sidebar and board share exact session menu actions without replacing
     const copy = page.getByRole('alertdialog', { name: '复制会话' });
     await copy.waitFor();
     assert.match(await copy.textContent(), /first/);
+    assert.match(await copy.textContent(), /共用工作树「feat\/shared」.*未提交/);
     await copy.getByRole('button', { name: '取消' }).click();
     await copy.waitFor({ state: 'hidden' });
     assert.equal(requests.filter(({ method }) => method === 'session/copy').length, 0);

@@ -3,7 +3,7 @@ import { createEffect, createSignal, onCleanup } from 'solid-js';
 import * as Dialog from '@kobalte/core/dialog';
 import { Button } from '@kobalte/core/button';
 import { TextField } from '@kobalte/core/text-field';
-import { copySession, setSessionArchived } from '../session-actions';
+import { copySession, setSessionArchived, sharedWorktreeNotice } from '../session-actions';
 import type { SessionWorkspace } from '../session-workspace';
 import type { SessionSummary } from '../session-wire';
 import { ConfirmDialog } from './confirm-dialog';
@@ -261,13 +261,17 @@ export function createSessionActions(workspace: SessionWorkspace, path: () => st
       run: (opener) => setTimeout(() => choose(id, value, opener, value === 'batch' ? batch : undefined), 0),
     }));
   }
+  const description = (id: string, value: Action) => {
+    const tree = value === 'copy' && row(id)?.worktree;
+    return tree ? sharedWorktreeNotice(tree.branch) : actions[value].detail;
+  };
   const commands = (): Command[] => {
     const id = workspace.sessionId();
     if (!id || !detail(id)) return [];
     return values(id).map((value) => ({
       id: `session-action:${value}`,
       label: actions[value].label,
-      detail: actions[value].detail,
+      detail: description(id, value),
       disabled: !!target() || !allowed(id, value),
       run: () => choose(id, value),
     }));
@@ -377,7 +381,7 @@ export function createSessionActions(workspace: SessionWorkspace, path: () => st
           ? `永久删除“${target()?.label}”？会话及其子 Agent 的记录将被删除，无法恢复。`
           : target()?.value === 'batch'
             ? `从「${target()?.label}」起，将归档本项目的 ${target()?.batch?.ids.length} 个会话（含未展开的更多会话）。可在设置中取消归档。`
-            : `「${target()?.label}」：${labels().detail}`}
+            : target() && `「${target()?.label}」：${description(target()!.id, target()!.value)}`}
       </ConfirmDialog>
     </>
   );
