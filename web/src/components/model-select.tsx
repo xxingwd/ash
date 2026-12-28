@@ -1,7 +1,7 @@
 import { Listbox } from '@kobalte/core/listbox';
 import { Popover } from '@kobalte/core/popover';
 import { Tabs } from '@kobalte/core/tabs';
-import { createEffect, createMemo, createSignal, Show } from 'solid-js';
+import { createEffect, createMemo, createSignal, onCleanup, Show } from 'solid-js';
 import type { ModelOption } from '../protocol';
 import type { SessionSummary } from '../session-wire';
 import { Icon } from './icon';
@@ -100,6 +100,7 @@ export function ModelPicker(props: {
                       fallback={<p class={styles.hint}>子 Agent 执行结束且队列清空后可切换模型</p>}
                     >
                       <ModelList
+                        target={agent()}
                         current={member()?.model ?? props.childModels?.model ?? follow.id}
                         options={member() ? props.options : [follow, ...props.options]}
                         onChange={(model) => {
@@ -123,7 +124,12 @@ export function ModelPicker(props: {
   );
 }
 
-function ModelList(props: { current?: string; options: ModelOption[]; onChange: (model: string) => void }) {
+function ModelList(props: {
+  target?: string;
+  current?: string;
+  options: ModelOption[];
+  onChange: (model: string) => void;
+}) {
   const choices = createMemo(() => {
     const current = props.current;
     return !current || props.options.some((option) => option.id === current)
@@ -133,10 +139,26 @@ function ModelList(props: { current?: string; options: ModelOption[]; onChange: 
           ...props.options,
         ];
   });
+  let port!: HTMLDivElement;
+  createEffect(() => {
+    const current = props.current;
+    void props.target;
+    if (!current) return;
+    const frame = requestAnimationFrame(() => {
+      const selected = port.querySelector('[role="option"][aria-selected="true"]');
+      if (!selected) return;
+      const row = selected.getBoundingClientRect();
+      const box = port.getBoundingClientRect();
+      if (row.bottom > box.bottom || row.top < box.top)
+        port.scrollTop += row.top - box.top - (box.height - row.height) / 2;
+    });
+    onCleanup(() => cancelAnimationFrame(frame));
+  });
   return (
     <div class={styles.list}>
       <Listbox
         as={ScrollArea}
+        ref={port}
         class="model-options"
         aria-label="可用模型"
         options={choices()}

@@ -171,6 +171,18 @@ await test('a project draft starts exactly one ordinary session with separate ma
     assert.ok((await rows.last().boundingBox()).y < listBox.y + listBox.height);
     await rows.last().click();
     await list.waitFor({ state: 'detached' });
+    await picker.click();
+    await child.click();
+    await page.waitForFunction(() => {
+      const selected = document.querySelector('[role="option"][aria-selected="true"]');
+      const box = selected?.closest('[role="listbox"]')?.getBoundingClientRect();
+      return (
+        box &&
+        selected.textContent.includes('Extra model 5') &&
+        selected.getBoundingClientRect().bottom <= box.bottom
+      );
+    });
+    await page.keyboard.press('Escape');
     assert.equal(await picker.textContent(), 'Other model');
     assert.equal(await input.inputValue(), 'Keep my project draft');
     await send.click();
