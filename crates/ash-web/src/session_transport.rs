@@ -1332,9 +1332,9 @@ pub(super) async fn handle(
             ))
         }
         "terminal/create" => {
-            let p: TerminalParam = parse(params)?;
+            let p: super::CreateTerminal = parse(params)?;
             let tab = app
-                .create_terminal(p.project_id, p.terminal_id)
+                .create_terminal(p.project_id, p.terminal_id, p.session_id)
                 .await
                 .map_err(business)?;
             Ok((value(super::dto::Terminal::from(tab))?, None))

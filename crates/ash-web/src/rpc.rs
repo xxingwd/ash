@@ -500,6 +500,7 @@ parameters! {
     Empty {}
     Initialize {protocol_version:u64}
     WatchClose {watch_id:String}
+    CreateTerminal {project_id:ProjectId,terminal_id:TerminalId,session_id:Option<SessionId>}
     TerminalParam {project_id:ProjectId,terminal_id:TerminalId}
     ProjectParam {project_id:ProjectId}
     ProjectCreate {directory:std::path::PathBuf,name:Option<String>}

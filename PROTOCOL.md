@@ -127,8 +127,9 @@ OpenAI 两协议使用 Bearer auth，不使用 Anthropic 分页字段；Anthropi
 
 ## Project terminal resources
 
-The additive RPC methods `terminal/list {project_id}`, `terminal/create {project_id, terminal_id}`
+The additive RPC methods `terminal/list {project_id}`, `terminal/create {project_id, terminal_id, session_id?}`
 and `terminal/stop {project_id, terminal_id}` use project identity and UUID terminal identity.
+An optional session must own a verified worktree in this project. New shells start there. Existing shells keep their directories.
 List returns `Terminal[]`; create returns `Terminal {id, project_id, title}`. Create retries with the
 same live identity return the existing terminal; stop of an already-ended terminal is successful.
 Missing projects and cross-project attach targets are rejected. The live list is empty after an App restart.

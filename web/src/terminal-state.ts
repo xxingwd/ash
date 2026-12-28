@@ -12,6 +12,7 @@ export const [terminalOpen, setTerminalOpen] = createSignal(false);
 export const [terminalFocus, setTerminalFocus] = createSignal(0);
 export const [terminalProject, setTerminalProject] = createSignal<string | undefined>();
 const pendingCreation = new Map<string, string>();
+let worktreeSession: () => string | undefined;
 let client: RpcClient | undefined;
 let generation = 0;
 let request = 0;
@@ -42,7 +43,12 @@ function saveSelection() {
     writePreference(`ash:terminal:${project}:open`, String(terminalOpen()));
   }
 }
-export function bindTerminalProject(project: string | undefined, rpc?: RpcClient) {
+export function bindTerminalProject(
+  project: string | undefined,
+  rpc?: RpcClient,
+  session: () => string | undefined = () => undefined,
+) {
+  worktreeSession = session;
   if (project === terminalProject() && client === rpc) return;
   client = rpc;
   generation++;
@@ -76,7 +82,8 @@ export async function refreshTerminals() {
     if (!terminals.some((tab) => tab.id === activeTerminal())) setActiveTerminal(terminals[0]?.id ?? '');
     if (!terminals.length) setTerminalOpen(false);
   });
-  if (terminals.some((tab) => tab.id === pendingCreation.get(project))) pendingCreation.delete(project);
+  for (const [key, id] of pendingCreation)
+    if (terminals.some((tab) => tab.id === id)) pendingCreation.delete(key);
   saveSelection();
 }
 export async function newTerminal() {
@@ -85,11 +92,17 @@ export async function newTerminal() {
   if (!project || !rpc || terminalCreating()) return;
   setTerminalCreating(true);
   const owner = generation;
-  const id = pendingCreation.get(project) ?? newId();
-  pendingCreation.set(project, id);
+  const session = worktreeSession();
+  const key = session ?? project;
+  const id = pendingCreation.get(key) ?? newId();
+  pendingCreation.set(key, id);
   try {
-    await rpc.call<TerminalTab>('terminal/create', { project_id: project, terminal_id: id });
-    pendingCreation.delete(project);
+    await rpc.call<TerminalTab>('terminal/create', {
+      project_id: project,
+      terminal_id: id,
+      session_id: session,
+    });
+    pendingCreation.delete(key);
     if (owner !== generation) return;
     await refreshTerminals();
     if (owner !== generation) return;

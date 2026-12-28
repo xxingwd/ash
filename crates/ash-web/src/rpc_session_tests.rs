@@ -1020,6 +1020,37 @@ async fn session_rpcs_forward_a_new_git_branch_name() {
     app.drain(started).await.unwrap();
     let dir = data.canonicalize().unwrap().join("worktrees");
     let path = dir.join(started.to_string());
+    #[cfg(target_os = "linux")]
+    {
+        let terminal = ash_core::TerminalId::new();
+        request(
+            &c,
+            json!({"jsonrpc":"2.0","id":20,"method":"terminal/create","params":{
+                "project_id":project,"terminal_id":terminal,"session_id":started
+            }}),
+        )
+        .await;
+        assert_eq!(frame(&mut out).await["result"]["id"], json!(terminal));
+        let feed = app
+            .attach_terminal(project, terminal)
+            .await
+            .unwrap()
+            .subscribe(ash_app::TerminalSize::new(80, 24).unwrap())
+            .await
+            .unwrap();
+        feed.write(b"touch .ash-terminal-probe\n".to_vec())
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !path.join(".ash-terminal-probe").exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!project_dir.join(".ash-terminal-probe").exists());
+        app.stop_terminal(project, terminal).await.unwrap();
+    }
     git(&path, &["merge-base", "--is-ancestor", "HEAD", "release"]);
     git(&project_dir, &["branch", "-D", "release"]);
     assert_eq!(

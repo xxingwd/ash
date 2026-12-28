@@ -812,7 +812,7 @@ ASH_PROJECT_TERMINAL_SHELL=/bin/sh ENV= cargo test -p ash-web --lib chromium_ --
 ### Persistent project terminals
 
 Terminals use a native PTY owned by the App. Refresh, connection loss and project switches preserve
-live shells. The terminal tab's `结束` action ends it; hiding the dock detaches the view only. A
+live shells. New shells in a worktree session start in its verified directory. Switching sessions leaves existing shells alone. The terminal tab's `结束` action ends it; hiding the dock detaches the view only. A
 natural shell exit removes the terminal. Projects keep their own terminal list across Agent sessions;
 project archive preserves it. Restarting Ash ends these shells and does not replay commands.
 

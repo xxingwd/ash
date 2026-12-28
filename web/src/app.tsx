@@ -56,7 +56,10 @@ export function App() {
   );
   createEffect(
     on([terminalProject, () => workspace.rpc.identity()], ([project, connection]) => {
-      bindTerminalProject(project, project ? workspace.rpc : undefined);
+      bindTerminalProject(project, project ? workspace.rpc : undefined, () => {
+        const session = workspace.session();
+        return session?.worktree ? session.id : undefined;
+      });
       if (project && connection !== undefined) restoreTerminals();
     }),
   );

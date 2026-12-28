@@ -246,8 +246,21 @@ impl App {
         &self,
         project: ProjectId,
         id: TerminalId,
+        session: Option<ash_core::SessionId>,
     ) -> Result<Terminal, AshError> {
-        let project = self.terminal_project(project).await?;
+        let mut project = self.terminal_project(project).await?;
+        if let Some(session) = session {
+            let summary = self.read_session(session).await?;
+            if summary.session.project_id != project.id {
+                return Err(AppError::Forbidden.into());
+            }
+            let tree = summary.worktree.as_ref().ok_or(AppError::Conflict)?;
+            let path = std::path::Path::new(&tree.directory);
+            crate::worktree::Worktrees::required(self.resources.host.sources.worktrees.as_ref())?
+                .verify(&project.directory, path, &tree.branch)
+                .await?;
+            project.directory = path.into();
+        }
         #[cfg(unix)]
         {
             let shell = crate::config::terminal_shell("ASH_PROJECT_TERMINAL_SHELL")?;
