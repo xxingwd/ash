@@ -281,7 +281,7 @@ await test('sidebar and board share exact session menu actions without replacing
     await menu.getByRole('menuitem', { name: '删除会话' }).click();
     const remove = page.getByRole('alertdialog', { name: '永久删除会话' });
     await remove.waitFor();
-    assert.match(await remove.textContent(), /无法恢复/);
+    assert.match(await remove.textContent(), /无法恢复.*工作树.*保留/);
     await remove.getByRole('button', { name: '永久删除' }).click();
     await remove.waitFor({ state: 'hidden' });
     await firstRow.waitFor({ state: 'detached' });

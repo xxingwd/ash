@@ -36,6 +36,45 @@ pub(super) async fn create(
     Err(git_failure("git worktree add", &output))
 }
 
+pub(super) async fn remove(project: &Path, directory: &Path, branch: &str) -> Result<(), AshError> {
+    verify(project, directory, branch).await?;
+    if directory == project
+        || !tokio::fs::symlink_metadata(directory.join(".git"))
+            .await?
+            .is_file()
+    {
+        return Err(invalid("只能移除独立工作树"));
+    }
+    // Git may remove ignored files even without --force. Keep local credentials and build outputs safe.
+    let status = run_git(
+        directory,
+        &[
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=normal",
+            "--ignored=matching",
+            "--ignore-submodules=none",
+        ],
+    )
+    .await?;
+    if !status.status.success() {
+        return Err(git_failure("git status", &status));
+    }
+    if !status.stdout.is_empty() {
+        return Err(invalid(
+            "工作树含未提交、未跟踪或被忽略的文件，请先检查并保存。",
+        ));
+    }
+    let mut command = git_command(project);
+    command.args(["worktree", "remove", "--"]).arg(directory);
+    let result = run_process(command, "git worktree remove", GIT_TIMEOUT).await?;
+    if !result.status.success() {
+        return Err(git_failure("git worktree remove", &result));
+    }
+    Ok(())
+}
+
 pub(super) async fn verify(project: &Path, directory: &Path, branch: &str) -> Result<(), AshError> {
     validate_branch(branch)?;
     let project = canonical_project_root(project).await?;

@@ -294,7 +294,8 @@ export function ArchivedSessionsSettings(props: {
         }}
         onSubmit={(event) => void deleteSession(event)}
       >
-        永久删除“{target() && sessionLabel(target()!)}”？会话及其子 Agent 的记录将被删除，无法恢复。
+        永久删除“{target() && sessionLabel(target()!)}”？会话及其子 Agent
+        的记录将被删除，无法恢复。已有工作树和 Git 分支会保留。
       </ConfirmDialog>
     </div>
   );

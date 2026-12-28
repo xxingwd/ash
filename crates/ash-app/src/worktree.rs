@@ -36,6 +36,7 @@ pub trait WorktreeProvider: Send + Sync {
         branch: &str,
         base: Option<&str>,
     ) -> Result<(), AshError>;
+    async fn remove(&self, project: &Path, directory: &Path, branch: &str) -> Result<(), AshError>;
     async fn verify(&self, project: &Path, directory: &Path, branch: &str) -> Result<(), AshError>;
 }
 
@@ -112,5 +113,43 @@ impl Worktrees {
 
     pub async fn verify(&self, project: &Path, path: &Path, name: &str) -> Result<(), AshError> {
         self.provider.verify(project, path, name).await
+    }
+}
+
+impl crate::App {
+    /// Accept only an Ash creation ID. A client cannot supply a removal path.
+    pub async fn remove_worktree(
+        &self,
+        project: ash_core::ProjectId,
+        id: SessionId,
+        branch: &str,
+    ) -> Result<(), AshError> {
+        let trees = Worktrees::required(self.resources.host.sources.worktrees.as_ref())?;
+        let _guard = trees.gate.lock().await;
+        let project = self.listed_project(project).await?;
+        let directory = tokio::fs::canonicalize(&trees.data)
+            .await?
+            .join("worktrees")
+            .join(id.to_string());
+        if self
+            .store
+            .workspace_paths()
+            .await?
+            .iter()
+            .any(|p| p.starts_with(&directory))
+        {
+            return Err(AshError::Config(
+                "仍有会话或项目使用该工作树，请先解除引用。".into(),
+            ));
+        }
+        if !self.terminals(project.id).await?.is_empty() {
+            return Err(AshError::Config(
+                "请先结束该项目的终端，再移除工作树。".into(),
+            ));
+        }
+        trees
+            .provider
+            .remove(&project.directory, &directory, branch)
+            .await
     }
 }

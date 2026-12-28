@@ -248,6 +248,10 @@ impl App {
         id: TerminalId,
         session: Option<ash_core::SessionId>,
     ) -> Result<Terminal, AshError> {
+        let _guard = match self.resources.host.sources.worktrees.as_ref() {
+            Some(trees) => Some(trees.gate.lock().await),
+            None => None,
+        };
         let mut project = self.terminal_project(project).await?;
         if let Some(session) = session {
             let summary = self.read_session(session).await?;

@@ -610,3 +610,28 @@ async fn rejects_symlink_redirection_for_worktree_paths() {
     assert!(!real_parent.join("session-2").exists());
     assert!(!branch_exists(&repo, "feature/symlink-2"));
 }
+
+#[tokio::test]
+async fn removal_requires_a_clean_matching_tree_and_retains_the_branch() {
+    let (temp, repo) = make_repo();
+    let tree = worktree_parent(&temp).join("task");
+    GitWorktree
+        .create(&repo, &tree, "topic", None)
+        .await
+        .unwrap();
+    assert!(GitWorktree.remove(&repo, &tree, "main").await.is_err());
+    fs::write(tree.join("tracked.txt"), "modified").unwrap();
+    git_ok(&tree, &["add", "tracked.txt"]);
+    assert!(GitWorktree.remove(&repo, &tree, "topic").await.is_err());
+    git_ok(&tree, &["restore", "--staged", "--worktree", "tracked.txt"]);
+    let local = tree.join("local.env");
+    fs::write(&local, "local").unwrap();
+    assert!(GitWorktree.remove(&repo, &tree, "topic").await.is_err());
+    fs::write(repo.join(".git/info/exclude"), "local.env\n").unwrap();
+    assert!(GitWorktree.remove(&repo, &tree, "topic").await.is_err());
+    assert_eq!(fs::read_to_string(&local).unwrap(), "local");
+    fs::remove_file(local).unwrap();
+    GitWorktree.remove(&repo, &tree, "topic").await.unwrap();
+    assert!(!tree.exists());
+    assert!(branch_exists(&repo, "topic"));
+}

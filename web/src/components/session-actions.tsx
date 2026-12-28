@@ -378,7 +378,7 @@ export function createSessionActions(workspace: SessionWorkspace, path: () => st
         onSubmit={onSubmit}
       >
         {target()?.value === 'delete'
-          ? `永久删除“${target()?.label}”？会话及其子 Agent 的记录将被删除，无法恢复。`
+          ? `永久删除“${target()?.label}”？会话及其子 Agent 的记录将被删除，无法恢复。${row(target()!.id)?.worktree ? '工作树、未提交的改动和 Git 分支会保留。' : ''}`
           : target()?.value === 'batch'
             ? `从「${target()?.label}」起，将归档本项目的 ${target()?.batch?.ids.length} 个会话（含未展开的更多会话）。可在设置中取消归档。`
             : target() && `「${target()?.label}」：${description(target()!.id, target()!.value)}`}

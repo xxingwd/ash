@@ -1319,6 +1319,13 @@ pub(super) async fn handle(
                 None,
             ))
         }
+        "worktree/remove" => {
+            let p: super::RemoveWorktree = parse(params)?;
+            app.remove_worktree(p.project_id, p.worktree_id, &p.branch)
+                .await
+                .map_err(business)?;
+            Ok((serde_json::Value::Null, None))
+        }
         "terminal/list" => {
             let p: ProjectParam = parse(params)?;
             let tabs = app.terminals(p.project_id).await.map_err(business)?;

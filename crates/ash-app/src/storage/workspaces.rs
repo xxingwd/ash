@@ -84,6 +84,13 @@ impl Store {
         }).await
     }
 
+    pub(crate) async fn workspace_paths(&self) -> Result<Vec<PathBuf>> {
+        self.read(|c| super::query(c,
+            "SELECT directory FROM projects UNION SELECT worktree FROM session_workspaces WHERE worktree IS NOT NULL",
+            [], |row| row.get::<_,String>(0).map(PathBuf::from)
+        )).await
+    }
+
     pub(crate) async fn read_workspace(&self, session: SessionId) -> Result<Project> {
         self.read(move |c| workspace_in(c, session)).await
     }

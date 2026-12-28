@@ -500,6 +500,7 @@ parameters! {
     Empty {}
     Initialize {protocol_version:u64}
     WatchClose {watch_id:String}
+    RemoveWorktree {project_id:ProjectId,worktree_id:SessionId,branch:String}
     CreateTerminal {project_id:ProjectId,terminal_id:TerminalId,session_id:Option<SessionId>}
     TerminalParam {project_id:ProjectId,terminal_id:TerminalId}
     ProjectParam {project_id:ProjectId}

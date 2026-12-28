@@ -76,6 +76,7 @@ Code Mode 的每次子调用都有独立的工具 Item、进度和详情。实�
 ## 目录和设置
 
 - 项目操作包括 `project/create`、`project/rename`、`project/remove` 和 `project/reorder`。项目列表随目录观察提供。
+- `worktree/remove {project_id, worktree_id, branch}` 仅移除无引用、干净且分支仍匹配的 Ash 工作树，保留分支。工作树 ID 为创建会话的 UUID。项目仍有终端时拒绝移除。成功返回 null。
 - `session/rename`、`session/setArchived`、`session/delete` 和 `session/setModel` 携带目标及期望版本。`session/archiveBatch` 逐项提供版本。`session/archived` 支持按 `after` 补页。
 - `session/copy {source_session_id, session_id, anchor_item_id?}` 使用独立的目标会话 ID。省略锚点时复制整个会话。传入已结束一轮的末条完整助手回复 ID 时，仅复制当前路径到该回复及其收尾记录，不带后续消息和队列。新会话初始暂停。重试复用同一目标和锚点。
 - `session/setModel {session_id, model, expected_revision}` 在目标会话空闲时切换主模型。支持普通会话、Bot 和已有直属子 Agent。对 Bot 的修改同时更新显式模型配置。修改指定成员时使用该成员自己的 `session/read` 版本。

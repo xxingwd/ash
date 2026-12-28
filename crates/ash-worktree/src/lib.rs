@@ -22,6 +22,10 @@ impl WorktreeProvider for GitWorktree {
         git::create(project, directory, branch, base).await
     }
 
+    async fn remove(&self, project: &Path, directory: &Path, branch: &str) -> Result<(), AshError> {
+        git::remove(project, directory, branch).await
+    }
+
     async fn verify(&self, project: &Path, directory: &Path, branch: &str) -> Result<(), AshError> {
         git::verify(project, directory, branch).await
     }

@@ -1020,6 +1020,11 @@ async fn session_rpcs_forward_a_new_git_branch_name() {
     app.drain(started).await.unwrap();
     let dir = data.canonicalize().unwrap().join("worktrees");
     let path = dir.join(started.to_string());
+    assert!(app
+        .remove_worktree(project, started, "start-branch")
+        .await
+        .is_err());
+    assert!(path.exists());
     #[cfg(target_os = "linux")]
     {
         let terminal = ash_core::TerminalId::new();

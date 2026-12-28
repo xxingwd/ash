@@ -263,6 +263,10 @@ impl App {
         name: Option<String>,
     ) -> Result<crate::Project> {
         self.ensure_open()?;
+        let _guard = match self.resources.host.sources.worktrees.as_ref() {
+            Some(trees) => Some(trees.gate.lock().await),
+            None => None,
+        };
         let directory = tokio::task::spawn_blocking(move || {
             crate::project::canonical_working_dir(directory).map_err(|e| AshError::Config(e.into()))
         })
