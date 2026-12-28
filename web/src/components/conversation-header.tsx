@@ -1,4 +1,9 @@
 import { Show, type JSX } from 'solid-js';
+import { Popover } from '@kobalte/core/popover';
+import { Button } from '@kobalte/core/button';
+import { copyText } from '../clipboard';
+import type { SessionSummary } from '../session-wire';
+import styles from './conversation-header.module.css';
 import { SidebarToggle } from './sidebar-toggle';
 
 /** Shared header chrome; the conversation supplies its title and available actions. */
@@ -7,6 +12,7 @@ export function ConversationHeaderFrame(props: {
   sidePanel?: boolean;
   project?: string;
   directory?: string;
+  worktree?: SessionSummary['worktree'];
   title: string;
   projectId?: string;
   titleId?: string;
@@ -18,9 +24,41 @@ export function ConversationHeaderFrame(props: {
         <SidebarToggle side="left" />
       </Show>
       <div class="conversation-heading">
-        <span id={props.projectId} class="header-project" title={props.directory || ''}>
-          {props.project}
-        </span>
+        <Show
+          when={props.worktree?.directory}
+          keyed
+          fallback={
+            <span id={props.projectId} class="header-project" title={props.directory || ''}>
+              {props.project}
+            </span>
+          }
+        >
+          {(directory) => (
+            <Popover placement="bottom-start" gutter={4}>
+              <Popover.Trigger
+                id={props.projectId}
+                class={styles.trigger}
+                title={directory}
+                aria-label={`工作树 ${props.worktree?.branch}`}
+              >
+                {props.worktree?.branch}
+              </Popover.Trigger>
+              <Popover.Portal>
+                <Popover.Content class="picker-menu" aria-label="当前工作树">
+                  <div class={styles.info}>
+                    <strong>
+                      {props.project} · {props.worktree?.branch}
+                    </strong>
+                    <span>{directory}</span>
+                    <Button class="text-button" onClick={() => void copyText(directory)}>
+                      复制工作树路径
+                    </Button>
+                  </div>
+                </Popover.Content>
+              </Popover.Portal>
+            </Popover>
+          )}
+        </Show>
         <span class="header-separator" aria-hidden="true">
           /
         </span>

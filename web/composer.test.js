@@ -473,9 +473,28 @@ await test('a project draft starts on a new branch and recovers its retry after 
     await page.locator(`[data-item="${startedInput.id}"]`).getByText('Start on a new branch').waitFor();
     await page.waitForFunction(() => document.querySelector('.composer textarea')?.value === '');
     assert.equal(await page.getByRole('button', { name: '选择新会话分支' }).count(), 0);
-    const heading = page.locator('.conversation-header .header-project');
+    const heading = page.getByRole('button', { name: '工作树 feat/retry' });
     assert.match(await heading.textContent(), /feat\/retry/);
     assert.equal(await heading.getAttribute('title'), '/fixture-worktree');
+    await page.evaluate(() =>
+      Object.defineProperty(navigator, 'clipboard', {
+        value: {
+          writeText: async (text) => {
+            window.copiedPath = text;
+          },
+        },
+      }),
+    );
+    for (const width of [1440, 320]) {
+      await page.setViewportSize({ width, height: 568 });
+      await heading.click();
+      const details = page.getByRole('dialog', { name: '当前工作树' });
+      await details.getByText('/fixture-worktree', { exact: true }).waitFor();
+      await details.getByRole('button', { name: '复制工作树路径' }).click();
+      assert.equal(await page.evaluate(() => window.copiedPath), '/fixture-worktree');
+      await page.keyboard.press('Escape');
+      await details.waitFor({ state: 'hidden' });
+    }
     assert.deepEqual(errors, []);
   } finally {
     await browser.close();

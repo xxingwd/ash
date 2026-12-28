@@ -20,9 +20,7 @@ export function SessionPane(props: { paneId: PaneId; workspace: SessionWorkspace
   const projectLabel = () => {
     const project = workspace.project();
     if (!project) return;
-    const label = project.name || project.directory;
-    const worktree = workspace.session()?.worktree;
-    return worktree ? `${label} · ${worktree.branch}` : label;
+    return project.name || project.directory;
   };
   const domId = (name: string) => paneDomId(props.paneId, name);
   return (
@@ -37,7 +35,8 @@ export function SessionPane(props: { paneId: PaneId; workspace: SessionWorkspace
         shell={props.paneId === 'primary'}
         sidePanel={workspace.sidePanel()}
         project={projectLabel()}
-        directory={workspace.session()?.worktree?.directory ?? workspace.project()?.directory}
+        directory={workspace.project()?.directory}
+        worktree={workspace.session()?.worktree}
         title={title()}
         projectId={domId('session-project')}
         titleId={domId('session-title')}

@@ -1,0 +1,32 @@
+.trigger {
+  min-width: 0;
+  max-width: 40%;
+  min-height: var(--control-height);
+  padding-inline: var(--space-1);
+  border: 0;
+  border-radius: var(--control-radius);
+  color: var(--muted);
+  background: transparent;
+  font-size: var(--font-size-label);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+.trigger:is(:hover, :focus-visible, [data-expanded]) {
+  background: var(--surface-2);
+  color: var(--text);
+}
+.info {
+  display: grid;
+  gap: var(--space-2);
+  padding: var(--space-2);
+  overflow-wrap: anywhere;
+  font-size: var(--font-size-label);
+  overflow-y: auto;
+}
+@media (pointer: coarse), (max-width: 1050px) {
+  .trigger {
+    min-height: var(--control-height-touch);
+  }
+}
