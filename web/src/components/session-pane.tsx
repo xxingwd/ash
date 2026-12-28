@@ -37,6 +37,9 @@ export function SessionPane(props: { paneId: PaneId; workspace: SessionWorkspace
         project={projectLabel()}
         directory={workspace.project()?.directory}
         worktree={workspace.session()?.worktree}
+        verifyWorktree={() =>
+          workspace.rpc.call<null>('worktree/verify', { session_id: workspace.sessionId() })
+        }
         title={title()}
         projectId={domId('session-project')}
         titleId={domId('session-title')}

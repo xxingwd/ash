@@ -1319,6 +1319,11 @@ pub(super) async fn handle(
                 None,
             ))
         }
+        "worktree/verify" => {
+            let p: SessionParam = parse(params)?;
+            app.verify_worktree(p.session_id).await.map_err(business)?;
+            Ok((serde_json::Value::Null, None))
+        }
         "worktree/unused" => {
             let p: ProjectParam = parse(params)?;
             Ok((

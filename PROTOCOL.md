@@ -76,6 +76,7 @@ Code Mode 的每次子调用都有独立的工具 Item、进度和详情。实�
 ## 目录和设置
 
 - 项目操作包括 `project/create`、`project/rename`、`project/remove` 和 `project/reorder`。项目列表随目录观察提供。
+- `worktree/verify {session_id}` 按执行前的规则检查会话目录与分支，成功返回 null，不改动文件或会话。
 - `worktree/unused {project_id}` 返回无引用的独立工作树 `{worktree_id, directory, branch}[]`，不包含锁定、分离或可修剪的条目。
 - `worktree/remove {project_id, worktree_id, branch}` 仅移除无引用、干净且分支仍匹配的 Ash 工作树，保留分支。工作树 ID 为创建会话的 UUID。项目仍有终端时拒绝移除。成功返回 null。
 - `session/rename`、`session/setArchived`、`session/delete` 和 `session/setModel` 携带目标及期望版本。`session/archiveBatch` 逐项提供版本。`session/archived` 支持按 `after` 补页。

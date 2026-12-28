@@ -106,6 +106,9 @@ pub(super) async fn remove(project: &Path, directory: &Path, branch: &str) -> Re
 pub(super) async fn verify(project: &Path, directory: &Path, branch: &str) -> Result<(), AshError> {
     validate_branch(branch)?;
     let project = canonical_project_root(project).await?;
+    if !tokio::fs::try_exists(directory).await? {
+        return Err(invalid(format!("工作树目录不存在。请用 git worktree list 核对，并将分支「{branch}」的工作树恢复到 {} 后重试。",directory.display())));
+    }
     let directory = canonical_existing_directory(&project, directory).await?;
     let project_common = git_common_dir(&project).await?;
     let directory_common = git_common_dir(&directory).await?;
@@ -123,7 +126,7 @@ pub(super) async fn verify(project: &Path, directory: &Path, branch: &str) -> Re
     let current = git_current_branch(&directory).await?;
     if current != branch {
         return Err(invalid(format!(
-            "worktree directory is on branch {current:?}, expected {branch:?}"
+            "工作树已切到「{current}」。请先保存改动，切回「{branch}」后重试。"
         )));
     }
     Ok(())
@@ -393,7 +396,9 @@ async fn git_common_dir(base: &Path) -> Result<PathBuf, AshError> {
 async fn git_current_branch(directory: &Path) -> Result<String, AshError> {
     let output = run_git(directory, &["symbolic-ref", "--quiet", "HEAD"]).await?;
     if !output.status.success() {
-        return Err(invalid("worktree directory is not on a branch"));
+        return Err(invalid(
+            "工作树处于分离状态，请先保存改动，再切回会话分支。",
+        ));
     }
     let text = std::str::from_utf8(&output.stdout)
         .map_err(|_| invalid("Git returned a non-UTF-8 branch name"))?;
@@ -401,7 +406,7 @@ async fn git_current_branch(directory: &Path) -> Result<String, AshError> {
         .trim_end_matches(['\n', '\r'])
         .strip_prefix("refs/heads/")
         .filter(|branch| !branch.is_empty())
-        .ok_or_else(|| invalid("worktree directory is not on a branch"))?;
+        .ok_or_else(|| invalid("工作树处于分离状态，请先保存改动，再切回会话分支。"))?;
     Ok(branch.to_owned())
 }
 

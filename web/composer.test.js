@@ -239,6 +239,7 @@ await test('a project draft starts on a new branch and recovers its retry after 
     };
     const calls = [];
     const startCalls = [];
+    let checks = 0;
     const errors = [];
     let session;
     let startedInput;
@@ -304,6 +305,10 @@ await test('a project draft starts on a new branch and recovers its retry after 
             return reply(session);
           case 'session/history':
             return reply({ items: startedInput ? [startedInput] : [], through: '1', more: false });
+          case 'worktree/verify':
+            assert.equal(call.params.session_id, session.id);
+            if (++checks === 1) return fail('工作树已切到其他分支，请切回后重试', 'InvalidParams');
+            return reply(null);
           case 'session/start': {
             startCalls.push(call.params);
             if (startCalls.length === 1) return fail('分支 feat/new-session 已存在', 'Conflict');
@@ -490,6 +495,11 @@ await test('a project draft starts on a new branch and recovers its retry after 
       await heading.click();
       const details = page.getByRole('dialog', { name: '当前工作树' });
       await details.getByText('/fixture-worktree', { exact: true }).waitFor();
+      if (width === 1440) {
+        assert.match(await details.getByRole('alert').textContent(), /切回后重试/);
+        await details.getByRole('button', { name: '重新检查' }).click();
+      }
+      await details.getByText('目录和分支匹配').waitFor();
       await details.getByRole('button', { name: '复制工作树路径' }).click();
       assert.equal(await page.evaluate(() => window.copiedPath), '/fixture-worktree');
       await page.keyboard.press('Escape');

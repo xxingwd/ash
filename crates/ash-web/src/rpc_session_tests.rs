@@ -1238,6 +1238,8 @@ async fn git_branch_is_inherited_and_a_switched_worktree_cannot_run() {
     );
     drop(watch);
     git(&path, &["switch", "-c", "moved"]);
+    let problem = app.verify_worktree(started).await.unwrap_err().to_string();
+    assert!(problem.contains("moved") && problem.contains("task"));
     app.send(
         selected,
         ItemId::new(),
@@ -1251,6 +1253,18 @@ async fn git_branch_is_inherited_and_a_switched_worktree_cannot_run() {
         app.read_session(started).await.unwrap().last_result,
         Some(ash_app::session_publication::ExecutionResult::Failed(_))
     ));
+    git(&path, &["switch", "task"]);
+    app.verify_worktree(started).await.unwrap();
+    let displaced = root.path().join("displaced");
+    std::fs::rename(&path, &displaced).unwrap();
+    assert!(app
+        .verify_worktree(started)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("目录不存在"));
+    std::fs::rename(&displaced, &path).unwrap();
+    app.verify_worktree(started).await.unwrap();
     app.shutdown().await.unwrap();
 }
 

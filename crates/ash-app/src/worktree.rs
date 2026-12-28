@@ -125,6 +125,16 @@ pub struct UnusedWorktree {
 }
 
 impl crate::App {
+    pub async fn verify_worktree(&self, session: SessionId) -> Result<(), AshError> {
+        self.ensure_open()?;
+        self.store
+            .execution_workspace(session)
+            .await?
+            .directory(self.resources.host.sources.worktrees.as_ref())
+            .await?;
+        Ok(())
+    }
+
     pub async fn unused_worktrees(
         &self,
         project: ash_core::ProjectId,

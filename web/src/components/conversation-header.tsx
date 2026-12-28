@@ -1,4 +1,4 @@
-import { Show, type JSX } from 'solid-js';
+import { createResource, Show, type JSX } from 'solid-js';
 import { Popover } from '@kobalte/core/popover';
 import { Button } from '@kobalte/core/button';
 import { copyText } from '../clipboard';
@@ -12,6 +12,7 @@ export function ConversationHeaderFrame(props: {
   sidePanel?: boolean;
   project?: string;
   directory?: string;
+  verifyWorktree: () => Promise<null>;
   worktree?: SessionSummary['worktree'];
   title: string;
   projectId?: string;
@@ -50,6 +51,7 @@ export function ConversationHeaderFrame(props: {
                       {props.project} · {props.worktree?.branch}
                     </strong>
                     <span>{directory}</span>
+                    <WorktreeCheck verify={props.verifyWorktree} />
                     <Button class="text-button" onClick={() => void copyText(directory)}>
                       复制工作树路径
                     </Button>
@@ -71,5 +73,22 @@ export function ConversationHeaderFrame(props: {
         <SidebarToggle side="right" disabled={!props.sidePanel} />
       </Show>
     </header>
+  );
+}
+
+function WorktreeCheck(props: { verify: () => Promise<null> }) {
+  const [status, { refetch }] = createResource(props.verify);
+  return (
+    <Show
+      when={status.error}
+      fallback={<span role="status">{status.loading ? '正在检查工作树…' : '目录和分支匹配'}</span>}
+    >
+      <span role="alert" class="form-error">
+        {String(status.error)}
+      </span>
+      <Button class="text-button" onClick={() => void refetch()}>
+        重新检查
+      </Button>
+    </Show>
   );
 }
