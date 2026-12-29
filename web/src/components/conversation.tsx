@@ -45,6 +45,7 @@ import { PendingInputs } from './pending-inputs';
 import { ScrollArea } from './scroll-area';
 import { ModelPicker, type ModelSelection } from './model-select';
 import { ConfirmDialog } from './confirm-dialog';
+import { ReturnToBottom } from './return-to-bottom';
 import { BranchPicker } from './branch-picker';
 import { MessageStatusLine } from './message-status';
 import { createClock } from '../clock';
@@ -448,6 +449,15 @@ export function Conversation(props: Props) {
   let viewport: HTMLDivElement;
   let inputField: HTMLTextAreaElement | undefined;
   let frame = 0;
+  const [showBottom, setShowBottom] = createSignal(false);
+  function returnToBottom() {
+    reading.following = true;
+    assignScroll(viewport, scrollEnd(viewport));
+    reading.top = viewport.scrollTop;
+    setShowBottom(false);
+    viewport.focus({ preventScroll: true });
+    scheduleReading();
+  }
   let dragging = false;
   let placed = false;
   let alive = true;
@@ -503,6 +513,7 @@ export function Conversation(props: Props) {
       }
       reading.top = viewport.scrollTop;
       reading.anchor = visibleReadingAnchor(viewport)?.anchor;
+      setShowBottom(!reading.following && scrollEnd(viewport) - reading.top > Math.min(120, height / 3));
       const nearStart = reading.following
         ? scrollEnd(viewport) <= 1
         : viewport.scrollTop <= Math.min(480, height / 2);
@@ -680,6 +691,9 @@ export function Conversation(props: Props) {
             )}
           </Show>
         </ScrollArea>
+        <Show when={binding}>
+          <ReturnToBottom id={domId('scroll-bottom')} visible={showBottom()} onClick={returnToBottom} />
+        </Show>
       </div>
       <Show when={binding}>
         {(reader) => (

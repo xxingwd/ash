@@ -208,9 +208,10 @@ await test('older history uses a fixed Item cut and preserves the visible anchor
       Math.abs(after.offset - anchor.offset) < 2,
       'prepending leaves the same reading anchor at the same screen offset',
     );
-    await port.evaluate((node) => {
-      node.scrollTop = node.scrollHeight;
-    });
+    const bottom = page.getByRole('button', { name: '回到底部' });
+    await bottom.click();
+    await bottom.waitFor({ state: 'hidden' });
+    assert.ok(await port.evaluate((node) => node === document.activeElement));
     const resumed = await settledTop();
     notify({
       type: 'message.delta',
