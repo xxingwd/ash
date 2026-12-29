@@ -122,13 +122,16 @@ await test('flat project and board resource tabs load resources for the selected
     await files.click();
     await page.getByRole('treeitem', { name: 'notes.txt' }).click();
     const preview = page.getByText('isolated file preview', { exact: true });
-    const original = await preview.elementHandle();
+    await preview.waitFor();
+    // The highlighter may replace text spans while the file viewer stays mounted.
+    const viewer = page.locator('.source-view .code-content > *');
+    const original = await viewer.elementHandle();
     const reads = requests.length;
     project.name = 'Reconnected project';
     await socket.close();
     await page.getByText(project.name, { exact: true }).first().waitFor();
     await preview.waitFor();
-    assert.ok(await preview.evaluate((node, before) => node === before, original));
+    assert.ok(await viewer.evaluate((node, before) => node === before, original));
     assert.equal(requests.length, reads);
   } finally {
     await browser.close();
