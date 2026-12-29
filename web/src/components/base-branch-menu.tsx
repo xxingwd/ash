@@ -11,13 +11,12 @@ import styles from './base-branch-menu.module.css';
 export function BaseBranchMenu(props: {
   anchor: () => HTMLElement;
   options: SelectOption[];
-  value: string;
+  selected?: SelectOption;
   onChange: (ref: string) => void;
-  onCloseAutoFocus: (event: Event) => void;
 }) {
   const [open, setOpen] = createSignal(false);
   const [query, setQuery] = createSignal('');
-  const selected = createMemo(() => props.options.find((option) => option.value === props.value));
+  let chosen = false;
   const matches = createMemo(() => {
     const term = query().trim().toLowerCase();
     return term ? props.options.filter((option) => option.label.toLowerCase().includes(term)) : props.options;
@@ -29,8 +28,9 @@ export function BaseBranchMenu(props: {
   }
   function choose(ref?: string) {
     if (!ref) return;
-    props.onChange(ref);
+    chosen = true;
     changeOpen(false);
+    props.onChange(ref);
   }
   function navigate(event: KeyboardEvent) {
     if (
@@ -57,13 +57,13 @@ export function BaseBranchMenu(props: {
       <Popover.Trigger
         class={styles.trigger}
         aria-label="基准分支"
-        title={selected()?.label}
+        title={props.selected?.label}
         onKeyDown={navigate}
       >
         <Icon name="git" />
         分支
         <span class={styles.value}>
-          <Show when={selected()} fallback="选择">
+          <Show when={props.selected} fallback="选择">
             {(option) => <CompactLabel label={baseLabel(option().value)} />}
           </Show>
         </span>
@@ -75,7 +75,10 @@ export function BaseBranchMenu(props: {
           aria-label="选择基准分支"
           onKeyDown={navigate}
           onOpenAutoFocus={(event) => event.preventDefault()}
-          onCloseAutoFocus={props.onCloseAutoFocus}
+          onCloseAutoFocus={(event) => {
+            if (chosen) event.preventDefault();
+            chosen = false;
+          }}
         >
           <Show when={props.options.length > 6}>
             <PickerSearch
@@ -99,7 +102,7 @@ export function BaseBranchMenu(props: {
             options={matches()}
             optionValue="value"
             optionTextValue="label"
-            value={[props.value]}
+            value={props.selected ? [props.selected.value] : []}
             autoFocus
             shouldFocusOnHover
             selectOnFocus={false}

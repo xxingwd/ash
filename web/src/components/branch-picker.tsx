@@ -69,8 +69,8 @@ function NewBranchForm(props: {
   initial?: Extract<GitBranch, { kind: 'new' }>;
   onSave: (branch: GitBranch) => void;
 }) {
-  const [editing, setEditing] = createSignal(!!props.initial);
-  const [name, setName] = createSignal(props.initial?.name ?? '');
+  const [name, setName] = createSignal(props.initial?.name);
+  const editing = createMemo(() => name() !== undefined);
   const [base, setBase] = createSignal(props.initial?.base);
   const [refs, { refetch }] = createAbortableResource(() => props.directory, readGitBranches);
   const available = () => (refs.state === 'ready' ? refs() : undefined);
@@ -83,17 +83,24 @@ function NewBranchForm(props: {
       ...data.branches.filter((ref) => ref !== current).map((value) => ({ value, label: baseLabel(value) })),
     ];
   });
-  const selected = () => base() ?? options()[0]?.value;
-  const missing = () => {
-    const saved = base();
-    const data = available();
-    return saved && saved !== 'HEAD' && data && !data.branches.includes(saved) ? saved : undefined;
-  };
-  const value = () => name().trim();
+  const selected = createMemo(() => {
+    const ref = base();
+    return ref ? options().find((item) => item.value === ref) : options()[0];
+  });
+  const missing = () => available() && !selected() && base();
+  const value = () => name()?.trim() ?? '';
   const nameError = createMemo(() => branchNameError(value(), available()?.branches ?? []));
-  const canSave = () => !!available() && !missing() && !!value() && !nameError();
+  const draft = createMemo<GitBranch | undefined>(() => {
+    const ref = selected()?.value;
+    if (!ref || !value() || nameError()) return;
+    return { kind: 'new', name: value(), ...(ref === 'HEAD' ? {} : { base: ref }) };
+  });
   let nameInput!: HTMLInputElement;
-  let baseChanged = false;
+  function chooseBase(ref: string) {
+    setBase(ref);
+    if (editing()) nameInput.focus({ preventScroll: true });
+    else setName('');
+  }
   createEffect(() => {
     if (editing()) {
       nameInput.focus({ preventScroll: true });
@@ -103,9 +110,8 @@ function NewBranchForm(props: {
 
   function submit(event: SubmitEvent) {
     event.preventDefault();
-    if (!canSave()) return;
-    const ref = selected();
-    props.onSave({ kind: 'new', name: value(), ...(ref === 'HEAD' ? {} : { base: ref }) });
+    const branch = draft();
+    if (branch) props.onSave(branch);
   }
 
   return (
@@ -113,7 +119,7 @@ function NewBranchForm(props: {
       <Show
         when={editing()}
         fallback={
-          <Button class={styles.action} type="button" onClick={() => setEditing(true)}>
+          <Button class={styles.action} type="button" onClick={() => setName('')}>
             <Icon name="plus" />
             新建工作树
           </Button>
@@ -147,7 +153,7 @@ function NewBranchForm(props: {
             type="submit"
             aria-label="确认新分支"
             tooltip="确认 · 发送时创建独立工作树"
-            disabled={!canSave()}
+            disabled={!draft()}
           >
             <Icon name="check" />
           </IconButton>
@@ -177,18 +183,8 @@ function NewBranchForm(props: {
         <BaseBranchMenu
           anchor={props.anchor}
           options={options()}
-          value={selected()}
-          onChange={(ref) => {
-            baseChanged = true;
-            setBase(ref);
-            setEditing(true);
-          }}
-          onCloseAutoFocus={(event) => {
-            if (!baseChanged) return;
-            baseChanged = false;
-            event.preventDefault();
-            nameInput.focus({ preventScroll: true });
-          }}
+          selected={selected()}
+          onChange={chooseBase}
         />
       </Show>
       <Show when={editing() && available()?.dirty}>
