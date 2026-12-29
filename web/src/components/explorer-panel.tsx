@@ -1,21 +1,20 @@
 import { createDelayedLoading } from '../delayed-loading';
-import { createEffect, on, Show } from 'solid-js';
+import { createEffect, createMemo, on, Show } from 'solid-js';
 import { createAbortableResource } from '../resource';
 import { readPath } from '../workspace-api';
 import { Explorer } from './explorer';
 import { ResourceBrowser } from './resource-browser';
 import type { BrowserState } from '../panel-state';
+import type { PanelSpec } from '../panels';
+
+type ExplorerRequest = Extract<PanelSpec, { kind: 'explorer' }>;
 
 /** A browser owns its root and selection, never the application's project directory. */
-export function ExplorerPanel(props: {
-  directory: string;
-  path?: string;
-  line?: number;
-  active: boolean;
-  state: BrowserState;
-}) {
+export function ExplorerPanel(props: { request: ExplorerRequest; active: boolean; state: BrowserState }) {
+  // The panel identity fixes the file. Each link click supplies a fresh navigation request.
+  const { directory, path } = props.request;
   const [entry] = createAbortableResource(
-    () => (props.path ? { directory: props.directory, path: props.path } : false),
+    () => (path ? { directory, path } : false),
     (source, signal) => readPath(source.directory, source.path, signal),
   );
   const initialLoading = createDelayedLoading(() => entry.loading);
@@ -33,13 +32,12 @@ export function ExplorerPanel(props: {
           正在读取路径…
         </p>
       </Show>
-      <Show when={!props.path || entry()}>
-        <Show when={props.path ? entry() : { path: props.directory, directory: true }} keyed>
+      <Show when={!path || entry()}>
+        <Show when={path ? entry() : { path: directory, directory: true }} keyed>
           {(initial) => (
             <ExplorerContent
-              directory={props.directory}
+              request={props.request}
               initial={initial}
-              line={props.line}
               active={props.active}
               state={props.state}
             />
@@ -50,9 +48,8 @@ export function ExplorerPanel(props: {
   );
 }
 function ExplorerContent(props: {
-  directory: string;
+  request: ExplorerRequest;
   initial: { path: string; directory: boolean };
-  line?: number;
   active: boolean;
   state: BrowserState;
 }) {
@@ -60,22 +57,15 @@ function ExplorerContent(props: {
     ? props.initial.path
     : props.initial.path.slice(0, props.initial.path.lastIndexOf('/')) || '/';
   const details = props.state.details;
-  if (!details.selected()) {
-    const initial = props.initial.directory
-      ? undefined
-      : { kind: 'file' as const, directory: props.directory, path: props.initial.path, line: props.line };
-    if (initial) details.select(initial);
+  const { directory } = props.request;
+  if (!props.initial.directory) {
+    const request = createMemo(() => props.request);
+    createEffect(
+      on(request, ({ line }) => details.select({ kind: 'file', directory, path: props.initial.path, line }), {
+        defer: !!details.selected(),
+      }),
+    );
   }
-  createEffect(
-    on(
-      () => props.line,
-      (line) => {
-        if (!props.initial.directory && line !== undefined)
-          details.select({ kind: 'file', directory: props.directory, path: props.initial.path, line });
-      },
-      { defer: true },
-    ),
-  );
   return (
     <ResourceBrowser
       name="files"
@@ -91,7 +81,7 @@ function ExplorerContent(props: {
       navigation={
         <Explorer
           state={props.state}
-          directory={props.directory}
+          directory={directory}
           root={root}
           active={details.path()}
           onOpen={details.select}

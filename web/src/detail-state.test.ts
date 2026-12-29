@@ -61,6 +61,18 @@ describe('retained resource owners', () => {
     expect(view.reading[0]()).toBe(false);
     expect(view.scroll.top).toBe(80);
   });
+  it('opens explicit lines in source mode and plain links in reading mode', () => {
+    const details = createDetails();
+    details.select(file('文档.md', 110));
+    const view = details.view(details.selected()!);
+    expect(view.reading[0]()).toBe(false);
+    details.select(file('文档.md'));
+    expect(view.reading[0]()).toBe(true);
+    expect(view.line[0]()).toBeUndefined();
+    details.select(file('文档.md', 42));
+    expect(view.reading[0]()).toBe(false);
+    expect(view.line[0]()).toBe(42);
+  });
   it('does not reuse a file viewer for the same path in another directory', () => {
     const details = createDetails();
     const first = file('note.txt');

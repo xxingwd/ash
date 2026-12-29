@@ -13,6 +13,10 @@ import { assignScroll } from '../reading';
 export function FileViewer(props: { text: string; path: string; line?: number; position?: { top: number } }) {
   let scroll!: HTMLDivElement;
   let content!: HTMLDivElement;
+  let reveal: (() => void) | undefined;
+  const cancelReveal = () => {
+    reveal = undefined;
+  };
   const theme = useCodeTheme();
   const options = (): FileOptions<undefined, undefined> => ({
     theme: codeTheme(),
@@ -38,15 +42,14 @@ export function FileViewer(props: { text: string; path: string; line?: number; p
     createEffect(() => {
       const line = props.line;
       if (!line) return;
-      const reveal = () => {
+      // Wrapped lines replace estimated heights as the virtualizer renders the target.
+      reveal = () => {
         if (scroll.clientHeight > 0) {
           assignScroll(scroll, Math.max(0, (viewer.getLinePosition(line)?.top ?? 0) - 44));
         }
       };
-      const observer = new ResizeObserver(reveal);
-      observer.observe(scroll);
       reveal();
-      onCleanup(() => observer.disconnect());
+      onCleanup(cancelReveal);
     });
     onCleanup(() => {
       viewer.cleanUp();
@@ -57,6 +60,10 @@ export function FileViewer(props: { text: string; path: string; line?: number; p
   return (
     <ScrollArea
       position={props.position}
+      onSizeChange={() => reveal?.()}
+      onWheel={cancelReveal}
+      onPointerDown={cancelReveal}
+      onKeyDown={cancelReveal}
       class="source-view resource-scroll"
       ref={scroll}
       tabIndex={0}

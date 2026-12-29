@@ -3,8 +3,8 @@ import { previewTargetKey, type PreviewTarget } from './resource-target';
 
 export function createResourceView(line?: number) {
   return {
-    line: createSignal(line),
-    reading: createSignal(true),
+    line: createSignal(line, { equals: false }),
+    reading: createSignal(line === undefined),
     split: createSignal(false),
     scroll: { top: 0 },
     ready: createSignal(false),
@@ -34,7 +34,9 @@ export function createDetails() {
     if (existing?.kind === 'file' && target.kind === 'file') {
       // Keep the resource owner stable while publishing the new line to its mounted viewer.
       existing.line = target.line;
-      view(existing).line[1](target.line);
+      const current = view(existing);
+      current.line[1](target.line);
+      current.reading[1](target.line === undefined);
     }
     // Only completed details are worth retaining. Removing an obsolete pending entry
     // unmounts its resource owner, whose cleanup aborts the outstanding request.
@@ -43,8 +45,6 @@ export function createDetails() {
       ...entries().filter((item) => item !== existing && views.get(item)?.ready[0]()),
       entry,
     ].slice(-4);
-    // A retained viewer keeps its DOM and scroll, but reopening a file starts in reading mode.
-    if (selected() !== entry && entry.kind === 'file') views.get(entry)?.reading[1](true);
     for (const target of views.keys()) if (!next.includes(target)) views.delete(target);
     setEntries(next);
   };

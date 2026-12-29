@@ -56,9 +56,7 @@ function PanelBody(props: { component: Component<any>; panel: PanelInstance; act
     case 'explorer':
       return (
         <Panel
-          directory={spec.directory}
-          path={spec.path}
-          line={props.panel.spec.kind === 'explorer' ? props.panel.spec.line : undefined}
+          request={props.panel.spec}
           state={(props.panel.browser ??= createBrowserState())}
           active={props.active}
         />

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { launchBrowser } from './test-fixtures/browser.js';
+import { mockTextConversation } from './test-fixtures/conversation.js';
 
 await test('flat project and board resource tabs load resources for the selected project', async () => {
   const { browser, page, serve } = await launchBrowser('src/main.tsx');
@@ -133,6 +134,66 @@ await test('flat project and board resource tabs load resources for the selected
     await preview.waitFor();
     assert.ok(await viewer.evaluate((node, before) => node === before, original));
     assert.equal(requests.length, reads);
+  } finally {
+    await browser.close();
+  }
+});
+
+await test('Chinese file links jump to wrapped source lines without pinning the reader', async () => {
+  const { browser, page, serve } = await launchBrowser('src/main.tsx');
+  try {
+    const path = 'docs/01-接口文档/IoT设备周月统计接口文档.md';
+    const body = Array.from({ length: 360 }, (_, i) =>
+      i % 5 === 0 ? '表格内容自动换行'.repeat(10) : '第 ' + (i + 1) + ' 行',
+    ).join('\n');
+    const requests = [];
+    await serve();
+    await mockTextConversation(
+      page,
+      [path + ':110', '`' + path + ':42:7`', '[查看原文](' + path + ')'].join('\n\n'),
+    );
+    await page.route('**/api/workspace/path?*', (route) => {
+      assert.equal(new URL(route.request().url()).searchParams.get('path'), path);
+      requests.push('path');
+      return route.fulfill({ json: { path: '/fixture/render/' + path, directory: false } });
+    });
+    await page.route('**/api/workspace/file?*', (route) => {
+      requests.push('file');
+      return route.fulfill({ contentType: 'text/plain;charset=utf-8', body });
+    });
+    await page.goto('https://flat.test/sessions/render-session');
+    const links = page.locator('.markdown a[data-resource-path]');
+    const source = page.locator('.source-view');
+    const jump = async (index, line) => {
+      await links.nth(index).click();
+      await page.waitForFunction((number) => {
+        const viewport = document.querySelector('.source-view');
+        const row = viewport
+          ?.querySelector('.code-content')
+          ?.firstElementChild?.shadowRoot?.querySelector('[data-line="' + number + '"]');
+        if (!row) return false;
+        const top = row.getBoundingClientRect().top - viewport.getBoundingClientRect().top;
+        return top > 0 && top < 80;
+      }, line);
+    };
+    await jump(0, 110);
+    const original = await source.elementHandle();
+    const top = await source.evaluate((node) => node.scrollTop);
+    await source.hover();
+    await page.mouse.wheel(0, 1200);
+    await page.waitForFunction((top) => document.querySelector('.source-view').scrollTop > top + 500, top);
+    await page.setViewportSize({ ...page.viewportSize(), height: 900 });
+    await page.evaluate(
+      () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
+    );
+    assert.ok((await source.evaluate((node) => node.scrollTop)) > top + 500);
+    await jump(0, 110);
+    await jump(1, 42);
+    assert.ok(await source.evaluate((node, before) => node === before, original));
+    await links.nth(2).click();
+    await page.locator('.markdown-preview').waitFor();
+    await jump(0, 110);
+    assert.deepEqual(requests, ['path', 'file']);
   } finally {
     await browser.close();
   }

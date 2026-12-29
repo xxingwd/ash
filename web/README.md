@@ -518,6 +518,11 @@ application shortcuts resume when focus returns to the surrounding workspace con
 
 ## Raw file preview and downloads
 
+Conversation file links support Chinese names in prose, inline code and Markdown links.
+Markdown and HTML open in reading mode by default. A `path:line` or `path:line:column` link
+opens source at the requested line, ignoring the column. Repeated jumps reuse the same file tab
+and content. Manual scrolling stops position adjustments for wrapped lines.
+
 `workspace-api.ts` uses one encoded URL builder for `/api/workspace/file`. Preview returns raw bytes,
 not JSON/Base64: text is bounded to 2 MiB by declared and actually read bytes, with strict UTF-8/binary
 recognition and cancellation on overflow. Images use direct URLs after a header probe; the server
