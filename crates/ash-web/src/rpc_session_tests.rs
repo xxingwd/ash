@@ -1122,6 +1122,64 @@ async fn session_rpcs_forward_a_new_git_branch_name() {
     app.shutdown().await.unwrap();
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn checkout_does_not_block_another_projects_terminal() {
+    use std::time::Duration;
+    let (root, repo) = git_project();
+    // Pause a real checkout until the unrelated terminal is running.
+    std::fs::write(repo.join(".gitattributes"), "file filter=wait\n").unwrap();
+    std::fs::write(repo.join("file"), "text").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-m", "checkout fixture"]);
+    git(
+        &repo,
+        &[
+            "config",
+            "filter.wait.smudge",
+            "touch ../started; while test ! -e ../resume; do sleep 0.02; done; cat",
+        ],
+    );
+    let data = root.path().join("data");
+    let app = worktree_app(&data).await;
+    let project = app.create_project(repo, None).await.unwrap().id;
+    let checkout = app.create_session_with_options(
+        SessionId::new(),
+        project,
+        None,
+        ash_app::SessionOptions {
+            git_branch: ash_app::GitBranch::New {
+                name: "checkout".into(),
+                base: None,
+            },
+            child_model: None,
+        },
+    );
+    let open = async {
+        let trees = data.join("worktrees");
+        while !trees.join("started").exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let other = tempfile::tempdir().unwrap();
+        let project = app
+            .create_project(other.path().into(), None)
+            .await
+            .unwrap()
+            .id;
+        let terminal = ash_core::TerminalId::new();
+        app.create_terminal(project, terminal, None).await.unwrap();
+        std::fs::write(trees.join("resume"), "").unwrap();
+        app.stop_terminal(project, terminal).await.unwrap();
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (result, ()) = tokio::join!(checkout, open);
+        result.unwrap();
+    })
+    .await
+    .unwrap();
+    app.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn only_unused_managed_worktrees_can_be_cleaned_up() {
     let (root, project_dir) = git_project();
@@ -1171,6 +1229,14 @@ async fn only_unused_managed_worktrees_can_be_cleaned_up() {
     assert_eq!(unused.len(), 1);
     assert_eq!(unused[0].worktree_id, id);
     assert_eq!(unused[0].branch, "owned");
+    #[cfg(target_os = "linux")]
+    {
+        let terminal = ash_core::TerminalId::new();
+        app.create_terminal(project, terminal, None).await.unwrap();
+        assert!(app.remove_worktree(project, id, "owned").await.is_err());
+        assert!(unused[0].directory.exists());
+        app.stop_terminal(project, terminal).await.unwrap();
+    }
     app.remove_worktree(project, id, "owned").await.unwrap();
     assert!(app.unused_worktrees(project).await.unwrap().is_empty());
     assert!(external.exists());

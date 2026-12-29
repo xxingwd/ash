@@ -118,7 +118,7 @@ impl Store {
             return Ok(PreparedBranch::Current);
         };
         let worktrees = Worktrees::required(worktrees)?;
-        let guard = worktrees.gate.clone().lock_owned().await;
+        let guard = worktrees.provisioning.clone().lock_owned().await;
         let dir = self
             .read(move |c| {
                 authorize(c)?;

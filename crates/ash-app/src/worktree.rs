@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
-use tokio::sync::{Mutex, OwnedMutexGuard};
+use tokio::sync::{Mutex, OwnedMutexGuard, RwLock, RwLockReadGuard};
 
 #[derive(
     Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
@@ -45,7 +45,8 @@ pub trait WorktreeProvider: Send + Sync {
 pub(crate) struct Worktrees {
     provider: Arc<dyn WorktreeProvider>,
     data: PathBuf,
-    pub gate: Arc<Mutex<()>>,
+    pub provisioning: Arc<Mutex<()>>,
+    references: Arc<RwLock<()>>,
 }
 
 pub(crate) enum PreparedBranch {
@@ -68,7 +69,8 @@ impl Worktrees {
         Self {
             provider,
             data,
-            gate: Arc::default(),
+            provisioning: Arc::default(),
+            references: Arc::default(),
         }
     }
 
@@ -130,6 +132,12 @@ fn is_referenced(directory: &Path, paths: &[PathBuf]) -> bool {
 }
 
 impl crate::App {
+    // New projects and terminals can acquire references concurrently with checkout.
+    pub(crate) async fn prevent_worktree_removal(&self) -> Option<RwLockReadGuard<'_, ()>> {
+        let trees = self.resources.host.sources.worktrees.as_ref()?;
+        Some(trees.references.read().await)
+    }
+
     pub async fn verify_worktree(&self, session: SessionId) -> Result<(), AshError> {
         self.ensure_open()?;
         self.store
@@ -175,7 +183,9 @@ impl crate::App {
         branch: &str,
     ) -> Result<(), AshError> {
         let trees = Worktrees::required(self.resources.host.sources.worktrees.as_ref())?;
-        let _guard = trees.gate.lock().await;
+        // Wait for checkout and its database commit before blocking new references.
+        let _provisioning = trees.provisioning.lock().await;
+        let _references = trees.references.write().await;
         let project = self.listed_project(project).await?;
         let directory = trees.root().await?.join(id.to_string());
         if is_referenced(&directory, &self.store.workspace_paths().await?) {
