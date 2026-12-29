@@ -42,11 +42,15 @@ pub(super) async fn list(project: &Path) -> Result<Vec<(PathBuf, String)>, AshEr
     if !output.status.success() {
         return Err(git_failure("git worktree list", &output));
     }
-    // Only attached, present secondary worktrees have a branch we can safely retain.
+    Ok(parse_worktrees(&project, &output.stdout))
+}
+
+// In porcelain -z, an empty field terminates each worktree record.
+fn parse_worktrees(project: &Path, output: &[u8]) -> Vec<(PathBuf, String)> {
     let mut result = Vec::new();
     let mut path = None;
     let mut branch = None;
-    for field in output.stdout.split(|byte| *byte == 0) {
+    for field in output.split(|byte| *byte == 0) {
         if let Some(value) = field.strip_prefix(b"worktree ") {
             path = std::str::from_utf8(value).ok().map(PathBuf::from);
         } else if let Some(value) = field.strip_prefix(b"branch refs/heads/") {
@@ -61,7 +65,7 @@ pub(super) async fn list(project: &Path) -> Result<Vec<(PathBuf, String)>, AshEr
             }
         }
     }
-    Ok(result)
+    result
 }
 
 pub(super) async fn remove(project: &Path, directory: &Path, branch: &str) -> Result<(), AshError> {
@@ -553,6 +557,19 @@ fn stderr_text(output: &Output) -> String {
 
 fn invalid(message: impl Into<String>) -> AshError {
     AshError::Config(message.into().into())
+}
+
+#[test]
+fn lists_only_attached_unlocked_worktrees_outside_the_project_checkout() {
+    let output = b"worktree /project\0branch refs/heads/main\0\0\
+                   worktree /locked\0branch refs/heads/wip\0locked in use\0\0\
+                   worktree /detached\0HEAD abc\0detached\0\0\
+                   worktree /gone\0branch refs/heads/old\0prunable missing\0\0\
+                   worktree /with space\nand newline\0HEAD def\0branch refs/heads/feat/new\0\0";
+    assert_eq!(
+        parse_worktrees(Path::new("/project"), output),
+        vec![(PathBuf::from("/with space\nand newline"), "feat/new".into())]
+    );
 }
 
 #[cfg(all(test, unix))]
