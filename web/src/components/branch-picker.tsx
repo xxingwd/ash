@@ -3,14 +3,7 @@ import { Popover } from '@kobalte/core/popover';
 import { TextField } from '@kobalte/core/text-field';
 import { createEffect, createMemo, createSignal, Show } from 'solid-js';
 import type { GitBranch } from '../git-branch';
-import {
-  baseLabel,
-  baseName,
-  branchNameError,
-  branchLabel,
-  branchTitle,
-  currentGitBranch,
-} from '../git-branch';
+import { baseLabel, branchNameError, branchLabel, branchTitle, currentGitBranch } from '../git-branch';
 import { errorDetails } from '../api';
 import { createAbortableResource } from '../resource';
 import { readGitBranches } from '../workspace-api';
@@ -184,7 +177,8 @@ function NewBranchForm(props: {
             </>
           }
           label="基准分支"
-          valueLabel={baseName}
+          searchLabel="搜索分支"
+          valueLabel={baseLabel}
           placeholder="选择"
           options={options()}
           value={selected()}

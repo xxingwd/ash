@@ -10,6 +10,7 @@ const controls = new Set([
   'icon-button',
   'scroll-area',
   'select-field',
+  'picker-search',
   'tooltip',
 ]);
 const geometry = new Set([

@@ -1,6 +1,7 @@
 import { Select } from '@kobalte/core/select';
 import { children, createComputed, createMemo, createSignal, on, onMount, Show, type JSX } from 'solid-js';
 import { Icon } from './icon';
+import { PickerSearch } from './picker-search';
 import { ScrollArea } from './scroll-area';
 import styles from './select-field.module.css';
 
@@ -11,6 +12,7 @@ export function SelectField(props: {
   fieldLabel?: string;
   valueLabel?: (value: string) => string;
   placeholder?: string;
+  searchLabel?: string;
   variant?: 'default' | 'filter' | 'outlined';
   submenu?: JSX.Element;
   options: SelectOption[];
@@ -26,16 +28,31 @@ export function SelectField(props: {
   let field!: HTMLDivElement;
   let listbox: HTMLDivElement | undefined;
   const [open, setOpen] = createSignal(false);
+  const [query, setQuery] = createSignal('');
+  // Kobalte reconciles selected keys when options change. That reconciliation
+  // must not count as a second click on the already selected branch.
+  const [filtering, setFiltering] = createSignal(false);
+  function filter(value: string) {
+    setFiltering(true);
+    setQuery(value);
+    queueMicrotask(() => setFiltering(false));
+  }
+  function changeOpen(next: boolean) {
+    setOpen(next);
+    if (!next && query()) filter('');
+    props.onOpenChange?.(next);
+  }
   // Capture before Select.Trigger interprets horizontal arrows as immediate selection.
   function bindSubmenuKeys(node: HTMLElement) {
     if (submenu()) node.addEventListener('keydown', navigateSubmenu, true);
   }
   function navigateSubmenu(event: KeyboardEvent) {
+    if (event.target instanceof HTMLInputElement) return;
     if (event.isComposing || event.altKey || event.ctrlKey || event.metaKey) return;
     if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
     event.preventDefault();
     event.stopPropagation();
-    setOpen(event.key === 'ArrowRight');
+    changeOpen(event.key === 'ArrowRight');
   }
   const [dialogMount, setDialogMount] = createSignal<HTMLElement>();
   // Kobalte 0.13 rebuilds option nodes on catalog changes. Capture focus before its collection updates,
@@ -60,25 +77,27 @@ export function SelectField(props: {
         (option, index) => option.value === next[index].value && option.label === next[index].label,
       ),
   });
+  const matches = createMemo(() => {
+    const term = query().trim().toLowerCase();
+    return term ? options().filter((option) => option.label.toLowerCase().includes(term)) : options();
+  });
   const selected = createMemo(() => options().find((option) => option.value === props.value));
+  const visibleSelection = () => matches().find((option) => option.value === props.value);
   onMount(() => setDialogMount(field.closest<HTMLElement>('[role="dialog"]') ?? undefined));
   return (
     <Select<SelectOption>
-      placeholder={props.placeholder}
+      placeholder={selected() && props.valueLabel ? props.valueLabel(props.value) : props.placeholder}
       ref={field}
       class={`select-field ${styles.root}${props.fieldLabel ? ' form-field' : ''}${props.class ? ` ${props.class}` : ''}`}
       disabled={props.disabled}
       open={open()}
-      onOpenChange={(next) => {
-        setOpen(next);
-        props.onOpenChange?.(next);
-      }}
-      options={options()}
-      value={selected()}
+      onOpenChange={changeOpen}
+      options={matches()}
+      value={visibleSelection() ?? null}
       // Kobalte reserves the empty key for placeholders; empty domain values are valid options here.
       optionValue={(option) => `option:${option.value}`}
       optionTextValue="label"
-      allowDuplicateSelectionEvents={!!submenu()}
+      allowDuplicateSelectionEvents={!!submenu() && !filtering()}
       onChange={(option) => {
         if (option && (submenu() || option.value !== props.value)) props.onChange(option.value);
       }}
@@ -133,6 +152,26 @@ export function SelectField(props: {
           classList={{ [styles.flyout]: !!submenu() }}
           onCloseAutoFocus={props.onCloseAutoFocus}
         >
+          <Show when={props.searchLabel && options().length > 6}>
+            <PickerSearch
+              label={props.searchLabel!}
+              value={query()}
+              onChange={filter}
+              list={() => listbox}
+              chooseFirst={() => {
+                const first = matches()[0];
+                if (first) {
+                  props.onChange(first.value);
+                  changeOpen(false);
+                }
+              }}
+            />
+            <Show when={!matches().length}>
+              <span role="status" class="empty-copy">
+                没有匹配项
+              </span>
+            </Show>
+          </Show>
           <Select.Listbox ref={listbox} as={ScrollArea} class="select-listbox" aria-label={props.label} />
         </Select.Content>
       </Select.Portal>

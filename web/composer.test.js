@@ -222,7 +222,15 @@ await test('a project draft starts exactly one ordinary session with separate ma
 const branchRefs = {
   dirty: true,
   current: 'refs/heads/main',
-  branches: ['refs/heads/main', 'refs/heads/release', 'refs/remotes/origin/main'],
+  branches: [
+    'refs/heads/main',
+    'refs/heads/release',
+    'refs/remotes/origin/main',
+    'refs/heads/origin/main',
+    'refs/heads/a',
+    'refs/heads/b',
+    'refs/heads/c',
+  ],
 };
 
 await test('a project draft starts on a new branch and recovers its retry after conflict and reload', async () => {
@@ -403,12 +411,19 @@ await test('a project draft starts on a new branch and recovers its retry after 
     assert.equal(side.width, menuBox.width);
     assert.ok(side.x >= menuBox.x + menuBox.width);
     assert.ok(Math.abs(side.y + side.height - menuBox.y - menuBox.height) <= 1);
+    const search = flyout.getByRole('textbox', { name: '搜索分支' });
+    await search.fill('no-match');
+    await flyout.getByText('没有匹配项').waitFor();
+    await search.fill('');
+    await flyout.getByRole('option', { name: 'main · 当前' }).waitFor();
+    await search.fill('origin/main');
+    assert.equal(await flyout.getByRole('option').count(), 2);
     await page.getByRole('option', { name: 'origin/main · 远端' }).click();
     await flyout.waitFor({ state: 'detached' });
     await name.waitFor();
     await menu.getByText(/原目录有未提交/).waitFor();
     await page.waitForFunction(() => document.activeElement?.getAttribute('placeholder') === '新分支名称');
-    assert.equal((await base.textContent()).trim(), '分支origin/main');
+    assert.equal((await base.textContent()).trim(), '分支origin/main · 远端');
     const save = page.getByRole('button', { name: '确认新分支' });
     assert.ok(await save.isDisabled());
     await page.keyboard.type('main');
@@ -443,7 +458,7 @@ await test('a project draft starts on a new branch and recovers its retry after 
     assert.equal(await name.inputValue(), 'feat/new-session');
     assert.ok(await name.evaluate((node) => node === document.activeElement));
     await base.waitFor();
-    assert.equal((await base.textContent()).trim(), '分支origin/main');
+    assert.equal((await base.textContent()).trim(), '分支origin/main · 远端');
     await base.click();
     await page.getByRole('option', { name: 'release' }).click();
     await page.waitForFunction(() => document.activeElement?.getAttribute('placeholder') === '新分支名称');
