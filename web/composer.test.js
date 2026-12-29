@@ -411,7 +411,10 @@ await test('a project draft starts on a new branch and recovers its retry after 
     assert.equal((await base.textContent()).trim(), '分支main');
     assert.equal(await base.getAttribute('title'), 'main · 当前');
     await base.press('ArrowRight');
-    await page.getByRole('option', { name: 'release' }).waitFor();
+    const release = page.getByRole('option', { name: 'release' });
+    await release.waitFor();
+    await page.keyboard.press('ArrowDown');
+    assert.ok(await release.evaluate((node) => node === document.activeElement));
     await page.keyboard.press('ArrowLeft');
     await menu.locator('.select-menu').waitFor({ state: 'detached' });
     assert.equal(await base.getAttribute('title'), 'main · 当前');

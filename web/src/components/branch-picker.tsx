@@ -7,7 +7,7 @@ import { baseLabel, branchNameError, branchLabel, branchTitle, currentGitBranch 
 import { errorDetails } from '../api';
 import { createAbortableResource } from '../resource';
 import { readGitBranches } from '../workspace-api';
-import { SelectField } from './select-field';
+import { BaseBranchMenu } from './base-branch-menu';
 import { Icon, Spinner } from './icon';
 import { ScrollArea } from './scroll-area';
 import { IconButton } from './icon-button';
@@ -19,6 +19,7 @@ export function BranchPicker(props: {
   disabled?: boolean;
   onChange: (branch: GitBranch) => void;
 }) {
+  let menu!: HTMLDivElement;
   const [open, setOpen] = createSignal(false);
   createEffect(() => {
     if (props.disabled) setOpen(false);
@@ -41,6 +42,7 @@ export function BranchPicker(props: {
       </Popover.Trigger>
       <Popover.Portal>
         <Popover.Content
+          ref={menu}
           class={`picker-menu ${styles.menu}`}
           aria-label="新会话分支"
           onOpenAutoFocus={(event) => {
@@ -49,6 +51,7 @@ export function BranchPicker(props: {
         >
           <ScrollArea>
             <NewBranchForm
+              anchor={() => menu}
               directory={props.directory}
               initial={props.branch?.kind === 'new' ? props.branch : undefined}
               onSave={save}
@@ -61,6 +64,7 @@ export function BranchPicker(props: {
 }
 
 function NewBranchForm(props: {
+  anchor: () => HTMLElement;
   directory: string;
   initial?: Extract<GitBranch, { kind: 'new' }>;
   onSave: (branch: GitBranch) => void;
@@ -170,17 +174,8 @@ function NewBranchForm(props: {
           </Button>
         }
       >
-        <SelectField
-          submenu={
-            <>
-              <Icon name="git" />
-              分支
-            </>
-          }
-          label="基准分支"
-          searchLabel="搜索分支"
-          valueLabel={baseLabel}
-          placeholder="选择"
+        <BaseBranchMenu
+          anchor={props.anchor}
           options={options()}
           value={selected()}
           onChange={(ref) => {

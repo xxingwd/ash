@@ -33,48 +33,6 @@
 .filter:is(:hover, :focus-visible, [data-expanded]) {
   background: var(--surface-3);
 }
-.flyout {
-  width: var(--kb-popper-anchor-width);
-}
-.flyout [role='listbox'] {
-  max-height: min(50dvh, 6 * var(--control-height));
-}
-.flyout .optionLabel {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.compact {
-  display: flex;
-  min-width: 0;
-  white-space: nowrap;
-}
-.compact > span:first-child {
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.compact > span:last-child {
-  flex: none;
-}
-.submenu {
-  white-space: nowrap;
-  background: transparent;
-  color: var(--text);
-  font-size: var(--font-size-label);
-}
-.submenu:focus-visible {
-  outline-offset: -2px;
-}
-.submenu .value {
-  margin-inline-start: auto;
-  color: var(--muted);
-}
-.submenu > svg {
-  width: var(--space-4);
-  height: var(--space-4);
-  flex-shrink: 0;
-}
 .outlined {
   border: 1px solid var(--line);
   font-size: var(--font-size-caption);
@@ -90,13 +48,7 @@
   height: 14px;
   transform: rotate(90deg);
 }
-.submenu .icon svg {
-  transform: none;
-}
 @media (pointer: coarse), (max-width: 1050px) {
-  .flyout [role='listbox'] {
-    max-height: min(50dvh, 6 * var(--control-height-touch));
-  }
   .trigger {
     min-height: var(--control-height-touch);
     font-size: 1rem;

@@ -1,0 +1,64 @@
+.flyout {
+  width: var(--kb-popper-anchor-width);
+}
+.flyout [role='listbox'] {
+  max-height: min(50dvh, 6 * var(--control-height));
+}
+.flyout .optionLabel {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.compact {
+  display: flex;
+  min-width: 0;
+  white-space: nowrap;
+}
+.compact > span:first-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.compact > span:last-child {
+  flex: none;
+}
+.trigger {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--control-padding);
+  min-height: var(--control-height);
+  border: 0;
+  border-radius: var(--control-radius);
+  background: transparent;
+  font-size: var(--font-size-label);
+  white-space: nowrap;
+  cursor: pointer;
+}
+.trigger:is(:hover, :focus-visible, [data-expanded]) {
+  outline-offset: -2px;
+  background: var(--surface-2);
+}
+.value {
+  margin-inline-start: auto;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.trigger svg {
+  flex: none;
+  width: var(--space-4);
+  height: var(--space-4);
+}
+.trigger svg:last-child {
+  color: var(--muted);
+}
+@media (pointer: coarse), (max-width: 1050px) {
+  .flyout [role='listbox'] {
+    max-height: min(50dvh, 6 * var(--control-height-touch));
+  }
+  .trigger {
+    min-height: var(--control-height-touch);
+    font-size: 1rem;
+  }
+}
