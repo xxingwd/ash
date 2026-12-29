@@ -182,11 +182,15 @@ await test('sidebar and board share exact session menu actions without replacing
     await heading.click({ button: 'right' });
     await page.getByRole('menuitem', { name: '清理工作树' }).click();
     const cleanup = page.getByRole('dialog', { name: '清理工作树' });
-    await cleanup.getByRole('button', { name: '选择工作树' }).click();
-    await page.getByRole('option', { name: 'feat/unused' }).click();
+    const confirmCleanup = cleanup.getByRole('button', { name: '确认移除工作树' });
+    const chooseTree = cleanup.getByRole('button', { name: '选择工作树' });
+    await chooseTree.waitFor();
+    assert.equal(await confirmCleanup.count(), 0);
+    await chooseTree.click();
+    await page.getByRole('option', { name: 'feat/unused' }).press('Enter');
     await cleanup.getByText(/worktrees\/orphan/).waitFor();
     assert.equal(requests.filter((c) => c.method === 'worktree/remove').length, 0);
-    await cleanup.getByRole('button', { name: '确认移除工作树' }).click();
+    await confirmCleanup.click();
     await cleanup.getByText('没有可清理的工作树').waitFor();
     await cleanup.getByRole('button', { name: '关闭' }).click();
     await cleanup.waitFor({ state: 'hidden' });

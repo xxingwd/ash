@@ -1,6 +1,6 @@
-import * as AlertDialog from '@kobalte/core/alert-dialog';
+import * as Dialog from '@kobalte/core/dialog';
 import { Button } from '@kobalte/core/button';
-import { untrack, type JSX } from 'solid-js';
+import { Show, untrack, type JSX } from 'solid-js';
 
 interface ConfirmDialogProps {
   id?: string;
@@ -10,7 +10,8 @@ interface ConfirmDialogProps {
   error: string;
   title: string;
   children: JSX.Element;
-  confirmLabel: string;
+  fields?: () => JSX.Element;
+  confirmLabel: string | undefined;
   busyLabel: string;
   danger?: boolean;
   onClose: () => void;
@@ -20,18 +21,20 @@ interface ConfirmDialogProps {
 
 export function ConfirmDialog(props: ConfirmDialogProps) {
   let cancel!: HTMLButtonElement;
+  const dismiss = props.fields ? '关闭' : '取消';
   return (
-    <AlertDialog.Root
+    <Dialog.Root
       open={props.open}
       onOpenChange={(open) => {
         if (!open && !props.busy) props.onClose();
       }}
-      translations={{ dismiss: '取消' }}
+      translations={{ dismiss }}
     >
-      <AlertDialog.Portal>
-        <AlertDialog.Overlay class="dialog-overlay" />
-        <AlertDialog.Content
+      <Dialog.Portal>
+        <Dialog.Overlay class="dialog-overlay" />
+        <Dialog.Content
           id={props.id}
+          role={props.fields ? 'dialog' : 'alertdialog'}
           class="dialog-content"
           onOpenAutoFocus={(event) => {
             event.preventDefault();
@@ -44,26 +47,29 @@ export function ConfirmDialog(props: ConfirmDialogProps) {
           }}
         >
           <form onSubmit={props.onSubmit} aria-busy={props.busy}>
-            <AlertDialog.Title>{props.title}</AlertDialog.Title>
-            <AlertDialog.Description class="empty-copy">{props.children}</AlertDialog.Description>
+            <Dialog.Title>{props.title}</Dialog.Title>
+            <Dialog.Description class="empty-copy">{props.children}</Dialog.Description>
+            {props.fields?.()}
             <p class="form-error" role="alert" hidden={!props.error}>
               {props.error}
             </p>
             <div class="dialog-actions">
-              <AlertDialog.CloseButton ref={cancel} class="secondary-button" disabled={props.busy}>
-                取消
-              </AlertDialog.CloseButton>
-              <Button
-                class={props.danger ? 'secondary-button danger-text' : 'primary-button'}
-                type="submit"
-                disabled={props.busy || props.disabled}
-              >
-                {props.busy ? props.busyLabel : props.confirmLabel}
-              </Button>
+              <Dialog.CloseButton ref={cancel} class="secondary-button" disabled={props.busy}>
+                {dismiss}
+              </Dialog.CloseButton>
+              <Show when={props.confirmLabel}>
+                <Button
+                  class={props.danger ? 'secondary-button danger-text' : 'primary-button'}
+                  type="submit"
+                  disabled={props.busy || props.disabled}
+                >
+                  {props.busy ? props.busyLabel : props.confirmLabel}
+                </Button>
+              </Show>
             </div>
           </form>
-        </AlertDialog.Content>
-      </AlertDialog.Portal>
-    </AlertDialog.Root>
+        </Dialog.Content>
+      </Dialog.Portal>
+    </Dialog.Root>
   );
 }

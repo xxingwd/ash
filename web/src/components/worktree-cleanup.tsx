@@ -1,6 +1,6 @@
-import * as Dialog from '@kobalte/core/dialog';
+import { ConfirmDialog } from './confirm-dialog';
 import { Button } from '@kobalte/core/button';
-import { createResource, createSignal, Show } from 'solid-js';
+import { createMemo, createResource, createSignal, Show } from 'solid-js';
 import type { Project } from '../protocol';
 import type { RpcClient } from '../rpc-client';
 import { restoreOverlayFocus } from '../overlays';
@@ -23,8 +23,9 @@ export function WorktreeCleanup(props: {
   const [busy, setBusy] = createSignal(false);
   const [error, setError] = createSignal('');
   const rows = () => (trees.state === 'ready' ? trees() : []);
-  const target = () => rows().find((t) => t.worktree_id === selected());
-  async function remove() {
+  const target = createMemo(() => rows().find((t) => t.worktree_id === selected()));
+  async function remove(event: SubmitEvent) {
+    event.preventDefault();
     const tree = target();
     if (!tree || busy()) return;
     setBusy(true);
@@ -42,27 +43,19 @@ export function WorktreeCleanup(props: {
     }
   }
   return (
-    <Dialog.Root
+    <ConfirmDialog
       open
-      onOpenChange={(open) => {
-        if (!open && !busy()) props.close();
-      }}
-      translations={{ dismiss: '关闭' }}
-    >
-      <Dialog.Portal>
-        <Dialog.Overlay class="dialog-overlay" />
-        <Dialog.Content
-          class="dialog-content"
-          onCloseAutoFocus={(event) => {
-            event.preventDefault();
-            restoreOverlayFocus(props.focus);
-          }}
-        >
-          <Dialog.Title>清理工作树</Dialog.Title>
-          <Dialog.Description class="empty-copy">
-            {props.project.name || props.project.directory} · 仅显示没有会话或项目引用的 Ash
-            工作树。移除目录后保留 Git 分支。
-          </Dialog.Description>
+      title="清理工作树"
+      busy={busy()}
+      error={error()}
+      danger
+      confirmLabel={target() && '确认移除工作树'}
+      busyLabel="正在移除…"
+      onSubmit={(event) => void remove(event)}
+      onClose={props.close}
+      onCloseAutoFocus={() => restoreOverlayFocus(props.focus)}
+      fields={() => (
+        <>
           <Show when={trees.loading}>
             <p role="status">正在读取工作树…</p>
           </Show>
@@ -70,7 +63,7 @@ export function WorktreeCleanup(props: {
             <p role="alert" class="form-error">
               {String(trees.error)}
             </p>
-            <Button class="text-button" onClick={() => void refetch()}>
+            <Button class="text-button" type="button" onClick={() => void refetch()}>
               重试
             </Button>
           </Show>
@@ -92,21 +85,11 @@ export function WorktreeCleanup(props: {
               </Show>
             </Show>
           </Show>
-          <p class="form-error" role="alert">
-            {error()}
-          </p>
-          <div class="dialog-actions">
-            <Dialog.CloseButton class="secondary-button" disabled={busy()}>
-              关闭
-            </Dialog.CloseButton>
-            <Show when={target()}>
-              <Button class="secondary-button danger-text" disabled={busy()} onClick={() => void remove()}>
-                {busy() ? '正在移除…' : '确认移除工作树'}
-              </Button>
-            </Show>
-          </div>
-        </Dialog.Content>
-      </Dialog.Portal>
-    </Dialog.Root>
+        </>
+      )}
+    >
+      {props.project.name || props.project.directory} · 仅显示没有会话或项目引用的 Ash 工作树。移除目录后保留
+      Git 分支。
+    </ConfirmDialog>
   );
 }
