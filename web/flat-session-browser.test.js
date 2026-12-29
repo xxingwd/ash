@@ -560,7 +560,28 @@ await test(
         return node.scrollHeight - node.clientHeight - node.scrollTop;
       });
       assert.equal(paused, 4, 'a small step up pauses the running process');
-      const focused = port.locator('[data-item="tool-4999"] button');
+      // Release after the last scroll event. Following must resume even if pointerup
+      // itself does not change the position.
+      await port.evaluate((node) => node.scrollIntoView({ block: 'center' }));
+      const thumb = await port.locator('.scroll-thumb').boundingBox();
+      const x = thumb.x + thumb.width / 2,
+        y = thumb.y + 4;
+      await page.mouse.move(x, y);
+      await page.mouse.down();
+      await page.mouse.move(x, y - 45, { steps: 3 });
+      const distance = () =>
+        port.evaluate(async (node) => {
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+          return node.scrollHeight - node.clientHeight - node.scrollTop;
+        });
+      assert.ok((await distance()) > 100);
+      await page.mouse.move(x, y + 10, { steps: 5 });
+      assert.equal(await distance(), 0);
+      await page.mouse.up();
+      emit('2', [{ type: 'tool.ended', item: tool(5000) }]);
+      await port.locator('[data-item="tool-5000"]').waitFor();
+      assert.equal(await distance(), 0);
+      const focused = port.locator('[data-item="tool-5000"] button');
       await focused.focus();
       await focused.evaluate((node) => {
         window.savedFocused = node;
@@ -580,7 +601,7 @@ await test(
         await focused.evaluate((node) => node === window.savedFocused && node === document.activeElement),
         true,
       );
-      for (let i = 0; i < 1000; i++) {
+      for (let i = 1; i < 1000; i++) {
         emit(String(i + 2), [{ type: 'tool.ended', item: tool(5000 + i) }]);
       }
       await process

@@ -226,6 +226,8 @@ export function ExecutionProcess(props: {
               following = false;
             }
             if (!active) {
+              const port = viewport();
+              following = running() && !!port && atScrollTail(port);
               refreshProtection?.();
               schedule();
             }
