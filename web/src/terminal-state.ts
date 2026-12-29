@@ -63,14 +63,15 @@ export function bindTerminalProject(
     setTerminalFocus(0);
   });
 }
-export async function refreshTerminals() {
+async function refreshTerminals() {
   const project = terminalProject();
   const rpc = client;
   if (!project || !rpc) return;
   const owner = generation;
+  const session = worktreeSession();
   const version = ++request;
   const terminals = await rpc.call<TerminalTab[]>('terminal/list', { project_id: project });
-  if (owner !== generation || version !== request) return;
+  if (owner !== generation || version !== request || session !== worktreeSession()) return false;
   const previous = new Map(terminalTabs().map((tab) => [tab.id, tab]));
   batch(() => {
     setTerminalTabs(
@@ -85,6 +86,7 @@ export async function refreshTerminals() {
   for (const [key, id] of pendingCreation)
     if (terminals.some((tab) => tab.id === id)) pendingCreation.delete(key);
   saveSelection();
+  return true;
 }
 export async function newTerminal() {
   const project = terminalProject();
@@ -103,9 +105,8 @@ export async function newTerminal() {
       session_id: session,
     });
     pendingCreation.delete(key);
-    if (owner !== generation) return;
-    await refreshTerminals();
-    if (owner !== generation) return;
+    if (owner !== generation || session !== worktreeSession()) return;
+    if (!(await refreshTerminals())) return;
     setActiveTerminal(id);
     setTerminalOpen(true);
     saveSelection();
@@ -132,10 +133,8 @@ export function hideTerminal() {
 export async function toggleTerminal() {
   if (terminalOpen()) hideTerminal();
   else {
-    const owner = generation;
     try {
-      await refreshTerminals();
-      if (owner !== generation) return;
+      if (!(await refreshTerminals())) return;
       if (!terminalTabs().length) await newTerminal();
       else {
         setTerminalOpen(true);
@@ -156,8 +155,7 @@ export async function closeTerminal(id: string) {
   try {
     await rpc.call('terminal/stop', { project_id: project, terminal_id: id });
     if (owner !== generation) return;
-    await refreshTerminals();
-    if (owner !== generation || !restoreFocus) return;
+    if (!(await refreshTerminals()) || !restoreFocus) return;
     if (terminalTabs().length) focusTerminal();
     else focusPrimaryInput({ preventScroll: true });
   } catch (error) {
@@ -167,8 +165,8 @@ export async function closeTerminal(id: string) {
 export function terminalExited() {
   const restoreFocus = !!document.activeElement?.closest('.terminal-dock');
   void refreshTerminals()
-    .then(() => {
-      if (!restoreFocus) return;
+    .then((refreshed) => {
+      if (!refreshed || !restoreFocus) return;
       if (terminalTabs().length) focusTerminal();
       else focusPrimaryInput({ preventScroll: true });
     })
