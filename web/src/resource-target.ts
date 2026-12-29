@@ -32,7 +32,7 @@ export function fileReference(value: string): { path: string; line?: number } | 
     /[\s:]/.test(path) ||
     !(
       /[/\\]/.test(path) ||
-      /^[\w.-]+\.(?:rs|tsx?|jsx?|json|ya?ml|toml|md|txt|css|html|py|sh|lock|svg|png|jpe?g|gif|webp)$/i.test(
+      /^[\w.\p{Script=Han}-]+\.(?:rs|tsx?|jsx?|json|ya?ml|toml|md|txt|css|html|py|sh|lock|svg|png|jpe?g|gif|webp)$/iu.test(
         path,
       )
     )

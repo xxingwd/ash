@@ -81,3 +81,26 @@ test('file recognition preserves escaped text and incomplete streaming links', (
   expect(markdown('查看src/main.rs', true)).toContain('data-resource-path="src/main.rs"');
   expect(markdown('[README.md](https://exa', true)).not.toContain('href="https:');
 });
+
+test('keeps Chinese directories, filenames and line numbers together in prose and explicit links', () => {
+  const path = 'docs/01-接口文档/IoT设备周月统计接口文档.md';
+  for (const source of ['查看' + path + ':110。', '`' + path + ':110`', '[文档](' + path + ':110)']) {
+    const html = markdown(source);
+    expect(html).toContain(`data-resource-path="${path}" data-resource-line="110"`);
+    expect(html.match(/data-resource-path/g)).toHaveLength(1);
+  }
+  const html = markdown(
+    '接口文档/统计表.md:12:4，详情.md、设备API.md。查看src/main.rs:42以及 docs/接口.md中的说明。',
+  );
+  expect([...html.matchAll(/data-resource-path="([^"]+)"/g)].map((match) => match[1])).toEqual([
+    '接口文档/统计表.md',
+    '详情.md',
+    '设备API.md',
+    'src/main.rs',
+    'docs/接口.md',
+  ]);
+  expect(html).toContain('data-resource-line="12"');
+  expect(markdown('中文/英文、比例 1/2，https://example.com/接口/说明.md')).not.toContain(
+    'data-resource-path',
+  );
+});

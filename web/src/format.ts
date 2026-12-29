@@ -34,12 +34,15 @@ function webLink(label: string, url: string) {
 }
 
 function linkFiles(html: string) {
-  // Match whole ASCII paths; Chinese prose and punctuation can sit directly beside them.
-  // Bare words with slashes (and/or, MIME types, ratios) need a recognizable filename.
+  // Match complete components first, including Han characters. Keep adjacent prose
+  // outside references such as 查看src/main.rs or docs/说明.md中的示例.
   return html.replace(
-    /(?<![\w./\\:@%+-])(?:\.{1,2}[/\\]|[/\\])?[\w.-]+(?:[/\\][\w.-]+)*(?::\d+(?::\d+)?)?(?![\w/\\:])/g,
+    /(?<![\w\p{Script=Han}./\\:@%+-])(?:\.{1,2}[/\\]|[/\\])?[\w.\p{Script=Han}-]+(?:[/\\][\w.\p{Script=Han}-]+)*(?::\d+(?::\d+)?)?(?![\w/\\:])/gu,
     (candidate) => {
-      const text = candidate.replace(/\.+$/, '');
+      if (!/[./\\]/.test(candidate)) return candidate;
+      const prefix = candidate.match(/^\p{Script=Han}+(?=[a-z_][\w.-]*[/\\])/iu)?.[0] ?? '';
+      const rest = candidate.slice(prefix.length);
+      const text = rest.replace(/\.+$/, '').replace(/(\.[a-z]+)\p{Script=Han}+$/iu, '$1');
       const reference = fileReference(text);
       if (
         !reference ||
@@ -47,7 +50,7 @@ function linkFiles(html: string) {
           !fileReference(reference.path.split(/[/\\]/).at(-1) ?? ''))
       )
         return candidate;
-      return fileLink(text, reference.path, reference.line) + candidate.slice(text.length);
+      return prefix + fileLink(text, reference.path, reference.line) + rest.slice(text.length);
     },
   );
 }
