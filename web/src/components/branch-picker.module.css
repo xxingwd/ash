@@ -24,6 +24,10 @@
   font-size: var(--font-size-label);
   cursor: pointer;
 }
+.action:disabled {
+  color: var(--muted);
+  cursor: progress;
+}
 .action svg {
   width: var(--space-4);
   height: var(--space-4);

@@ -194,7 +194,7 @@ function ModelList(props: {
           <Listbox
             as={ScrollArea}
             ref={port}
-            class="model-options"
+            class={styles.options}
             aria-label="可用模型"
             options={matches()}
             optionValue="id"
@@ -211,23 +211,23 @@ function ModelList(props: {
             renderItem={(item) => (
               <Listbox.Item
                 item={item}
-                class="model-option"
+                class={styles.option}
                 // Focusing on press can restore a stale scroll offset before Kobalte handles the click.
                 onMouseDown={(event) => {
                   if (event.button === 0) event.preventDefault();
                 }}
               >
-                <div class="model-option-text">
-                  <Listbox.ItemLabel class="model-option-name" title={item.rawValue.name}>
+                <div class={styles.text}>
+                  <Listbox.ItemLabel class={styles.name} title={item.rawValue.name}>
                     {item.rawValue.name}
                   </Listbox.ItemLabel>
                   <Show when={item.rawValue.provider}>
-                    <Listbox.ItemDescription class="model-option-provider" title={item.rawValue.provider}>
+                    <Listbox.ItemDescription class={styles.provider} title={item.rawValue.provider}>
                       {item.rawValue.provider}
                     </Listbox.ItemDescription>
                   </Show>
                 </div>
-                <Listbox.ItemIndicator class="model-option-indicator">
+                <Listbox.ItemIndicator class={styles.indicator}>
                   <Icon name="check" />
                 </Listbox.ItemIndicator>
               </Listbox.Item>

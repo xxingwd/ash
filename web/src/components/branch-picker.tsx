@@ -155,12 +155,13 @@ function NewBranchForm(props: {
           <Button
             class={styles.action}
             type="button"
+            aria-busy={refs.loading}
             disabled={refs.loading}
             aria-label={refs.loading ? '正在读取分支' : '重新读取分支'}
             onClick={() => void refetch()}
           >
             <Icon name="git" />
-            分支
+            {refs.loading ? '分支' : '重新读取分支'}
             <span class={styles.status}>
               <Show when={refs.loading} fallback={<Icon name="refresh" />}>
                 <Spinner />

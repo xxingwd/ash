@@ -1460,64 +1460,15 @@ html[data-keyboard] .app-shell {
   min-width: min(280px, calc(100vw - 24px));
   max-width: min(360px, calc(100vw - 24px));
 }
-.model-options,
 .font-menu ul {
   list-style: none;
   margin: 0;
   padding: 0;
   outline: none;
 }
-.model-options {
-  overflow-y: auto;
-}
 .font-options {
   max-height: min(320px, 50dvh);
   overflow-y: auto;
-}
-.model-option {
-  position: relative;
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  height: var(--picker-row-height);
-  padding-inline: 9px 30px;
-  border-radius: 5px;
-  cursor: pointer;
-  outline: none;
-  font-size: var(--font-size-label);
-}
-.model-option:is(:hover, :focus-visible) {
-  background: var(--surface-2);
-}
-.model-option-text {
-  display: flex;
-  align-items: baseline;
-  gap: 14px;
-  flex: 1;
-  min-width: 0;
-}
-.model-option-name,
-.model-option-provider {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.model-option-name {
-  flex: 1;
-}
-.model-option-provider {
-  max-width: 45%;
-  color: var(--quiet);
-  font-size: var(--font-size-caption);
-}
-.model-option-indicator {
-  position: absolute;
-  right: 9px;
-  display: flex;
-}
-.model-option-indicator svg {
-  width: 14px;
-  height: 14px;
 }
 .context-menu {
   min-width: 180px;

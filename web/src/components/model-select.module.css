@@ -67,3 +67,55 @@
     min-height: var(--control-height-touch);
   }
 }
+.options {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  outline: none;
+  overflow-y: auto;
+}
+.option {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  height: var(--picker-row-height);
+  padding-inline: var(--space-2) var(--control-height);
+  border-radius: var(--control-radius);
+  cursor: pointer;
+  outline: none;
+  font-size: var(--font-size-label);
+}
+.option:is(:hover, :focus-visible) {
+  background: var(--surface-2);
+}
+.text {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-2);
+  flex: 1;
+  min-width: 0;
+}
+.name,
+.provider {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.name {
+  flex: 1;
+}
+.provider {
+  max-width: 36%;
+  color: color-mix(in srgb, var(--muted) 80%, var(--text));
+  font-size: var(--font-size-caption);
+}
+.indicator {
+  position: absolute;
+  right: var(--space-2);
+  display: flex;
+}
+.indicator svg {
+  width: var(--space-4);
+  height: var(--space-4);
+}

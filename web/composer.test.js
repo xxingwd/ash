@@ -646,7 +646,11 @@ await test('branch picker stays reachable on narrow dark layouts and restores fo
     await trigger.click();
     await base.waitFor();
     await base.click();
-    await page.getByRole('option', { name: /long-name/ }).click();
+    const longOption = page.getByRole('option', {
+      name: 'feature/long-name-for-the-current-branch · 当前',
+      exact: true,
+    });
+    await longOption.click();
     const narrowInput = await name.boundingBox();
     const narrowBase = await base.boundingBox();
     assert.ok(narrowInput.y + narrowInput.height <= narrowBase.y && narrowInput.width >= 120);

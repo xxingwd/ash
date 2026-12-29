@@ -39,12 +39,23 @@
 .flyout [role='listbox'] {
   max-height: min(50dvh, 6 * var(--control-height));
 }
-@media (pointer: fine) {
-  .flyout .optionLabel {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
+.flyout .optionLabel {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.compact {
+  display: flex;
+  min-width: 0;
+  white-space: nowrap;
+}
+.compact > span:first-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.compact > span:last-child {
+  flex: none;
 }
 .submenu {
   white-space: nowrap;

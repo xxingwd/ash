@@ -5,6 +5,21 @@ import { PickerSearch } from './picker-search';
 import { ScrollArea } from './scroll-area';
 import styles from './select-field.module.css';
 
+// Keep the distinguishing suffix visible when many refs share a long prefix.
+function CompactLabel(props: { label: string }) {
+  const parts = () => props.label.match(/^(.{14,})(.{10})$/u);
+  return (
+    <Show when={parts()} fallback={props.label}>
+      {(match) => (
+        <span class={styles.compact}>
+          <span>{match()[1]}</span>
+          <span>{match()[2]}</span>
+        </span>
+      )}
+    </Show>
+  );
+}
+
 export type SelectOption = { value: string; label: string };
 
 export function SelectField(props: {
@@ -110,9 +125,12 @@ export function SelectField(props: {
         <Select.Item item={props.item} class="select-option">
           <Select.ItemLabel
             class={styles.optionLabel}
+            aria-label={submenu() ? props.item.rawValue.label : undefined}
             title={submenu() ? props.item.rawValue.label : undefined}
           >
-            {props.item.rawValue.label}
+            <Show when={submenu()} fallback={props.item.rawValue.label}>
+              <CompactLabel label={props.item.rawValue.label} />
+            </Show>
           </Select.ItemLabel>
           <Select.ItemIndicator class="select-option-indicator">
             <Icon name="check" />
@@ -138,7 +156,9 @@ export function SelectField(props: {
         <Select.Value<SelectOption> class={styles.value}>
           {(state) => {
             const option = state.selectedOption();
-            return option && (props.valueLabel?.(option.value) ?? option.label);
+            if (!option) return;
+            const label = props.valueLabel?.(option.value) ?? option.label;
+            return submenu() ? <CompactLabel label={label} /> : label;
           }}
         </Select.Value>
         <Select.Icon class={`select-icon ${styles.icon}`}>
