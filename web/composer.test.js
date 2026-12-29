@@ -149,6 +149,14 @@ await test('a project draft starts exactly one ordinary session with separate ma
     const listBox = await list.boundingBox();
     assert.equal(listBox.height, (await rows.first().boundingBox()).height * 6);
     assert.equal((await rows.nth(6).boundingBox()).y, listBox.y + listBox.height);
+    const search = page.getByRole('textbox', { name: '搜索模型或供应商' });
+    await search.fill('absent');
+    await page.getByText('没有匹配的模型').waitFor();
+    assert.equal((await menu.boundingBox()).height, mainBox.height);
+    await search.fill('fixture other');
+    assert.equal(await rows.count(), 1);
+    await search.fill('');
+    assert.equal(await rows.count(), 8);
     // Scroll back to an earlier option on click without moving the row between press and release.
     await rows.last().scrollIntoViewIfNeeded();
     await page.getByRole('option', { name: 'Other model' }).click();
@@ -162,6 +170,9 @@ await test('a project draft starts exactly one ordinary session with separate ma
     );
     assert.equal((await menu.boundingBox()).height, mainBox.height);
     assert.equal((await list.boundingBox()).height, listBox.height);
+    await search.fill('fixture Extra');
+    assert.equal(await rows.count(), 6);
+    await search.fill('');
     await list.hover();
     await page.mouse.wheel(0, listBox.height);
     await page.waitForFunction(() => {

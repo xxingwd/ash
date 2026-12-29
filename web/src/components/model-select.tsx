@@ -6,6 +6,7 @@ import type { ModelOption } from '../protocol';
 import type { SessionSummary } from '../session-wire';
 import { Icon } from './icon';
 import { ScrollArea } from './scroll-area';
+import { PickerSearch } from './picker-search';
 import { SelectField } from './select-field';
 import styles from './model-select.module.css';
 
@@ -40,6 +41,7 @@ export function ModelPicker(props: {
   }
   const main = () => (
     <ModelList
+      searchable={props.options.length > 6}
       current={props.current}
       options={props.options}
       onChange={(model) => void select({ target: 'main', model })}
@@ -95,24 +97,21 @@ export function ModelPicker(props: {
                         onChange={setAgent}
                       />
                     </Show>
-                    <Show
-                      when={!member() || (member()?.status === 'idle' && !member()?.queued)}
-                      fallback={<p class={styles.hint}>子 Agent 执行结束且队列清空后可切换模型</p>}
-                    >
-                      <ModelList
-                        target={agent()}
-                        current={member()?.model ?? props.childModels?.model ?? follow.id}
-                        options={member() ? props.options : [follow, ...props.options]}
-                        onChange={(model) => {
-                          const selected = member();
-                          void select(
-                            selected
-                              ? { target: 'member', member: selected, model }
-                              : { target: 'child', model: model === follow.id ? null : model },
-                          );
-                        }}
-                      />
-                    </Show>
+                    <ModelList
+                      searchable={props.options.length > 6}
+                      busy={!!member() && (member()?.status !== 'idle' || !!member()?.queued)}
+                      target={agent()}
+                      current={member()?.model ?? props.childModels?.model ?? follow.id}
+                      options={member() ? props.options : [follow, ...props.options]}
+                      onChange={(model) => {
+                        const selected = member();
+                        void select(
+                          selected
+                            ? { target: 'member', member: selected, model }
+                            : { target: 'child', model: model === follow.id ? null : model },
+                        );
+                      }}
+                    />
                   </Tabs.Content>
                 </Tabs>
               </Show>
@@ -126,6 +125,8 @@ export function ModelPicker(props: {
 
 function ModelList(props: {
   target?: string;
+  searchable: boolean;
+  busy?: boolean;
   current?: string;
   options: ModelOption[];
   onChange: (model: string) => void;
@@ -139,11 +140,24 @@ function ModelList(props: {
           ...props.options,
         ];
   });
+  const [query, setQuery] = createSignal('');
+  createEffect(() => {
+    void props.target;
+    setQuery('');
+  });
+  const matches = createMemo(() => {
+    if (!props.searchable) return choices();
+    const terms = query().trim().toLowerCase().split(/\s+/);
+    return choices().filter(({ name, provider, id }) => {
+      const text = [name, provider, id].join(' ').toLowerCase();
+      return terms.every((term) => text.includes(term));
+    });
+  });
   let port!: HTMLDivElement;
   createEffect(() => {
     const current = props.current;
     void props.target;
-    if (!current) return;
+    if (!current || props.busy || query().trim()) return;
     const frame = requestAnimationFrame(() => {
       const selected = port.querySelector('[role="option"][aria-selected="true"]');
       if (!selected) return;
@@ -155,49 +169,72 @@ function ModelList(props: {
     onCleanup(() => cancelAnimationFrame(frame));
   });
   return (
-    <div class={styles.list}>
-      <Listbox
-        as={ScrollArea}
-        ref={port}
-        class="model-options"
-        aria-label="可用模型"
-        options={choices()}
-        optionValue="id"
-        optionTextValue="name"
-        value={props.current ? [props.current] : []}
-        selectOnFocus={false}
-        disallowEmptySelection
-        allowDuplicateSelectionEvents
-        shouldSelectOnPressUp
-        onChange={(keys) => {
-          const [model] = keys;
-          if (model) props.onChange(model);
-        }}
-        renderItem={(item) => (
-          <Listbox.Item
-            item={item}
-            class="model-option"
-            // Focusing on press can restore a stale scroll offset before Kobalte handles the click.
-            onMouseDown={(event) => {
-              if (event.button === 0) event.preventDefault();
+    <>
+      <Show when={props.searchable}>
+        <PickerSearch
+          label="搜索模型或供应商"
+          value={query()}
+          onChange={setQuery}
+          list={() => port}
+          chooseFirst={() => {
+            const first = matches()[0];
+            if (!props.busy && first) props.onChange(first.id);
+          }}
+        />
+      </Show>
+      <Show
+        when={!props.busy && matches().length}
+        fallback={
+          <p class={styles.hint} role="status">
+            {props.busy ? '子 Agent 执行结束且队列清空后可切换模型' : '没有匹配的模型'}
+          </p>
+        }
+      >
+        <div class={styles.list}>
+          <Listbox
+            as={ScrollArea}
+            ref={port}
+            class="model-options"
+            aria-label="可用模型"
+            options={matches()}
+            optionValue="id"
+            optionTextValue="name"
+            value={props.current ? [props.current] : []}
+            selectOnFocus={false}
+            disallowEmptySelection
+            allowDuplicateSelectionEvents
+            shouldSelectOnPressUp
+            onChange={(keys) => {
+              const [model] = keys;
+              if (model) props.onChange(model);
             }}
-          >
-            <div class="model-option-text">
-              <Listbox.ItemLabel class="model-option-name" title={item.rawValue.name}>
-                {item.rawValue.name}
-              </Listbox.ItemLabel>
-              <Show when={item.rawValue.provider}>
-                <Listbox.ItemDescription class="model-option-provider" title={item.rawValue.provider}>
-                  {item.rawValue.provider}
-                </Listbox.ItemDescription>
-              </Show>
-            </div>
-            <Listbox.ItemIndicator class="model-option-indicator">
-              <Icon name="check" />
-            </Listbox.ItemIndicator>
-          </Listbox.Item>
-        )}
-      />
-    </div>
+            renderItem={(item) => (
+              <Listbox.Item
+                item={item}
+                class="model-option"
+                // Focusing on press can restore a stale scroll offset before Kobalte handles the click.
+                onMouseDown={(event) => {
+                  if (event.button === 0) event.preventDefault();
+                }}
+              >
+                <div class="model-option-text">
+                  <Listbox.ItemLabel class="model-option-name" title={item.rawValue.name}>
+                    {item.rawValue.name}
+                  </Listbox.ItemLabel>
+                  <Show when={item.rawValue.provider}>
+                    <Listbox.ItemDescription class="model-option-provider" title={item.rawValue.provider}>
+                      {item.rawValue.provider}
+                    </Listbox.ItemDescription>
+                  </Show>
+                </div>
+                <Listbox.ItemIndicator class="model-option-indicator">
+                  <Icon name="check" />
+                </Listbox.ItemIndicator>
+              </Listbox.Item>
+            )}
+          />
+        </div>
+      </Show>
+    </>
   );
 }

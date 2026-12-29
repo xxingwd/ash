@@ -390,7 +390,7 @@ of its parent's chosen model.
 
 The composer opens one model menu. Project drafts, ordinary roots and Bots have adjacent main and child tabs with
 one visible list. Both tabs reserve six option rows, capped by the available viewport height.
-Only the list scrolls. When there are existing children, the session name and the child selector
+Only the list scrolls. With more than six models both tabs support filtering by model and provider. The branch submenu likewise offers a search field above six options. When there are existing children, the session name and the child selector
 occupy the same space above their respective lists. The child tab sets the root's default for future agents through
 `session/setChildModel` or targets one existing direct child through `session/setModel` after
 checking its own revision. A null child choice restores the global policy. Changing the Bot's
