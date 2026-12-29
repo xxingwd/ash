@@ -169,9 +169,27 @@ export function restoreReadingAnchor(
 
 export function visibleReadingAnchor(viewport: HTMLElement) {
   const top = viewport.getBoundingClientRect().top;
-  for (const row of readingRows(viewport)) {
-    const box = firstBox(row);
-    if (box && box.rect.bottom > top)
-      return { element: box.element, anchor: { item: readingId(row), offset: box.rect.top - top } };
+  const rows = readingRows(viewport);
+  let start = 0;
+  let end = rows.length;
+  let visible: { element: Element; anchor: { item: string; offset: number } } | undefined;
+  // Transcript rows are ordered vertically. Empty entries have no geometry, so
+  // skip them within the right half before deciding which half to discard.
+  while (start < end) {
+    const middle = Math.floor((start + end) / 2);
+    let index = middle;
+    let box = firstBox(rows[index]);
+    while (!box && ++index < end) box = firstBox(rows[index]);
+    if (box && box.rect.bottom <= top) {
+      start = index + 1;
+    } else {
+      if (box)
+        visible = {
+          element: box.element,
+          anchor: { item: readingId(rows[index]), offset: box.rect.top - top },
+        };
+      end = middle;
+    }
   }
+  return visible;
 }

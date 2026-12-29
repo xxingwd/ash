@@ -129,7 +129,17 @@ await test('older history uses a fixed Item cut and preserves the visible anchor
     });
     const bounds = await port.boundingBox();
     await page.mouse.move(bounds.x + 12, bounds.y + bounds.height / 2);
-    const end = await port.evaluate((node) => node.scrollTop);
+    const end = await port.evaluate((node) => {
+      window.measuredRows = new Set();
+      for (const row of node.querySelectorAll(':scope > [data-item]')) {
+        const measure = row.getBoundingClientRect.bind(row);
+        row.getBoundingClientRect = () => {
+          window.measuredRows.add(row);
+          return measure();
+        };
+      }
+      return node.scrollTop;
+    });
     for (let i = 0; i < 3; i++) await page.mouse.wheel(0, -4);
     await page.waitForFunction((end) => document.querySelector('#conversation').scrollTop < end, end);
     const settledTop = () =>
@@ -141,6 +151,10 @@ await test('older history uses a fixed Item cut and preserves the visible anchor
       await settledTop(),
       end - 12,
       'small upward steps accumulate without being pulled back to the tail',
+    );
+    assert.ok(
+      await page.evaluate(() => window.measuredRows.size < 10),
+      'near-tail scrolling skips older rows',
     );
     // Select a reading position near the older boundary, but leave an assistant paragraph visible.
     await port.evaluate((node) => {
