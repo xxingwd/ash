@@ -1149,7 +1149,8 @@ async fn only_unused_managed_worktrees_can_be_cleaned_up() {
     .unwrap();
     let copy = SessionId::new();
     app.copy_session(id, copy, None).await.unwrap();
-    let external = root.path().join("external");
+    // Even a UUID-shaped worktree outside Ash's root belongs to the user.
+    let external = root.path().join(SessionId::new().to_string());
     git(
         &project_dir,
         &[

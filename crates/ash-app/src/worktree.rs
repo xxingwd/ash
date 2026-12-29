@@ -76,6 +76,10 @@ impl Worktrees {
         value.ok_or_else(|| AshError::Config("Git worktree 插件未启用".into()))
     }
 
+    async fn root(&self) -> Result<PathBuf, AshError> {
+        Ok(tokio::fs::canonicalize(&self.data).await?.join("worktrees"))
+    }
+
     pub async fn create(
         &self,
         project: PathBuf,
@@ -84,10 +88,7 @@ impl Worktrees {
         base: Option<String>,
         guard: OwnedMutexGuard<()>,
     ) -> Result<PreparedBranch, AshError> {
-        let root = tokio::fs::canonicalize(&self.data)
-            .await
-            .map_err(|e| AshError::Config(e.into()))?
-            .join("worktrees");
+        let root = self.root().await?;
         tokio::fs::create_dir_all(&root)
             .await
             .map_err(|e| AshError::Config(e.into()))?;
@@ -124,6 +125,10 @@ pub struct UnusedWorktree {
     pub branch: String,
 }
 
+fn is_referenced(directory: &Path, paths: &[PathBuf]) -> bool {
+    paths.iter().any(|path| path.starts_with(directory))
+}
+
 impl crate::App {
     pub async fn verify_worktree(&self, session: SessionId) -> Result<(), AshError> {
         self.ensure_open()?;
@@ -141,21 +146,16 @@ impl crate::App {
     ) -> Result<Vec<UnusedWorktree>, AshError> {
         let trees = Worktrees::required(self.resources.host.sources.worktrees.as_ref())?;
         let project = self.listed_project(project).await?;
-        let root = tokio::fs::canonicalize(&trees.data)
-            .await?
-            .join("worktrees");
+        let root = trees.root().await?;
         let existing = trees.provider.list(&project.directory).await?;
         let used = self.store.workspace_paths().await?;
         Ok(existing
             .into_iter()
             .filter_map(|(directory, branch)| {
-                if directory.parent() != Some(root.as_path())
-                    || used.iter().any(|p| p.starts_with(&directory))
-                {
-                    return None;
-                }
                 let worktree_id: SessionId = directory.file_name()?.to_str()?.parse().ok()?;
-                if directory != root.join(worktree_id.to_string()) {
+                if directory != root.join(worktree_id.to_string())
+                    || is_referenced(&directory, &used)
+                {
                     return None;
                 }
                 Some(UnusedWorktree {
@@ -177,17 +177,8 @@ impl crate::App {
         let trees = Worktrees::required(self.resources.host.sources.worktrees.as_ref())?;
         let _guard = trees.gate.lock().await;
         let project = self.listed_project(project).await?;
-        let directory = tokio::fs::canonicalize(&trees.data)
-            .await?
-            .join("worktrees")
-            .join(id.to_string());
-        if self
-            .store
-            .workspace_paths()
-            .await?
-            .iter()
-            .any(|p| p.starts_with(&directory))
-        {
+        let directory = trees.root().await?.join(id.to_string());
+        if is_referenced(&directory, &self.store.workspace_paths().await?) {
             return Err(AshError::Config(
                 "仍有会话或项目使用该工作树，请先解除引用。".into(),
             ));
