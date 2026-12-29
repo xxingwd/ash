@@ -48,6 +48,13 @@ await test('the real Bot route reuses the rail and information panel with flat B
     const models = [
       { id: session.model, name: 'First', provider: 'fixture', current: true, recent: false },
       { id: 'fixture/other', name: 'Other', provider: 'fixture', current: false, recent: false },
+      ...Array.from({ length: 5 }, (_, index) => ({
+        id: 'fixture/extra-' + index,
+        name: 'Extra ' + index,
+        provider: 'fixture',
+        current: false,
+        recent: false,
+      })),
     ];
     const modelWrites = [];
     const child = {
@@ -381,8 +388,11 @@ await test('the real Bot route reuses the rail and information panel with flat B
     await picker.click();
     await sub.click();
     assert.equal(await other.getAttribute('aria-selected'), 'true');
+    const search = page.getByRole('textbox', { name: '搜索模型或供应商' });
+    await search.fill('extra');
     await page.locator('.select-trigger[aria-label="选择子 Agent"]').click();
     await page.getByRole('option', { name: 'Reviewer' }).click();
+    assert.equal(await search.inputValue(), '');
     await other.click();
     await page.waitForFunction(() => !document.querySelector('.model-trigger').disabled);
     await picker.click();

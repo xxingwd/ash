@@ -1,7 +1,7 @@
 import { Listbox } from '@kobalte/core/listbox';
 import { Popover } from '@kobalte/core/popover';
 import { Tabs } from '@kobalte/core/tabs';
-import { createEffect, createMemo, createSignal, onCleanup, Show } from 'solid-js';
+import { createEffect, createMemo, createSignal, on, onCleanup, Show } from 'solid-js';
 import type { ModelOption } from '../protocol';
 import type { SessionSummary } from '../session-wire';
 import { Icon } from './icon';
@@ -27,7 +27,8 @@ export function ModelPicker(props: {
   const [open, setOpen] = createSignal(false);
   const [agent, setAgent] = createSignal('');
   const name = () => props.options.find((option) => option.id === props.current)?.name ?? props.current;
-  const member = () => props.childModels?.members.find((row) => row.id === agent());
+  const member = createMemo(() => props.childModels?.members.find((row) => row.id === agent()));
+  const searchable = () => props.options.length > 6;
   const targets = createMemo(() => [
     { value: '', label: '新建子 Agent' },
     ...(props.childModels?.members ?? []).map((row) => ({ value: row.id, label: row.title || row.name })),
@@ -41,7 +42,7 @@ export function ModelPicker(props: {
   }
   const main = () => (
     <ModelList
-      searchable={props.options.length > 6}
+      searchable={searchable()}
       current={props.current}
       options={props.options}
       onChange={(model) => void select({ target: 'main', model })}
@@ -98,7 +99,7 @@ export function ModelPicker(props: {
                       />
                     </Show>
                     <ModelList
-                      searchable={props.options.length > 6}
+                      searchable={searchable()}
                       busy={!!member() && (member()?.status !== 'idle' || !!member()?.queued)}
                       target={agent()}
                       current={member()?.model ?? props.childModels?.model ?? follow.id}
@@ -141,33 +142,30 @@ function ModelList(props: {
         ];
   });
   const [query, setQuery] = createSignal('');
-  createEffect(() => {
-    void props.target;
-    setQuery('');
-  });
+  createEffect(
+    on(
+      () => props.target,
+      () => setQuery(''),
+    ),
+  );
+  const term = createMemo(() => (props.searchable ? query().trim().toLowerCase() : ''));
   const matches = createMemo(() => {
-    if (!props.searchable) return choices();
-    const terms = query().trim().toLowerCase().split(/\s+/);
+    if (!term()) return choices();
+    const terms = term().split(/\s+/);
     return choices().filter(({ name, provider, id }) => {
       const text = [name, provider, id].join(' ').toLowerCase();
-      return terms.every((term) => text.includes(term));
+      return terms.every((word) => text.includes(word));
     });
   });
   let port!: HTMLDivElement;
-  createEffect(() => {
-    const current = props.current;
-    void props.target;
-    if (!current || props.busy || query().trim()) return;
-    const frame = requestAnimationFrame(() => {
-      const selected = port.querySelector('[role="option"][aria-selected="true"]');
-      if (!selected) return;
-      const row = selected.getBoundingClientRect();
-      const box = port.getBoundingClientRect();
-      if (row.bottom > box.bottom || row.top < box.top)
-        port.scrollTop += row.top - box.top - (box.height - row.height) / 2;
-    });
-    onCleanup(() => cancelAnimationFrame(frame));
-  });
+  const selection = () => !props.busy && !term() && props.current;
+  createEffect(
+    on([() => props.target, selection], ([, model]) => {
+      if (!model) return;
+      const frame = requestAnimationFrame(() => revealSelection(port));
+      onCleanup(() => cancelAnimationFrame(frame));
+    }),
+  );
   return (
     <>
       <Show when={props.searchable}>
@@ -204,8 +202,7 @@ function ModelList(props: {
             disallowEmptySelection
             allowDuplicateSelectionEvents
             shouldSelectOnPressUp
-            onChange={(keys) => {
-              const [model] = keys;
+            onChange={([model]) => {
               if (model) props.onChange(model);
             }}
             renderItem={(item) => (
@@ -237,4 +234,13 @@ function ModelList(props: {
       </Show>
     </>
   );
+}
+
+function revealSelection(port: HTMLElement) {
+  const selected = port.querySelector('[role="option"][aria-selected="true"]');
+  if (!selected) return;
+  const row = selected.getBoundingClientRect();
+  const box = port.getBoundingClientRect();
+  if (row.bottom > box.bottom || row.top < box.top)
+    port.scrollTop += row.top - box.top - (box.height - row.height) / 2;
 }
