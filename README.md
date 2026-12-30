@@ -90,13 +90,14 @@ Web 文件预览和下载使用同一个安全打开入口：预览保留 2 MiB 
 | --- | --- | --- |
 | Linux x86_64 | [静态 CLI](https://github.com/xxingwd/ash/releases/download/main/ash-linux-x86_64.tar.gz) | `ash --update` |
 | Windows x64 | [CLI](https://github.com/xxingwd/ash/releases/download/main/ash-windows-x86_64.exe) | 退出后替换 `ash.exe` |
+| Windows x64 | [桌面安装版](https://github.com/xxingwd/ash/releases/download/main/ash-desktop-setup.exe) | 启动时自动检查，也可选「检查更新…」，确认后安装并重启 |
 | Windows x64 | [桌面便携版](https://github.com/xxingwd/ash/releases/download/main/ash-desktop-windows-x86_64.exe) | 退出后替换 `ash-desktop.exe`，需要 WebView2 Runtime |
 
-三种程序都内嵌 Web 界面。发布构建只用 `main` 的完整提交 SHA 标识，无需递增版本号。
+所有程序都内嵌 Web 界面。发布构建用 `main` 的完整提交 SHA 标识，无需递增版本号。
 `-V` 和 `--version` 都输出程序名和提交 SHA，可与
 [version.txt](https://github.com/xxingwd/ash/releases/download/main/version.txt) 比较。
 未设置 `ASH_BUILD_COMMIT` 的本地构建显示 `dev`。[SHA256SUMS](https://github.com/xxingwd/ash/releases/download/main/SHA256SUMS)
-记录上述三个文件和 `version.txt` 的 SHA-256。
+记录上述下载文件、安装包签名和 `version.txt` 的 SHA-256。
 
 ### Linux
 
@@ -115,11 +116,13 @@ CI 先上传按提交和构建编号命名的归档，最后发布 `update.json`
 
 ### Windows
 
-下载到单独的目录，在 PowerShell 中校验后再替换旧程序。以下以桌面端为例，CLI 将文件名改为 `ash-windows-x86_64.exe`。
+推荐首次运行 `ash-desktop-setup.exe` 安装到当前用户。以后由 [Tauri Updater](https://v2.tauri.app/plugin/updater/) 检查、下载并验证更新。发布前需[配置签名密钥](crates/ash-desktop/README.md#发布签名)。
+
+下载到单独的目录，在 PowerShell 中校验后安装。便携版或 CLI 请将文件名换成上表对应的文件名。
 
 ```powershell
 $base = 'https://github.com/xxingwd/ash/releases/download/main'
-$file = 'ash-desktop-windows-x86_64.exe'
+$file = 'ash-desktop-setup.exe'
 Invoke-WebRequest "$base/$file" -OutFile $file
 Invoke-WebRequest "$base/SHA256SUMS" -OutFile SHA256SUMS
 $hash = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash

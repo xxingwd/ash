@@ -1,4 +1,6 @@
 #[cfg(windows)]
+mod update;
+#[cfg(windows)]
 mod windows;
 
 #[cfg(windows)]

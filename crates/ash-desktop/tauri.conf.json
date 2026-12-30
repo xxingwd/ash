@@ -9,7 +9,20 @@
     }
   },
   "bundle": {
-    "active": false,
+    "active": true,
+    "targets": ["nsis"],
+    "createUpdaterArtifacts": true,
+    "windows": {
+      "nsis": { "installMode": "currentUser" }
+    },
     "icon": ["icons/icon.ico"]
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDVBQUFCRUI4ODMxRUZCMDMKUldRRCt4NkR1TDZxV20vdnZFS2VMQmVPa0JaT04xcHZFUHhQOCtzYUpUa1JoU3FFNGNvOWJDMWEK",
+      "endpoints": ["https://github.com/xxingwd/ash/releases/download/main/latest.json"],
+      "requireSignedVersion": true,
+      "windows": { "installMode": "passive" }
+    }
   }
 }

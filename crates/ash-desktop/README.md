@@ -4,9 +4,20 @@ Ash Desktop 在 Windows 上用 Tauri 和 WebView2 打开 Ash Web 界面。桌面
 
 ## 下载和更新
 
-可从 [main Release](https://github.com/xxingwd/ash/releases/tag/main) 下载 `ash-desktop-windows-x86_64.exe`。
-按 [Windows 校验步骤](../../README.md#windows) 验证下载，关闭旧版窗口，将新程序改名为 `ash-desktop.exe` 并替换旧文件。无需更改数据目录。
-在 PowerShell 中运行 `.\ash-desktop.exe --version`，将构建提交与 Release 的 `version.txt` 比较即可检查版本。
+从 [main Release](https://github.com/xxingwd/ash/releases/tag/main) 下载并按 [Windows 校验步骤](../../README.md#windows) 验证文件。
+
+- **安装版** 首次运行 `ash-desktop-setup.exe`。以后启动时自动检查，也可以点窗口菜单「检查更新…」。选择「更新并重启」后，Tauri 下载并验证安装包和版本签名，Ash 关闭本地服务，再运行 NSIS 更新并重启。`--connect` 只更新本机窗口，远端服务独立维护。
+- **便携版** 下载 `ash-desktop-windows-x86_64.exe`，关闭窗口后改名为 `ash-desktop.exe` 并替换旧程序。运行 `.\ash-desktop.exe --version`，可与 Release 的 `version.txt` 比对。开发构建和便携版均不检查更新。
+
+两种方式沿用原数据目录。切换到安装版前请先退出便携版。
+
+## 发布签名
+
+首次发布前，在 GitHub 仓库的 Actions Secrets 中设置 `TAURI_SIGNING_PRIVATE_KEY`，内容为与 `tauri.conf.json` 中公钥配对的 Tauri 私钥文件全文。当前流程使用无口令密钥。请离线备份私钥，禁止提交到 Git。丢失私钥后，已安装的客户端无法信任新密钥签发的更新。
+
+工作流按 `main` 提交构建，自动把运行序号编码为 Tauri 所需的递增版本，将完整提交 SHA 写入版本元数据。仅当序号更高且提交不同才提示更新，无需手动维护版本号。保持 `Release main` 工作流的运行序号连续。签名只用于 Tauri 更新校验，不提供 Windows Authenticode 发布者认证。
+
+CI 用内置公钥验签，通过后先上传带提交和构建编号的安装包，最后发布 `latest.json`。缺少密钥或验签失败会阻止发布。
 
 ## 本机使用
 

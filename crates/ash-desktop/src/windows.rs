@@ -1,3 +1,4 @@
+use crate::update::{self, Pending};
 use anyhow::{bail, Context, Result};
 use ash_app::{AppConfig, ToolMode};
 use ash_web::{Listen, Server};
@@ -59,26 +60,34 @@ pub fn run() -> Result<()> {
         bail!("a reverse proxy requires a fixed local port");
     }
     let desktop = tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .build(tauri::generate_context!())
         .context("initialize Ash Desktop")?;
-    if let Some(url) = args.connect {
-        return run_window(desktop, url);
+    let pending = match args.connect {
+        Some(url) => run_window(desktop, url)?,
+        None => run_local(desktop, args)?,
+    };
+    // On Windows the installer exits the process, so first drain the local service.
+    if let Some(pending) = pending {
+        pending.install()?;
     }
-    run_local(desktop, args)
+    Ok(())
 }
 
-fn run_window(desktop: tauri::App, url: Url) -> Result<()> {
-    WebviewWindowBuilder::new(&desktop, "main", WebviewUrl::External(url))
+fn run_window(desktop: tauri::App, url: Url) -> Result<Option<Pending>> {
+    let window = WebviewWindowBuilder::new(&desktop, "main", WebviewUrl::External(url))
         .title("Ash Desktop")
         .inner_size(1280.0, 840.0)
         .min_inner_size(360.0, 440.0)
         .build()
         .context("open Ash Desktop window")?;
+    let pending = update::attach(&window)?;
     desktop.run_return(|_, _| {});
-    Ok(())
+    Ok(pending.try_recv().ok())
 }
 
-fn run_local(desktop: tauri::App, args: Args) -> Result<()> {
+fn run_local(desktop: tauri::App, args: Args) -> Result<Option<Pending>> {
     let runtime = Runtime::new().context("start Ash runtime")?;
     let mut config = AppConfig::default();
     if let Some(directory) = args
@@ -112,7 +121,8 @@ fn run_local(desktop: tauri::App, args: Args) -> Result<()> {
         .and_then(|url| run_window(desktop, url));
     shutdown.cancel();
     let stopped = runtime.block_on(server).context("join Ash web service")?;
-    window.and(stopped)
+    stopped?;
+    window
 }
 
 #[cfg(test)]

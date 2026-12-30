@@ -13,9 +13,13 @@ def sha256(path: Path) -> str:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def prepare(directory: Path, repository: str, commit: str, build: str) -> None:
+def prepare(directory: Path, repository: str, commit: str, build: str, version: str) -> None:
     linux = "ash-linux-x86_64.tar.gz"
-    files = [linux, "ash-windows-x86_64.exe", "ash-desktop-windows-x86_64.exe"]
+    installer = "ash-desktop-setup.exe"
+    signature = f"{installer}.sig"
+    files = [linux, "ash-windows-x86_64.exe", "ash-desktop-windows-x86_64.exe", installer, signature]
+    if not version.endswith(f"+{commit}"):
+        raise ValueError("signed desktop version does not match the release commit")
     for name in files:
         if not (directory / name).stat().st_size:
             raise ValueError(f"empty release asset: {name}")
@@ -28,7 +32,21 @@ def prepare(directory: Path, repository: str, commit: str, build: str) -> None:
         newline="\n",
     )
 
-    # A cached update.json must keep pointing to the exact archive it describes.
+    # Cached manifests must keep pointing to the exact payloads they describe.
+    base = f"https://github.com/{repository}/releases/download/main"
+    setup = f"ash-desktop-{commit}-{build}-setup.exe"
+    shutil.copyfile(directory / installer, directory / setup)
+    desktop = {
+        "version": version,
+        "platforms": {
+            "windows-x86_64": {
+                "url": f"{base}/{setup}",
+                "signature": (directory / signature).read_text(encoding="ascii").strip(),
+            },
+        },
+    }
+    (directory / "latest.json").write_text(json.dumps(desktop, indent=2) + "\n", encoding="utf-8")
+
     archive = f"ash-{commit}-{build}-linux-x86_64.tar.gz"
     shutil.copyfile(directory / linux, directory / archive)
     manifest = {
@@ -38,7 +56,7 @@ def prepare(directory: Path, repository: str, commit: str, build: str) -> None:
         "commit": commit,
         "assets": [{
             "target": "x86_64-unknown-linux-musl",
-            "url": f"https://github.com/{repository}/releases/download/main/{archive}",
+            "url": f"{base}/{archive}",
             "sha256": digests[linux],
         }],
     }
@@ -51,4 +69,5 @@ if __name__ == "__main__":
         os.environ["GITHUB_REPOSITORY"],
         os.environ["GITHUB_SHA"],
         f"{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}",
+        os.environ["ASH_DESKTOP_VERSION"],
     )
