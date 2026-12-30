@@ -2,12 +2,17 @@
 
 ## 项目结构与模块组织
 
-Ash 是位于 `crates/` 下的 Rust 2021 workspace。`ash-core` 定义共享类型；`ash-protocol` 实现模型流式适配器；`ash-tools` 包含文件和 shell 工具；`ash-agent` 负责执行、提示词、技能与 MCP；`ash-app` 负责公开 App 入口、私有 Runtime、SQLite 和协作；`ash-web` 负责 JSON-RPC WebSocket、资源接口与前端；`ash-cli` 构建可执行二进制。初期不包含 TUI crate，未来 TUI 作为普通 RPC 客户端实现。测试与被测模块放在一起。架构约束见 `DESIGN.md`，网络协议见 `PROTOCOL.md`，协作契约见 `COLLABORATION.md`，数据库迁移见 `MIGRATING.md`。
+Ash 是位于 `crates/` 下的 Rust 2021 workspace。`ash-core` 定义共享类型；`ash-protocol` 实现模型流式适配器；`ash-tools` 包含文件和 shell 工具；`ash-agent` 负责执行、提示词、技能与 MCP；`ash-app` 负责公开 App 入口、私有 Runtime、SQLite 和协作；`ash-web` 负责 JSON-RPC WebSocket、资源接口与前端；`ash-cli` 提供独立 Web 服务和非交互命令；`ash-desktop` 提供 Windows Tauri 窗口并可启动或连接同一 Web 服务。初期不包含 TUI crate，未来 TUI 作为普通 RPC 客户端实现。测试与被测模块放在一起。架构约束见 `DESIGN.md`，网络协议见 `PROTOCOL.md`，协作契约见 `COLLABORATION.md`，数据库迁移见 `MIGRATING.md`。
 
 ## 构建、测试与开发命令
 
 - `cargo run -p ash-cli -- run "inspect this project"` 运行一次非交互式请求。
+- `./scripts/desktop.ps1 run` 在 Windows 启动 Tauri 桌面端。详见 [Ash Desktop](crates/ash-desktop/README.md)。
+- `task dev:desktop` 使用 `~/.ash-dev`（8787）以 Tauri 开发模式启动桌面端，监听 Rust 改动自动重建并重启。
 - `cargo test --workspace` 运行所有 workspace 测试。
+- `task test` 默认运行 `cargo test --workspace`；`task test -- <cargo-test 参数>` 将参数原样传给 Cargo，例如 `task test -- -p ash-app <test_name> -- --exact` 精确运行单个测试。
+- `task dev` 使用 `~/.ash-dev` 启动 Web 后端（8081）和 Vite（5179）；`task dev:test` 使用 `~/.ash-test`（8082/5180）；`task prod` 使用 `~/.ash` 以 release 模式启动 Web 服务（8080）。可通过 `DATA_DIR`、`API_PORT`、`DEV_WEB_PORT` 覆盖默认值。
+- Web 服务和桌面内置服务会在持有数据目录锁后生成缺失的 `model.yaml`，已有配置不会覆盖。首次使用请在设置页配置真实模型。非交互 `ash run` 需要已有配置。
 - `cargo fmt --all -- --check` 校验标准 Rust 格式。
 - `cargo clippy --workspace --all-targets -- -D warnings` 将所有 lint 警告视为错误。
 

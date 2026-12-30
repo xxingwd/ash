@@ -1,41 +1,68 @@
 version: '3'
 
 vars:
-  API_PORT: '8081'
-  DEV_WEB_PORT: '5179'
+  HOME_DIR: '{{env "USERPROFILE" | default (env "HOME")}}'
+  DEV_DATA_DIR: '{{.HOME_DIR}}/.ash-dev'
+  TEST_DATA_DIR: '{{.HOME_DIR}}/.ash-test'
+  PROD_DATA_DIR: '{{.HOME_DIR}}/.ash'
+  DEV_API_PORT: '8081'
   PREVIEW_WEB_PORT: '5178'
 
 tasks:
   dev:
     desc: Start the Web backend and Vite with hot reload
     failfast: true
-    deps: [dev:backend, dev:frontend]
+    deps:
+      - task: dev:backend
+        vars: { DATA_DIR: '{{.DATA_DIR}}', API_PORT: '{{.API_PORT}}' }
+      - task: dev:frontend
+        vars: { API_PORT: '{{.API_PORT}}', DEV_WEB_PORT: '{{.DEV_WEB_PORT}}' }
+
+  dev:test:
+    desc: Start an isolated Web development environment with test data
+    cmds:
+      - task: dev
+        vars:
+          DATA_DIR: '{{.DATA_DIR | default .TEST_DATA_DIR}}'
+          API_PORT: '{{.API_PORT | default "8082"}}'
+          DEV_WEB_PORT: '{{.DEV_WEB_PORT | default "5180"}}'
+
+  dev:desktop:
+    desc: Run the Tauri desktop app and restart on Rust changes
+    dir: crates/ash-desktop
+    cmds:
+      - npx --yes @tauri-apps/cli@2 dev -- -- --data-dir "{{.DATA_DIR | default .DEV_DATA_DIR}}" --port {{.DESKTOP_PORT | default "8787"}}
+
+  prod:
+    desc: Run the release Web service with production data
+    cmds:
+      - cargo run --release --locked -p ash-cli -- --data-dir "{{.DATA_DIR | default .PROD_DATA_DIR}}" web --host 127.0.0.1 --port {{.API_PORT | default "8080"}}
 
   dev:backend:
     desc: Start the Rust Web backend
-    deps: [web:install]
     cmds:
-      - cargo run -p ash-cli -- {{if .DATA_DIR}}--data-dir "{{.DATA_DIR}}"{{end}} web --host 127.0.0.1 --port {{.API_PORT}}
+      - cargo run -p ash-cli -- --data-dir "{{.DATA_DIR | default .DEV_DATA_DIR}}" web --host 127.0.0.1 --port {{.API_PORT | default .DEV_API_PORT}}
 
   dev:frontend:
     desc: Start Vite with hot reload and the backend API proxy
     dir: web
     deps: [web:install]
     env:
-      ASH_WEB_API_URL: 'http://127.0.0.1:{{.API_PORT}}'
+      ASH_WEB_API_URL: 'http://127.0.0.1:{{.API_PORT | default .DEV_API_PORT}}'
     cmds:
-      - npm run dev -- --host 0.0.0.0 --port {{.DEV_WEB_PORT}} --strictPort
+      - npm run dev -- --host 0.0.0.0 --port {{.DEV_WEB_PORT | default "5179"}} --strictPort
+
+  test:
+    desc: Run Cargo tests (task test -- <cargo test args>)
+    cmds:
+      - cargo test {{.CLI_ARGS | default "--workspace"}}
 
   preview:
     desc: Build and serve the production frontend against the existing API
-    deps: [preview:frontend]
-
-  preview:frontend:
-    desc: Serve the production build and proxy the existing API
     dir: web
     deps: [web:install]
     env:
-      ASH_WEB_API_URL: 'http://127.0.0.1:{{.API_PORT}}'
+      ASH_WEB_API_URL: 'http://127.0.0.1:{{.API_PORT | default .DEV_API_PORT}}'
     cmds:
       - npm run build
       - npm run preview -- --host 0.0.0.0 --port {{.PREVIEW_WEB_PORT}} --strictPort

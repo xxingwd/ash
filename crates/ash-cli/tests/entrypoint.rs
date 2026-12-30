@@ -21,6 +21,23 @@ fn no_subcommand_prints_root_help_without_loading_data_directory() {
     assert!(help.contains("Usage: ash [OPTIONS] [COMMAND]"), "{help}");
 }
 
+#[test]
+fn run_requires_configuration_before_creating_a_data_directory() {
+    let home = tempfile::tempdir().unwrap();
+    let data = home.path().join("new");
+    let output = Command::new(env!("CARGO_BIN_EXE_ash"))
+        .current_dir(home.path())
+        .arg("--data-dir")
+        .arg(&data)
+        .args(["run", "hello"])
+        .output()
+        .unwrap();
+
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("model.yaml"));
+    assert!(!data.exists());
+}
+
 #[tokio::test]
 async fn web_opens_item_catalog_on_a_new_directory_and_after_restart() {
     use futures::{SinkExt, StreamExt};

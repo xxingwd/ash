@@ -4,7 +4,10 @@
 
 ## 传输和身份
 
-应用 WebSocket 为 `/rpc`，使用 JSON-RPC 2.0；PTY、文件、Git 和设置使用独立资源。Origin 存在时仅接受 HTTP(S) 且 authority 与 Host 一致；`Sec-Fetch-Site: cross-site` 拒绝，不信任转发 Host 头。同源检查不是认证，也不能防 DNS rebinding；远程部署必须使用外部访问控制。
+浏览器和 Tauri WebView 都通过 `/rpc` 使用 JSON-RPC 2.0。PTY、文件、Git 和设置走独立资源。
+Origin 存在时必须是 HTTP(S) 且 authority 与 Host 一致。服务拒绝 `Sec-Fetch-Site: cross-site`，
+并使用请求的 Host 校验来源。桌面内置服务还校验 Host 是否为实际监听地址或 `--proxy-host`
+配置的公开地址。远程访问的认证由部署入口提供。 [部署方式](crates/ash-desktop/README.md)
 
 `/rpc` 握手时可协商 `permessage-deflate`。协商成功后，服务端对至少 1024 字节的出站 JSON 消息启用压缩，双向均不跨消息复用压缩上下文。未协商该扩展的连接使用普通文本帧。入站消息大小限制同样适用于解压后的正文。
 

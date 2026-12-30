@@ -11,8 +11,15 @@ impl App {
 
     /// Load configured models with process-local tool capabilities.
     pub async fn load_with_harness(config: AppConfig, harness: Harness) -> Result<Self, AshError> {
-        let models = load_models(&config).await?;
+        let models = load_models(&config, false).await?;
         Self::open_with_harness(config, models, harness).await
+    }
+
+    /// Bootstrap a settings-capable host. Only the data directory owner may create model.yaml.
+    pub async fn load_or_initialize(config: AppConfig, harness: Harness) -> Result<Self, AshError> {
+        let store = Store::open_item(config.data_dir.clone()).await?;
+        let models = load_models(&config, true).await?;
+        Self::from_store(store, config, models, harness).await
     }
 
     /// Start the native Item host with caller-provided model capabilities.
@@ -24,9 +31,18 @@ impl App {
     pub async fn open_with_harness(
         config: AppConfig,
         models: Arc<Models>,
-        mut harness: Harness,
+        harness: Harness,
     ) -> Result<Self, AshError> {
         let store = Store::open_item(config.data_dir.clone()).await?;
+        Self::from_store(store, config, models, harness).await
+    }
+
+    async fn from_store(
+        store: Store,
+        config: AppConfig,
+        models: Arc<Models>,
+        mut harness: Harness,
+    ) -> Result<Self, AshError> {
         let catalog = Self::select_model(&store, &config, models).await?;
         let route: Arc<str> = catalog.selected.as_str().into();
         harness.initialize(&store, &config, route.clone()).await?;
@@ -39,12 +55,17 @@ impl App {
     }
 }
 
-pub(super) async fn load_models(config: &AppConfig) -> Result<Arc<Models>, AshError> {
+async fn load_models(config: &AppConfig, initialize: bool) -> Result<Arc<Models>, AshError> {
     let options = config.clone();
-    tokio::task::spawn_blocking(move || Models::load(&options))
-        .await
-        .map_err(|error| AshError::Config(error.into()))?
-        .map_err(|error| AshError::Config(error.into()))
+    tokio::task::spawn_blocking(move || {
+        if initialize {
+            crate::models::initialize_config(&options.data_dir)?;
+        }
+        Models::load(&options)
+    })
+    .await
+    .map_err(|error| AshError::Config(error.into()))?
+    .map_err(|error| AshError::Config(error.into()))
 }
 
 #[cfg(test)]
@@ -97,6 +118,20 @@ mod tests {
             .with_client("fixture/text", Arc::new(UnusedModel))
             .unwrap(),
         )
+    }
+
+    #[tokio::test]
+    async fn initialization_cannot_write_to_another_hosts_data_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let _lock = LockedDirectory::acquire(dir.path()).unwrap();
+        let config = AppConfig {
+            data_dir: dir.path().into(),
+            ..Default::default()
+        };
+        assert!(App::load_or_initialize(config, Harness::default())
+            .await
+            .is_err());
+        assert!(!dir.path().join("model.yaml").exists());
     }
 
     #[tokio::test]

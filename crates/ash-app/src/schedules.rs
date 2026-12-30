@@ -114,12 +114,32 @@ impl crate::plugin::Plugin for Schedules {
 }
 
 fn bash_path() -> Result<PathBuf> {
-    let path = std::env::var_os("ASH_SCHEDULE_BASH")
-        .map_or_else(|| PathBuf::from("/bin/bash"), PathBuf::from);
+    let path = std::env::var_os("ASH_SCHEDULE_BASH").map_or_else(default_bash_path, PathBuf::from);
     if !path.is_absolute() {
         return Err(AshError::Config("ASH_SCHEDULE_BASH 必须是绝对路径".into()));
     }
     Ok(path)
+}
+
+#[cfg(not(windows))]
+fn default_bash_path() -> PathBuf {
+    PathBuf::from("/bin/bash")
+}
+
+#[cfg(windows)]
+fn default_bash_path() -> PathBuf {
+    let system = std::env::var_os("ProgramFiles")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"))
+        .join(r"Git\bin\bash.exe");
+    if system.is_file() {
+        return system;
+    }
+    std::env::var_os("LOCALAPPDATA")
+        .map(|path| PathBuf::from(path).join(r"Programs\Git\bin\bash.exe"))
+        .filter(|path| path.is_absolute() && path.is_file())
+        .unwrap_or(system)
 }
 
 #[derive(Debug, Clone, Serialize)]

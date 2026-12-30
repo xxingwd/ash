@@ -1,0 +1,149 @@
+use anyhow::{bail, Context, Result};
+use ash_app::{AppConfig, ToolMode};
+use ash_web::{Listen, Server};
+use clap::Parser;
+use std::path::PathBuf;
+use tauri::{http::uri::Authority, Url, WebviewUrl, WebviewWindowBuilder};
+use tokio::runtime::Runtime;
+use tokio_util::sync::CancellationToken;
+
+#[derive(Parser)]
+#[command(version, about = "Ash Desktop")]
+struct Args {
+    /// Directory for configuration and SQLite data (default: ~/.ash)
+    #[arg(long, conflicts_with = "connect")]
+    data_dir: Option<PathBuf>,
+
+    /// Local HTTP port. Use 0 for an ephemeral port.
+    #[arg(long, default_value_t = 8787, conflicts_with = "connect")]
+    port: u16,
+
+    /// Allow this Host header from an authenticated HTTPS reverse proxy
+    #[arg(long, conflicts_with = "connect", value_parser = proxy_host)]
+    proxy_host: Option<Authority>,
+
+    /// Open an existing Ash service by URL
+    #[arg(long, value_parser = service_url)]
+    connect: Option<Url>,
+}
+
+fn proxy_host(value: &str) -> Result<Authority> {
+    let host: Authority = value.parse().context("invalid proxy host")?;
+    if value.contains('@') || host.host().is_empty() {
+        bail!("proxy host must be a hostname or IP address with an optional port");
+    }
+    Ok(host)
+}
+
+fn service_url(value: &str) -> Result<Url> {
+    let url = Url::parse(value).context("invalid Ash service URL")?;
+    let loopback = matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"));
+    if url.scheme() != "https" && !(url.scheme() == "http" && loopback) {
+        bail!("Ash service URL must use HTTPS or loopback HTTP");
+    }
+    if url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.path() != "/"
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        bail!("use an Ash service origin such as https://ash.example.com");
+    }
+    Ok(url)
+}
+
+pub fn run() -> Result<()> {
+    let args = Args::parse();
+    if args.port == 0 && args.proxy_host.is_some() {
+        bail!("a reverse proxy requires a fixed local port");
+    }
+    let desktop = tauri::Builder::default()
+        .build(tauri::generate_context!())
+        .context("initialize Ash Desktop")?;
+    if let Some(url) = args.connect {
+        return run_window(desktop, url);
+    }
+    run_local(desktop, args)
+}
+
+fn run_window(desktop: tauri::App, url: Url) -> Result<()> {
+    WebviewWindowBuilder::new(&desktop, "main", WebviewUrl::External(url))
+        .title("Ash Desktop")
+        .inner_size(1280.0, 840.0)
+        .min_inner_size(360.0, 440.0)
+        .build()
+        .context("open Ash Desktop window")?;
+    desktop.run_return(|_, _| {});
+    Ok(())
+}
+
+fn run_local(desktop: tauri::App, args: Args) -> Result<()> {
+    let runtime = Runtime::new().context("start Ash runtime")?;
+    let mut config = AppConfig::default();
+    if let Some(directory) = args
+        .data_dir
+        .or_else(|| std::env::var_os("ASH_DESKTOP_DATA_DIR").map(PathBuf::from))
+    {
+        config.data_dir = directory;
+    }
+    let listen = Listen::Loopback {
+        port: args.port,
+        proxy_host: args.proxy_host,
+    };
+    let service = runtime.block_on(Server::bind(config, ToolMode::CodeModeOnly, listen))?;
+    let address = service.address();
+    println!("Ash web interface: http://{address}");
+
+    let shutdown = CancellationToken::new();
+    let handle = desktop.handle().clone();
+    let signal = shutdown.clone();
+    let server = runtime.spawn(async move {
+        let result = service.serve(signal.clone().cancelled_owned()).await;
+        if result.is_err() && !signal.is_cancelled() {
+            let exit = handle.clone();
+            let _ = handle.run_on_main_thread(move || exit.exit(1));
+        }
+        result
+    });
+
+    let window = Url::parse(&format!("http://{address}/"))
+        .context("parse local service URL")
+        .and_then(|url| run_window(desktop, url));
+    shutdown.cancel();
+    let stopped = runtime.block_on(server).context("join Ash web service")?;
+    window.and(stopped)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn connect_accepts_only_service_origins_and_no_local_options() {
+        for url in [
+            "http://127.0.0.1:8080",
+            "http://[::1]:8080",
+            "https://ash.example.test",
+        ] {
+            assert!(Args::try_parse_from(["ash-desktop", "--connect", url]).is_ok());
+        }
+        for url in [
+            "http://ash.example.test",
+            "https://user@ash.example.test",
+            "https://ash.example.test/path",
+        ] {
+            assert!(service_url(url).is_err());
+        }
+        for flag in ["--port", "--data-dir", "--proxy-host"] {
+            assert!(Args::try_parse_from([
+                "ash-desktop",
+                "--connect",
+                "https://ash.example.test",
+                flag,
+                "8080"
+            ])
+            .is_err());
+        }
+    }
+}

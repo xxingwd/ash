@@ -12,6 +12,7 @@ members = [
     "crates/ash-project-management",
     "crates/ash-worktree",
     "crates/ash-web",
+    "crates/ash-desktop",
 ]
 
 [workspace.package]

@@ -1,33 +1,34 @@
 use crate::Command;
 use anyhow::Result;
 use ash_app::{App, AppConfig};
-use std::sync::Arc;
+use ash_web::{Listen, Server};
 use tokio::io::AsyncBufReadExt;
 
 pub async fn run(command: Command, config: AppConfig, mode: ash_app::ToolMode) -> Result<()> {
-    let harness = ash_app::Harness::default()
-        .plugin(ash_task::TaskPlugin)
-        .plugin(ash_project_management::ProjectManagement)
-        .plugin(ash_worktree::GitWorktree)
-        .with_tool_mode(mode);
-    let app = Arc::new(App::load_with_harness(config, harness).await?);
-    let result = async {
-        match command {
-            Command::Web { host, port } => {
-                let listener =
-                    tokio::net::TcpListener::bind(ash_web::local_addr(&host, port)?).await?;
-                println!("Ash web interface: http://{}", listener.local_addr()?);
-                ash_web::serve(app.clone(), listener).await
-            }
-            Command::Run { prompt, .. } => run_print(app.clone(), prompt).await,
+    match command {
+        Command::Web { host, port } => {
+            let listen = Listen::Network((host, port).into());
+            let server = Server::bind(config, mode, listen).await?;
+            println!("Ash web interface: http://{}", server.address());
+            server
+                .serve(async {
+                    if let Err(error) = tokio::signal::ctrl_c().await {
+                        eprintln!("Cannot listen for Ctrl-C: {error}");
+                    }
+                })
+                .await
+        }
+        Command::Run { prompt, .. } => {
+            let app = App::load_with_harness(config, ash_web::product_harness(mode)).await?;
+            let result = run_print(&app, prompt).await;
+            let shutdown = app.shutdown().await;
+            result?;
+            shutdown?;
+            Ok(())
         }
     }
-    .await;
-    let shutdown = app.shutdown().await;
-    result?;
-    shutdown?;
-    Ok(())
 }
+
 async fn read_prompt_line() -> Result<String> {
     let mut input = String::new();
     tokio::io::BufReader::new(tokio::io::stdin())
@@ -41,7 +42,8 @@ async fn read_prompt_line() -> Result<String> {
     }
     Ok(input)
 }
-async fn run_print(app: Arc<App>, prompt: Option<String>) -> Result<()> {
+
+async fn run_print(app: &App, prompt: Option<String>) -> Result<()> {
     let input = match prompt {
         Some(prompt) => prompt,
         None => read_prompt_line().await?,
@@ -50,7 +52,7 @@ async fn run_print(app: Arc<App>, prompt: Option<String>) -> Result<()> {
     input.validate()?;
     let project = app.create_project(std::env::current_dir()?, None).await?;
     crate::session::run(
-        &app,
+        app,
         project.id,
         input,
         std::io::stdout(),

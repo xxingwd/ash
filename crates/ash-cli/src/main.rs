@@ -58,7 +58,7 @@ enum Command {
     Web {
         /// Address to bind, such as 127.0.0.1 or 0.0.0.0
         #[arg(long, default_value = "0.0.0.0")]
-        host: String,
+        host: std::net::IpAddr,
 
         /// TCP port; use 0 to let the operating system select one
         #[arg(short, long, default_value_t = 8080)]
@@ -296,6 +296,9 @@ mod tests {
     #[test]
     fn web_subcommand_defaults_to_all_interfaces_and_accepts_dynamic_port() {
         let cli = Cli::try_parse_from(["ash", "web", "--port", "0"]).unwrap();
-        assert!(matches!(cli.command, Some(Command::Web { host, port: 0 }) if host == "0.0.0.0"));
+        assert!(
+            matches!(cli.command, Some(Command::Web { host, port: 0 }) if host == std::net::Ipv4Addr::UNSPECIFIED)
+        );
+        assert!(Cli::try_parse_from(["ash", "web", "--host", "localhost"]).is_err());
     }
 }

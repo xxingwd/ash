@@ -228,7 +228,7 @@ impl Database {
                 Ok(lock.path().to_owned())
             }
             #[cfg(any(test, feature = "session-test-fixture"))]
-            Self::Memory(root) => Ok(root.path().to_owned()),
+            Self::Memory(root) => Ok(root.path().canonicalize()?),
         }
     }
 }

@@ -7,12 +7,13 @@ mod commands;
 mod dto;
 mod rpc;
 pub use rpc::session_transport;
+mod server;
+pub use server::{product_harness, Listen, Server};
 mod settings;
 mod terminal;
 #[cfg(test)]
 mod tests;
 mod workspace;
-use anyhow::Context;
 use ash_app::{App, Project};
 use axum::{
     extract::Request,
@@ -20,16 +21,13 @@ use axum::{
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, MethodRouter},
-    serve::ListenerExt,
     Json, Router,
 };
 use serde::Serialize;
 use std::{
-    net::SocketAddr,
     path::{Path, PathBuf},
     sync::Arc,
 };
-use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 #[derive(Clone)]
 struct WebState {
@@ -207,28 +205,6 @@ async fn same_origin(request: Request, next: Next) -> Response {
     next.run(request).await
 }
 
-/// Serve until Ctrl-C, closing long-lived event streams before draining HTTP requests.
-pub async fn serve(app: Arc<App>, listener: TcpListener) -> anyhow::Result<()> {
-    let address = listener.local_addr().context("read web listener address")?;
-    tracing::info!(%address, "web server listening");
-    let listener = listener.tap_io(|stream| {
-        if let Err(error) = stream.set_nodelay(true) {
-            tracing::warn!(%error, "cannot disable TCP buffering for interactive traffic");
-        }
-    });
-    let shutdown = CancellationToken::new();
-    let router = router_with_state(WebState::new(app, shutdown.clone()));
-    let graceful = shutdown.clone();
-    let served = axum::serve(listener, router)
-        .with_graceful_shutdown(async move {
-            let _ = tokio::signal::ctrl_c().await;
-            graceful.cancel();
-        })
-        .await;
-    shutdown.cancel();
-    served.context("web server stopped")
-}
-
 async fn registered_project(app: &App, directory: PathBuf) -> Result<Project, ApiError> {
     let directory = tokio::fs::canonicalize(directory)
         .await
@@ -241,12 +217,6 @@ async fn registered_project(app: &App, directory: PathBuf) -> Result<Project, Ap
             }
             other => ApiError::from(other),
         })
-}
-/// Parse an IPv4 or IPv6 bind address (IP literals only).
-pub fn local_addr(host: &str, port: u16) -> anyhow::Result<SocketAddr> {
-    host.parse::<std::net::IpAddr>()
-        .map(|host| SocketAddr::new(host, port))
-        .context("invalid web bind address")
 }
 
 /// Generate the public browser contract from the Rust wire types.

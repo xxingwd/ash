@@ -116,6 +116,12 @@ pub(crate) struct ExecutionModel {
 }
 
 impl Entry {
+    fn is_setup(&self, id: &str) -> bool {
+        id == SETUP_ID
+            && self.name == SETUP_NAME
+            && self.provider.api_key.expose_secret().is_empty()
+    }
+
     fn bind(&self, client: Arc<dyn ModelClient>) -> Arc<BoundModel> {
         Arc::new(BoundModel {
             api_model: self.model_id.clone(),
@@ -211,6 +217,10 @@ impl Models {
                 );
             }
         }
+        // The setup example must never displace a configured model, even by sort order.
+        if entries.len() > 1 {
+            entries.retain(|id, entry| !entry.is_setup(id));
+        }
         anyhow::ensure!(
             !entries.is_empty(),
             "no models configured; add providers and models to model.yaml"
@@ -236,6 +246,7 @@ impl Models {
         let client = match entry.client.get() {
             Some(client) => client,
             None => {
+                anyhow::ensure!(!entry.is_setup(id), "请先在设置中配置模型或编辑 model.yaml");
                 let mut provider = entry.provider.clone();
                 provider.api_key = resolve_key(provider.api_key.expose_secret())
                     .with_context(|| format!("cannot configure model '{id}'"))?;
@@ -339,6 +350,36 @@ pub(crate) fn resolve_key(value: &str) -> Result<SecretString> {
     };
     anyhow::ensure!(!key.trim().is_empty(), "API key is empty");
     Ok(SecretString::from(key))
+}
+
+const SETUP_ID: &str = "setup/model";
+const SETUP_NAME: &str = "请在设置中配置真实模型";
+
+pub(crate) fn initialize_config(directory: &Path) -> Result<()> {
+    use std::io::Write;
+
+    let path = directory.join("model.yaml");
+    if path.try_exists()? {
+        return Ok(());
+    }
+    let mut file = tempfile::NamedTempFile::new_in(directory)?;
+    write!(
+        file,
+        "providers:
+  setup:
+    base_url: https://api.example.com
+    models:
+      model:
+        protocol: openai
+        name: {SETUP_NAME}
+"
+    )?;
+    file.as_file().sync_all()?;
+    match file.persist_noclobber(path) {
+        Ok(_) => Ok(()),
+        Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(error.error.into()),
+    }
 }
 
 pub(crate) fn read_config(path: &Path) -> Result<Config> {
@@ -643,6 +684,7 @@ providers:
             ..Default::default()
         };
         assert!(Models::load(&config).is_err());
+        assert!(!path.exists());
         std::fs::write(
             path,
             "providers: {gateway: {models: {vendor/model: {protocol: openai, name: Coding}}}}",
@@ -681,6 +723,27 @@ providers:
         .unwrap();
         assert!(error.to_string().contains("model.yaml"));
         assert_eq!(std::fs::read_to_string(path).unwrap(), old);
+    }
+
+    #[test]
+    fn setup_example_yields_to_a_real_model_even_if_it_sorts_last() {
+        let directory = tempfile::tempdir().unwrap();
+        initialize_config(directory.path()).unwrap();
+        let path = directory.path().join("model.yaml");
+        let mut config = read_config(&path).unwrap();
+        let setup = Models::from_config(config.clone()).unwrap();
+        assert!(setup
+            .prepare("setup/model")
+            .unwrap_err()
+            .to_string()
+            .contains("model.yaml"));
+        let real = serde_yaml::from_str("models: {coding: {protocol: openai}}").unwrap();
+        config.providers.insert("z".into(), real);
+        let models = Models::from_config(config).unwrap();
+        assert_eq!(
+            models.select(None, Some("setup/model")).unwrap(),
+            "z/coding"
+        );
     }
 
     #[test]

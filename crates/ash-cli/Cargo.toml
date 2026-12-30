@@ -10,9 +10,6 @@ path = "src/main.rs"
 [dependencies]
 cli-updater.workspace = true
 ash-app.workspace = true
-ash-task.workspace = true
-ash-project-management.workspace = true
-ash-worktree.workspace = true
 ash-core = { workspace = true }
 ash-web = { workspace = true }
 tokio = { workspace = true }

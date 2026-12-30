@@ -33,7 +33,7 @@ let harness = Harness::new()
 let app = ash_app::App::open_with_harness(config, models, harness).await?;
 ```
 
-`with_settings()` 使用产品的角色与模型设置，独立于 Workspace。`Harness::default()` 启用这些设置及下表中的默认插件。CLI 在此基础上额外注册 Task、ProjectManagement 和 GitWorktree。仅需要 Task 的嵌入方可用 `Harness::default().plugin(ash_task::TaskPlugin)`。
+`with_settings()` 使用产品的角色与模型设置，独立于 Workspace。`Harness::default()` 启用这些设置及下表中的默认插件。Web 服务与非交互 CLI 共用 `ash_web::product_harness`，在此基础上注册 Task、ProjectManagement 和 GitWorktree。仅需要 Task 的嵌入方可用 `Harness::default().plugin(ash_task::TaskPlugin)`。
 
 | 插件 | 默认宿主 | 职责 |
 | --- | --- | --- |

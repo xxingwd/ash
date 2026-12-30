@@ -27,8 +27,9 @@ export can access complete durable facts; public RPC exposes filtered, bounded p
 | ash-code-mode | QuickJS runtime and asynchronous bridge to the selected tools |
 | ash-agent | Agent configuration, prompts, skills, MCP and execution loop |
 | ash-app | Public App API, private Runtime, concrete SQLite Store and collaboration |
-| ash-web | Public JSON-RPC DTOs, subscriptions, resources, PTY and Web assets |
-| ash-cli | Process entry, Web host, confirmed CLI output, drain and Ctrl-C |
+| ash-web | Shared Axum service, JSON-RPC DTOs, subscriptions, resources, PTY and Web assets |
+| ash-cli | Standalone Web host and non-interactive CLI, including confirmed output and Ctrl-C |
+| ash-desktop | Windows Tauri window and embedded service lifecycle |
 
 App and RPC do not maintain another execution lifecycle. SQLite holds the accepted queue and
 per-session dispatch eligibility. One Store worker owns writes; independent WAL snapshots serve
@@ -53,6 +54,17 @@ MCP translates ordered text, images and resources into the existing ToolOutput c
 results are JSON text, while unsupported binary/audio content fails explicitly. Tool result text and
 text attachments share one 64 KiB head/tail budget without reordering images or content blocks.
 
+## Desktop and browser hosts
+
+`ash web` and the local Tauri window use `ash_web::Server`. Binding the listener first resolves
+the actual port before opening the data directory. The service owns one App and creates a missing
+`model.yaml` under the directory lock. The non-interactive `ash run` requires an existing configuration.
+
+The WebView loads the same HTTP resources and `/rpc` connection as a browser. On window exit or
+Ctrl-C, the service closes live streams, drains HTTP and shuts down the App before returning.
+`--connect` opens a window without starting a service or acquiring the data directory.
+Local storage is scoped to the client profile and origin. See [Desktop setup and network access](crates/ash-desktop/README.md).
+
 ## Harness assembly
 
 A Session stores an AgentConfig with a resolved model, optional Profile and fixed instructions.
@@ -62,7 +74,8 @@ when a required tool is unavailable.
 `Harness::new()` retains the working directory environment and leaves optional capabilities
 to the embedder. `with_settings()` selects product role and model preferences independently.
 `Harness::default()` enables settings, Workspace, WebFetch, Collaboration, Schedules and,
-on Linux, Terminal. Jobs are opt-in, with the host supplying named jobs. The CLI adds Task, ProjectManagement and GitWorktree.
+on Linux, Terminal. Jobs are opt-in, with the host supplying named jobs. The Web service and
+non-interactive CLI use `ash_web::product_harness` to add Task, ProjectManagement and GitWorktree.
 
 After admission the execution worker resolves the working directory and calls each eligible
 plugin's `prepare`. Stop cancels pending preparation. A failure settles the claim before model

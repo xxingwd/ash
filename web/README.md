@@ -551,12 +551,14 @@ saved bytes/filenames, sandbox, loading cancellation, DOM/focus/selection, keybo
 
 ## Host and client semantics
 
-Domain access needs no backend hostname configuration. The backend retains its same-origin checks:
-when Origin is present it must use HTTP(S) and match Host, and `Sec-Fetch-Site: cross-site` is rejected.
-A reverse proxy must preserve the browser's Host and Origin; forwarded-host headers are not trusted.
-Vite's `allowedHosts` remains a separate frontend development-server check. The backend defaults to
-binding all interfaces, and these checks neither authenticate clients nor prevent DNS rebinding;
-restrict network access or use an authenticated proxy for remote use.
+A Windows Tauri window loads the same frontend and `/rpc` connection as the browser. The embedded
+service defaults to `127.0.0.1:8787` and accepts its listen address as Host. To serve it behind a proxy,
+configure `--proxy-host` with the public hostname and port, if present. Standalone `ash web` defaults
+to `0.0.0.0:8080` and relies on the deployment's access controls.
+Both modes require an HTTP(S) Origin matching Host when Origin is present and reject
+`Sec-Fetch-Site: cross-site`. The reverse proxy preserves Host and Origin and authenticates HTTP
+and WebSocket clients. Vite's `allowedHosts` applies to its development server.
+See [Ash Desktop](../crates/ash-desktop/README.md).
 
 Projects and Session facts live in the host's SQLite database and are shared across clients.
 Open an existing server directory to register it. Removing it archives navigation; reopening its
@@ -564,7 +566,8 @@ canonical path restores the registration. A new conversation stays a per-project
 until the first nonempty send. The client saves draft, create/copy destination identity and exact
 submission MessageId and BranchId before network calls; reconnect does not automatically submit business commands.
 
-One host owns each data directory. A second CLI/Web host fails rather than becoming read-only.
+One service host owns each data directory. Use `--connect` to open a desktop window for an existing
+host. Drafts and preferences saved in browser storage are scoped to the client profile and origin.
 Idle Sessions have no resident Agent. A new durable Input enables their work. Background pages
 keep the shared connection for live status and completion notifications. Ordinary reconnect attempts are finite and backed off;
 manual refresh can reconnect again. Disconnect does not cancel accepted execution or resume a

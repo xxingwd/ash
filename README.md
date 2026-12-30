@@ -3,7 +3,7 @@
 Ash 是 Rust 编写的 coding agent：支持 Anthropic Messages、OpenAI Chat Completions 和
 Responses 的流式模型接口，文件/shell 工具、持久会话、直属子 Agent 协作，以及内嵌 Web 界面。
 
-Ash 使用 SQLite、单 Runtime 和 WebSocket JSON-RPC 25。Session 管理配置和分支，Branch 共享有序的 Item 前缀。执行期间按需装配 Agent。目前提供 Web 与非交互 CLI。
+Ash 使用 SQLite、单 Runtime 和 WebSocket JSON-RPC 25。Session 管理配置和分支，Branch 共享有序的 Item 前缀。执行期间按需装配 Agent。目前提供浏览器界面、Windows Tauri 桌面端与非交互 CLI。桌面和浏览器可以连接同一个 Ash 服务。
 
 新目录直接创建 schema 62。已有 schema 54 至 61 的数据库在启动时[自动备份并迁移](MIGRATING.md)，可沿用原数据目录。旧 Bash 定时任务迁移后需审核并重新启用。
 
@@ -114,9 +114,12 @@ curl -fsSL https://github.com/xxingwd/ash/releases/download/main/version.txt
 ## 模型与扩展配置
 
 全局配置位于 ~/.ash/model.yaml，扩展位于 ~/.ash/extensions.json；项目登记、非敏感偏好和
-会话事实存于 ~/.ash/ash.sqlite3。一个数据目录只能有一个执行宿主；Web 已启动时，独立 CLI
-使用同一目录会明确报错。旧 state.json、sessions/ 和历史 JSONL 不读取、不自动删除。
+会话事实存于 ~/.ash/ash.sqlite3。每个数据目录由一个执行宿主持有。桌面连接正在运行的
+Web 服务时使用 `--connect`。旧 state.json、sessions/ 和历史 JSONL 不读取、不自动删除。
 可用 `--data-dir /path/to/new-data` 显式选择新的数据起点，配置也从该目录读取。
+`ash web` 和桌面内置服务会自动创建缺失的 `model.yaml`，已有文件保持不变。
+首次使用请进入设置页添加真实模型。添加后，占位示例会从可选模型中消失。
+`ash run` 需要已有模型配置。
 升级步骤见 [MIGRATING.md](MIGRATING.md)。
 
 ```yaml
@@ -152,6 +155,16 @@ YAML，不覆盖默认偏好；如果默认模型暂时不在目录中，使用�
 
 ## 运行
 
+### Windows 桌面
+
+在仓库根目录运行 `./scripts/desktop.ps1 run`，桌面会打开内置服务的工作区。
+本机浏览器可同时访问 `http://127.0.0.1:8787/`。如果服务需要在关闭桌面窗口后继续运行，
+用 `ash web` 单独启动，再用 `./scripts/desktop.ps1 run --connect http://127.0.0.1:8080` 打开桌面。
+开发桌面端时运行 `task dev:desktop`，使用 `~/.ash-dev` 和 8787 端口，Rust 改动会自动重建并重启。
+端口、数据目录及代理参数见 [Ash Desktop](crates/ash-desktop/README.md)。
+
+### 命令行与独立 Web 服务
+
 ```bash
 ash --help
 ash web --host 127.0.0.1 --port 8080
@@ -171,13 +184,14 @@ stdout仅输出已确认助手文本（按ItemId去重，成功drain后补齐历
 Web 通过“打开项目”登记已有服务器目录。登记是服务端持久事实，多个浏览器共享；移除项目仅
 隐藏导航，重新打开相同目录恢复原登记。首条非空输入才创建 Session，未发送草稿留在浏览器。
 页面断开不取消任务；后台断开后，前台重连以新快照同步，不自动发草稿或恢复停止的队列。
-开发使用 task dev，生产构建预览使用 task preview，详见 [web/README.md](web/README.md)。
+开发使用 `task dev`（`~/.ash-dev`，8081/5179），隔离测试使用 `task dev:test`（`~/.ash-test`，8082/5180）。
+`task preview` 预览前端构建，`task prod` 在本机 8080 端口启动 release 服务，默认使用 `~/.ash`。
 
 `ash web` 直接提供模型与扩展配置、工作区文件、Git 和终端，所有能访问服务的客户端均可使用。
-Web 域名访问无需额外配置；反向代理须保留浏览器的 Host 和 Origin，以通过原有同源检查。
-同源检查不是身份认证，也不能防止 DNS rebinding。Web 默认监听所有网卡，局域网或公网访问
-仍需通过防火墙、受认证的反向代理或其他外部访问控制限制。不要把文件、命令和终端能力
-直接暴露给不可信网络。
+`ash web` 默认监听 `0.0.0.0:8080`。桌面内置服务默认监听 `127.0.0.1:8787`，通过域名代理时
+用 `--proxy-host` 指定代理的公开地址。反向代理应保留浏览器的 Host 和 Origin，并对 HTTP 和
+WebSocket 应用相同的访问控制。
+同源检查不能替代身份认证。请勿将文件、命令和终端能力直接暴露给不可信网络。
 
 ## 会话与恢复
 
