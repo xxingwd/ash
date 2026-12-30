@@ -88,48 +88,42 @@ Web 文件预览和下载使用同一个安全打开入口：预览保留 2 MiB 
 
 | 平台 | 下载 | 更新方式 |
 | --- | --- | --- |
-| Linux x86_64 | [静态 CLI](https://github.com/xxingwd/ash/releases/download/main/ash-linux-x86_64.tar.gz) | `ash --update` |
-| Windows x64 | [CLI](https://github.com/xxingwd/ash/releases/download/main/ash-windows-x86_64.exe) | 退出后替换 `ash.exe` |
-| Windows x64 | [桌面安装版](https://github.com/xxingwd/ash/releases/download/main/ash-desktop-setup.exe) | 有新构建时点击「设置」右侧的「更新」，验证后可立即重启或退出时安装 |
+| Linux x86_64 | [ash](https://github.com/xxingwd/ash/releases/download/main/ash) | `ash --update` |
+| Windows x64 | [ash.exe](https://github.com/xxingwd/ash/releases/download/main/ash.exe) | `ash.exe --update` |
+| Windows x64 | [ash-desktop.exe](https://github.com/xxingwd/ash/releases/download/main/ash-desktop.exe) | 有新构建时点击「设置」右侧的「更新」 |
 
-所有程序都内嵌 Web 界面。发布构建用 `main` 的完整提交 SHA 标识，无需递增版本号。
-`-V` 和 `--version` 都输出程序名和提交 SHA，可与
-[version.txt](https://github.com/xxingwd/ash/releases/download/main/version.txt) 比较。
-未设置 `ASH_BUILD_COMMIT` 的本地构建显示 `dev`。[SHA256SUMS](https://github.com/xxingwd/ash/releases/download/main/SHA256SUMS)
-记录上述下载文件、安装包签名和 `version.txt` 的 SHA-256。
+每个文件都可独立运行，内嵌同一套 Web 界面。下载到当前用户可写的目录，程序可以改名。
+首次从旧安装版或 Linux 压缩包切换时，请先退出旧程序，手动下载一次。升级前请查看[迁移说明](MIGRATING.md)。
+
+发布构建用 `main` 的完整提交 SHA 标识，开发构建显示 `dev`。
+[Release 说明](https://github.com/xxingwd/ash/releases/tag/main) 列出提交和三个文件的 SHA-256。
+CLI 和桌面端共用签名更新清单，只有构建序号更高且提交不同时才提示更新。
+开发构建不自更新。发布前需[配置签名密钥](crates/ash-desktop/README.md#发布签名)。
 
 ### Linux
 
 ```bash
-base=https://github.com/xxingwd/ash/releases/download/main
-curl -fLO "$base/ash-linux-x86_64.tar.gz"
-curl -fLO "$base/SHA256SUMS"
-grep '  ash-linux-x86_64\.tar\.gz$' SHA256SUMS | sha256sum -c - &&
-  tar -xzf ash-linux-x86_64.tar.gz &&
-  install -Dm755 ash "$HOME/.cargo/bin/ash"
+curl -fLO https://github.com/xxingwd/ash/releases/download/main/ash
+sha256sum ash
+# 与 Release 说明中的摘要核对后执行
+install -Dm755 ash "$HOME/.cargo/bin/ash"
 ```
-
-`ash --update` 检查并询问是否安装，非交互安装使用 `ash --update --yes`。更新完成后重启程序。
-CI 先上传按提交和构建编号命名的归档，最后发布 `update.json`。更新器按目标平台选择归档并校验 SHA-256。
-分支和 tag 同名，操作 Git 时请明确使用 `refs/heads/main` 或 `refs/tags/main`。仓库需允许工作流更新该 tag 和 Release。
 
 ### Windows
 
-推荐首次运行 `ash-desktop-setup.exe` 安装到当前用户。以后由 [Tauri Updater](https://v2.tauri.app/plugin/updater/) 检查、下载并验证更新。发布前需[配置签名密钥](crates/ash-desktop/README.md#发布签名)。
-
-下载到单独的目录，在 PowerShell 中校验后安装。校验 Windows CLI 时将文件名改为 `ash-windows-x86_64.exe`。
+下载需要的 EXE，校验后直接运行。桌面端需要 WebView2 Runtime，详见 [Ash Desktop](crates/ash-desktop/README.md)。
 
 ```powershell
-$base = 'https://github.com/xxingwd/ash/releases/download/main'
-$file = 'ash-desktop-setup.exe'
-Invoke-WebRequest "$base/$file" -OutFile $file
-Invoke-WebRequest "$base/SHA256SUMS" -OutFile SHA256SUMS
-$hash = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash
-if ((Get-Content -LiteralPath SHA256SUMS) -notcontains "$hash  $file") { throw 'SHA-256 mismatch' }
+Get-FileHash ./ash-desktop.exe -Algorithm SHA256
+./ash-desktop.exe --version | Out-String
 ```
 
-免安装可下载 Windows CLI，改名为 `ash.exe` 后运行 `ash web --host 127.0.0.1`。Windows CLI 退出后手动替换，升级前请查看[迁移说明](MIGRATING.md)。
-使用 `--connect` 时，远端服务单独更新。
+### 更新
+
+两个平台的 CLI 都可以用 `ash --update` 检查并确认更新，非交互更新使用 `ash --update --yes`。
+更新完成后命令退出，下一次运行使用新程序。桌面窗口使用 `--connect` 时，远端服务单独更新。
+
+分支和 tag 同名，操作 Git 时请明确使用 `refs/heads/main` 或 `refs/tags/main`。仓库需允许工作流更新该 tag 和 Release。
 
 ## 模型与扩展配置
 

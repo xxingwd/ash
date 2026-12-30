@@ -30,6 +30,7 @@ export can access complete durable facts; public RPC exposes filtered, bounded p
 | ash-web | Shared Axum service, JSON-RPC DTOs, subscriptions, resources, PTY and Web assets |
 | ash-cli | Standalone Web host and non-interactive CLI, including confirmed output and Ctrl-C |
 | ash-desktop | Windows Tauri window and embedded service lifecycle |
+| ash-update | Signed release verification and executable replacement shared by CLI and desktop |
 
 App and RPC do not maintain another execution lifecycle. SQLite holds the accepted queue and
 per-session dispatch eligibility. One Store worker owns writes; independent WAL snapshots serve

@@ -68,14 +68,13 @@ pub fn run() -> Result<()> {
             update::request_update
         ])
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_updater::Builder::new().build())
         .build(tauri::generate_context!())
         .context("initialize Ash Desktop")?;
     let pending = match args.connect {
         Some(url) => run_window(desktop, url)?,
         None => run_local(desktop, args)?,
     };
-    // On Windows the installer exits the process, so first drain the local service.
+    // Release the data lock and the listening port before restarting.
     if let Some(pending) = pending {
         pending.install()?;
     }
@@ -83,8 +82,7 @@ pub fn run() -> Result<()> {
 }
 
 fn run_window(desktop: tauri::App, url: Url) -> Result<Option<Pending>> {
-    // Grant window controls only to the selected Ash origin. Installer, shell and
-    // filesystem permissions never cross the IPC boundary.
+    // Only the selected Ash origin may control the window or request an update prompt.
     desktop.add_capability(
         CapabilityBuilder::new("ash-window")
             .window("main")

@@ -44,23 +44,21 @@ jobs:
       - name: Build static Linux CLI
         env:
           ASH_BUILD_COMMIT: ${{ github.sha }}
+          ASH_BUILD_NUMBER: ${{ github.run_number }}
         run: |
           bash scripts/release.sh
           cd target/x86_64-unknown-linux-musl/release
           ./ash --version | grep -Fx "ash $GITHUB_SHA"
-          tar -czf ash-linux-x86_64.tar.gz ash
 
       - uses: actions/upload-artifact@v7
         with:
           name: ash-linux
-          path: target/x86_64-unknown-linux-musl/release/ash-linux-x86_64.tar.gz
+          path: target/x86_64-unknown-linux-musl/release/ash
           if-no-files-found: error
           compression-level: 0
 
   windows:
     runs-on: windows-2025
-    outputs:
-      version: ${{ steps.build.outputs.version }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
@@ -71,25 +69,19 @@ jobs:
           cache-dependency-path: web/package-lock.json
       - uses: dtolnay/rust-toolchain@stable
 
-      - name: Test Windows entry points and embedded server
-        run: cargo test --locked -p ash-cli -p ash-desktop -p ash-web --bins --test entrypoint --test embedded_server
+      - name: Test Windows entry points, embedded server and binary replacement
+        run: |
+          cargo test --locked -p ash-cli -p ash-desktop -p ash-web --bins --test entrypoint --test embedded_server
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo test --locked -p ash-update
 
-      - name: Build Windows CLI and desktop
-        id: build
+      - name: Build portable Windows binaries
         env:
           ASH_BUILD_COMMIT: ${{ github.sha }}
+          ASH_BUILD_NUMBER: ${{ github.run_number }}
         run: |
-          # Keep Windows version components within 16 bits. The SHA identifies the build.
-          $run = [int]$env:GITHUB_RUN_NUMBER
-          $version = "1.$([math]::Floor($run / 60000)).$($run % 60000)+$env:GITHUB_SHA"
-          "version=$version" >> $env:GITHUB_OUTPUT
-          $env:TAURI_CONFIG = @{ version = $version } | ConvertTo-Json -Compress
-          $env:TAURI_CONFIG | Set-Content "$env:RUNNER_TEMP/version.json" -Encoding utf8NoBOM
           cargo build --release --locked -p ash-cli -p ash-desktop
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          if ((Get-Item target/release/ash-desktop.exe).VersionInfo.ProductVersion -cne $version) {
-            throw "Unexpected desktop product version"
-          }
           New-Item -ItemType Directory -Path release
           foreach ($app in 'ash', 'ash-desktop') {
             $exe = "target/release/$app.exe"
@@ -97,36 +89,8 @@ jobs:
             if ($LASTEXITCODE -or $version -cne "$app $env:GITHUB_SHA") {
               throw "Unexpected build identity for $app ($version)"
             }
+            Copy-Item -LiteralPath $exe -Destination release
           }
-          Copy-Item -LiteralPath target/release/ash.exe -Destination release/ash-windows-x86_64.exe
-
-      - name: Install Tauri CLI
-        if: github.ref == 'refs/heads/main'
-        run: npm install --prefix "$env:RUNNER_TEMP/tauri" --no-audit --no-fund '@tauri-apps/cli@2.13.1'
-
-      - name: Bundle and sign Windows installer
-        if: github.ref == 'refs/heads/main'
-        working-directory: crates/ash-desktop
-        env:
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ''
-        run: |
-          if (!$env:TAURI_SIGNING_PRIVATE_KEY) { throw 'Missing TAURI_SIGNING_PRIVATE_KEY secret' }
-          & "$env:RUNNER_TEMP/tauri/node_modules/.bin/tauri.cmd" bundle --ci --bundles nsis --config "$env:RUNNER_TEMP/version.json"
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          $installer = Get-Item ../../target/release/bundle/nsis/*-setup.exe
-          Copy-Item -LiteralPath $installer.FullName -Destination ../../release/ash-desktop-setup.exe
-          Copy-Item -LiteralPath "$($installer.FullName).sig" -Destination ../../release/ash-desktop-setup.exe.sig
-
-      - name: Verify installer with the embedded updater key
-        if: github.ref == 'refs/heads/main'
-        env:
-          ASH_DESKTOP_VERSION: ${{ steps.build.outputs.version }}
-        run: cargo test --locked -p ash-desktop verifies_release_installer_and_signed_version -- --ignored
-
-      - name: Test installation, update and removal on a clean Windows runner
-        if: github.ref == 'refs/heads/main'
-        run: ./scripts/test_installer.ps1
 
       - uses: actions/upload-artifact@v7
         with:
@@ -148,10 +112,25 @@ jobs:
           merge-multiple: true
           path: release
 
-      - name: Prepare checksums and update manifests
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '26'
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install manifest signer
+        run: npm install --prefix "$RUNNER_TEMP/tauri" --no-audit --no-fund '@tauri-apps/cli@2.13.1'
+
+      - name: Sign portable release
         env:
-          ASH_DESKTOP_VERSION: ${{ needs.windows.outputs.version }}
-        run: python3 scripts/release_manifest.py release
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ''
+        run: |
+          test -n "$TAURI_SIGNING_PRIVATE_KEY"
+          python3 scripts/release_manifest.py release "$RUNNER_TEMP/tauri/node_modules/.bin/tauri"
+
+      - name: Verify signed manifest and all binaries with the embedded key
+        env:
+          ASH_RELEASE_DIR: ${{ github.workspace }}/release
+        run: cargo test --locked -p ash-update verify_release -- --ignored
 
       - name: Publish main release
         env:
@@ -166,26 +145,9 @@ jobs:
           git tag --force main "$GITHUB_SHA"
           git push --force origin refs/tags/main:refs/tags/main
 
-          cat > "$RUNNER_TEMP/release-notes.md" <<EOF
-          Rolling build from the main branch.
-
-          - Linux x86_64 CLI: ash-linux-x86_64.tar.gz
-          - Windows x64 CLI: ash-windows-x86_64.exe
-          - Windows x64 Desktop installer: ash-desktop-setup.exe (signed in-app updates)
-
-          Verify downloads against SHA256SUMS. Close Windows apps before replacing the executable.
-
-          Commit: https://github.com/$GITHUB_REPOSITORY/commit/$GITHUB_SHA
-          Build: https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID
-          EOF
-
-          if gh release view main --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release edit main --repo "$GITHUB_REPOSITORY" --title 'main' --notes-file "$RUNNER_TEMP/release-notes.md" --latest
-          else
-            gh release create main --repo "$GITHUB_REPOSITORY" --verify-tag --title 'main' --notes-file "$RUNNER_TEMP/release-notes.md" --latest
+          if ! gh release view main >/dev/null 2>&1; then
+            gh release create main --verify-tag --title 'main' --notes-file release/notes.md --draft
           fi
-          cd release
-          build="$GITHUB_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-          gh release upload main "ash-$build-linux-x86_64.tar.gz" "ash-desktop-$build-setup.exe" --repo "$GITHUB_REPOSITORY"
-          gh release upload main ash-linux-x86_64.tar.gz ash-windows-x86_64.exe ash-desktop-setup.exe ash-desktop-setup.exe.sig version.txt SHA256SUMS --repo "$GITHUB_REPOSITORY" --clobber
-          gh release upload main update.json latest.json --repo "$GITHUB_REPOSITORY" --clobber
+          # Publish the signed description last. A cached digest can never accept mismatched bytes.
+          gh release upload main release/ash release/ash.exe release/ash-desktop.exe --clobber
+          gh release edit main --title 'main' --notes-file release/notes.md --draft=false --latest

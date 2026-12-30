@@ -1,14 +1,9 @@
 use anyhow::{Context, Result};
+use ash_update::{Product, Update, Updater, Verified};
 use parking_lot::Mutex;
-use semver::Version;
-use std::{fs, os::windows::fs::MetadataExt, path::Path, time::Duration};
-use tauri::{
-    ipc::Channel,
-    utils::{config::BundleType, platform::bundle_type},
-    Manager, State, WebviewWindow,
-};
+use std::{process::Command, time::Duration};
+use tauri::{ipc::Channel, Manager, State, WebviewWindow};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
-use tauri_plugin_updater::{Update, Updater, UpdaterExt};
 use tokio::sync::{oneshot, Notify};
 
 const FIRST_CHECK: Duration = Duration::from_secs(15);
@@ -72,42 +67,46 @@ pub fn request_update(desktop: State<'_, Desktop>) {
 }
 
 pub struct Pending {
-    update: Update,
-    bytes: Vec<u8>,
+    updater: Updater,
+    binary: Verified,
+    restart: bool,
 }
 
 impl Pending {
     pub fn install(self) -> Result<()> {
-        self.update
-            .install(self.bytes)
-            .context("启动更新安装程序失败")
+        let exe = std::env::current_exe()?;
+        self.updater.install(self.binary)?;
+        if self.restart {
+            Command::new(exe)
+                .args(std::env::args_os().skip(1))
+                .spawn()
+                .context("已更新，请手动重新打开 Ash")?;
+        }
+        Ok(())
     }
 }
 
 pub fn run(desktop: tauri::App, window: WebviewWindow) -> Result<Option<Pending>> {
-    if option_env!("ASH_BUILD_COMMIT").is_none() || !matches!(bundle_type(), Some(BundleType::Nsis))
-    {
-        desktop.run_return(|_, _| {});
-        return Ok(None);
-    }
-
     let (send, mut pending) = oneshot::channel();
     let worker = tauri::async_runtime::spawn(async move {
-        let info = window.app_handle().package_info();
-        // Allow the updater to exit and release its temporary executable.
+        let updater = match Updater::new(Product::Desktop) {
+            Ok(Some(updater)) => updater,
+            Ok(None) => return,
+            Err(error) => {
+                eprintln!("初始化更新失败: {error:#}");
+                return;
+            }
+        };
         tokio::time::sleep(FIRST_CHECK).await;
-        if let Err(error) = cleanup_installers(&std::env::temp_dir(), &info.name, &info.version) {
-            eprintln!("清理更新包失败: {error}");
-        }
         let ui = window.state::<Desktop>();
-        let pending = wait_for_download(&window, &ui).await;
-        if send.send(pending).is_err() {
+        let binary = wait_for_download(&window, &ui, &updater).await;
+        if send.send((updater, binary)).is_err() {
             return;
         }
         ui.show(Status::Ready);
-        let message = "更新已通过验证。重启会停止本机运行中的任务，请先保存工作。也可以在下次正常退出时安装。";
+        let message = "更新已通过验证。重启会停止本机运行中的任务，请先保存工作。也可以在下次正常退出时替换程序。";
         loop {
-            match confirm(&window, message, "立即重启", "退出时安装").await {
+            match confirm(&window, message, "立即重启", "退出时更新").await {
                 Ok(true) => {
                     window.app_handle().exit(RESTART_FOR_UPDATE);
                     return;
@@ -124,12 +123,10 @@ pub fn run(desktop: tauri::App, window: WebviewWindow) -> Result<Option<Pending>
     if exit != 0 && exit != RESTART_FOR_UPDATE {
         anyhow::bail!("桌面窗口异常退出，退出码 {exit}");
     }
-    // A normal close installs a staged update without reopening the window.
-    Ok(pending.try_recv().ok().map(|mut pending| {
-        pending.update = pending
-            .update
-            .restart_after_install(exit == RESTART_FOR_UPDATE);
-        pending
+    Ok(pending.try_recv().ok().map(|(updater, binary)| Pending {
+        updater,
+        binary,
+        restart: exit == RESTART_FOR_UPDATE,
     }))
 }
 
@@ -160,43 +157,10 @@ async fn confirm(window: &WebviewWindow, message: &str, yes: &str, later: &str) 
     Ok(answer.await?)
 }
 
-fn updater<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Result<Updater> {
-    Ok(app
-        .updater_builder()
-        .timeout(Duration::from_secs(15))
-        // run_return already performs Tauri cleanup before Pending::install.
-        .on_before_exit(|| {})
-        .version_comparator(|current, remote| {
-            remote.version.build != current.build && remote.version.cmp_precedence(&current).is_gt()
-        })
-        .build()?)
-}
-
-fn valid_commit(sha: &str) -> bool {
-    sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
-async fn available_update(window: &WebviewWindow) -> Result<Option<(Update, String)>> {
-    let Some(update) = updater(window.app_handle())?.check().await? else {
-        return Ok(None);
-    };
-    anyhow::ensure!(
-        update.download_url.scheme() == "https",
-        "更新包必须使用 HTTPS"
-    );
-    let (_, sha) = update
-        .version
-        .split_once('+')
-        .context("更新清单缺少提交 SHA")?;
-    anyhow::ensure!(valid_commit(sha), "无效的更新提交 SHA");
-    let short = sha[..8].to_owned();
-    Ok(Some((update, short)))
-}
-
-async fn wait_for_download(window: &WebviewWindow, ui: &Desktop) -> Pending {
+async fn wait_for_download(window: &WebviewWindow, ui: &Desktop, updater: &Updater) -> Verified {
     let mut available = None;
     loop {
-        match available_update(window).await {
+        match updater.check().await {
             Ok(next) => {
                 available = next;
                 ui.show(if available.is_some() {
@@ -207,7 +171,7 @@ async fn wait_for_download(window: &WebviewWindow, ui: &Desktop) -> Pending {
             }
             Err(error) => eprintln!("后台检查更新失败: {error:#}"),
         }
-        let Some((update, sha)) = &available else {
+        let Some(update) = &available else {
             tokio::time::sleep(CHECK_INTERVAL).await;
             continue;
         };
@@ -215,9 +179,12 @@ async fn wait_for_download(window: &WebviewWindow, ui: &Desktop) -> Pending {
             .await
             .is_ok()
         {
-            let message = format!("发现新构建 {sha}。下载并验证后，可以选择立即重启或退出时安装。");
+            let message = format!(
+                "发现新构建 {}。下载并验证后，可以立即重启或退出时更新。",
+                update.short_commit()
+            );
             match confirm(window, &message, "下载更新", "稍后").await {
-                Ok(true) => match download(update.clone(), ui).await {
+                Ok(true) => match download(update, ui).await {
                     Ok(pending) => return pending,
                     Err(error) => {
                         ui.show(Status::Available);
@@ -231,29 +198,22 @@ async fn wait_for_download(window: &WebviewWindow, ui: &Desktop) -> Pending {
     }
 }
 
-async fn download(mut update: Update, ui: &Desktop) -> Result<Pending> {
+async fn download(update: &Update<'_>, ui: &Desktop) -> Result<Verified> {
     ui.show(Status::Downloading("下载中…".into()));
-    update.timeout = Some(Duration::from_secs(180));
-    let mut received = 0u64;
     let mut last = None;
-    let bytes = update
-        .download(
-            |len, total| {
-                received += len as u64;
-                let progress = download_progress(received, total);
-                if last != Some(progress) {
-                    let label = match progress {
-                        Progress::Percent(n) => format!("下载 {n}%"),
-                        Progress::Mib(n) => format!("{n} MiB"),
-                    };
-                    ui.show(Status::Downloading(label));
-                    last = Some(progress);
-                }
-            },
-            || ui.show(Status::Downloading("验证中…".into())),
-        )
-        .await?;
-    Ok(Pending { update, bytes })
+    update
+        .download(|received, total| {
+            let progress = download_progress(received, total);
+            if last != Some(progress) {
+                let label = match progress {
+                    Progress::Percent(n) => format!("下载 {n}%"),
+                    Progress::Mib(n) => format!("{n} MiB"),
+                };
+                ui.show(Status::Downloading(label));
+                last = Some(progress);
+            }
+        })
+        .await
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -269,51 +229,9 @@ fn download_progress(received: u64, total: Option<u64>) -> Progress {
     }
 }
 
-// Tauri leaves the running NSIS executable in a per-update temporary directory.
-// Remove only the expected file, never a directory tree or a newer installer.
-fn cleanup_installers(root: &Path, name: &str, current: &Version) -> std::io::Result<()> {
-    let prefix = format!("{name}-");
-    for entry in fs::read_dir(root)? {
-        let entry = entry?;
-        let filename = entry.file_name();
-        let Some((version, suffix)) = filename
-            .to_str()
-            .and_then(|n| n.strip_prefix(&prefix))
-            .and_then(|n| n.split_once("-updater-"))
-        else {
-            continue;
-        };
-        let Ok(version) = Version::parse(version) else {
-            continue;
-        };
-        if suffix.is_empty() || version > *current || !valid_commit(version.build.as_str()) {
-            continue;
-        }
-        let metadata = entry.metadata()?;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-        if !metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            continue;
-        }
-        let path = entry
-            .path()
-            .join(format!("{prefix}{version}-installer.exe"));
-        if path.is_file() {
-            fs::remove_file(path)?;
-            if let Err(error) = fs::remove_dir(entry.path()) {
-                if error.kind() != std::io::ErrorKind::DirectoryNotEmpty {
-                    return Err(error);
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
-    use std::{fs, path::PathBuf};
 
     #[test]
     fn reports_percentage_or_bytes_when_size_is_unknown() {
@@ -321,86 +239,5 @@ mod tests {
         assert_eq!(download_progress(101, Some(100)), Progress::Percent(100));
         assert_eq!(download_progress(2 << 20, None), Progress::Mib(2));
         assert_eq!(download_progress(1 << 20, Some(0)), Progress::Mib(1));
-    }
-
-    #[test]
-    fn cleanup_removes_only_installed_updates_and_preserves_other_files() {
-        let root = tempfile::tempdir().unwrap();
-        let stage = |name: &str, patch: u32| {
-            let id = format!("{name}-1.0.{patch}+{}", "b".repeat(40));
-            let dir = root.path().join(format!("{id}-updater-abc123"));
-            fs::create_dir(&dir).unwrap();
-            let installer = dir.join(format!("{id}-installer.exe"));
-            fs::write(&installer, b"fixture").unwrap();
-            installer
-        };
-        let old = stage("Ash Desktop", 1);
-        let installed = stage("Ash Desktop", 2);
-        let future = stage("Ash Desktop", 3);
-        let other = stage("Other", 1);
-        let unrelated = old.with_file_name("keep.txt");
-        fs::write(&unrelated, b"keep").unwrap();
-        let current = format!("1.0.2+{}", "b".repeat(40)).parse().unwrap();
-        cleanup_installers(root.path(), "Ash Desktop", &current).unwrap();
-        assert!(!old.exists());
-        assert!(!installed.parent().unwrap().exists());
-        assert!(future.exists() && other.exists() && unrelated.exists());
-    }
-
-    fn test_updater() -> Updater {
-        let mut context = tauri::generate_context!();
-        context.package_info_mut().version = "0.1.0+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-            .parse()
-            .unwrap();
-        let app = tauri::test::mock_builder()
-            .plugin(tauri_plugin_updater::Builder::new().build())
-            .build(context)
-            .unwrap();
-        updater(app.handle()).unwrap()
-    }
-
-    fn manifest(version: &str, signature: &str) -> serde_json::Value {
-        json!({
-            "version": version,
-            "platforms": {"windows-x86_64": {
-                "url": "https://example.org/ash-setup.exe", "signature": signature
-            }}
-        })
-    }
-
-    #[test]
-    fn only_offers_newer_builds_of_a_different_commit() {
-        let updater = test_updater();
-        let offered = |version| {
-            updater
-                .restore_update(manifest(version, ""))
-                .unwrap()
-                .is_some()
-        };
-        assert!(!offered("0.0.9+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"));
-        assert!(!offered("0.1.0+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"));
-        assert!(!offered("0.1.1+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
-        assert!(offered("0.1.1+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"));
-    }
-
-    #[test]
-    #[ignore = "requires the signed release installer"]
-    fn verifies_release_installer_and_signed_version() {
-        let release = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../release");
-        let mut bytes = fs::read(release.join("ash-desktop-setup.exe")).unwrap();
-        let signature = fs::read_to_string(release.join("ash-desktop-setup.exe.sig")).unwrap();
-        let version = std::env::var("ASH_DESKTOP_VERSION").unwrap();
-        let updater = test_updater();
-        let restore = |v| {
-            updater
-                .restore_update(manifest(v, signature.trim()))
-                .unwrap()
-                .unwrap()
-        };
-        let update = restore(&version);
-        update.verify(&bytes).unwrap();
-        assert!(restore("99.0.0+forged").verify(&bytes).is_err());
-        bytes[0] ^= 1;
-        assert!(update.verify(&bytes).is_err());
     }
 }

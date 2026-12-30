@@ -7,7 +7,7 @@ use tracing_subscriber::EnvFilter;
 #[derive(Parser)]
 #[command(name = "ash", about = "AI coding agent", version = option_env!("ASH_BUILD_COMMIT").unwrap_or("dev"))]
 struct Cli {
-    /// Check and install the newest Linux build, then exit
+    /// Check for a new binary and update this executable, then exit
     #[arg(long, global = true)]
     update: bool,
 
@@ -93,8 +93,10 @@ fn main() -> anyhow::Result<()> {
         error.exit();
     }
     if cli.update {
-        update(cli.yes)?;
-        return Ok(());
+        return tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(update(cli.yes));
     }
     let Some(command) = cli.command else {
         Cli::command().print_help()?;
@@ -114,20 +116,34 @@ fn main() -> anyhow::Result<()> {
         .block_on(modes::run(command, config, cli.tool_mode))
 }
 
-#[cfg(target_os = "linux")]
-fn update(yes: bool) -> anyhow::Result<()> {
-    let config = cli_updater::Config::new(
-        "ash",
-        option_env!("ASH_BUILD_COMMIT"),
-        "https://github.com/xxingwd/ash/releases/download/main/update.json",
-    );
-    cli_updater::Updater::new(config)?.update_with_prompt(yes)?;
-    Ok(())
-}
+async fn update(yes: bool) -> anyhow::Result<()> {
+    use std::io::{self, IsTerminal, Write};
 
-#[cfg(not(target_os = "linux"))]
-fn update(_: bool) -> anyhow::Result<()> {
-    anyhow::bail!("Self-update supports Linux only. Download the latest build at https://github.com/xxingwd/ash/releases/tag/main")
+    let updater = ash_update::Updater::new(ash_update::Product::Cli)?
+        .ok_or_else(|| anyhow::anyhow!("本地开发构建不支持自更新"))?;
+    let Some(update) = updater.check().await? else {
+        println!("当前已是最新构建");
+        return Ok(());
+    };
+    let commit = update.short_commit().to_owned();
+    if !yes {
+        anyhow::ensure!(
+            io::stdin().is_terminal(),
+            "发现新构建 {commit}，非交互更新请使用 --update --yes"
+        );
+        print!("更新到 {commit}？[y/N] ");
+        io::stdout().flush()?;
+        let mut answer = String::new();
+        io::stdin().read_line(&mut answer)?;
+        if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+            return Ok(());
+        }
+    }
+    println!("正在下载并验证 {commit}…");
+    let binary = update.download(|_, _| {}).await?;
+    updater.install(binary)?;
+    println!("已更新到 {commit}，下次启动生效");
+    Ok(())
 }
 
 const fn run_with_logs(command: &Command) -> bool {

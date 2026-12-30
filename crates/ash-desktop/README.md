@@ -8,26 +8,24 @@ Ash Desktop 在 Windows 上用 Tauri 和 WebView2 打开 Ash Web 界面。桌面
 
 ## 下载和更新
 
-从 [main Release](https://github.com/xxingwd/ash/releases/tag/main) 下载并按 [Windows 校验步骤](../../README.md#windows) 验证文件。
+从 [main Release](https://github.com/xxingwd/ash/releases/tag/main) 下载 `ash-desktop.exe`，放到可写目录，按 [Windows 校验步骤](../../README.md#windows) 验证后双击运行。需要 Windows x64 和 WebView2 Runtime。程序不创建安装记录或快捷方式。默认数据仍在 `~/.ash`，WebView2 缓存由系统管理。
 
-Windows 桌面端只发布 `ash-desktop-setup.exe`。默认安装在当前用户的 `%LOCALAPPDATA%\Ash Desktop`，创建开始菜单入口，桌面快捷方式可选且默认不勾选。缺少 WebView2 时，安装器会下载微软的运行时。免安装可用 Windows CLI 运行 `ash web --host 127.0.0.1`。
+从旧安装版迁移时，先关闭旧窗口，将新 EXE 放在旧安装目录之外。原安装版可在 Windows 设置中卸载，保留 `~/.ash`。旧版更新器不能直接切换到单文件版。
 
-启动 15 秒后在后台检查更新，此后每 4 小时检查一次。有新构建时，侧栏「设置」右侧才会显示「更新」。点击并确认后，按钮显示下载进度，Tauri 验证安装包和版本签名。验证通过后可选择以下操作。
+发布构建启动 15 秒后在后台检查更新，此后每 4 小时检查一次。只有发现新构建才在「设置」右侧显示「更新」。点击并确认下载后，按钮显示进度。验证通过后可选择以下操作。
 
-- **立即重启** 会关闭本地服务并释放数据目录锁，安装后重新打开窗口。
-- **退出时安装** 会继续当前会话，下次正常关闭窗口时安装且不重启。也可提前点击「重启更新」。下载完成前退出会取消下载。
+- **立即重启** 关闭本地服务，释放数据目录锁，替换当前 EXE，按原启动参数重新打开窗口。
+- **退出时更新** 保留当前会话，下次正常关闭窗口时替换 EXE。也可提前点击「重启更新」。下载完成前退出会取消下载。
 
-`--connect` 只更新本机窗口，远端服务独立维护。正常卸载清理程序、快捷方式、安装记录和 WebView2 缓存，可另外勾选清除 WebView2 配置。升级和卸载都保留 `~/.ash` 中的配置、数据库和会话。新版本启动后清理已安装版本的临时更新包。
-
-开发构建可直接运行 EXE，不启用自动更新。在 PowerShell 中用 `./ash-desktop.exe --version | Out-String` 读取构建标识，可与 Release 的 `version.txt` 比对。
+`--connect` 只更新本机窗口，远端服务独立维护。没有写权限时可手动下载到其他目录。
 
 ## 发布签名
 
-首次发布前，在 GitHub 仓库的 Actions Secrets 中设置 `TAURI_SIGNING_PRIVATE_KEY`，内容为与 `tauri.conf.json` 中公钥配对的 Tauri 私钥文件全文。当前流程使用无口令密钥。请离线备份私钥，禁止提交到 Git。丢失私钥后，已安装的客户端无法信任新密钥签发的更新。
+GitHub Actions Secret `TAURI_SIGNING_PRIVATE_KEY` 保存与 [更新公钥](../ash-update/public.key) 配对的 Tauri 私钥文件全文。请离线备份私钥，禁止提交到 Git。签名用于应用内更新校验，不提供 Windows Authenticode 发布者认证。
 
-工作流按 `main` 提交构建，自动把运行序号编码为 Tauri 所需的递增版本，将完整提交 SHA 写入版本元数据。仅当序号更高且提交不同才提示更新，无需手动维护版本号。保持 `Release main` 工作流的运行序号连续。签名只用于 Tauri 更新校验，不提供 Windows Authenticode 发布者认证。
+工作流对提交 SHA、构建序号和三个文件的 SHA-256 共同签名。CI 使用客户端内置公钥验签，上传三个二进制，最后写入包含签名清单的 Release 说明。请保留说明末尾的 HTML 注释和 `Release main` 工作流运行序号的连续性。
 
-CI 用内置公钥验签，通过后先上传带提交和构建编号的安装包，最后发布 `latest.json`。缺少密钥或验签失败会阻止发布。
+CLI 和桌面端通过 GitHub API 获取清单，验签后从固定的官方 Release 地址下载对应程序。摘要匹配后才写入同目录的临时文件。Linux 保留执行权限并原子替换。Windows 先移开正在运行的文件，替换失败时尝试还原，成功后通过临时进程清理旧文件。
 
 ## 本机使用
 

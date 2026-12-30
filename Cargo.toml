@@ -13,6 +13,7 @@ members = [
     "crates/ash-worktree",
     "crates/ash-web",
     "crates/ash-desktop",
+    "crates/ash-update",
 ]
 
 [workspace.package]
@@ -32,6 +33,7 @@ ash-tools = { path = "crates/ash-tools" }
 ash-code-mode = { path = "crates/ash-code-mode" }
 ash-agent = { path = "crates/ash-agent" }
 ash-web = { path = "crates/ash-web" }
+ash-update = { path = "crates/ash-update" }
 
 # Async
 tokio = { version = "1.53.1", features = ["full"] }
@@ -51,7 +53,6 @@ serde_json = "1.0.151"
 serde_yaml = { package = "serde_yaml_ng", version = "0.10.0" }
 
 # CLI
-cli-updater = { git = "https://github.com/xxingwd/cli-updater", rev = "5f01181a3c8a3bfffd419d63fca7725683acbf7d" }
 clap = { version = "4.6.4", features = ["derive"] }
 similar = "2.7.0"
 
