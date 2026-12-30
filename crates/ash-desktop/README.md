@@ -2,6 +2,12 @@
 
 Ash Desktop 在 Windows 上用 Tauri 和 WebView2 打开 Ash Web 界面。桌面窗口与浏览器通过同源 HTTP 和 WebSocket 共用同一个服务、项目、会话和运行中的任务。构建需要 Rust、Visual Studio C++ 生成工具、Node.js 和 npm。安装 WebView2 Runtime 后可直接运行编译好的 `ash-desktop.exe`。
 
+## 下载和更新
+
+可从 [main Release](https://github.com/xxingwd/ash/releases/tag/main) 下载 `ash-desktop-windows-x86_64.exe`。
+按 [Windows 校验步骤](../../README.md#windows) 验证下载，关闭旧版窗口，将新程序改名为 `ash-desktop.exe` 并替换旧文件。无需更改数据目录。
+在 PowerShell 中运行 `.\ash-desktop.exe --version`，将构建提交与 Release 的 `version.txt` 比较即可检查版本。
+
 ## 本机使用
 
 在仓库根目录运行以下命令。桌面窗口会自动打开，也可以在浏览器访问 `http://127.0.0.1:8787/`。

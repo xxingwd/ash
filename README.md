@@ -82,34 +82,51 @@ Web 文件预览和下载使用同一个安全打开入口：预览保留 2 MiB 
 ## 下载与发布
 
 [`main` Release](https://github.com/xxingwd/ash/releases/tag/main) 跟随 `main` 分支滚动更新。
-推送分支或在 Actions 中手动运行 `Release main` 后，CI 完成检查和构建，再将
-`refs/tags/main` 移到构建的 commit，并创建或更新同一个 Release，无需手动打 tag。
+推送到 GitHub 的 `main` 会触发 `Release main`。前端检查、Linux 构建和 Windows 构建并行，
+全部通过且提交仍是分支最新提交时才更新同名 tag 和 Release。
+在其他分支手动运行工作流只生成 Actions 构建产物，可先下载试用。
 
-目前提供 Linux x86_64 静态 musl 二进制，Web 界面随二进制内嵌：
+| 平台 | 下载 | 更新方式 |
+| --- | --- | --- |
+| Linux x86_64 | [静态 CLI](https://github.com/xxingwd/ash/releases/download/main/ash-linux-x86_64.tar.gz) | `ash --update` |
+| Windows x64 | [CLI](https://github.com/xxingwd/ash/releases/download/main/ash-windows-x86_64.exe) | 退出后替换 `ash.exe` |
+| Windows x64 | [桌面便携版](https://github.com/xxingwd/ash/releases/download/main/ash-desktop-windows-x86_64.exe) | 退出后替换 `ash-desktop.exe`，需要 WebView2 Runtime |
+
+三种程序都内嵌 Web 界面。`--version` 显示构建标识，发布版本可与
+[version.txt](https://github.com/xxingwd/ash/releases/download/main/version.txt) 的完整提交 SHA 比较。
+本地开发构建显示 `dev`。[SHA256SUMS](https://github.com/xxingwd/ash/releases/download/main/SHA256SUMS)
+记录上述三个文件和 `version.txt` 的 SHA-256。
+
+### Linux
 
 ```bash
-curl -fL https://github.com/xxingwd/ash/releases/download/main/ash-linux-x86_64.tar.gz -o ash-linux-x86_64.tar.gz
-curl -fL https://github.com/xxingwd/ash/releases/download/main/version.txt -o version.txt
-curl -fL https://github.com/xxingwd/ash/releases/download/main/SHA256SUMS -o SHA256SUMS
-sha256sum -c SHA256SUMS
-tar -xzf ash-linux-x86_64.tar.gz
-install -Dm755 ash "$HOME/.cargo/bin/ash"
+base=https://github.com/xxingwd/ash/releases/download/main
+curl -fLO "$base/ash-linux-x86_64.tar.gz"
+curl -fLO "$base/SHA256SUMS"
+grep '  ash-linux-x86_64\.tar\.gz$' SHA256SUMS | sha256sum -c - &&
+  tar -xzf ash-linux-x86_64.tar.gz &&
+  install -Dm755 ash "$HOME/.cargo/bin/ash"
 ```
 
-`version.txt` 是此次构建的完整 commit SHA，可通过固定地址查询最新发布的版本：
+`ash --update` 检查并询问是否安装，非交互安装使用 `ash --update --yes`。更新完成后重启程序。
+CI 先上传按提交和构建编号命名的归档，最后发布 `update.json`。更新器按目标平台选择归档并校验 SHA-256。
+分支和 tag 同名，操作 Git 时请明确使用 `refs/heads/main` 或 `refs/tags/main`。仓库需允许工作流更新该 tag 和 Release。
 
-```bash
-curl -fsSL https://github.com/xxingwd/ash/releases/download/main/version.txt
+### Windows
+
+下载到单独的目录，在 PowerShell 中校验后再替换旧程序。以下以桌面端为例，CLI 将文件名改为 `ash-windows-x86_64.exe`。
+
+```powershell
+$base = 'https://github.com/xxingwd/ash/releases/download/main'
+$file = 'ash-desktop-windows-x86_64.exe'
+Invoke-WebRequest "$base/$file" -OutFile $file
+Invoke-WebRequest "$base/SHA256SUMS" -OutFile SHA256SUMS
+$hash = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash
+if ((Get-Content -LiteralPath SHA256SUMS) -notcontains "$hash  $file") { throw 'SHA-256 mismatch' }
 ```
 
-分支和 tag 都叫 `main`；手动操作 Git 时使用 `refs/heads/main` 或 `refs/tags/main`
-明确引用。仓库的 Release 必须允许修改，关联 tag 的规则也需允许 CI 更新该 tag。
-
-`ash --help`、`ash --version` 无需模型配置。`--version` 显示包版本和构建 commit，本地开发构建显示 `dev`。
-`ash --update` 强制检查并询问安装；非交互安装使用 `ash --update --yes`，更新参数不能与 `run`、`web` 混用。
-更新成功后退出，重新启动运行新版本。初期只保留显式更新入口。
-自动更新使用 `update.json` 的完整 commit、target 和 SHA-256，清单引用带 commit 的产物；普通开发构建不自动检查。
-当前更新库固定依赖 Git commit，未来发布到 crates.io 后可以切换为版本依赖。
+Windows 便携版不自动安装更新。替换程序时保留原数据目录，升级前请查看[迁移说明](MIGRATING.md)。
+使用 `--connect` 时，远端服务单独更新。
 
 ## 模型与扩展配置
 

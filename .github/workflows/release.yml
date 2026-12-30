@@ -6,29 +6,21 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
-  group: release-main
+  group: release-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
   frontend:
-    if: github.ref == 'refs/heads/main'
     uses: ./.github/workflows/frontend.yml
-    permissions:
-      contents: read
 
-  release:
-    needs: frontend
-    if: github.ref == 'refs/heads/main'
+  linux:
     runs-on: ubuntu-24.04
-    env:
-      CARGO_TERM_COLOR: always
-      RELEASE_DIR: ${{ github.workspace }}/release
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
-
       - uses: actions/setup-node@v7
         with:
           node-version: '26'
@@ -49,31 +41,75 @@ jobs:
           cargo test --workspace --locked --features ash-app/crash-test-fixture
           cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      - name: Build and package
+      - name: Build static Linux CLI
         env:
-          CLI_BUILD_COMMIT: ${{ github.sha }}
+          ASH_BUILD_COMMIT: ${{ github.sha }}
         run: |
           bash scripts/release.sh
-          mkdir -p "$RELEASE_DIR"
-          tar -czf "$RELEASE_DIR/ash-linux-x86_64.tar.gz" -C target/x86_64-unknown-linux-musl/release ash
-          cp "$RELEASE_DIR/ash-linux-x86_64.tar.gz" "$RELEASE_DIR/ash-$GITHUB_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-linux-x86_64.tar.gz"
-          cd "$RELEASE_DIR"
-          printf '%s\n' "$GITHUB_SHA" > version.txt
-          sha256sum ash-linux-x86_64.tar.gz version.txt > SHA256SUMS
-          python3 - <<'PY'
-          import hashlib, json, os
-          from pathlib import Path
-          commit = os.environ['GITHUB_SHA']
-          build = f"{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}"
-          name = f'ash-{commit}-{build}-linux-x86_64.tar.gz'
-          manifest = {
-              'schema': 1, 'app': 'ash', 'channel': 'main', 'commit': commit,
-              'assets': [{'target': 'x86_64-unknown-linux-musl',
-                          'url': f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/releases/download/main/{name}",
-                          'sha256': hashlib.file_digest(Path(name).open('rb'), 'sha256').hexdigest()}],
+          cd target/x86_64-unknown-linux-musl/release
+          ./ash --version | grep -F "$GITHUB_SHA"
+          tar -czf ash-linux-x86_64.tar.gz ash
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ash-linux
+          path: target/x86_64-unknown-linux-musl/release/ash-linux-x86_64.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '26'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Test Windows entry points and embedded server
+        run: cargo test --locked -p ash-cli -p ash-desktop -p ash-web --bins --test entrypoint --test embedded_server
+
+      - name: Build Windows CLI and portable desktop
+        env:
+          ASH_BUILD_COMMIT: ${{ github.sha }}
+        run: |
+          cargo build --release --locked -p ash-cli -p ash-desktop
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Path release
+          foreach ($app in 'ash', 'ash-desktop') {
+            $exe = "target/release/$app.exe"
+            $version = & $exe --version
+            if ($LASTEXITCODE -or $version -notlike "*$env:GITHUB_SHA*") {
+              throw "Unexpected build identity for $app ($version)"
+            }
+            Copy-Item -LiteralPath $exe -Destination "release/$app-windows-x86_64.exe"
           }
-          Path('update.json').write_text(json.dumps(manifest, indent=2) + '\n')
-          PY
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ash-windows
+          path: release/*.exe
+          if-no-files-found: error
+
+  publish:
+    needs: [frontend, linux, windows]
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: ash-*
+          merge-multiple: true
+          path: release
+
+      - name: Prepare checksums and Linux update manifest
+        run: python3 scripts/release_manifest.py release
 
       - name: Publish main release
         env:
@@ -91,6 +127,12 @@ jobs:
           cat > "$RUNNER_TEMP/release-notes.md" <<EOF
           Rolling build from the main branch.
 
+          - Linux x86_64 CLI: ash-linux-x86_64.tar.gz
+          - Windows x64 CLI: ash-windows-x86_64.exe
+          - Windows x64 Desktop: ash-desktop-windows-x86_64.exe (requires WebView2)
+
+          Verify downloads against SHA256SUMS. Close Windows apps before replacing the executable.
+
           Commit: https://github.com/$GITHUB_REPOSITORY/commit/$GITHUB_SHA
           Build: https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID
           EOF
@@ -100,6 +142,7 @@ jobs:
           else
             gh release create main --repo "$GITHUB_REPOSITORY" --verify-tag --title 'main' --notes-file "$RUNNER_TEMP/release-notes.md" --latest
           fi
-          gh release upload main "$RELEASE_DIR/ash-$GITHUB_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-linux-x86_64.tar.gz" --repo "$GITHUB_REPOSITORY"
-          gh release upload main "$RELEASE_DIR/ash-linux-x86_64.tar.gz" "$RELEASE_DIR/version.txt" "$RELEASE_DIR/SHA256SUMS" --repo "$GITHUB_REPOSITORY" --clobber
-          gh release upload main "$RELEASE_DIR/update.json" --repo "$GITHUB_REPOSITORY" --clobber
+          cd release
+          gh release upload main "ash-$GITHUB_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-linux-x86_64.tar.gz" --repo "$GITHUB_REPOSITORY"
+          gh release upload main ash-linux-x86_64.tar.gz ash-windows-x86_64.exe ash-desktop-windows-x86_64.exe version.txt SHA256SUMS --repo "$GITHUB_REPOSITORY" --clobber
+          gh release upload main update.json --repo "$GITHUB_REPOSITORY" --clobber

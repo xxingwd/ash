@@ -8,7 +8,6 @@ name = "ash"
 path = "src/main.rs"
 
 [dependencies]
-cli-updater.workspace = true
 ash-app.workspace = true
 ash-core = { workspace = true }
 ash-web = { workspace = true }
@@ -16,6 +15,9 @@ tokio = { workspace = true }
 clap = { workspace = true }
 tracing-subscriber = { workspace = true }
 anyhow = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+cli-updater.workspace = true
 
 [dev-dependencies]
 tokio-tungstenite = "0.29"

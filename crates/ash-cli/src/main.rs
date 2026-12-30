@@ -2,13 +2,12 @@ mod modes;
 mod session;
 
 use clap::{CommandFactory, Parser, Subcommand};
-use cli_updater::{Config, Updater};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser)]
 #[command(name = "ash", about = "AI coding agent", version = env!("CLI_BUILD_VERSION"))]
 struct Cli {
-    /// Check and install the newest published build, then exit
+    /// Check and install the newest Linux build, then exit
     #[arg(long, global = true)]
     update: bool,
 
@@ -94,7 +93,7 @@ fn main() -> anyhow::Result<()> {
         error.exit();
     }
     if cli.update {
-        updater()?.update_with_prompt(cli.yes)?;
+        update(cli.yes)?;
         return Ok(());
     }
     let Some(command) = cli.command else {
@@ -115,14 +114,20 @@ fn main() -> anyhow::Result<()> {
         .block_on(modes::run(command, config, cli.tool_mode))
 }
 
-fn updater() -> Result<Updater, cli_updater::Error> {
-    let mut config = Config::new(
+#[cfg(target_os = "linux")]
+fn update(yes: bool) -> anyhow::Result<()> {
+    let config = cli_updater::Config::new(
         "ash",
-        Some(env!("CLI_BUILD_COMMIT")),
+        option_env!("ASH_BUILD_COMMIT"),
         "https://github.com/xxingwd/ash/releases/download/main/update.json",
     );
-    config.target = env!("CLI_BUILD_TARGET").into();
-    Updater::new(config)
+    cli_updater::Updater::new(config)?.update_with_prompt(yes)?;
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn update(_: bool) -> anyhow::Result<()> {
+    anyhow::bail!("Self-update supports Linux only. Download the latest build at https://github.com/xxingwd/ash/releases/tag/main")
 }
 
 const fn run_with_logs(command: &Command) -> bool {

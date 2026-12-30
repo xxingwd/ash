@@ -8,7 +8,7 @@ use tokio::runtime::Runtime;
 use tokio_util::sync::CancellationToken;
 
 #[derive(Parser)]
-#[command(version, about = "Ash Desktop")]
+#[command(version, long_version = option_env!("ASH_BUILD_COMMIT").unwrap_or("dev"), about = "Ash Desktop")]
 struct Args {
     /// Directory for configuration and SQLite data (default: ~/.ash)
     #[arg(long, conflicts_with = "connect")]
