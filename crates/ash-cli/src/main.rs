@@ -5,7 +5,7 @@ use clap::{CommandFactory, Parser, Subcommand};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser)]
-#[command(name = "ash", about = "AI coding agent", version = env!("CLI_BUILD_VERSION"))]
+#[command(name = "ash", about = "AI coding agent", version = option_env!("ASH_BUILD_COMMIT").unwrap_or("dev"))]
 struct Cli {
     /// Check and install the newest Linux build, then exit
     #[arg(long, global = true)]

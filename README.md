@@ -92,9 +92,10 @@ Web 文件预览和下载使用同一个安全打开入口：预览保留 2 MiB 
 | Windows x64 | [CLI](https://github.com/xxingwd/ash/releases/download/main/ash-windows-x86_64.exe) | 退出后替换 `ash.exe` |
 | Windows x64 | [桌面便携版](https://github.com/xxingwd/ash/releases/download/main/ash-desktop-windows-x86_64.exe) | 退出后替换 `ash-desktop.exe`，需要 WebView2 Runtime |
 
-三种程序都内嵌 Web 界面。`--version` 显示构建标识，发布版本可与
-[version.txt](https://github.com/xxingwd/ash/releases/download/main/version.txt) 的完整提交 SHA 比较。
-本地开发构建显示 `dev`。[SHA256SUMS](https://github.com/xxingwd/ash/releases/download/main/SHA256SUMS)
+三种程序都内嵌 Web 界面。发布构建只用 `main` 的完整提交 SHA 标识，无需递增版本号。
+`-V` 和 `--version` 都输出程序名和提交 SHA，可与
+[version.txt](https://github.com/xxingwd/ash/releases/download/main/version.txt) 比较。
+未设置 `ASH_BUILD_COMMIT` 的本地构建显示 `dev`。[SHA256SUMS](https://github.com/xxingwd/ash/releases/download/main/SHA256SUMS)
 记录上述三个文件和 `version.txt` 的 SHA-256。
 
 ### Linux

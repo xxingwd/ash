@@ -47,7 +47,7 @@ jobs:
         run: |
           bash scripts/release.sh
           cd target/x86_64-unknown-linux-musl/release
-          ./ash --version | grep -F "$GITHUB_SHA"
+          ./ash --version | grep -Fx "ash $GITHUB_SHA"
           tar -czf ash-linux-x86_64.tar.gz ash
 
       - uses: actions/upload-artifact@v7
@@ -82,7 +82,7 @@ jobs:
           foreach ($app in 'ash', 'ash-desktop') {
             $exe = "target/release/$app.exe"
             $version = & $exe --version
-            if ($LASTEXITCODE -or $version -notlike "*$env:GITHUB_SHA*") {
+            if ($LASTEXITCODE -or $version -cne "$app $env:GITHUB_SHA") {
               throw "Unexpected build identity for $app ($version)"
             }
             Copy-Item -LiteralPath $exe -Destination "release/$app-windows-x86_64.exe"
