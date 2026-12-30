@@ -1,14 +1,14 @@
 use anyhow::{Context, Result};
-use ash_update::{Product, Update, Updater, Verified};
+use ash_update::{Pending, Product, Update, Updater};
 use parking_lot::Mutex;
+use rfd::{AsyncMessageDialog, MessageButtons, MessageDialogResult, MessageLevel};
 use std::{process::Command, time::Duration};
 use tauri::{ipc::Channel, Manager, State, WebviewWindow};
-use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
-use tokio::sync::{oneshot, Notify};
+use tokio::{sync::Notify, time};
+use tokio_util::sync::CancellationToken;
 
 const FIRST_CHECK: Duration = Duration::from_secs(15);
 const CHECK_INTERVAL: Duration = Duration::from_secs(4 * 60 * 60);
-const RESTART_FOR_UPDATE: i32 = 42;
 
 #[derive(Clone, Default, serde::Serialize)]
 #[serde(tag = "phase", content = "label", rename_all = "lowercase")]
@@ -35,12 +35,12 @@ pub struct Desktop {
 impl Desktop {
     fn show(&self, status: Status) {
         let mut sidebar = self.sidebar.lock();
-        sidebar.status = status;
         if let Some(channel) = &sidebar.channel {
-            if let Err(error) = channel.send(sidebar.status.clone()) {
+            if let Err(error) = channel.send(status.clone()) {
                 eprintln!("显示更新状态失败: {error}");
             }
         }
+        sidebar.status = status;
     }
 }
 
@@ -66,16 +66,15 @@ pub fn request_update(desktop: State<'_, Desktop>) {
     }
 }
 
-pub struct Pending {
-    updater: Updater,
-    binary: Verified,
+pub struct OnExit {
+    update: Pending,
     restart: bool,
 }
 
-impl Pending {
+impl OnExit {
     pub fn install(self) -> Result<()> {
         let exe = std::env::current_exe()?;
-        self.updater.install(self.binary)?;
+        self.update.install()?;
         if self.restart {
             Command::new(exe)
                 .args(std::env::args_os().skip(1))
@@ -86,119 +85,102 @@ impl Pending {
     }
 }
 
-pub fn run(desktop: tauri::App, window: WebviewWindow) -> Result<Option<Pending>> {
-    let (send, mut pending) = oneshot::channel();
-    let worker = tauri::async_runtime::spawn(async move {
-        let updater = match Updater::new(Product::Desktop) {
-            Ok(Some(updater)) => updater,
-            Ok(None) => return,
-            Err(error) => {
-                eprintln!("初始化更新失败: {error:#}");
-                return;
-            }
-        };
-        tokio::time::sleep(FIRST_CHECK).await;
-        let ui = window.state::<Desktop>();
-        let binary = wait_for_download(&window, &ui, &updater).await;
-        if send.send((updater, binary)).is_err() {
-            return;
-        }
-        ui.show(Status::Ready);
-        let message = "更新已通过验证。重启会停止本机运行中的任务，请先保存工作。也可以在下次正常退出时替换程序。";
-        loop {
-            match confirm(&window, message, "立即重启", "退出时更新").await {
-                Ok(true) => {
-                    window.app_handle().exit(RESTART_FOR_UPDATE);
-                    return;
-                }
-                Ok(false) => {}
-                Err(error) => show_error(&window, error),
-            }
-            ui.click.notified().await;
-        }
-    });
-
+pub fn run(desktop: tauri::App, window: WebviewWindow) -> Result<Option<OnExit>> {
+    let stop = CancellationToken::new();
+    let worker = tauri::async_runtime::spawn(watch(window, stop.clone()));
     let exit = desktop.run_return(|_, _| {});
-    worker.abort();
-    if exit != 0 && exit != RESTART_FOR_UPDATE {
-        anyhow::bail!("桌面窗口异常退出，退出码 {exit}");
+    stop.cancel();
+    let pending = tauri::async_runtime::block_on(worker)?;
+    anyhow::ensure!(exit == 0, "桌面窗口异常退出，退出码 {exit}");
+    Ok(pending)
+}
+
+async fn watch(window: WebviewWindow, stop: CancellationToken) -> Option<OnExit> {
+    let updater = match Updater::new(Product::Desktop) {
+        Ok(Some(updater)) => updater,
+        Ok(None) => return None,
+        Err(error) => {
+            eprintln!("初始化更新失败: {error:#}");
+            return None;
+        }
+    };
+    let ui = window.state::<Desktop>();
+    let pending = stop
+        .run_until_cancelled(wait_for_download(&window, &ui, updater))
+        .await?;
+    ui.show(Status::Ready);
+    let message = format!("构建 {} 已通过验证。重启会停止本机运行中的任务，请先保存工作。也可以在下次正常退出时替换程序。", pending.short_commit());
+    let restart = stop
+        .run_until_cancelled(async {
+            while !confirm(&window, &message, "立即重启", "退出时更新").await {
+                ui.click.notified().await;
+            }
+        })
+        .await
+        .is_some();
+    if restart {
+        window.app_handle().exit(0);
     }
-    Ok(pending.try_recv().ok().map(|(updater, binary)| Pending {
-        updater,
-        binary,
-        restart: exit == RESTART_FOR_UPDATE,
-    }))
+    Some(OnExit {
+        update: pending,
+        restart,
+    })
 }
 
-fn show_error(window: &WebviewWindow, error: anyhow::Error) {
-    window
-        .dialog()
-        .message(format!("{error:#}"))
-        .parent(window)
-        .title("Ash 更新失败")
-        .kind(MessageDialogKind::Error)
-        .show(|_| {});
-}
-
-async fn confirm(window: &WebviewWindow, message: &str, yes: &str, later: &str) -> Result<bool> {
-    let (send, answer) = oneshot::channel();
-    window
-        .dialog()
-        .message(message)
-        .title("Ash Desktop 更新")
-        .parent(window)
-        .buttons(MessageDialogButtons::OkCancelCustom(
-            yes.into(),
-            later.into(),
-        ))
-        .show(move |confirmed| {
-            let _ = send.send(confirmed);
-        });
-    Ok(answer.await?)
-}
-
-async fn wait_for_download(window: &WebviewWindow, ui: &Desktop, updater: &Updater) -> Verified {
+async fn wait_for_download(window: &WebviewWindow, ui: &Desktop, updater: Updater) -> Pending {
+    let mut checks = time::interval_at(time::Instant::now() + FIRST_CHECK, CHECK_INTERVAL);
+    checks.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
     let mut available = None;
     loop {
-        match updater.check().await {
-            Ok(next) => {
-                available = next;
-                ui.show(if available.is_some() {
-                    Status::Available
-                } else {
-                    Status::Hidden
-                });
-            }
-            Err(error) => eprintln!("后台检查更新失败: {error:#}"),
-        }
-        let Some(update) = &available else {
-            tokio::time::sleep(CHECK_INTERVAL).await;
-            continue;
-        };
-        while tokio::time::timeout(CHECK_INTERVAL, ui.click.notified())
-            .await
-            .is_ok()
-        {
-            let message = format!(
-                "发现新构建 {}。下载并验证后，可以立即重启或退出时更新。",
-                update.short_commit()
-            );
-            match confirm(window, &message, "下载更新", "稍后").await {
-                Ok(true) => match download(update, ui).await {
-                    Ok(pending) => return pending,
-                    Err(error) => {
-                        ui.show(Status::Available);
-                        show_error(window, error);
+        tokio::select! {
+            _ = checks.tick() => {
+                match updater.check().await {
+                    Ok(next) => {
+                        available = next;
+                        ui.show(if available.is_some() { Status::Available } else { Status::Hidden });
                     }
-                },
-                Ok(false) => {}
-                Err(error) => show_error(window, error),
+                    Err(error) => eprintln!("后台检查更新失败: {error:#}"),
+                }
+                continue;
+            }
+            _ = ui.click.notified() => {}
+        }
+        let Some(update) = &available else { continue };
+        let message = format!(
+            "发现新构建 {}。下载并验证后，可以立即重启或退出时更新。",
+            update.short_commit()
+        );
+        if !confirm(window, &message, "下载更新", "稍后").await {
+            continue;
+        }
+        match download(update, ui).await {
+            Ok(pending) => return pending,
+            Err(error) => {
+                ui.show(Status::Available);
+                AsyncMessageDialog::new()
+                    .set_parent(window)
+                    .set_level(MessageLevel::Error)
+                    .set_title("Ash 更新失败")
+                    .set_description(format!("{error:#}"))
+                    .show()
+                    .await;
             }
         }
     }
 }
 
-async fn download(update: &Update<'_>, ui: &Desktop) -> Result<Verified> {
+async fn confirm(window: &WebviewWindow, message: &str, yes: &str, later: &str) -> bool {
+    AsyncMessageDialog::new()
+        .set_parent(window)
+        .set_title("Ash Desktop 更新")
+        .set_description(message)
+        .set_buttons(MessageButtons::OkCancelCustom(yes.into(), later.into()))
+        .show()
+        .await
+        == MessageDialogResult::Custom(yes.into())
+}
+
+async fn download(update: &Update, ui: &Desktop) -> Result<Pending> {
     ui.show(Status::Downloading("下载中…".into()));
     let mut last = None;
     update

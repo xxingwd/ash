@@ -1,4 +1,4 @@
-use crate::update::{self, Pending};
+use crate::update::{self, OnExit};
 use anyhow::{bail, Context, Result};
 use ash_app::{AppConfig, ToolMode};
 use ash_web::{Listen, Server};
@@ -67,7 +67,6 @@ pub fn run() -> Result<()> {
             update::desktop_ready,
             update::request_update
         ])
-        .plugin(tauri_plugin_dialog::init())
         .build(tauri::generate_context!())
         .context("initialize Ash Desktop")?;
     let pending = match args.connect {
@@ -81,7 +80,7 @@ pub fn run() -> Result<()> {
     Ok(())
 }
 
-fn run_window(desktop: tauri::App, url: Url) -> Result<Option<Pending>> {
+fn run_window(desktop: tauri::App, url: Url) -> Result<Option<OnExit>> {
     // Only the selected Ash origin may control the window or request an update prompt.
     desktop.add_capability(
         CapabilityBuilder::new("ash-window")
@@ -105,7 +104,7 @@ fn run_window(desktop: tauri::App, url: Url) -> Result<Option<Pending>> {
     update::run(desktop, window)
 }
 
-fn run_local(desktop: tauri::App, args: Args) -> Result<Option<Pending>> {
+fn run_local(desktop: tauri::App, args: Args) -> Result<Option<OnExit>> {
     let runtime = Runtime::new().context("start Ash runtime")?;
     let mut config = AppConfig::default();
     if let Some(directory) = args

@@ -125,7 +125,7 @@ async fn update(yes: bool) -> anyhow::Result<()> {
         println!("当前已是最新构建");
         return Ok(());
     };
-    let commit = update.short_commit().to_owned();
+    let commit = update.short_commit();
     if !yes {
         anyhow::ensure!(
             io::stdin().is_terminal(),
@@ -140,8 +140,9 @@ async fn update(yes: bool) -> anyhow::Result<()> {
         }
     }
     println!("正在下载并验证 {commit}…");
-    let binary = update.download(|_, _| {}).await?;
-    updater.install(binary)?;
+    let pending = update.download(|_, _| {}).await?;
+    let commit = pending.short_commit().to_owned();
+    pending.install()?;
     println!("已更新到 {commit}，下次启动生效");
     Ok(())
 }

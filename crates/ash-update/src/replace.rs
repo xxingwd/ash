@@ -1,7 +1,7 @@
 use anyhow::{ensure, Context, Result};
 use same_file::Handle;
-use std::{fs, io::Write, path::PathBuf};
-use tempfile::NamedTempFile;
+use std::{fs, path::PathBuf};
+use tempfile::{NamedTempFile, TempPath};
 
 pub(super) struct Target {
     path: PathBuf,
@@ -9,22 +9,22 @@ pub(super) struct Target {
 }
 
 impl Target {
-    pub fn current() -> Result<Self> {
-        let path = std::env::current_exe()?.canonicalize()?;
+    pub fn open(path: PathBuf) -> Result<Self> {
+        let path = path.canonicalize()?;
         let original = Handle::from_file(fs::File::open(&path)?)?;
         Ok(Self { path, original })
     }
 
-    pub fn replace(self, bytes: &[u8]) -> Result<()> {
+    pub fn stage(&self) -> Result<NamedTempFile> {
         let dir = self.path.parent().context("程序路径缺少父目录")?;
-        let mut staged = NamedTempFile::new_in(dir)
-            .with_context(|| format!("请将程序放在可写目录中，当前目录 {}", dir.display()))?;
-        staged.write_all(bytes)?;
-        staged.as_file().sync_all()?;
-        let staged = staged.into_temp_path();
+        NamedTempFile::new_in(dir)
+            .with_context(|| format!("请将程序放在可写目录中，当前目录 {}", dir.display()))
+    }
 
+    pub fn replace(&self, staged: TempPath) -> Result<()> {
         // Another running instance may already have updated the same path.
-        self.original.as_file().try_lock().context("程序正在更新")?;
+        let lock = fs::File::open(&self.path)?;
+        lock.try_lock().context("程序正在更新")?;
         ensure!(
             self.original == Handle::from_path(&self.path)?,
             "程序已被替换，请重新启动"
@@ -37,7 +37,7 @@ impl Target {
         #[cfg(windows)]
         {
             let backup = swap(&self.path, staged)?;
-            drop(self.original);
+            drop(lock);
             // Only schedule cleanup after the new executable is in place.
             if let Err(error) = self_replace::self_delete_at(&backup) {
                 eprintln!("清理旧程序失败: {error}");
@@ -49,7 +49,7 @@ impl Target {
 
 // Windows allows renaming a running image, but not overwriting it.
 #[cfg(windows)]
-fn swap(exe: &std::path::Path, staged: tempfile::TempPath) -> Result<tempfile::TempPath> {
+fn swap(exe: &std::path::Path, staged: TempPath) -> Result<TempPath> {
     let mut backup =
         NamedTempFile::new_in(staged.parent().context("临时文件缺少父目录")?)?.into_temp_path();
     fs::rename(exe, &backup)?;
@@ -77,7 +77,10 @@ mod tests {
                 std::env::current_exe().unwrap().canonicalize().unwrap(),
                 PathBuf::from(copy).canonicalize().unwrap()
             );
-            Target::current().unwrap().replace(b"replacement").unwrap();
+            let target = Target::open(std::env::current_exe().unwrap()).unwrap();
+            let staged = target.stage().unwrap().into_temp_path();
+            fs::write(&staged, b"replacement").unwrap();
+            target.replace(staged).unwrap();
             return;
         }
         let dir = tempfile::tempdir().unwrap();
@@ -114,14 +117,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("ash.exe");
         fs::write(&path, "old").unwrap();
-        let original = Handle::from_file(fs::File::open(&path).unwrap()).unwrap();
+        let target = Target::open(path.clone()).unwrap();
         fs::rename(&path, dir.path().join("previous")).unwrap();
         fs::write(&path, "newer").unwrap();
-        let target = Target {
-            path: path.clone(),
-            original,
-        };
-        assert!(target.replace(b"stale").is_err());
+        let staged = target.stage().unwrap().into_temp_path();
+        assert!(target.replace(staged).is_err());
         assert_eq!(fs::read(path).unwrap(), b"newer");
     }
 }

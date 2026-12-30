@@ -10,11 +10,10 @@ ash-app.workspace = true
 ash-web.workspace = true
 clap.workspace = true
 parking_lot = "0.12"
-rfd = { version = "0.18", default-features = false }
+rfd = { version = "0.18", default-features = false, features = ["common-controls-v6"] }
 ash-update.workspace = true
 serde.workspace = true
 tauri = { version = "2.13", features = [] }
-tauri-plugin-dialog = { version = "2.9", default-features = false }
 tokio.workspace = true
 tokio-util.workspace = true
 
