@@ -436,7 +436,7 @@ async fn run_git(cwd: &Path, args: &[&str]) -> Result<Output, AshError> {
 }
 
 fn git_command(cwd: &Path) -> Command {
-    let mut command = Command::new("git");
+    let mut command = ash_core::background_command("git");
     command
         .current_dir(cwd)
         .arg("--no-pager")
@@ -485,8 +485,7 @@ async fn run_process(
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+        .stderr(Stdio::piped());
     #[cfg(unix)]
     command.process_group(0);
     let child = command
@@ -587,7 +586,7 @@ mod tests {
     }
 
     fn spawn_sleepers(dir: &Path) -> Command {
-        let mut command = Command::new("sh");
+        let mut command = ash_core::background_command("sh");
         command
             .arg("-c")
             .arg("echo $$ > \"$1\"; sleep 30 & echo $! > \"$2\"; wait")

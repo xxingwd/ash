@@ -7,7 +7,6 @@ use std::{
 use anyhow::{Context, Result};
 use ash_agent::Skill;
 use serde::Serialize;
-use tokio::process::Command;
 
 use crate::App;
 
@@ -43,7 +42,7 @@ impl App {
         })
         .await??;
         let repository = staging.path().join("repository");
-        let mut command = Command::new("git");
+        let mut command = ash_core::background_command("git");
         command
             .args([
                 "-c",
@@ -58,8 +57,7 @@ impl App {
             .env("GIT_TERMINAL_PROMPT", "0")
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .kill_on_drop(true);
+            .stderr(std::process::Stdio::null());
         let status = tokio::time::timeout(Duration::from_secs(90), command.status())
             .await
             .context("拉取技能超时，请检查仓库地址和网络")?

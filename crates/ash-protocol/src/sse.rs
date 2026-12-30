@@ -335,6 +335,8 @@ mod tests {
         let body = body.to_string();
         let server = tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
+            // Closing a socket with unread request bytes can reset the connection on Windows.
+            crate::test_support::read_request_body(&mut socket).await;
             let response = format!(
                 "HTTP/1.1 {status}\r\nContent-Type: text/event-stream\r\n\
                  Content-Length: {}\r\n\r\n{}",
@@ -344,8 +346,11 @@ mod tests {
             socket.write_all(response.as_bytes()).await.unwrap();
             socket.shutdown().await.unwrap();
         });
-        let request = reqwest::Client::new()
-            .post(format!("http://{addr}{path}"))
+        let url = format!("http://{addr}{path}").parse().unwrap();
+        let request = crate::provider_client(&url)
+            .build()
+            .unwrap()
+            .post(url)
             .bearer_auth("test-key")
             .json(&serde_json::json!({"model": "test", "stream": true}));
         let mut stream = super::stream(request, decoder);
@@ -632,29 +637,16 @@ mod tests {
 
     #[tokio::test]
     async fn preserves_http_error_details_without_unbounded_body_reads() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let body = "invalid api key";
-            let response = format!(
-                "HTTP/1.1 401 Unauthorized\r\nContent-Length: {}\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            socket.write_all(response.as_bytes()).await.unwrap();
-        });
-        let request = reqwest::Client::new()
-            .post(format!("http://{addr}/v1/messages"))
-            .bearer_auth("test-key")
-            .json(&serde_json::json!({"model": "test", "stream": true}));
-        let mut stream = super::stream(request, crate::anthropic::AnthropicDecoder::default());
-
-        let error = stream.next().await.unwrap().unwrap_err();
+        let events = run_http_results(
+            reqwest::StatusCode::UNAUTHORIZED,
+            "invalid api key",
+            "/v1/messages",
+            crate::anthropic::AnthropicDecoder::default(),
+        )
+        .await;
         assert!(matches!(
-            error,
-            ProtocolError::Auth { message } if message == "invalid api key"
+            events.as_slice(),
+            [Err(ProtocolError::Auth { message })] if message == "invalid api key"
         ));
-        server.await.unwrap();
     }
 }

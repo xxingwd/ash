@@ -90,7 +90,7 @@ Web 文件预览和下载使用同一个安全打开入口：预览保留 2 MiB 
 | --- | --- | --- |
 | Linux x86_64 | [静态 CLI](https://github.com/xxingwd/ash/releases/download/main/ash-linux-x86_64.tar.gz) | `ash --update` |
 | Windows x64 | [CLI](https://github.com/xxingwd/ash/releases/download/main/ash-windows-x86_64.exe) | 退出后替换 `ash.exe` |
-| Windows x64 | [桌面安装版](https://github.com/xxingwd/ash/releases/download/main/ash-desktop-setup.exe) | 自动检查或选择「检查更新…」，下载后可立即重启或退出时安装 |
+| Windows x64 | [桌面安装版](https://github.com/xxingwd/ash/releases/download/main/ash-desktop-setup.exe) | 有新构建时点击「设置」右侧的「更新」，验证后可立即重启或退出时安装 |
 
 所有程序都内嵌 Web 界面。发布构建用 `main` 的完整提交 SHA 标识，无需递增版本号。
 `-V` 和 `--version` 都输出程序名和提交 SHA，可与

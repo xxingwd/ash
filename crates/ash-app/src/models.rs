@@ -250,9 +250,8 @@ impl Models {
                 let mut provider = entry.provider.clone();
                 provider.api_key = resolve_key(provider.api_key.expose_secret())
                     .with_context(|| format!("cannot configure model '{id}'"))?;
-                entry
-                    .client
-                    .get_or_init(|| entry.bind(create_adapter(provider)))
+                let adapter = create_adapter(provider)?;
+                entry.client.get_or_init(|| entry.bind(adapter))
             }
         };
         Ok((entry, client))

@@ -63,6 +63,7 @@
     "@shikijs/themes": "4.5.0",
     "@solidjs/router": "1.0.0",
     "@tanstack/solid-virtual": "3.13.46",
+    "@tauri-apps/api": "2.13.0",
     "@thisbeyond/solid-dnd": "0.7.5",
     "@xterm/addon-fit": "0.11.0",
     "@xterm/addon-web-links": "0.12.0",

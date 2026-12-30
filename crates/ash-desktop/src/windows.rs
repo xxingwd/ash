@@ -4,7 +4,9 @@ use ash_app::{AppConfig, ToolMode};
 use ash_web::{Listen, Server};
 use clap::Parser;
 use std::path::PathBuf;
-use tauri::{http::uri::Authority, Url, WebviewUrl, WebviewWindowBuilder};
+use tauri::{
+    http::uri::Authority, ipc::CapabilityBuilder, Manager, Url, WebviewUrl, WebviewWindowBuilder,
+};
 use tokio::runtime::Runtime;
 use tokio_util::sync::CancellationToken;
 
@@ -60,6 +62,11 @@ pub fn run() -> Result<()> {
         bail!("a reverse proxy requires a fixed local port");
     }
     let desktop = tauri::Builder::default()
+        .manage(update::Desktop::default())
+        .invoke_handler(tauri::generate_handler![
+            update::desktop_ready,
+            update::request_update
+        ])
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .build(tauri::generate_context!())
@@ -76,6 +83,21 @@ pub fn run() -> Result<()> {
 }
 
 fn run_window(desktop: tauri::App, url: Url) -> Result<Option<Pending>> {
+    // Grant window controls only to the selected Ash origin. Installer, shell and
+    // filesystem permissions never cross the IPC boundary.
+    desktop.add_capability(
+        CapabilityBuilder::new("ash-window")
+            .window("main")
+            .local(false)
+            .remote(format!("{}/*", url.origin().ascii_serialization()))
+            .permission("allow-desktop")
+            .permission("core:window:allow-start-dragging")
+            .permission("core:window:allow-internal-toggle-maximize")
+            .permission("core:window:allow-toggle-maximize")
+            .permission("core:window:allow-is-maximized")
+            .permission("core:window:allow-minimize")
+            .permission("core:window:allow-close"),
+    )?;
     let window = WebviewWindowBuilder::new(&desktop, "main", WebviewUrl::External(url))
         .title("Ash Desktop")
         .inner_size(1280.0, 840.0)
@@ -100,7 +122,6 @@ fn run_local(desktop: tauri::App, args: Args) -> Result<Option<Pending>> {
     };
     let service = runtime.block_on(Server::bind(config, ToolMode::CodeModeOnly, listen))?;
     let address = service.address();
-    println!("Ash web interface: http://{address}");
 
     let shutdown = CancellationToken::new();
     let handle = desktop.handle().clone();

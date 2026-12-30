@@ -193,7 +193,7 @@ pub(super) async fn discover(
             "供应商地址需要使用 http 或 https".into(),
         ));
     }
-    let client = reqwest::Client::builder()
+    let client = ash_protocol::provider_client(&url)
         .timeout(Duration::from_secs(20))
         .redirect(reqwest::redirect::Policy::none())
         .build()

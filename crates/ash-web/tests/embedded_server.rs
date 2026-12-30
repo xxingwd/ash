@@ -69,7 +69,7 @@ async fn desktop_and_proxied_clients_share_one_service_and_close_on_host_shutdow
     let server = tokio::spawn(service.serve(async { stopping.await.unwrap() }));
 
     let health = format!("http://{addr}/api/health");
-    let http = reqwest::Client::new();
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
     for (header, expected) in [
         (addr.to_string().as_str(), 200),
         (host, 200),

@@ -174,12 +174,42 @@ pub use ash_core::{
     ModelClient, ModelEvent, ModelRequest, ModelRequestRef, ModelStream, PreparedModelRequest,
 };
 
-#[must_use]
-pub fn create_adapter(cfg: ProviderConfig) -> Arc<dyn ModelClient> {
-    Arc::new(HttpAdapter {
-        config: cfg,
-        client: reqwest::Client::new(),
+/// Honor the system proxy for external providers, but keep local model traffic on this host.
+pub fn provider_client(url: &reqwest::Url) -> reqwest::ClientBuilder {
+    let client = reqwest::Client::builder();
+    if is_loopback(url) {
+        client.no_proxy()
+    } else {
+        client
+    }
+}
+
+fn is_loopback(url: &reqwest::Url) -> bool {
+    url.host_str().is_some_and(|host| {
+        host.eq_ignore_ascii_case("localhost")
+            || host
+                .trim_matches(['[', ']'])
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
     })
+}
+
+pub fn create_adapter(
+    cfg: ProviderConfig,
+) -> Result<Arc<dyn ModelClient>, ash_core::ProtocolError> {
+    let endpoint = cfg
+        .endpoint
+        .as_deref()
+        .unwrap_or_else(|| cfg.base_url(cfg.protocol.default_base_url()));
+    let url = reqwest::Url::parse(endpoint)
+        .map_err(|e| ash_core::ProtocolError::InvalidRequest(e.to_string()))?;
+    let client = provider_client(&url)
+        .build()
+        .map_err(|e| ash_core::ProtocolError::InvalidRequest(e.to_string()))?;
+    Ok(Arc::new(HttpAdapter {
+        config: cfg,
+        client,
+    }))
 }
 
 struct HttpAdapter {
@@ -356,6 +386,26 @@ pub(crate) mod test_support {
     };
     use std::sync::Arc;
 
+    pub async fn read_request_body(socket: &mut tokio::net::TcpStream) -> Vec<u8> {
+        use tokio::io::AsyncReadExt;
+
+        let mut headers = Vec::new();
+        while !headers.ends_with(b"\r\n\r\n") {
+            headers.push(socket.read_u8().await.unwrap());
+        }
+        let length = String::from_utf8_lossy(&headers)
+            .to_ascii_lowercase()
+            .lines()
+            .find_map(|line| line.strip_prefix("content-length:"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let mut body = vec![0; length];
+        socket.read_exact(&mut body).await.unwrap();
+        body
+    }
+
     pub fn request(items: Vec<ModelItem>) -> ModelRequest {
         ModelRequest {
             model: ModelId::new("test"),
@@ -392,6 +442,17 @@ pub(crate) mod test_support {
 mod tests {
     use super::*;
     use ash_core::Content;
+
+    #[test]
+    fn only_loopback_providers_bypass_the_system_proxy() {
+        let local =
+            |host| is_loopback(&reqwest::Url::parse(&format!("http://{host}:8080/v1")).unwrap());
+        assert!(local("LOCALHOST"));
+        assert!(local("127.0.0.2"));
+        assert!(local("[::1]"));
+        assert!(!local("localhost.example.org"));
+        assert!(!local("192.168.1.2"));
+    }
 
     #[test]
     fn every_protocol_projects_context_in_order_and_keeps_full_tool_schema() {
@@ -1074,7 +1135,7 @@ mod http_tests {
     #[tokio::test]
     async fn prepared_http_request_estimates_and_replays_the_same_serialized_body() {
         use futures::StreamExt;
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::io::AsyncWriteExt;
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -1082,25 +1143,7 @@ mod http_tests {
             let mut bodies = Vec::new();
             for _ in 0..2 {
                 let (mut socket, _) = listener.accept().await.unwrap();
-                let mut bytes = Vec::new();
-                let header_end = loop {
-                    let byte = socket.read_u8().await.unwrap();
-                    bytes.push(byte);
-                    if bytes.ends_with(b"\r\n\r\n") {
-                        break bytes.len();
-                    }
-                };
-                let headers = String::from_utf8_lossy(&bytes).to_ascii_lowercase();
-                let length: usize = headers
-                    .lines()
-                    .find_map(|line| line.strip_prefix("content-length:"))
-                    .unwrap()
-                    .trim()
-                    .parse()
-                    .unwrap();
-                bytes.resize(header_end + length, 0);
-                socket.read_exact(&mut bytes[header_end..]).await.unwrap();
-                bodies.push(bytes[header_end..].to_vec());
+                bodies.push(test_support::read_request_body(&mut socket).await);
                 let body = "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n";
                 let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len());
                 socket.write_all(response.as_bytes()).await.unwrap();
@@ -1108,8 +1151,9 @@ mod http_tests {
             }
             bodies
         });
-        let mut adapter = adapter(Protocol::Completions);
-        adapter.config.base_url = Some(format!("http://{address}"));
+        let mut config = adapter(Protocol::Completions).config;
+        config.base_url = Some(format!("http://{address}"));
+        let adapter = create_adapter(config).unwrap();
         let request = test_support::request(vec![ash_core::ModelItem::Text("你好".into())]);
         let prepared = adapter.prepare(request).unwrap();
         for _ in 0..2 {

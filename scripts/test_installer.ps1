@@ -29,7 +29,7 @@ $marker = Join-Path $cache 'test'
 Set-Content -LiteralPath $marker -Value 'fixture'
 
 Invoke-Installer $setup '/P /UPDATE'
-$version = & "$install/ash-desktop.exe" --version
+$version = (& "$install/ash-desktop.exe" --version | Out-String).Trim()
 if ($version -cne "ash-desktop $env:GITHUB_SHA" -or !(Test-Path -LiteralPath $marker)) {
     throw 'Update failed to preserve the build identity or browser profile'
 }

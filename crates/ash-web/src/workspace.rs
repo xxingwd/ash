@@ -14,10 +14,7 @@ use std::{
     process::Stdio,
     time::{Duration, Instant},
 };
-use tokio::{
-    io::{AsyncRead, AsyncReadExt},
-    process::Command,
-};
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio_util::sync::CancellationToken;
 
 pub(super) fn routes(router: Router<WebState>) -> Router<WebState> {
@@ -388,7 +385,7 @@ async fn git_run(
     args: &[&str],
     path: Option<&Path>,
 ) -> Result<GitOutput, ApiError> {
-    let mut command = Command::new("git");
+    let mut command = ash_core::background_command("git");
     command
         .current_dir(directory)
         .args(["--no-pager", "-c", "color.ui=false"])
@@ -397,8 +394,7 @@ async fn git_run(
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
+        .stderr(Stdio::null());
     if let Some(path) = path {
         command.arg("--").arg(path);
     }

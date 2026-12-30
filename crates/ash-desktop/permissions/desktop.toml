@@ -1,0 +1,4 @@
+[[permission]]
+identifier = "allow-desktop"
+description = "Connect the main window controls and request a native update prompt."
+commands.allow = ["desktop_ready", "request_update"]

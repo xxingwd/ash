@@ -20,7 +20,7 @@ export function ConversationHeaderFrame(props: {
   children?: JSX.Element;
 }) {
   return (
-    <header class="conversation-header">
+    <header class="conversation-header" data-tauri-drag-region="deep">
       <Show when={props.shell !== false}>
         <SidebarToggle side="left" />
       </Show>

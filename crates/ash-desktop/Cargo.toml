@@ -9,11 +9,14 @@ anyhow.workspace = true
 ash-app.workspace = true
 ash-web.workspace = true
 clap.workspace = true
+parking_lot = "0.12"
+rfd = { version = "0.18", default-features = false }
 semver = "1"
+serde.workspace = true
 serde_json.workspace = true
 tauri = { version = "2.13", features = [] }
 tauri-plugin-dialog = { version = "2.9", default-features = false }
-tauri-plugin-updater = { version = "2.14", default-features = false, features = ["rustls-tls"] }
+tauri-plugin-updater = { version = "2.14", default-features = false, features = ["rustls-tls", "system-proxy"] }
 tokio.workspace = true
 tokio-util.workspace = true
 

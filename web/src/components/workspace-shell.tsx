@@ -1,6 +1,7 @@
 import type { JSX } from 'solid-js';
 import { collapsed, constrainWidths, widths } from '../layout';
 import { onCleanup, onMount } from 'solid-js';
+import { WindowControls } from './desktop';
 import { ResizeHandle } from './resize-handle';
 
 /** Presentation only; the caller owns navigation, panels and their data. */
@@ -29,6 +30,7 @@ export function WorkspaceShell(props: {
         style={{ '--left-width': `${widths().left}px`, '--right-width': `${widths().right}px` }}
       >
         {props.children}
+        <WindowControls />
         <ResizeHandle side="left" />
         <ResizeHandle side="right" />
       </div>

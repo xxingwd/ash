@@ -1,5 +1,10 @@
 # Ash Web client
 
+The browser and Ash Desktop use the same workspace, routes and RPC connection.
+Only the Tauri window mounts window controls and subscribes to native update status.
+The sidebar shows an update action next to Settings only when a build is available
+or an update is in progress. Download confirmation and signature checks stay in Rust.
+
 New project sessions use the current directory by default. The branch and model pickers
 share a non-modal popover layout. The first row of the branch menu starts a new worktree
 and becomes an inline branch name field. The second row selects the base from local and

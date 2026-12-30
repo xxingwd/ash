@@ -93,7 +93,7 @@ jobs:
           New-Item -ItemType Directory -Path release
           foreach ($app in 'ash', 'ash-desktop') {
             $exe = "target/release/$app.exe"
-            $version = & $exe --version
+            $version = (& $exe --version | Out-String).Trim()
             if ($LASTEXITCODE -or $version -cne "$app $env:GITHUB_SHA") {
               throw "Unexpected build identity for $app ($version)"
             }

@@ -108,6 +108,7 @@ for (const colorScheme of ['light', 'dark']) {
     await page.waitForFunction((theme) => document.documentElement.dataset.theme === theme, colorScheme);
     const input = page.locator('#message-input');
     await input.fill('Keep this draft');
+    assert.equal(await page.locator('.window-controls, .desktop-update').count(), 0);
     const left = page.getByRole('separator', { name: '调整项目侧栏宽度' });
     const right = page.getByRole('separator', { name: '调整工作区侧栏宽度' });
     const width = async (handle) => Number(await handle.getAttribute('aria-valuenow'));
@@ -201,6 +202,51 @@ for (const colorScheme of ['light', 'dark']) {
     await browser.close();
   }
 }
+
+async function checkDesktop() {
+  const { browser, page, serve } = await launchBrowser('src/main.tsx');
+  try {
+    await serve();
+    await observeSession(page);
+    await page.addInitScript(() => {
+      window.isTauri = true;
+      window.__TAURI_INTERNALS__ = {
+        metadata: { currentWindow: { label: 'main' } },
+        transformCallback: () => 1,
+        invoke: async (command, args) => {
+          if (command === 'desktop_ready') window.updates = args.updates;
+          if (command === 'request_update')
+            window.updates.onmessage({ phase: 'downloading', label: '下载 20%' });
+          if (command === 'plugin:window|is_maximized') return false;
+        },
+      };
+    });
+    await page.goto('https://flat.test/sessions/session');
+    await page.waitForFunction(() => window.updates);
+    const controls = page.locator('.window-controls button');
+    assert.equal(await controls.count(), 3);
+    const update = page.locator('.desktop-update');
+    assert.equal(await update.count(), 0);
+    await page.evaluate(() => window.updates.onmessage({ phase: 'available' }));
+    const settings = await page.locator('#show-settings').boundingBox();
+    assert.ok((await update.boundingBox()).x >= settings.x + settings.width - 1);
+    await update.click();
+    assert.ok(await update.isDisabled());
+    assert.equal(await update.textContent(), '下载 20%');
+    await page.evaluate(() => window.updates.onmessage({ phase: 'ready' }));
+    assert.equal(await update.textContent(), '重启更新');
+    await page.evaluate(() => window.updates.onmessage({ phase: 'hidden' }));
+    assert.equal(await update.count(), 0);
+    await page.setViewportSize({ width: 360, height: 440 });
+    await page.locator('#toggle-projects').click();
+    await page.locator('.drawer-panel').waitFor();
+    await controls.last().click({ trial: true });
+    console.log('PASS desktop window controls and update states');
+  } finally {
+    await browser.close();
+  }
+}
+await checkDesktop();
 
 // Mobile emulation uses the production viewport metadata and coarse-pointer styles.
 const { browser, page, serve } = await launchBrowser('src/main.tsx', {

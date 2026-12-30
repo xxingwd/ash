@@ -6,10 +6,7 @@ use std::{
     process::Stdio,
     time::{Duration, Instant},
 };
-use tokio::{
-    io::{AsyncRead, AsyncReadExt},
-    process::Command,
-};
+use tokio::io::{AsyncRead, AsyncReadExt};
 
 const OUTPUT_LIMIT: usize = 16 * 1024;
 
@@ -28,7 +25,7 @@ pub(super) async fn run(
         return result;
     }
 
-    let mut command = Command::new(bash);
+    let mut command = ash_core::background_command(bash);
     command
         .arg("-c")
         .arg(script)
@@ -37,8 +34,7 @@ pub(super) async fn run(
         .env("PATH", "/usr/local/bin:/usr/bin:/bin")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+        .stderr(Stdio::piped());
     #[cfg(unix)]
     command.process_group(0);
 

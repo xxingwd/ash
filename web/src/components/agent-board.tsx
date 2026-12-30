@@ -92,7 +92,7 @@ function AgentBoard(props: {
   const now = createClock(ticking);
   return (
     <section class="board-list" aria-label="看板">
-      <header class="board-header">
+      <header class="board-header" data-tauri-drag-region="deep">
         <SidebarToggle side="left" />
         <h1>看板</h1>
         <Show when={rows().length || !pending()}>

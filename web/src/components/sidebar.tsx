@@ -1,6 +1,7 @@
 import { preserveListMoves } from '../list-moves';
 import { ScrollArea } from './scroll-area';
 import { Collapsible } from '@kobalte/core/collapsible';
+import { DesktopUpdate } from './desktop';
 import { Drawer } from './drawer';
 import { closeContextMenu, RowMenu, type RowMenuAction } from './context-menu';
 import { closeDrawer, openProjectDialog, openSettings, openCommandPalette } from '../overlays';
@@ -88,16 +89,19 @@ export function Sidebar(props: {
   return (
     <SidebarFrame
       footer={
-        <Button
-          onClick={() => openSettings()}
-          id="show-settings"
-          class="rail-link"
-          type="button"
-          title="打开全局设置"
-        >
-          <Icon name="settings" />
-          设置
-        </Button>
+        <>
+          <Button
+            onClick={() => openSettings()}
+            id="show-settings"
+            class="rail-link"
+            type="button"
+            title="打开全局设置"
+          >
+            <Icon name="settings" />
+            设置
+          </Button>
+          <DesktopUpdate />
+        </>
       }
     >
       <nav class="mode-switch" aria-label="导航模式">
@@ -184,7 +188,7 @@ export function Sidebar(props: {
 export function SidebarFrame(props: { children: JSX.Element; footer: JSX.Element }) {
   return (
     <Drawer name="projects" class={`left-rail ${styles.root}`} label="项目与会话导航">
-      <header class="sidebar-header">
+      <header class="sidebar-header" data-tauri-drag-region="deep">
         <Brand />
         <div class="sidebar-actions">
           <IconButton

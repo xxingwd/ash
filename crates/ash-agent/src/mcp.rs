@@ -224,8 +224,8 @@ impl McpManager {
                 format!("duplicate MCP server: {}", config.name).into(),
             ));
         }
-        let mut cmd = tokio::process::Command::new(&config.command);
-        cmd.args(&config.args).kill_on_drop(true);
+        let mut cmd = ash_core::background_command(&config.command);
+        cmd.args(&config.args);
         if let Some(directory) = directory {
             cmd.current_dir(directory);
         }

@@ -1,3 +1,4 @@
+import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import { RuleTester } from 'vite-plus/lint/plugins-dev';
 import plugin from './component-rules.js';
@@ -5,7 +6,7 @@ import plugin from './component-rules.js';
 RuleTester.describe = describe;
 RuleTester.it = it;
 const tester = new RuleTester({ languageOptions: { parserOptions: { ecmaFeatures: { jsx: true } } } });
-const component = '/project/src/components/icon-button.tsx';
+const component = resolve('src/components/icon-button.tsx');
 
 tester.run('ash/private-styles', plugin.rules['private-styles'], {
   valid: [

@@ -8,6 +8,77 @@
   grid-template-rows: minmax(0, 1fr);
   overflow: hidden;
 }
+.window-controls {
+  position: absolute;
+  inset: 0 0 auto auto;
+  z-index: 62;
+  pointer-events: auto;
+  display: flex;
+  align-items: center;
+  height: var(--workspace-header-height);
+}
+body:has(.window-controls) .dialog-content {
+  --dialog-top: clamp(var(--workspace-header-height), 8dvh, 80px);
+}
+body:has(.window-controls) .drawer-panel {
+  top: calc(var(--app-offset, 0px) + var(--workspace-header-height));
+  height: calc(var(--app-height, 100dvh) - var(--workspace-header-height));
+}
+@media (max-width: 700px) {
+  body:has(.window-controls) .settings-dialog {
+    --dialog-top: var(--workspace-header-height);
+    --dialog-max-height: calc(var(--app-height, 100dvh) - var(--dialog-top));
+  }
+}
+.window-controls .icon-button {
+  width: 40px;
+  height: 100%;
+  padding: 0;
+  border-radius: 0;
+}
+.window-controls .icon-button svg {
+  width: 14px;
+  height: 14px;
+}
+.window-controls .icon-button:last-child:hover {
+  background: var(--danger-bg);
+  color: var(--danger);
+}
+.workspace-grid:has(> .window-controls) {
+  --window-buttons: 128px;
+}
+.workspace-grid:has(> .window-controls) .workspace-panel-heading,
+.workspace-grid:is(.right-collapsed, .without-project):has(> .window-controls)
+  > .center-workspace
+  :is(.board-header, .conversation-header) {
+  padding-right: var(--window-buttons);
+}
+@media (max-width: 1050px) {
+  .workspace-grid:has(> .window-controls) > .center-workspace :is(.board-header, .conversation-header) {
+    padding-right: var(--window-buttons);
+  }
+}
+.desktop-update {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  gap: var(--field-gap);
+  min-height: var(--control-height);
+  padding: var(--control-padding);
+  border: 0;
+  border-radius: var(--control-radius);
+  background: transparent;
+  color: var(--accent);
+  font-size: var(--font-size-label);
+  white-space: nowrap;
+}
+.desktop-update:hover {
+  background: var(--surface-2);
+}
+.desktop-update svg {
+  width: 16px;
+  height: 16px;
+}
 .workspace-grid.left-collapsed {
   grid-template-columns: 0 minmax(0, 1fr) var(--right-width, 360px);
 }
