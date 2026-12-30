@@ -194,10 +194,7 @@ fn render_matches(
             ""
         }
     );
-    for chunk in matches
-        .as_slice()
-        .chunk_by(|left, right| left.path == right.path)
-    {
+    for chunk in matches.chunk_by(|left, right| left.path == right.path) {
         let _ = write!(output, "\n\n{}:", chunk[0].path.display());
         for found in chunk {
             let _ = write!(output, "\n  Line {}: {}", found.line, found.text);
@@ -387,7 +384,7 @@ mod tests {
         .unwrap();
 
         assert!(output.contains("Found 2 matching lines"));
-        assert!(output.contains("src/lib.rs:"));
+        assert!(output.contains(&format!("{}:", Path::new("src").join("lib.rs").display())));
         assert!(output.contains("Line 2: needle 1"));
         assert!(!output.contains("needle 3"));
     }

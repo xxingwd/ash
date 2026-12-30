@@ -108,7 +108,7 @@ fn read_file(directory: &Path, follow_links: bool) -> std::io::Result<Option<Ins
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(with_path(error)),
     };
-    if !file.metadata().map_err(&with_path)?.is_file() {
+    if !file.metadata().map_err(with_path)?.is_file() {
         return Err(with_path(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "instructions must be a regular file",
@@ -117,7 +117,7 @@ fn read_file(directory: &Path, follow_links: bool) -> std::io::Result<Option<Ins
     let mut bytes = Vec::new();
     file.take((MAX_INSTRUCTION_BYTES + 1) as u64)
         .read_to_end(&mut bytes)
-        .map_err(&with_path)?;
+        .map_err(with_path)?;
     let truncated = bytes.len() > MAX_INSTRUCTION_BYTES;
     bytes.truncate(MAX_INSTRUCTION_BYTES);
     let content = match std::str::from_utf8(&bytes) {
