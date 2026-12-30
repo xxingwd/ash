@@ -74,7 +74,7 @@ jobs:
       - name: Test Windows entry points and embedded server
         run: cargo test --locked -p ash-cli -p ash-desktop -p ash-web --bins --test entrypoint --test embedded_server
 
-      - name: Build Windows CLI and portable desktop
+      - name: Build Windows CLI and desktop
         id: build
         env:
           ASH_BUILD_COMMIT: ${{ github.sha }}
@@ -90,7 +90,6 @@ jobs:
           if ((Get-Item target/release/ash-desktop.exe).VersionInfo.ProductVersion -cne $version) {
             throw "Unexpected desktop product version"
           }
-          # The bundler patches the executable in place. Save the portable copy first.
           New-Item -ItemType Directory -Path release
           foreach ($app in 'ash', 'ash-desktop') {
             $exe = "target/release/$app.exe"
@@ -98,8 +97,8 @@ jobs:
             if ($LASTEXITCODE -or $version -cne "$app $env:GITHUB_SHA") {
               throw "Unexpected build identity for $app ($version)"
             }
-            Copy-Item -LiteralPath $exe -Destination "release/$app-windows-x86_64.exe"
           }
+          Copy-Item -LiteralPath target/release/ash.exe -Destination release/ash-windows-x86_64.exe
 
       - name: Install Tauri CLI
         if: github.ref == 'refs/heads/main'
@@ -124,6 +123,10 @@ jobs:
         env:
           ASH_DESKTOP_VERSION: ${{ steps.build.outputs.version }}
         run: cargo test --locked -p ash-desktop verifies_release_installer_and_signed_version -- --ignored
+
+      - name: Test installation, update and removal on a clean Windows runner
+        if: github.ref == 'refs/heads/main'
+        run: ./scripts/test_installer.ps1
 
       - uses: actions/upload-artifact@v7
         with:
@@ -169,7 +172,6 @@ jobs:
           - Linux x86_64 CLI: ash-linux-x86_64.tar.gz
           - Windows x64 CLI: ash-windows-x86_64.exe
           - Windows x64 Desktop installer: ash-desktop-setup.exe (signed in-app updates)
-          - Windows x64 Desktop portable: ash-desktop-windows-x86_64.exe (requires WebView2)
 
           Verify downloads against SHA256SUMS. Close Windows apps before replacing the executable.
 
@@ -185,5 +187,5 @@ jobs:
           cd release
           build="$GITHUB_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           gh release upload main "ash-$build-linux-x86_64.tar.gz" "ash-desktop-$build-setup.exe" --repo "$GITHUB_REPOSITORY"
-          gh release upload main ash-linux-x86_64.tar.gz ash-windows-x86_64.exe ash-desktop-windows-x86_64.exe ash-desktop-setup.exe ash-desktop-setup.exe.sig version.txt SHA256SUMS --repo "$GITHUB_REPOSITORY" --clobber
+          gh release upload main ash-linux-x86_64.tar.gz ash-windows-x86_64.exe ash-desktop-setup.exe ash-desktop-setup.exe.sig version.txt SHA256SUMS --repo "$GITHUB_REPOSITORY" --clobber
           gh release upload main update.json latest.json --repo "$GITHUB_REPOSITORY" --clobber

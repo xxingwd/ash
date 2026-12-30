@@ -13,7 +13,11 @@
     "targets": ["nsis"],
     "createUpdaterArtifacts": true,
     "windows": {
-      "nsis": { "installMode": "currentUser" }
+      "allowDowngrades": false,
+      "nsis": {
+        "installMode": "currentUser",
+        "installerHooks": "installer.nsh"
+      }
     },
     "icon": ["icons/icon.ico"]
   },

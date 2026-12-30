@@ -9,6 +9,7 @@ anyhow.workspace = true
 ash-app.workspace = true
 ash-web.workspace = true
 clap.workspace = true
+semver = "1"
 serde_json.workspace = true
 tauri = { version = "2.13", features = [] }
 tauri-plugin-dialog = { version = "2.9", default-features = false }
@@ -17,6 +18,7 @@ tokio.workspace = true
 tokio-util.workspace = true
 
 [target.'cfg(windows)'.dev-dependencies]
+tempfile.workspace = true
 tauri = { version = "2.13", features = ["test"] }
 
 [target.'cfg(windows)'.build-dependencies]

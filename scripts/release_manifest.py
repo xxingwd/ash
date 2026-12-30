@@ -17,7 +17,7 @@ def prepare(directory: Path, repository: str, commit: str, build: str, version: 
     linux = "ash-linux-x86_64.tar.gz"
     installer = "ash-desktop-setup.exe"
     signature = f"{installer}.sig"
-    files = [linux, "ash-windows-x86_64.exe", "ash-desktop-windows-x86_64.exe", installer, signature]
+    files = [linux, "ash-windows-x86_64.exe", installer, signature]
     if not version.endswith(f"+{commit}"):
         raise ValueError("signed desktop version does not match the release commit")
     for name in files:

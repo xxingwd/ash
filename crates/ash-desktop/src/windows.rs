@@ -82,9 +82,7 @@ fn run_window(desktop: tauri::App, url: Url) -> Result<Option<Pending>> {
         .min_inner_size(360.0, 440.0)
         .build()
         .context("open Ash Desktop window")?;
-    let pending = update::attach(&window)?;
-    desktop.run_return(|_, _| {});
-    Ok(pending.try_recv().ok())
+    update::run(desktop, window)
 }
 
 fn run_local(desktop: tauri::App, args: Args) -> Result<Option<Pending>> {

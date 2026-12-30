@@ -90,8 +90,7 @@ Web 文件预览和下载使用同一个安全打开入口：预览保留 2 MiB 
 | --- | --- | --- |
 | Linux x86_64 | [静态 CLI](https://github.com/xxingwd/ash/releases/download/main/ash-linux-x86_64.tar.gz) | `ash --update` |
 | Windows x64 | [CLI](https://github.com/xxingwd/ash/releases/download/main/ash-windows-x86_64.exe) | 退出后替换 `ash.exe` |
-| Windows x64 | [桌面安装版](https://github.com/xxingwd/ash/releases/download/main/ash-desktop-setup.exe) | 启动时自动检查，也可选「检查更新…」，确认后安装并重启 |
-| Windows x64 | [桌面便携版](https://github.com/xxingwd/ash/releases/download/main/ash-desktop-windows-x86_64.exe) | 退出后替换 `ash-desktop.exe`，需要 WebView2 Runtime |
+| Windows x64 | [桌面安装版](https://github.com/xxingwd/ash/releases/download/main/ash-desktop-setup.exe) | 自动检查或选择「检查更新…」，下载后可立即重启或退出时安装 |
 
 所有程序都内嵌 Web 界面。发布构建用 `main` 的完整提交 SHA 标识，无需递增版本号。
 `-V` 和 `--version` 都输出程序名和提交 SHA，可与
@@ -118,7 +117,7 @@ CI 先上传按提交和构建编号命名的归档，最后发布 `update.json`
 
 推荐首次运行 `ash-desktop-setup.exe` 安装到当前用户。以后由 [Tauri Updater](https://v2.tauri.app/plugin/updater/) 检查、下载并验证更新。发布前需[配置签名密钥](crates/ash-desktop/README.md#发布签名)。
 
-下载到单独的目录，在 PowerShell 中校验后安装。便携版或 CLI 请将文件名换成上表对应的文件名。
+下载到单独的目录，在 PowerShell 中校验后安装。校验 Windows CLI 时将文件名改为 `ash-windows-x86_64.exe`。
 
 ```powershell
 $base = 'https://github.com/xxingwd/ash/releases/download/main'
@@ -129,7 +128,7 @@ $hash = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash
 if ((Get-Content -LiteralPath SHA256SUMS) -notcontains "$hash  $file") { throw 'SHA-256 mismatch' }
 ```
 
-Windows 便携版不自动安装更新。替换程序时保留原数据目录，升级前请查看[迁移说明](MIGRATING.md)。
+免安装可下载 Windows CLI，改名为 `ash.exe` 后运行 `ash web --host 127.0.0.1`。Windows CLI 退出后手动替换，升级前请查看[迁移说明](MIGRATING.md)。
 使用 `--connect` 时，远端服务单独更新。
 
 ## 模型与扩展配置

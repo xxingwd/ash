@@ -259,11 +259,13 @@ dependencies = [
  "ash-app",
  "ash-web",
  "clap",
+ "semver",
  "serde_json",
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",
  "tauri-plugin-updater",
+ "tempfile",
  "tokio",
  "tokio-util",
 ]

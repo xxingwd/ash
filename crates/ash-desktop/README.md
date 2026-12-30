@@ -6,10 +6,16 @@ Ash Desktop 在 Windows 上用 Tauri 和 WebView2 打开 Ash Web 界面。桌面
 
 从 [main Release](https://github.com/xxingwd/ash/releases/tag/main) 下载并按 [Windows 校验步骤](../../README.md#windows) 验证文件。
 
-- **安装版** 首次运行 `ash-desktop-setup.exe`。以后启动时自动检查，也可以点窗口菜单「检查更新…」。选择「更新并重启」后，Tauri 下载并验证安装包和版本签名，Ash 关闭本地服务，再运行 NSIS 更新并重启。`--connect` 只更新本机窗口，远端服务独立维护。
-- **便携版** 下载 `ash-desktop-windows-x86_64.exe`，关闭窗口后改名为 `ash-desktop.exe` 并替换旧程序。运行 `.\ash-desktop.exe --version`，可与 Release 的 `version.txt` 比对。开发构建和便携版均不检查更新。
+Windows 桌面端只发布 `ash-desktop-setup.exe`。默认安装在当前用户的 `%LOCALAPPDATA%\Ash Desktop`，创建开始菜单入口，桌面快捷方式可选且默认不勾选。缺少 WebView2 时，安装器会下载微软的运行时。免安装可用 Windows CLI 运行 `ash web --host 127.0.0.1`。
 
-两种方式沿用原数据目录。切换到安装版前请先退出便携版。
+启动 15 秒后自动检查更新，此后每 4 小时检查一次。也可以点击窗口菜单「检查更新…」。后台检查失败只记录错误，手动检查会提示原因。确认下载后菜单显示进度，Tauri 验证安装包和版本签名。验证通过后可选择以下操作。
+
+- **立即重启** 会关闭本地服务并释放数据目录锁，安装后重新打开窗口。
+- **退出时安装** 会继续当前会话，下次正常关闭窗口时安装且不重启。也可提前点击「重启并安装更新」。下载完成前退出会取消下载。
+
+`--connect` 只更新本机窗口，远端服务独立维护。正常卸载清理程序、快捷方式、安装记录和 WebView2 缓存，可另外勾选清除 WebView2 配置。升级和卸载都保留 `~/.ash` 中的配置、数据库和会话。新版本启动后清理已安装版本的临时更新包。
+
+开发构建可直接运行 EXE，不启用自动更新。`ash-desktop.exe --version` 显示构建标识，可与 Release 的 `version.txt` 比对。
 
 ## 发布签名
 
